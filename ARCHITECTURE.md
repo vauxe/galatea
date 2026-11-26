@@ -43,7 +43,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |                  |                   |                   |                  |
 |  +---------------v---------------+   |   +---------------v---------------+  |
 |  | App.Providers (ModelAdapter)  |   |   | App.Tools & Hook Decorators   |  |
-|  |  anthropic / openai /         |   |   |  read, edit, write (SHA-256)  |  |
+|  |  anthropic / openai /         |   |   |  read, edit, write, web_fetch |  |
 |  |  openai-compat / chatgpt      |   |   |  shell (Sandbox), MCP, Skills |  |
 |  +---------------+---------------+   |   +---------------+---------------+  |
 +==================|===================|===================|==================+
@@ -91,11 +91,11 @@ A **task** represents one tool invocation or child agent, recording its call, pe
 
 ## Collaboration
 
-A profile is a static role template. A root Session owns its model context, work directory, tools, and private child tree. One root can participate in multiple channels while keeping the same context. Direct user input goes to the Session. A channel is a separate append-only timeline shared by a group or a DM pair. A group uses peer routing by default. Assigning one root member as its coordinator makes that Session the frontstage conversation and the channel the backstage timeline. The user controls membership and coordinator assignment.
+A **profile** is a reusable role template, while each root Session owns its own model context, working directory, tool set, and private child tree. One root Session can join multiple channels without losing its context, and direct user input always goes to that Session. A **channel** is a separate append-only timeline shared by a group or DM pair. Groups use peer routing by default; assigning one root member as the **coordinator** turns that Session into the frontstage conversation while the channel serves as the backstage workspace. The user controls membership and coordinator assignment.
 
-The App owns the channel database and a member driver for input and state. The native Host handles member cancellation and answers through the same Session controls as private conversations. It admits at most one channel turn per Session at a time and advances that member's cursor after input is queued. Each admission uses the newest unread messages within the input bound. It reports any omitted older unread messages in the input. The Host's isolated input admission defers later private client input while a channel turn is active or waiting for approval.
+The App owns the channel database and drives member turns, while the core Host handles cancellation and user prompts through the same Session controls used in private chat. Each Session runs at most one channel turn at a time: the Host admits the newest unread messages within the input bound, notes any omitted older unread messages, advances the member's cursor once queued, and defers later private client input until that turn settles.
 
-Wakes are independent of message visibility. Human posts and explicit triggers start a relay. Agent-to-Agent wakes, including those from `channel_send` in other channels, consume the same relay's budget. Pending wakes for the same member, channel, and relay coalesce. The App correlates each final assistant reply with the channel that admitted the turn. Peer and worker turns can publish their final reply automatically, and a same-channel `channel_send` takes its place. Coordinator streams and final replies stay in the private Session. See [Channels](docs/client.md#channels) for the routing and relay rules.
+Message visibility is separate from wakes. Human posts and explicit triggers start a relay with a bounded budget; agent-to-agent wakes (including those triggered by `channel_send` across channels) spend from the same relay budget, while pending wakes for the same member, channel, and relay coalesce. Peer and worker turns publish their final assistant reply to the channel unless they already posted there via `channel_send`, whereas a coordinator streams and replies in its private Session and writes to the channel explicitly. See [Channels](docs/client.md#channels) for the routing and relay rules.
 
 ## Loop
 
@@ -136,9 +136,9 @@ Microcompaction pins its cutoff in memory to preserve the model request prefix a
 
 ## Permissions
 
-Tools describe the action and its target. A shell command declares whether it needs network access. Deny rules apply in all modes. In `Auto` and `Ask`, explicit ask and allow rules apply before the mode default. `Bypass` allows every call that passes deny rules and the tool's own boundary.
+Tools declare their kind and target, and shell calls explicitly declare whether they require network access. Static deny rules apply in every mode. In `Plan`, edits and network-enabled shell calls are denied, writable child delegation is refused, and external tools always require one-time approval. `Bypass` allows every call that passes deny rules and the tool's own boundary. In `Auto`, `Ask`, and `Plan`, explicit ask and allow rules apply before the mode default.
 
-`Auto` and `Ask` admit in-scope file operations and offline sandboxed shell calls by default. `Auto` sends calls outside those defaults to the classifier and falls back to the user on a block or failure. `Ask` sends them directly to the user. Project files cannot grant authority.
+`Auto` and `Ask` allow in-scope file operations and offline sandboxed shell calls by default. Outside that scope, `Auto` runs the model classifier and falls back to the user on a block or failure, whereas `Ask` prompts the user directly. Project files can never grant authority.
 
 The App resolves named providers and snapshots the chosen main binding and permission mode when creating a Session. Existing Sessions keep their bindings until an explicit bind. SQLite stores optional Session instructions with these settings. The instruction prefix incorporates that text independently of the message path, so both compaction and recovery preserve it. Forks and children inherit their source settings.
 
@@ -202,7 +202,7 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 | `src/Galatea.App/Common` | JSON, text, bounded I/O and line framing, local paths, data directory, and subprocesses |
 | `src/Galatea.App/Media` | Image detection and preparation |
 | `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT OAuth credentials |
-| `src/Galatea.App/Tools` | File tools, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
+| `src/Galatea.App/Tools` | File tools, `web_fetch`, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
 | `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and in-process client connections |
 | `src/Galatea.App/Backend` | Profiles, channel persistence and routing, and client projection on the core host |
 | `src/Galatea.App` | Configuration, settings, maintenance, auth commands, print client, host supervision, and CLI entry |

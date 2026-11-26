@@ -159,30 +159,40 @@ Send `kind: "channel"` with an `operation` and `id`. The reply carries the same 
 | `history` | `channel_id`, optional exclusive `after` sequence and `page_size` | `history` with `page` containing `channel_id`, `messages`, and optional `next_after` |
 | `subscribe` | `channel_id`, omitted or `null` to cancel | `subscribed` with `snapshot` when subscribed |
 
-A member spec has its own `kind`. A `human` supplies `handle`. A `session` supplies an open root's canonical `session_id` and can override its default `handle`. A `profile` supplies `profile` and an absolute `workdir` to create a fresh root. It can override `handle`, `provider`, `model`, and `reasoning_effort`. Handles are case-insensitive within the room and reserve `all`. The decoder rejects malformed member specs with `invalid_request`. The host checks Session and profile availability and whether the working directory exists. A group created with an empty or omitted member list starts with human `user`. A DM starts with two members. Posting to an incomplete DM requires adding a second member.
+Member specs (`member_spec`) declare their own `kind`:
+
+- **`human`**: Supplies `handle`.
+- **`session`**: Supplies an open root's canonical `session_id` and optionally overrides its default `handle`.
+- **`profile`**: Supplies `profile` and an existing absolute `workdir` to create a fresh root, with optional `handle`, `provider`, `model`, and `reasoning_effort` overrides.
+
+Handles match case-insensitively within a room, and `all` is reserved. Malformed member specs return `invalid_request`, and the host validates Session, profile, and working-directory availability. A group created with an empty or omitted member list starts with human `user`, whereas a DM starts with two members (posting to an incomplete DM requires adding a second member).
 
 ```json
 {"kind":"channel","id":"c1","operation":"create","channel_kind":"group","title":"Review","members":[{"kind":"human","handle":"user"},{"kind":"profile","profile":"reviewer","workdir":"/work/project"}]}
 {"kind":"channel","id":"c2","operation":"post","channel_id":"<channel-id>","content":"@reviewer Please review the change."}
 ```
 
-A snapshot includes `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, creation and update times in Unix milliseconds, `latest_seq`, and `members`. Coordinated groups also include the canonical `coordinator` handle. Members have `actor_kind`, `actor_id`, `handle`, `muted`, `last_seen_seq`, and `joined_at`. A new membership starts with an unread timeline. Session members also have live `state`. An active channel turn exposes its pending `question` only in the originating channel. The question uses the same `id`, `kind`, `text`, and `options` fields as a private Session question. Use `answer` or `control: "cancel"` with that member's Session ID.
+- **Snapshots and members**: A snapshot contains `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, creation and update timestamps (Unix ms), `latest_seq`, `members`, and (for coordinated groups) the canonical `coordinator` handle. Each member carries `actor_kind`, `actor_id`, `handle`, `muted`, `last_seen_seq`, `joined_at`, and live `state` for Session members; new memberships start with an unread timeline. An active channel turn exposes any pending `question` (`id`, `kind`, `text`, `options`) only in the originating channel—settle or cancel it with `answer` or `control: "cancel"` targeting that member's Session ID.
+- **Messages and limits**: Messages carry `channel_id`, a strictly increasing `seq` (gaps are expected across rooms), `id`, `sender_kind` (`human`, `session`, or `system`), `sender_id`, optional `session_id`, `handle`, `content`, recognized `mentions`, and `created_at`. History pages hold at most 16 messages and advance with `next_after`. Content is capped at 16 KiB and groups at 16 members; a `post` without `handle` uses the sole human member.
+- **Subscriptions**: Each connection can follow one channel independently of its Session subscription. Subscribed connections receive `channel_message`, `channel_delta`, `channel_updated`, and `channel_deleted`; query `history` after the latest held `seq` on reconnect or selection change to repair gaps. Channel deltas carry provisional assistant text from the active channel turn, while later private continuations (such as background tool or child reports) stay in the Session.
 
-Messages carry `channel_id`, a strictly increasing `seq`, `id`, `sender_kind` (`human`, `session`, or `system`), `sender_id`, optional `session_id`, `handle`, `content`, recognized `mentions`, and `created_at`. Sequence numbers can have gaps. Page forward with `next_after`. A page holds at most 16 results. Content is limited to 16 KiB and groups to 16 members. A `post` without `handle` uses the sole human member.
+### Routing, coordinators, and relays
 
-A connection can follow one channel independently of its Session subscription. After `subscribed` arrives, the connection receives live notifications for that channel. The host sends `channel_message`, `channel_delta`, `channel_updated`, and `channel_deleted` only to connections currently subscribed to that channel. On reconnect or selection changes, query channel history after the latest held sequence to repair gaps. Deltas carry provisional assistant text from the active channel turn. Subsequent private continuations, including background tool and child reports, stay in the Session. Channel snapshots update independently of the conversation history.
+A group without a coordinator runs in **Peer** mode; setting `coordinator` to an open, unmuted root Session member's handle switches it to **Single-Coordinator** mode. Omit `coordinator` in `update` to keep the current assignment, send `null` to clear it, and clear or reassign it before muting or removing that member.
 
-A group with no coordinator uses Peer mode. A group with a coordinator uses Single-Coordinator mode. Set `coordinator` to the handle of an open, unmuted root Session member. Handles match case-insensitively. Omit the field in an update to keep the assignment, or send `null` to clear it. Reassign or clear the coordinator before muting or removing that member.
+| mode | sender | who wakes |
+|---|---|---|
+| DM | either member | The other unmuted Session member |
+| Peer group | any member | Explicitly mentioned unmuted Sessions (humans may also use `@all`) |
+| Coordinated group | human | Explicitly mentioned members, `@all` for all eligible members, or the coordinator when no eligible member is mentioned |
+| Coordinated group | coordinator | Explicitly mentioned workers, or all other eligible members with `@all` (unmentioned posts wake nobody) |
+| Coordinated group | worker | Only the coordinator, even if the post mentions other members |
 
-A post is visible to room members. A DM wakes its other unmuted Session member. In a peer group, a post wakes explicitly mentioned unmuted Sessions, and a human can use `@all` to wake all of them. In a coordinated group, a human post with no eligible mention wakes the coordinator. A human can address workers directly or use `@all`. The coordinator can wake specific workers with mentions or all other eligible members with `@all`. An unmentioned coordinator post wakes nobody. A worker post wakes only the coordinator, even when it mentions other members.
+The coordinator streams and finishes its normal assistant replies in its private Session, posting to the backstage channel via [channel tools](execution.md#channel-messages). Other Session members publish their final replies directly to the channel; if a non-coordinator turn with public reply scope ends without a publishable reply, the channel posts `"@<handle> ended its turn without a reply."` (which also wakes an eligible coordinator in the same relay).
 
-The coordinator's normal assistant stream and final reply stay in its private Session. It posts to the backstage channel through [channel tools](execution.md#channel-messages). Other Session members publish their replies to the channel.
+Each human post or explicit `trigger` starts a relay with the channel's `ttl_budget` (1–128; default 6 for DMs and peer groups, 24 for coordinated groups). Each newly queued agent-to-agent wake spends one step, including wakes triggered by posts across channels during the same turn, while wakes for the same member, channel, and relay coalesce without spending extra steps. Busy members keep pending wakes (later reads can cover an earlier wake, though `trigger` still requests a reply), and a channel receives one system notice per relay when the budget first blocks an automatic wake.
 
-When a non-coordinator turn with active public reply scope ends without a publishable reply, the channel posts the system notice `"@<handle> ended its turn without a reply."` This applies to peer groups, coordinated groups, and DMs. When the group has an eligible coordinator, the notice wakes it through the same relay.
-
-A human can request a response from an unmuted Session with `trigger`. Each human post or trigger starts a relay with the channel's budget. The budget ranges from 1 to 128. It defaults to 6 for DMs and peer groups and 24 for coordinated groups. A newly queued agent-to-agent wake spends one step, including wakes from posts sent across channels in the same turn. Replies that arrive while a wake for the same member, channel, and relay is queued coalesce without spending another step. Busy members retain their pending wakes. Reading a later message can cover an earlier pending wake. An explicit `trigger` still requests a response. A channel gets one system notice per relay when its budget first prevents an automatic wake there.
-
-The host stores channels in `channels.sqlite` schema v1. Closing or deleting a Session removes its room memberships and clears any coordinator assignments for those memberships. Removing either member of a DM revokes its pending wakes and active public reply scope. Archiving a channel stops new posts and wakes. Deleting a channel removes its timeline and memberships while preserving the Sessions and their histories.
+Channels persist in `channels.sqlite` (schema v1). Closing or deleting a Session removes its memberships and clears any coordinator assignment; removing a DM member revokes its pending wakes and active public reply scope. Archiving stops new posts and wakes, while deleting removes the timeline and memberships without touching member Sessions.
 
 ## Notifications
 

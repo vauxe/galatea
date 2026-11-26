@@ -71,11 +71,11 @@ The host freezes the rendered instruction prefix on a Session's first request an
 
 ### Context breakdown
 
-`Host.ContextBreakdown` reads the active path and estimates input with the same estimator used for compaction. It uses the rendered instruction length and offered tool schema lengths. The usable window is the model context window minus reserved output, with a floor of zero.
+`Host.ContextBreakdown` inspects the active path with the same estimator used for compaction, accounting for the rendered instruction prefix and offered tool schemas. The usable window equals the model's context window minus reserved output, floored at zero.
 
-With no microcompaction cutoff, the latest positive provider input count can anchor the total. The estimator adds the replayed assistant turn and subsequent messages. A pinned cutoff replaces older oversized results with tombstones for the estimate and disables the reported-input anchor. Category totals always approximate the active request, so rounding and anchoring can make their sum differ from the total estimate.
+When no microcompaction cutoff is pinned, the latest positive provider input count can anchor the total estimate, with the estimator adding the replayed assistant turn and any later messages. Once a cutoff is pinned, older oversized results are estimated as placeholders and the reported-input anchor is disabled. Category totals always approximate the active request, so rounding and anchoring can make their sum differ slightly from the overall estimate.
 
-The largest consumers include individual tool results, groups of MCP schemas by mount prefix, and individual image or saved-text parts. Images have a fixed estimate. The breakdown reports cumulative Session input and output tokens, with counts for cache reads and writes. For a root Session, recorded spend covers its descendants.
+Top consumers highlight individual tool results, MCP schema groups by mount prefix, and individual image or saved-text parts (images use a fixed estimate). The breakdown also reports cumulative Session input and output spend, including cache reads and writes; for a root Session, recorded spend includes its descendants.
 
 ### Microcompaction
 
@@ -102,7 +102,7 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 4. **Model step**: The host compacts if needed, streams the assistant turn, and publishes deltas.
 5. **Retry**: Unstarted `RateLimit` or `Unavailable` errors retry after 1, 2, 4, 8, and 16 seconds (honoring `retryAfter`), publishing `Event.Retry`. Other errors append a notice and stop.
 6. **Commit turn**: The host appends the assistant turn and charges token usage to the Session (and to its root for child Sessions).
-7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, shell, Skill, MCP, `channel_send`, and `channel_read` adapters share `maxTasks` host slots. Excess tasks queue as `Pending`. Built-in coordination and Session history tools bypass leaf slots so waiting parents cannot deadlock their children.
+7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, `web_fetch`, shell, Skill, MCP, `channel_send`, and `channel_read` adapters share `maxTasks` host slots. Excess tasks queue as `Pending`. Built-in coordination and Session history tools bypass leaf slots so waiting parents cannot deadlock their children.
 8. **Batch execution**: Consecutive `Read`, `Agent`, and `Harness` calls run in a parallel batch; every other call gets its own batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`agent` or `shell` with `background: true`) return handles immediately. The final batch applies each adapter's inline wait before moving long tasks to the background. The host commits one `Result` per call in the assistant's original order. An interrupt records `Cancelled` for skipped calls.
 9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
 
@@ -110,15 +110,19 @@ If a call needs user input, the other admissible calls complete their normal bat
 
 When the tool catalog swaps, the host lets steps, suspended permission turns, and background tasks drain on any adapters they already hold. The drain follows adapters that move from a step to a suspended turn or background task during the swap. Retired mounts close after the last holder finishes. At shutdown, the host releases suspended turns after waiting for active work to stop.
 
-The channel router uses `Host.SendIsolated` to start a turn on an idle Session. An active or suspended turn returns a retryable busy result. If ordinary input is waiting for a step, the host starts that step before accepting a channel turn. The host attaches the isolated input on its own and defers ordinary input while the turn runs or awaits approval. Tool results for calls in the turn still attach normally. A tool can request a turn-scoped yield. Once the paired results are durable and published, the host ends the turn if every call returned successfully. Errors, background handles, and resumed decisions continue to the model. The normal completion event releases the isolated input scope and allows a queued channel wake to retry. The host publishes the completion event before starting the next step. An isolated input that has yet to attach is discarded on interrupt, close, or startup recovery. Ordinary context-only input stays queued until a later wake.
+The channel router starts turns on idle Sessions through `Host.SendIsolated` (active or suspended turns return a retryable busy result):
+
+- **Admission and deferral**: If ordinary input is already waiting for a step, the host starts that step before accepting a channel turn. Once admitted, the isolated input attaches on its own while ordinary user input stays deferred until the turn finishes or settles approvals (tool results for the turn still attach normally).
+- **Turn-scoped yield and completion**: A tool can request a turn-scoped yield so the host ends the turn as soon as all paired results commit successfully; errors, background handles, and resumed decisions continue to the model. Normal completion releases the isolated scope, publishes the completion event before starting the next step, and lets queued channel wakes retry.
+- **Cleanup**: An unattached isolated input is discarded on interrupt, close, or startup recovery, whereas ordinary context-only input remains queued until a later wake.
 
 Tool text results exceeding the inline limit (30,000 UTF-16 code units by default) are saved to a Session file. The preview ends at a Unicode character boundary at or below the smaller of 2,000 code units and the inline limit. Each attachment save reserves a distinct name within the invocation, and each task serializes appends to its own output file. When a background task finishes, the host queues `Input(Task id, …)` with the task ID and outcome (the output path was already given in `TaskReply.Started`) and wakes the Session.
 
 ### Controls and deletion
 
 - **Interrupt**: Cancels the active step or open prompts and approved calls in the suspended turn. The host registers step cancellation before enqueueing the worker. It appends `Notice "Interrupted."` after pairing any issued calls and leaves queued input for a later wake. Background tasks continue.
-- **StopTask** cancels one task.
-- **Close** marks the Session and all descendants closed before cancelling their steps and tasks. The host publishes settled tasks and any paired results needed to complete the stored turn. A running effect whose outcome is unknown records the Session closure as its reason. Closed Sessions refuse input, including context-only input, and drop late wakes.
+- **StopTask**: Cancels one task.
+- **Close**: Marks the Session and all descendants closed before cancelling their steps and tasks. The host publishes settled tasks and any paired results needed to complete the stored turn. A running effect whose outcome is unknown records the Session closure as its reason. Closed Sessions refuse input, including context-only input, and drop late wakes.
 - **Rewind**: Moves `head` back, detaches queued input, cancels unfinished tasks from abandoned turns, and closes children spawned or woken by those turns. Later messages remain in the log. Before starting any task, the host checks that its issuing turn is still on the active branch. Close and rewind both invoke `onSessionCleared`.
 - **Metrics**: `Host.RuntimeMetrics()` reports host start time, running and pending leaf counts, and slot capacity. `Host.SessionMetrics(id)` reports steps since last idle and consecutive failed/unknown tool outcomes (reset on tool success, close, rewind, or delete).
 - **Delete**: `Host.Delete` checks the target and all descendants. Deleting an open Session, active step, or unfinished task requires `force`, which closes and cancels the subtree and waits up to 5 seconds for work to stop before deleting rows and files. The typed refusal distinguishes a missing Session, a subtree that requires force, and work that is still stopping. In the last case the subtree stays closed so the user can retry. Deletion clears live host state and calls `onSessionCleared` for every removed ID.
@@ -173,7 +177,7 @@ URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://`
 
 In-scope reads include the workspace, Session storage, and workspace memory. Workspace edits exclude application data and Git hooks. Network-enabled shell commands and MCP calls are outside the automatic scope.
 
-Plan Sessions offer a read-only tool catalog and refuse writable child delegation. A Session must finish or stop its current turn before switching to Plan. The host refreshes its cached instruction prefix when the mode changes. Already running background work keeps its original permissions. A background delegation checks the current mode again before it starts or sends work to a writable child. External-tool prompts in Plan offer one-time approval.
+Plan Sessions expose a read-only tool catalog, refuse writable child delegation, and offer only one-time approval for external-tool prompts. A Session must finish or stop its current turn before switching to Plan, and mode changes refresh the cached instruction prefix. Background work already running keeps its original permissions, while background delegation re-checks the current mode before starting or messaging a writable child.
 
 Asked calls record the reviewed working directory in `WaitingForPermission` and publish `Event.PermissionRequested`. Approval requires that directory to match. The resumed turn receives the settled outcome as the original call's result.
 
@@ -183,11 +187,11 @@ For "always allow" answers, `Permissions.suggest` generates a URL rule as descri
 
 ## Delegation
 
-`agent` spawns a child Session with `prompt` as its first input. With no `workdir`, the child shares its parent's directory and can use `read`, a read-only offline `shell`, installed Skill instructions, and built-in coordination.
+`agent` spawns a child Session with `prompt` as its first input. With no `workdir`, the child shares its parent's directory and can use `read`, a read-only offline `shell`, available Skill instructions, and built-in coordination.
 
 A root or writable child can pass `workdir` as an absolute path or a path relative to its own directory. It must name an existing strict descendant. Galatea resolves the parent directory, rejects symbolic links in the delegated path, and refuses paths in the application data directory or in a `.git` directory. The child keeps its canonical binding across follow-ups and restart. It can also use `edit`, `write`, and an offline workspace-write `shell`. File write targets must stay inside that binding and outside protected paths in every permission mode. [Execution](execution.md#workspace-write-sandbox) defines the kernel shell boundary.
 
-Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Galatea offers MCP, network-enabled `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. A read-only child can delegate read-only work, and an omitted `workdir` always creates a read-only child. The maximum depth is 3.
+Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Galatea offers `web_fetch`, MCP, network-enabled `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. A read-only child can delegate read-only work, and an omitted `workdir` always creates a read-only child. The maximum depth is 3.
 
 The caller prepares independent copies, for example with `git clone --shared`, and owns review, integration, and cleanup. Use distinct, independently writable copies for parallel work.
 
@@ -224,7 +228,7 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 
 ## Events
 
-`HostConfig.publish` receives live `Event` values: `MessageAppended`, `Delta` (streamed text or visible reasoning with the model request’s branch anchor), `TaskChanged`, `PermissionRequested`, `Retry`, and `SessionChanged`. Events report committed facts and live progress; storage remains the source of truth.
+`HostConfig.publish` receives live `Event` values: `MessageAppended`, `Delta` (streamed text or visible reasoning with the model request's branch anchor), `TaskChanged`, `PermissionRequested`, `Retry`, and `SessionChanged`. Events report committed facts and live progress; storage remains the source of truth.
 
 ## Host configuration
 

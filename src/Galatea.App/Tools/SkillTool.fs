@@ -78,7 +78,7 @@ module SkillTool =
         let listed =
             catalog (List.truncate describedSkills skills)
             + (if skills.Length > describedSkills then
-                   "\n(More Skills are installed; call skill without a name to list them.)"
+                   "\n(More Skills are available; call skill without a name to list them.)"
                else
                    "")
 
@@ -89,11 +89,11 @@ module SkillTool =
         { spec =
             { name = "skill"
               description =
-                "Load an installed Skill's instructions by name, or list installed Skills when no name is given. "
-                + "Load a Skill when the task matches its description. Installed Skills:\n"
+                "Load an available Skill's instructions by name, or list available Skills when no name is given. "
+                + "Load a Skill when the task matches its description. Available Skills:\n"
                 + listed
               schema =
-                """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list installed Skills."}},"additionalProperties":false}""" }
+                """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list available Skills."}},"additionalProperties":false}""" }
           source = "Galatea"
           kind = ToolKind.Harness
           inlineWait = fun _ -> TimeSpan.FromSeconds 30.
@@ -114,7 +114,7 @@ module SkillTool =
                                 | Some { content = SkillContent.File path } -> loadFile name path
                                 | None ->
                                     Error
-                                        $"Unknown Skill '%s{name}'. Call skill without a name to list installed Skills."
+                                        $"Unknown Skill '%s{name}'. Call skill without a name to list available Skills."
 
                             match content with
                             | Ok text -> Outcome.Returned [ Part.Text text ]
@@ -173,7 +173,7 @@ module SkillTool =
             let guide =
                 { name = name
                   description =
-                    "Explain Galatea commands, permissions and this Session's runtime configuration offline."
+                    "Explain Galatea commands, permissions, and this Session's runtime configuration offline."
                   content = SkillContent.BuiltIn render }
 
             adapter (guide :: files), notices)

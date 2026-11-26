@@ -19,8 +19,8 @@
 ## 与众不同之处
 
 - **关窗不中断** — 本地后台宿主在关闭终端后继续推进任务与子代理，随时可用 `galatea attach` 从一个或多个窗口重新接入。
-- **可回退、可分叉、不悄悄重放** — 每轮对话与工具输出全部保存在本地，支持检索、回退和分叉。中断的外部操作会如实标为未知，绝不自动重放。
-- **硬边界隔离** — Shell 命令默认运行在 [断网的系统工作区写沙箱](../execution.md#workspace-write-sandbox) 内，越界动作按 [权限策略](../configuration.md#permissions)审查，外部文本永远无法提权。
+- **可回退、可分叉、不悄悄重放** — 每轮对话与工具输出全部保存在本地，支持检索、对话回退和分叉。中断的外部操作会如实标为未知，绝不自动重放。
+- **硬边界隔离** — Shell 命令默认运行在 [断网的系统工作区写沙箱](../execution.md#workspace-write-sandbox) 内，越界动作按 [权限策略](../configuration.md#permissions) 审查，外部文本永远无法提权。
 - **可选 3D 形象** — 支持加载本地 PMX 模型，在终端界面后方实时渲染可交互角色（默认关闭，详见 [终端形象](../avatar.md)）。
 
 ## 快速开始
@@ -36,6 +36,8 @@ dotnet run --project src/Galatea.App --no-build
 1. 首次启动会在 [应用数据目录](../configuration.md#application-data) 生成 `config.json`。运行 `/config` 选择模型提供商（`anthropic`、`openai`、`openai-compat` 或 `chatgpt`）与模型。
 2. 配置凭据后开启新会话。如果在宿主启动后才导出凭据变量，请重启宿主。详见 [模型提供商配置](../configuration.md#model-providers)。
 3. 开始对话。按 `Ctrl+P` 搜索命令，输入 `/exit` 分离或退出，用 `galatea attach` 重新接入（完整命令见 [命令参考](../configuration.md#commands)）。
+
+非交互场景可使用 `galatea -p`，管道输入、输出格式与会话选择见 [单次执行模式](../configuration.md#one-shot-execution)。
 
 ## 文档导航
 

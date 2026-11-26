@@ -17,7 +17,7 @@ Git ignores `.env`. Galatea reads environment variables directly and does not lo
 uv run --no-project --env-file .env -- dotnet run --project src/Galatea.App
 ```
 
-Run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`) after changing host environment variables, credentials, MCP mounts, or installed Skills. The next host loads those changes at startup. See [Configuration](docs/configuration.md) for provider settings and workspace defaults.
+Run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`) after changing host environment variables or credentials so the next host starts with the updated environment. Use `/reload` in the terminal client to pick up manual changes to MCP mounts or user Skills without restarting. See [Configuration](docs/configuration.md) for provider settings and workspace defaults.
 
 ## Propose a change
 

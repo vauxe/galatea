@@ -102,7 +102,7 @@ Every tool call on the active path has a paired result with matching call ID bef
 
 ## Response limits
 
-Each SSE event is capped at 4,194,304 UTF-16 characters (`4 MiB` of chars). Total response bodies are capped at 4 MiB plus 512 UTF-8 bytes per configured output token (`RequestModel.bounds`). Exceeding either bound fails the request cleanly while keeping prior conversation state intact.
+Each SSE event is capped at 4,194,304 UTF-16 code units. Total response bodies are capped at 4 MiB plus 512 UTF-8 bytes per configured output token (`RequestModel.bounds`). Exceeding either bound fails the request cleanly while keeping prior conversation state intact.
 
 ## Operating instruction
 

@@ -13,7 +13,7 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or atomically replaces a file. |
 | `web_fetch` | `Read` | 30 s | Root-only HTTP or HTTPS GET with `url` and optional `max_chars` (1,000–100,000, default 30,000). See [Web fetch](#web-fetch). |
 | `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, and root-only `network`. See [Shell](#shell). |
-| `skill` | `Harness` | 30 s | Optional `name`. Lists available Skills or loads one Skill’s instructions. |
+| `skill` | `Harness` | 30 s | Optional `name`. Lists available Skills or loads one Skill's instructions. |
 | `mcp__<prefix>__<server_tool>` | `External` | 30 s | Mounted MCP server tool. See [MCP](#mcp). |
 | `agent` | `Agent` | none | Spawns a child Session in the background. See [Delegation](agent.md#delegation). |
 | `agent_send`, `task_stop` | `Agent`, `Harness` | 10 s | Sends follow-up input to a child or stops a task. See [Delegation](agent.md#delegation). |
@@ -78,19 +78,18 @@ The writable directories are the Session's working directory and a private tempo
 
 - **Discovery**: Publishes tools under the mount prefix with unique names and JSON object schemas. Exceeding 256 pages or 4,096 tools closes the client and fails the mount (producing a startup notice if optional, or failing startup if `required: true`).
 - **Authority**: Stdio commands run with the host account. They start with the filtered development environment and receive the host variables explicitly named in their mount's `env`. HTTP mounts send bearer tokens only to the configured origin. The server enforces its own resource access independently of the Session working directory.
-- **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the mounted catalog. Reconnection gives the old HTTP session up to one second to finish its DELETE request, within the new call’s deadline. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
-
-- **Reload**. The host mounts additions and replacements before publishing the new catalog. It reuses structurally unchanged mounts. Failed required mounts, invalid Skills directories, and conflicting tool names preserve the active catalog. Shutdown closes any retired mounts still draining after five seconds. See [Loop](agent.md#loop) for the lifetime of adapters from retired mounts.
+- **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the mounted catalog, giving the old HTTP session up to one second (within the new call's deadline) to finish its DELETE request. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
+- **Reload**: The host mounts additions and replacements before publishing the new catalog and reuses structurally unchanged mounts. Failed required mounts, invalid Skills directories, and conflicting tool names leave the active catalog intact. Shutdown closes any retired mounts still draining after five seconds. See [Loop](agent.md#loop) for the lifetime of adapters from retired mounts.
 
 ## Skills
 
-The host includes the offline `galatea-guide` Skill. Call `skill` with no arguments to discover it or with `{"name":"galatea-guide"}` to load it. The guide describes CLI and terminal controls and reports the calling Session’s directories, model, provider profile name, permission mode and selected tools. It lists mounted MCP prefixes, installed user Skills and available Profile names. A user Skill with the same name produces a startup or reload notice, and the built-in guide keeps its name.
+The host bundles the offline `galatea-guide` Skill. Call `skill` with no arguments to discover it, or with `{"name":"galatea-guide"}` to load it. The guide covers CLI and terminal controls and appends the calling Session's directories, model, provider profile name, permission mode, and selected tools, along with mounted MCP prefixes, installed user Skills, and available Profile names. A user Skill with the same name emits a startup or reload notice while the built-in guide keeps its name.
 
-User Skills stay in `<GALATEA_HOME>/skills/`. The host rescans them when it reloads the tool catalog. Open root Sessions drop removed tools. Sessions that selected the entire prior root tool set also receive new tools. The host refreshes their instructions after any active model step. Loading a Skill returns its instructions only and grants no filesystem or execution permission. Any scripts referenced by a Skill run through `shell` under the normal sandbox and permission rules.
+User Skills live in `<GALATEA_HOME>/skills/` and are rescanned whenever the host reloads the tool catalog. On reload, open root Sessions drop removed tools, Sessions that selected the entire prior root tool set also gain new tools, and the host refreshes their instructions after any active model step. Loading a Skill returns only its instructions and grants no filesystem or execution permission; any scripts a Skill references run through `shell` under the normal sandbox and permission rules.
 
 ## Lifecycle hooks
 
-Hooks configured in `config.json` run for root Sessions outside Plan mode via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use` from the configuration snapshot at the start of the call. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
+Hooks configured in `config.json` run for root Sessions outside Plan mode via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, `web_fetch`, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use` from the configuration snapshot at the start of the call. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
 
 Each hook receives one UTF-8 JSON object on stdin followed by EOF:
 
@@ -135,6 +134,6 @@ The optional avatar runs in a helper process under the client account, owning PM
 | HTTP MCP | Configured endpoint, TLS, and host egress policy |
 | model provider | Selected endpoint, credential principal, TLS, and host egress policy |
 | workspace instructions | Nearest Git root, symlink-free reads, and backend account permissions |
-| Skills | Installed Skill files under `<GALATEA_HOME>/skills/` |
+| Skills | User Skill files under `<GALATEA_HOME>/skills/` (plus the bundled guide) |
 
 Timeouts bound waiting, not remote execution, and byte limits bound decoding rather than physical resources. Apply the [deployment checklist](../SECURITY.md#deployment-checklist) to the host account and external services.

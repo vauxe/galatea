@@ -1,36 +1,33 @@
 # Galatea guide
 
-Galatea keeps Sessions and their work on a local host. Closing the terminal detaches the client. Reattach to see the conversation, approvals and running tasks.
+Galatea keeps Sessions and their work on a local background host. Closing the terminal detaches the client; reattach anytime to see the conversation, open approvals, and running tasks.
 
 ## Command line
 
-Run `galatea` for a new interactive chat. Use `-p` or `--print` for one turn with a prompt argument or UTF-8 stdin. Use `-c` to continue the most recent open root Session in the working directory, or `-r <selector>` to resume a specific Session. Both selectors work in print mode.
+Run `galatea` to open a new interactive chat, or use `-p` / `--print` to run one turn from a prompt argument or UTF-8 stdin. Pass `-c` to continue the most recent open root Session in the working directory, or `-r <selector>` to resume a specific Session; both flags work in interactive and print modes.
 
-- `galatea list` shows Session selectors. `galatea attach [session]` opens the terminal client.
-- `galatea status [--watch] [--json]` inspects a running host. `galatea host` runs it in the foreground.
-- `galatea stop <session>` interrupts the current step. `galatea stop` shuts down the host and its work.
-- `galatea delete <session>` deletes a Session and its descendants. Add `--force` to stop and close open Sessions first.
-- `galatea backup <destination>` copies the store while the host is stopped. `galatea restore <source>` restores it into a data directory with no store.
-- `galatea auth` manages ChatGPT registration. Use `auth --help` for login, consent, status, models and logout.
+- `galatea list` lists Session selectors, and `galatea attach [session]` opens the terminal client.
+- `galatea status [--watch] [--json]` inspects a running host, and `galatea host` runs it in the foreground.
+- `galatea stop <session>` interrupts the active step, while `galatea stop` shuts down the host and its work.
+- `galatea delete <session>` removes a Session and its descendants; add `--force` to stop and close open Sessions first.
+- `galatea backup <destination>` copies the store while the host is stopped, and `galatea restore <source>` restores it into a directory with no store.
+- `galatea auth` manages ChatGPT registration; run `galatea auth --help` for `login`, `consent`, `status`, `models`, and `logout`.
 
 ## Terminal controls
 
-Press Ctrl+P for the command palette or type a slash command. Alt+P opens the model and reasoning effort picker. Shift+Tab cycles Auto, Ask and Plan in the chat composer or conversation, and selects Ask from Bypass. Inside a panel it moves focus backward.
+Press `Ctrl+P` for the command palette or type `/` at the start of the composer. Press `Alt+P` to pick a model and reasoning effort. Press `Shift+Tab` in the composer or conversation to cycle `Auto`, `Ask`, and `Plan` (or move from `Bypass` to `Ask`), and inside panels to move focus backward.
 
-- `/plan` toggles read-only Plan mode. `/tools` selects tools for the current Session.
-- `/rewind` returns to an earlier prompt. Files and external actions keep their current state.
-- `/context` shows context usage. `/compact` summarizes the conversation to free space.
-- `/config` edits settings. `/reload` refreshes MCP mounts and installed Skills.
-- `/editor` or Ctrl+G edits the focused draft externally. `/paste` or Ctrl+V stages a clipboard image in private chat. Ctrl+R searches prompt history. `/copy` copies the latest reply.
-- `/profiles` manages root Session templates. `/channels` opens group chats and DMs.
-- `/avatar` configures an optional local PMX 3D character. With the avatar active, Alt+V hides or restores the interface.
+- **Editing and attachments**: `/editor` (`Ctrl+G`) opens the focused draft in an external editor, `/paste` (`Ctrl+V`) stages a clipboard image in private Session chat, `Ctrl+R` searches prompt history, and `/copy` copies the latest reply.
+- **Session control**: `/plan` toggles read-only Plan mode, `/tools` selects tools for the current Session, `/context` inspects context usage, `/compact` summarizes the conversation, and `/rewind` returns to an earlier prompt without reverting files or external actions.
+- **Configuration and workspaces**: `/config` edits settings, `/reload` refreshes MCP mounts and user Skills, `/profiles` manages root Session templates, and `/channels` opens group chats and DMs.
+- **Avatar**: `/avatar` configures an optional local PMX 3D character; when active, `Alt+V` hides or restores the UI.
 
 ## Local files and execution
 
-Galatea uses `~/.galatea/` by default. Set `GALATEA_HOME` to choose another absolute directory. Backend settings live in `config.json` and terminal preferences in `tui.json`. User instructions live in `AGENTS.md` and workspace notes in `memory/<workspace>/MEMORY.md`. The host uses `host.sock`, `supervisor.lock` and `supervisor.log`. Under `agent/`, `agent.sqlite` holds conversations and tasks, `channels.sqlite` holds channel state, and `sessions/<id>/` holds task outputs, attachments and saved results.
+Galatea stores data in `~/.galatea/` by default, or in the absolute directory set by `GALATEA_HOME`. Configuration lives in `config.json` and `tui.json`, user instructions in `AGENTS.md`, and workspace notes in `memory/<workspace>/MEMORY.md`. Runtime state uses `host.sock`, `supervisor.lock`, and `supervisor.log`, while `agent/` holds `agent.sqlite` (conversations and tasks), `channels.sqlite` (channel timelines and memberships), and `sessions/<id>/` (task outputs, attachments, and saved results).
 
-The default shell uses an offline OS sandbox with workspace write access. Linux and WSL2 use bubblewrap. macOS uses sandbox-exec. Network access requires a separate request. Deny rules apply in every mode. Ask sends actions outside its defaults to the user. Auto uses the classifier and asks the user when needed. Bypass still enforces deny rules and tool boundaries. Plan restricts the available tools.
+The default shell runs inside an offline OS sandbox with workspace write access (bubblewrap on Linux and WSL2; `sandbox-exec` on macOS), and network access requires an explicit request. Deny rules apply in every mode: `Ask` prompts for actions outside its defaults, `Auto` runs the classifier and prompts when needed, `Bypass` allows calls within deny rules and tool boundaries, and `Plan` restricts the available tools and blocks edits and network shell calls.
 
-MCP mounts expose external tools under configured server prefixes. The skill tool lists Skills and loads instructions on demand. Install a user Skill at `skills/<name>/SKILL.md`. Loading instructions grants no permissions. Configured hooks can review a root tool call, append feedback or request another turn after a reply.
+MCP mounts expose external tools under configured server prefixes. The `skill` tool lists available Skills and loads instructions on demand from `skills/<name>/SKILL.md` without granting permissions. Configured lifecycle hooks can review root tool calls, append feedback, or request another turn after a reply.
 
-Profiles in `profiles/<name>.md` supply a prompt and optional model, tools and permissions when creating a root Session. Channel members keep their own Session context. In a peer group, mention members to wake them. In a coordinated group, unaddressed human posts wake the coordinator and worker replies wake it. The coordinator answers privately and uses channel tools to post to the group.
+Profiles in `profiles/<name>.md` supply a prompt along with optional model, tool, and permission defaults when creating a root Session. Channel members keep separate Session contexts: in a peer group, `@` mentions wake members, whereas in a coordinated group, unaddressed human posts and worker replies wake the coordinator, which answers the user privately and posts back to the group with channel tools.
