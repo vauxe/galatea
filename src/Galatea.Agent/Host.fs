@@ -146,6 +146,11 @@ type Host(store: Store, config: HostConfig) as this =
             publish (Event.MessageAppended message)
             message)
 
+    let budgetSpent (current: Session) =
+        Loop.budgetSpent current
+        || (current.root <> current.id
+            && store.Session current.root |> Option.exists Loop.budgetSpent)
+
     let rec belongsTo id (current: Session) =
         current.id = id
         || (current.parent |> Option.bind store.Session |> Option.exists (belongsTo id))
@@ -198,49 +203,32 @@ type Host(store: Store, config: HostConfig) as this =
 
         instructionSnapshots[current.id] <- current.settings.directory, snapshot
 
-    let requestBuilder tools (current: Session) =
-        let instructions =
-            match lock gate (fun () -> frozenInstructions current) with
-            | Some rendered -> rendered
-            | None ->
-                let rendered = config.instructions current
-
-                lock gate (fun () ->
-                    match frozenInstructions current with
-                    | Some frozen -> frozen
-                    | None ->
-                        match store.Session current.id with
-                        | Some latest when not latest.closed && latest.settings = current.settings ->
-                            cacheInstructions current (InstructionSnapshot.Rendered rendered)
-                        | _ -> ()
-
-                        rendered)
-
-        Context.build current.settings instructions tools
-
-    let currentCutoff id =
-        lock gate (fun () -> state.microcompactCutoff.TryFind id)
-
-    let instructionLength current =
+    let instructions current =
         lock gate (fun () -> frozenInstructions current)
         |> Option.defaultWith (fun () -> config.instructions current)
-        |> String.length
+
+    let freezeInstructions current rendered =
+        lock gate (fun () ->
+            if (frozenInstructions current).IsNone then
+                match store.Session current.id with
+                | Some latest when not latest.closed && latest.settings = current.settings ->
+                    cacheInstructions current (InstructionSnapshot.Rendered rendered)
+                | _ -> ())
+
+    let contextView id =
+        lock gate (fun () -> HostState.contextView id state)
+
+    let instructionLength current = (instructions current).Length
 
     let estimateContext preparedInstructionLength (current: Session) path =
-        let cutoff = currentCutoff current.id
-        let messages = Context.applyMicrocompact cutoff path
+        let view = contextView current.id
+        let messages = Context.applyMicrocompact view.Cutoff path
 
         let length =
             preparedInstructionLength
             |> Option.defaultWith (fun () -> instructionLength current)
 
-        Context.estimateInput cutoff.IsNone length (offeredTools (catalog.Adapters current) current) messages
-
-    let estimate cutoff (request: ModelRequest) =
-        // The last reported usage may include tool results that the pinned view has replaced.
-        match cutoff with
-        | None -> Context.estimate request
-        | Some _ -> Context.estimateInput false request.instructions.Length request.tools request.messages
+        Context.estimateInput view.ReportedInputAnchor length (offeredTools (catalog.Adapters current) current) messages
 
     let clearContext id =
         match instructionSnapshots.TryGetValue id with
@@ -248,7 +236,7 @@ type Host(store: Store, config: HostConfig) as this =
             instructionSnapshots[id] <- directory, InstructionSnapshot.PreparedLength rendered.Length
         | _ -> ()
 
-        updateState (HostState.clearMicrocompactCutoff id)
+        updateState (HostState.clearContext id)
 
     let clearClosed ids =
         for id in ids do
@@ -594,21 +582,13 @@ type Host(store: Store, config: HostConfig) as this =
     /// Charges a Session and, for a child, its root, so the root's spend covers the whole tree.
     let addSpend id usage = store.AddSpend(id, usage)
 
-    let compact (current: Session) (summaryInput: Message list) (cancellation: CancellationToken) =
+    let compact (current: Session) prefixRequest (summaryInput: Message list) (cancellation: CancellationToken) =
         task {
             let fullPath = store.Path current.id
 
-            let fallbackCutoff =
-                match currentCutoff current.id with
-                | Some _ -> None
-                | None -> Context.selectMicrocompactCutoff summaryInput
-
-            let after = List.tryLast fullPath |> Option.map _.id
-
-            match! HostModel.summarize config current after fallbackCutoff summaryInput cancellation with
-            | Ok turn ->
+            match! HostModel.summarize config current prefixRequest summaryInput (addSpend current.id) cancellation with
+            | Ok text ->
                 cancellation.ThrowIfCancellationRequested()
-                addSpend current.id turn.usage
                 let trailing = Loop.trailingInputs fullPath
 
                 let files =
@@ -619,8 +599,6 @@ type Host(store: Store, config: HostConfig) as this =
                         fullPath
 
                 let summary =
-                    let text = Loop.textOf turn.parts
-
                     let recent =
                         if files.IsEmpty then
                             ""
@@ -637,11 +615,10 @@ type Host(store: Store, config: HostConfig) as this =
                     | first :: _ -> first.parent
                     | [] -> (List.last fullPath).id |> Some
 
-                cancellation.ThrowIfCancellationRequested()
-
                 let appended =
                     lock gate (fun () ->
                         if isOpen current.id then
+                            cancellation.ThrowIfCancellationRequested()
                             let appended = store.AppendSummary(current.id, parent, summary, trailing, now ())
 
                             if not appended.IsEmpty then
@@ -656,8 +633,7 @@ type Host(store: Store, config: HostConfig) as this =
 
                 return not appended.IsEmpty
             | Error error ->
-                append current.id (MessageBody.Notice("Compaction failed: " + error.message))
-                |> ignore
+                append current.id (MessageBody.Notice("Compaction failed: " + error)) |> ignore
 
                 return false
         }
@@ -993,18 +969,23 @@ type Host(store: Store, config: HostConfig) as this =
             let after = List.tryLast path |> Option.map _.id
 
             let offered = offeredTools adapters current
-            let buildRequest path = requestBuilder offered current path
+
+            let buildRequest path =
+                let rendered = instructions current
+                freezeInstructions current rendered
+                Context.build current.settings rendered offered path
 
             let build cutoff =
                 buildRequest (Context.applyMicrocompact cutoff path)
 
-            let cutoff = currentCutoff current.id
+            let view = contextView current.id
+            let cutoff = view.Cutoff
             let request = build cutoff
             let window = config.contextWindow current.settings
             let reserved = config.reservedOutput current.settings
 
             let! prepared =
-                if Context.needsCompaction window reserved (estimate cutoff request) then
+                if Context.needsCompaction window reserved (Context.estimate view.ReportedInputAnchor request) then
                     task {
                         let candidate = Context.selectMicrocompactCutoff path
 
@@ -1014,7 +995,7 @@ type Host(store: Store, config: HostConfig) as this =
                             | _ -> request
 
                         let fits =
-                            let input = estimate candidate candidateRequest
+                            let input = Context.estimate None candidateRequest
 
                             not (Context.needsCompaction window reserved input)
                             && decimal input + decimal reserved < decimal window
@@ -1035,7 +1016,7 @@ type Host(store: Store, config: HostConfig) as this =
 
                             return if pinned then Some(after, candidateRequest) else None
                         | _ ->
-                            let! compacted = compact current candidateRequest.messages cancellation
+                            let! compacted = compact current None candidateRequest.messages cancellation
 
                             return
                                 if compacted then
@@ -1056,7 +1037,7 @@ type Host(store: Store, config: HostConfig) as this =
                     task {
                         match! HostModel.stream config current after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
-                            let! compacted = compact current request.messages cancellation
+                            let! compacted = compact current None request.messages cancellation
 
                             if compacted then
                                 let path = store.Path current.id
@@ -1082,21 +1063,28 @@ type Host(store: Store, config: HostConfig) as this =
                 | Ok turn ->
                     addSpend current.id turn.usage
 
-                    if turn.calls.IsEmpty then
-                        match append current.id (MessageBody.Assistant turn) with
-                        | None -> return false
-                        | Some _ -> return! finishTurn current turn cancellation
-                    else
-                        let assistant =
-                            lock gate (fun () ->
-                                if isOpen current.id then
-                                    Some(store.Append(current.id, MessageBody.Assistant turn, now ()))
-                                else
-                                    None)
+                    let assistant =
+                        lock gate (fun () ->
+                            match store.Session current.id with
+                            | Some latest when not latest.closed ->
+                                let stored = store.Append(current.id, MessageBody.Assistant turn, now ())
 
-                        match assistant with
-                        | None -> return false
-                        | Some assistant -> return! attachTools adapters current.id turn assistant cancellation
+                                if
+                                    turn.usage.input > 0L
+                                    && latest.settings = current.settings
+                                    && (frozenInstructions latest).IsSome
+                                then
+                                    updateState (HostState.recordReportedInput current.id stored.message.id)
+
+                                Some stored
+                            | _ -> None)
+
+                    match assistant with
+                    | None -> return false
+                    | Some assistant when turn.calls.IsEmpty ->
+                        publish (Event.MessageAppended assistant)
+                        return! finishTurn current turn cancellation
+                    | Some assistant -> return! attachTools adapters current.id turn assistant cancellation
         }
 
     let syncTools id change =
@@ -1104,6 +1092,7 @@ type Host(store: Store, config: HostConfig) as this =
         | Some current when not current.closed ->
             let tools = change current.settings.tools
             instructionSnapshots.Remove id |> ignore
+            updateState (HostState.invalidateReportedInput id)
 
             if tools = current.settings.tools then
                 true
@@ -1334,11 +1323,7 @@ type Host(store: Store, config: HostConfig) as this =
 
                             if not needsStep then
                                 continuing <- false
-                            elif
-                                Loop.budgetSpent current
-                                || (current.root <> current.id
-                                    && store.Session current.root |> Option.exists Loop.budgetSpent)
-                            then
+                            elif budgetSpent current then
                                 append id (MessageBody.Notice "The Session budget is spent.") |> ignore
                                 continuing <- false
                             else
@@ -1454,11 +1439,11 @@ type Host(store: Store, config: HostConfig) as this =
 
                 current,
                 path,
-                state.microcompactCutoff.TryFind id,
+                HostState.contextView id state,
                 frozenInstructions current,
                 adapters,
                 offeredTools adapters current))
-        |> Option.map (fun (current, path, cutoff, instructions, adapters, tools) ->
+        |> Option.map (fun (current, path, view, instructions, adapters, tools) ->
             let length =
                 instructions
                 |> Option.defaultWith (fun () -> config.instructions current)
@@ -1473,7 +1458,7 @@ type Host(store: Store, config: HostConfig) as this =
                 length
                 tools
                 prefix
-                cutoff
+                view
                 path
                 current.spent)
 
@@ -1631,7 +1616,10 @@ type Host(store: Store, config: HostConfig) as this =
                     let modeChanged = next.mode <> current.settings.mode
 
                     let instructionsChanged =
-                        directoryChanged || next.tools <> current.settings.tools || modeChanged
+                        directoryChanged
+                        || next.tools <> current.settings.tools
+                        || modeChanged
+                        || next.instructions <> current.settings.instructions
 
                     let enteringPlan = modeChanged && next.mode = PermissionMode.Plan
 
@@ -1642,6 +1630,9 @@ type Host(store: Store, config: HostConfig) as this =
                     else
                         store.Bind(id, fun _ -> next)
                         |> Result.map (fun () ->
+                            if next <> current.settings then
+                                updateState (HostState.invalidateReportedInput id)
+
                             if instructionsChanged then
                                 instructionSnapshots.Remove id |> ignore))))
 
@@ -1811,6 +1802,7 @@ type Host(store: Store, config: HostConfig) as this =
         lock gate (fun () ->
             match requireOpen id with
             | Error message -> Error message
+            | Ok current when budgetSpent current -> Error "The Session budget is spent."
             | Ok _ when
                 suspended.ContainsKey id
                 || stepPublications.ContainsKey id
@@ -1830,8 +1822,32 @@ type Host(store: Store, config: HostConfig) as this =
                                 match store.Path id with
                                 | [] -> ()
                                 | path ->
-                                    let! _ =
-                                        compact current (Context.applyMicrocompact (currentCutoff id) path) token.Token
+                                    let view = contextView id
+                                    let messages = Context.applyMicrocompact view.Cutoff path
+                                    let offered = offeredTools (catalog.Adapters current) current
+                                    let prompt = HostModel.compactionPrompt config current Loop.compactionInstructions
+                                    let rendered = instructions current
+
+                                    let candidate =
+                                        Context.build current.settings rendered offered (messages @ [ prompt ])
+
+                                    let window = config.contextWindow current.settings
+                                    let reserved = config.reservedOutput current.settings
+
+                                    let prefixRequest =
+                                        if
+                                            Context.needsCompaction
+                                                window
+                                                reserved
+                                                (Context.estimate view.ReportedInputAnchor candidate)
+                                        then
+                                            None
+                                        else
+                                            token.Token.ThrowIfCancellationRequested()
+                                            freezeInstructions current rendered
+                                            Some candidate
+
+                                    let! _ = compact current prefixRequest messages token.Token
 
                                     ()
                             with

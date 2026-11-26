@@ -5,16 +5,12 @@ open System.Threading
 open System.Threading.Tasks
 
 module internal HostModel =
-    let stream (config: HostConfig) (current: Session) after request (cancellation: CancellationToken) =
+    let private streamWith (config: HostConfig) (current: Session) emit request (cancellation: CancellationToken) =
         let model = config.model current.settings
 
         let rec attempt number (delays: TimeSpan list) =
             task {
-                let! result =
-                    model.stream
-                        request
-                        (fun reasoning text -> config.publish (Event.Delta(current.id, after, reasoning, text)))
-                        cancellation
+                let! result = model.stream request emit cancellation
 
                 match result, delays with
                 | Error error, delay :: rest ->
@@ -29,37 +25,77 @@ module internal HostModel =
 
         attempt 1 config.retryDelays
 
-    let summarize
-        config
-        (current: Session)
-        after
-        cutoff
-        (summaryInput: Message list)
-        (cancellation: CancellationToken)
-        =
-        let prompt =
-            { id = MessageId "compact"
-              session = current.id
-              parent = None
-              at = config.clock ()
-              body = MessageBody.Input(Source.Harness "compaction", [ Part.Text "Write the summary now." ]) }
+    let stream (config: HostConfig) (current: Session) after request cancellation =
+        let emit reasoning text =
+            config.publish (Event.Delta(current.id, after, reasoning, text))
 
-        let rec summarize retries cutoff messages =
+        streamWith config current emit request cancellation
+
+    let compactionPrompt (config: HostConfig) (current: Session) text =
+        { id = MessageId "compact"
+          session = current.id
+          parent = None
+          at = config.clock ()
+          body = MessageBody.Input(Source.Harness "compaction", [ Part.Text text ]) }
+
+    let private summaryText (turn: AssistantTurn) =
+        let text = Loop.textOf turn.parts
+
+        if not turn.calls.IsEmpty then
+            Error "The model requested tools while summarizing."
+        elif turn.stop <> StopReason.Natural then
+            Error "The model stopped before completing the summary."
+        elif String.IsNullOrWhiteSpace text then
+            Error "The model returned an empty summary."
+        else
+            Ok text
+
+    let summarize config current prefixRequest summaryInput recordUsage (cancellation: CancellationToken) =
+        let attempt request =
             task {
                 cancellation.ThrowIfCancellationRequested()
+                let! result = streamWith config current (fun _ _ -> ()) request cancellation
 
+                result |> Result.iter (fun turn -> recordUsage turn.usage)
+                cancellation.ThrowIfCancellationRequested()
+                return result
+            }
+
+        let prompt = compactionPrompt config current "Write the summary now."
+
+        let rec lean reductions messages =
+            task {
                 let request =
                     Context.build current.settings Loop.compactionInstructions [] (messages @ [ prompt ])
 
-                match! stream config current after request cancellation with
-                | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started && retries > 0 ->
-                    match cutoff with
-                    | Some _ -> return! summarize (retries - 1) None (Context.applyMicrocompact cutoff messages)
-                    | None ->
-                        match Context.trimForCompaction messages with
-                        | Some kept -> return! summarize (retries - 1) None kept
-                        | None -> return Error error
-                | result -> return result
+                match! attempt request with
+                | Ok turn -> return summaryText turn
+                | Error error when
+                    error.kind = ProviderErrorKind.ContextLimit
+                    && not error.started
+                    && reductions > 0
+                    ->
+                    let reduced =
+                        match Context.selectMicrocompactCutoff messages with
+                        | Some cutoff -> Some(Context.applyMicrocompact (Some cutoff) messages)
+                        | None -> Context.trimForCompaction messages
+
+                    match reduced with
+                    | Some kept -> return! lean (reductions - 1) kept
+                    | None -> return Error error.message
+                | Error error -> return Error error.message
             }
 
-        summarize 2 cutoff summaryInput
+        match prefixRequest with
+        | None -> lean 2 summaryInput
+        | Some request ->
+            task {
+                match! attempt request with
+                | Ok turn ->
+                    match summaryText turn with
+                    | Ok text -> return Ok text
+                    | Error _ -> return! lean 2 summaryInput
+                | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
+                    return! lean 2 summaryInput
+                | Error error -> return Error error.message
+            }

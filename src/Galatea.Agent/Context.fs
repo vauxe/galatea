@@ -37,6 +37,21 @@ type ContextBreakdown =
       spent: Usage
       topConsumers: ContextConsumer list }
 
+[<RequireQualifiedAccess>]
+type internal ContextView =
+    | Full of reportedInputAnchor: MessageId option
+    | Microcompacted of cutoff: MessageId
+
+    member this.Cutoff =
+        match this with
+        | Full _ -> None
+        | Microcompacted id -> Some id
+
+    member this.ReportedInputAnchor =
+        match this with
+        | Full anchor -> anchor
+        | Microcompacted _ -> None
+
 module Context =
     let microcompactKeepRecent = 6
     let microcompactThresholdChars = 1_000
@@ -120,6 +135,11 @@ module Context =
                 | _ -> message)
 
     let internal trimForCompaction (messages: Message list) : Message list option =
+        let messages =
+            match messages with
+            | { id = MessageId "compaction-prefix" } :: rest -> rest
+            | _ -> messages
+
         let length = messages.Length
         let drop = max 1 (length / 2)
 
@@ -160,41 +180,34 @@ module Context =
     let private messageTokens (message: Message) =
         charsToTokens (bodyChars message.body) + messageOverhead
 
-    /// Estimated input tokens. The latest assistant turn's reported input, when present,
-    /// anchors the estimate, with the replayed turn and subsequent messages approximated.
-    let private estimateWithAnchor useReportedInput instructionLength tools messages =
+    /// A reported count covers the input before its assistant turn. Replay that turn and the suffix.
+    let private estimateWithAnchor anchor instructionLength tools (messages: Message list) =
         let fixedTokens =
             charsToTokens (int64 instructionLength + List.sumBy toolChars tools)
 
         let anchored =
-            if useReportedInput then
-                messages
-                |> List.mapi (fun index message -> index, message)
-                |> List.tryFindBack (fun (_, message) ->
-                    match message.body with
-                    | MessageBody.Assistant turn -> turn.usage.input > 0L
-                    | _ -> false)
-            else
-                None
+            anchor
+            |> Option.bind (fun id ->
+                match messages |> List.skipWhile (fun message -> message.id <> id) with
+                | ({ body = MessageBody.Assistant turn } :: _ as suffix) when turn.usage.input > 0L ->
+                    Some(max turn.usage.input fixedTokens + List.sumBy messageTokens suffix)
+                | _ -> None)
 
         match anchored with
-        | Some(index, { body = MessageBody.Assistant turn }) ->
-            max turn.usage.input fixedTokens
-            + (messages |> List.skip index |> List.sumBy messageTokens),
-            true
-        | _ -> fixedTokens + List.sumBy messageTokens messages, false
+        | Some tokens -> tokens, true
+        | None -> fixedTokens + List.sumBy messageTokens messages, false
 
-    let internal estimateInput useReportedInput instructionLength tools messages =
-        estimateWithAnchor useReportedInput instructionLength tools messages |> fst
+    let internal estimateInput anchor instructionLength tools messages =
+        estimateWithAnchor anchor instructionLength tools messages |> fst
 
-    let estimate (request: ModelRequest) =
-        estimateInput true request.instructions.Length request.tools request.messages
+    let estimate anchor (request: ModelRequest) =
+        estimateInput anchor request.instructions.Length request.tools request.messages
 
-    let breakdown window reserved instructionLength tools mcpPrefix cutoff path spent =
-        let messages = applyMicrocompact cutoff path
+    let internal breakdown window reserved instructionLength tools mcpPrefix (view: ContextView) path spent =
+        let messages = applyMicrocompact view.Cutoff path
 
         let estimated, anchored =
-            estimateWithAnchor (Option.isNone cutoff) instructionLength tools messages
+            estimateWithAnchor view.ReportedInputAnchor instructionLength tools messages
 
         let mutable builtinChars = 0L
         let mutable mcpChars = Map.empty

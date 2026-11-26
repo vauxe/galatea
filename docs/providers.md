@@ -62,7 +62,7 @@ A **dialect** is a provider's wire format. All built-in dialects use HTTP SSE st
 | reasoning replay | `store=false` with encrypted reasoning for same-model replay | Same, preserving replayable native item IDs | Replays `NativeData.MessagesContent` for matching kind and model | Replays nonempty `reasoning_content` for matching kind and model |
 | reasoning summary | `reasoning.summary: "auto"` streamed as reasoning deltas | Same | Streams returned `thinking` blocks | Streams optional `reasoning_content` |
 | reasoning effort | Sent when configured | Same | Sent via `output_config.effort` when configured | Sent via `reasoning_effort` when configured |
-| prompt caching | Automatic; `prompt_cache_key` hashes Session identity | Same | Ephemeral cache breakpoints on last tool, nonempty system block, and last cacheable turn block (never on thinking or empty text) | Automatic if endpoint supports it |
+| prompt caching | Automatic; `prompt_cache_key` hashes Session identity | Same | Ephemeral cache breakpoints on last tool, nonempty system block, and the last cacheable block in each of the last two cacheable message groups (up to four breakpoints; never on thinking or empty text) | Automatic if endpoint supports it |
 | parallel tool calls | `parallel_tool_calls: true` | Same | Allowed | Endpoint default |
 | strict tool schema | Enabled per qualifying tool | Same | Enabled in declaration order within Messages limits | Off (best effort) |
 

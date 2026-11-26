@@ -135,6 +135,19 @@ let private continuation model (turn: AssistantTurn) =
           MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned [ Part.Text "1" ]))
           user "explain" ]
 
+let private breakpointCount (body: JsonNode) =
+    seq {
+        for field in [ "tools"; "system" ] do
+            match body[field] with
+            | :? JsonArray as blocks -> yield! blocks
+            | _ -> ()
+
+        for message in (nonNull body["messages"]).AsArray() do
+            yield! (nonNull (at "content" (nonNull message))).AsArray()
+    }
+    |> Seq.filter (fun block -> (nonNull block).AsObject().ContainsKey "cache_control")
+    |> Seq.length
+
 let private renderingTests =
     testList
         "rendering"
@@ -161,7 +174,7 @@ let private renderingTests =
                       ((render model noImages plain).ToJsonString())
                       "diff adds no request content"
 
-              Expect.equal (Context.estimate preview) (Context.estimate plain) "diff adds no context weight"
+              Expect.equal (Context.estimate None preview) (Context.estimate None plain) "diff adds no context weight"
 
           testCase "all dialects render the empty-result text for a diff-only reply"
           <| fun () ->
@@ -344,6 +357,7 @@ let private renderingTests =
               Expect.isNull (at "tools" (render [])) "no tools or breakpoint for an empty declaration"
 
               let body = render [ sumTool; { sumTool with name = "other" } ]
+              Expect.equal (breakpointCount body) 3 "one tool, one system block and one message block"
               Expect.isNull (at "tools.0.cache_control" body) "earlier declaration remains unmarked"
               Expect.equal (str (at "tools.1.cache_control.type" body)) "ephemeral" "last tool breakpoint"
               Expect.equal (str (at "system.0.cache_control.type" body)) "ephemeral" "system breakpoint remains"
@@ -377,6 +391,8 @@ let private renderingTests =
               Expect.isTrue ((nonNull (at "0.is_error" last)).GetValue<bool>()) "denial is an error result"
               Expect.equal (str (at "0.content.0.text" last)) "Denied: not allowed" "denial text"
               Expect.stringStarts (str (at "1.text" last)) "Source: task:t2" "task provenance follows"
+              Expect.equal (breakpointCount body) 4 "one tool, one system block and two message groups"
+              Expect.isNotNull (at "2.cache_control" assistant) "last cacheable block of the previous group"
               Expect.isNotNull (at "1.cache_control" last) "last block is a cache breakpoint"
               Expect.isNotNull (at "system.0.cache_control" body) "system is a cache breakpoint"
 
@@ -386,6 +402,33 @@ let private renderingTests =
               Expect.equal (str (at "0.type" neutral)) "text" "another model receives no thinking"
               Expect.equal (str (at "1.type" neutral)) "tool_use" "neutral call"
               Expect.equal (((at "1.input" neutral) |> nonNull).ToJsonString()) """{"value":1}""" "call input"
+
+          testCase "Messages skips a thinking-only group when placing the two message breakpoints"
+          <| fun () ->
+              let model = resolved ProviderKind.Anthropic "fixture-model"
+
+              let thinking =
+                  """{"content":[{"type":"thinking","thinking":"brief","signature":"signed","cache_control":{"type":"ephemeral"}},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":""}],"stop_reason":"end_turn"}"""
+                  |> element
+                  |> MessagesDialect.decode model
+                  |> decoded
+
+              let body =
+                  request "fixture-model" [ user "first"; user "second"; MessageBody.Assistant thinking; user "last" ]
+                  |> MessagesDialect.render model noImages
+                  |> parseRendered
+
+              Expect.equal (breakpointCount body) 4 "all four slots are used"
+              Expect.equal (str (at "messages.1.content.0.type" body)) "thinking" "signed thinking is replayed"
+
+              Expect.equal
+                  (str (at "messages.1.content.1.type" body))
+                  "redacted_thinking"
+                  "redacted thinking is replayed"
+
+              Expect.equal ((nonNull (at "messages.1.content" body)).AsArray().Count) 2 "empty text was dropped"
+              Expect.isNotNull (at "messages.0.content.1.cache_control" body) "last cacheable block before thinking"
+              Expect.isNotNull (at "messages.2.content.0.cache_control" body) "last user block"
 
           testCase "Messages starts a trimmed compaction request with a user message and keeps tool pairs"
           <| fun () ->

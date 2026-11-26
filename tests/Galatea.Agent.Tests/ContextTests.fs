@@ -116,7 +116,11 @@ let tests =
                           message "c" (Some "b") (user (String('y', 400))) ]
 
                     let request = Context.build settings "" [] path
-                    Expect.equal (Context.estimate request) (1_000L + 1L + 8L + 100L + 8L) "replayed text and framing"
+
+                    Expect.equal
+                        (Context.estimate (Some(MessageId "b")) request)
+                        (1_000L + 1L + 8L + 100L + 8L)
+                        "replayed text and framing"
 
                     let addedTool =
                         { name = "tool"
@@ -124,14 +128,18 @@ let tests =
                           schema = String('s', 8_000) }
 
                     let grown = { request with tools = [ addedTool ] }
-                    Expect.equal (Context.estimate grown) (2_001L + 1L + 8L + 100L + 8L) "larger fixed prefix"
+
+                    Expect.equal
+                        (Context.estimate (Some(MessageId "b")) grown)
+                        (2_001L + 1L + 8L + 100L + 8L)
+                        "larger fixed prefix"
 
                 testCase "without a report the whole request is approximated"
                 <| fun () ->
                     let request =
                         Context.build settings (String('i', 400)) [] [ message "a" None (user (String('x', 400))) ]
 
-                    Expect.equal (Context.estimate request) (100L + 100L + 8L) "approximate estimate"
+                    Expect.equal (Context.estimate None request) (100L + 100L + 8L) "approximate estimate"
 
                 testCase "breakdown uses replayed context and the same reported-input estimate as a request"
                 <| fun () ->
@@ -185,13 +193,14 @@ let tests =
                           cacheRead = 1_250L
                           cacheWrite = 500L }
 
-                    let report cutoff =
-                        Context.breakdown 12_000L 2_000L 400 tools prefix cutoff path spend
+                    let report view =
+                        Context.breakdown 12_000L 2_000L 400 tools prefix view path spend
 
-                    let full = report None
+                    let anchor = Some(MessageId "turn")
+                    let full = report (ContextView.Full anchor)
 
                     Expect.equal full.usableWindow 10_000L "input budget reserves output"
-                    Expect.equal full.estimatedInput (Context.estimateInput true 400 tools path) "one estimator"
+                    Expect.equal full.estimatedInput (Context.estimateInput anchor 400 tools path) "one estimator"
                     Expect.isTrue full.anchoredToReported "reported input is available"
                     Expect.equal full.systemInstructionsTokens 100L "rendered instructions"
                     Expect.equal full.builtinToolsTokens 20L "built-ins"
@@ -215,12 +224,12 @@ let tests =
                     Expect.equal sizes (List.sortDescending sizes) "descending cost"
 
                     let cutoff = Some(MessageId "old")
-                    let compacted = report cutoff
+                    let compacted = report (ContextView.Microcompacted(MessageId "old"))
                     Expect.isFalse compacted.anchoredToReported "old reported input includes replaced bytes"
 
                     Expect.equal
                         compacted.estimatedInput
-                        (Context.applyMicrocompact cutoff path |> Context.estimateInput false 400 tools)
+                        (Context.applyMicrocompact cutoff path |> Context.estimateInput None 400 tools)
                         "estimates the active tombstone"
 
                     Expect.equal compacted.microcompactedResults 1 "one result replaced"

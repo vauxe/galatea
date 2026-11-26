@@ -690,6 +690,10 @@ let private compactionTests =
 
               window <- 100_000L
 
+              Expect.isOk (f.host.Bind(s.id, fun settings -> Ok { settings with model = "other" })) "rebind model"
+              Expect.isTrue (f.host.SyncTools(s.id, Set.add "probe")) "sync tools"
+              Expect.equal (f.host.ContextBreakdown(s.id).Value.microcompactedResults) 1 "the cutoff stays pinned"
+
               let reader =
                   createdIn
                       f
@@ -747,6 +751,188 @@ let private compactionTests =
               Expect.equal request.messages[2] old "the pinned view is cleared by rewind"
           }
 
+      testCaseTask "rebinding or syncing tools invalidates reported input for the old prefix"
+      <| fun () ->
+          task {
+              let mutable prefix = ""
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          instructions = fun s -> prefix + defaultArg s.settings.instructions "" })
+
+              let s =
+                  createdIn
+                      f
+                      { settings PermissionMode.Ask with
+                          tools = Set.empty }
+
+              let report () = f.host.ContextBreakdown(s.id).Value
+
+              let establishAnchor () =
+                  task {
+                      f.model.Reply(fun _ -> turn "answer" [])
+                      send f s.id "question"
+                      do! settle f
+                      Expect.isTrue (report ()).anchoredToReported "the unpinned turn establishes trust"
+                  }
+
+              let expectStructural change =
+                  let current, path = (f.store.ActivePath s.id).Value
+
+                  let tools =
+                      f.config.tools
+                      |> List.map _.spec
+                      |> List.filter (fun spec -> current.settings.tools.Contains spec.name)
+
+                  let expected =
+                      Context.estimateInput None (f.config.instructions current).Length tools path
+
+                  let actual = report ()
+                  Expect.isFalse actual.anchoredToReported change
+                  Expect.equal actual.estimatedInput expected change
+
+              for name, change in
+                  [ "provider",
+                    fun s ->
+                        { s with
+                            providerProfile = Some "other" }
+                    "model", fun s -> { s with model = "other" }
+                    "effort", fun s -> { s with effort = Some "high" }
+                    "directory", fun s -> { s with directory = "/elsewhere" }
+                    "tools", fun s -> { s with tools = Set.singleton "probe" }
+                    "mode", fun s -> { s with mode = PermissionMode.Bypass }
+                    "instructions",
+                    fun s ->
+                        { s with
+                            instructions = Some "additional session instructions" } ] do
+                  do! establishAnchor ()
+                  Expect.isOk (f.host.Bind(s.id, change >> Ok)) name
+                  expectStructural name
+
+              do! establishAnchor ()
+              Expect.isOk (f.host.Bind(s.id, Ok)) "same settings"
+              Expect.isTrue (report ()).anchoredToReported "an unchanged binding retains trust"
+              Expect.isTrue (f.host.SyncTools(s.id, Set.add "big")) "sync adds a tool"
+              expectStructural "the estimate includes the new tool"
+
+              do! establishAnchor ()
+              prefix <- "refreshed instructions"
+              Expect.isTrue (f.host.SyncTools(s.id, id)) "sync keeps the same tool names"
+              expectStructural "the estimate includes the refreshed instructions"
+          }
+
+      for sync in [ false; true ] do
+          let change = if sync then "instruction refresh" else "model rebind"
+
+          testCaseTask ($"an in-flight turn cannot restore reported input after %s{change}")
+          <| fun () ->
+              task {
+                  use f = fixture id
+                  let s = createdIn f (settings PermissionMode.Ask)
+
+                  f.model.Reply(fun _ ->
+                      if sync then
+                          Expect.isTrue (f.host.SyncTools(s.id, id)) change
+                      else
+                          Expect.isOk (f.host.Bind(s.id, fun settings -> Ok { settings with model = "other" })) change
+
+                      turn "old request" [])
+
+                  send f s.id "question"
+                  do! settle f
+                  Expect.equal (List.last (f.Bodies s.id)) (MessageBody.Assistant(turn "old request" [])) "turn commits"
+                  Expect.isFalse (f.host.ContextBreakdown(s.id).Value.anchoredToReported) "old usage stays untrusted"
+              }
+
+      for manual in [ false; true ] do
+          let mode = if manual then "manual" else "normal"
+
+          testCaseTask ($"restarted host admits %s{mode} compaction from the full replay and rebuilds its anchor")
+          <| fun () ->
+              task {
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              contextWindow = fun _ -> 1_000L
+                              reservedOutput = fun _ -> 100L })
+
+                  let s =
+                      createdIn
+                          f
+                          { settings PermissionMode.Ask with
+                              tools = Set.empty }
+
+                  let old, _, _ = seedCompaction f s.id 1_200
+
+                  f.model.Reply(fun _ ->
+                      { turn "small reply" [] with
+                          usage = { Usage.zero with input = 10L } })
+
+                  send f s.id "continue"
+                  do! settle f
+                  let pinned = List.exactlyOne f.model.Requests
+                  Expect.notEqual pinned.messages[2] old "first host sent a placeholder"
+                  Expect.isFalse (f.host.ContextBreakdown(s.id).Value.anchoredToReported) "pinned usage stays untrusted"
+
+                  let window = 300L
+                  use reopened = Store.Open f.directory
+
+                  use host =
+                      new Host(
+                          reopened,
+                          { f.config with
+                              contextWindow = fun _ -> window }
+                      )
+
+                  let restarted = { f with host = host; store = reopened }
+                  let current, path = reopened.ActivePath(s.id).Value
+                  let report () = host.ContextBreakdown(s.id).Value
+                  let structural = Context.estimateInput None 0 [] path
+                  let prompt = HostModel.compactionPrompt f.config current Loop.compactionInstructions
+                  let stale = Context.estimateInput current.head 0 [] (path @ [ prompt ])
+                  Expect.isLessThan (stale + 100L) window "stale usage would admit even the manual prefix"
+                  Expect.isGreaterThan structural window "full replay exceeds the window"
+                  Expect.isFalse (report ()).anchoredToReported "restart has no trusted turn"
+                  Expect.equal (report ()).estimatedInput structural "breakdown sees the entire tool result"
+                  Expect.equal (host.EstimateContext(current, path)) structural "live estimate"
+                  Expect.equal (host.EstimateCachedContext(current, path)) structural "cached estimate"
+
+                  f.model.Reply(fun _ -> turn "short summary" [])
+
+                  if manual then
+                      Expect.isOk (host.Compact s.id) "manual compaction starts"
+                      do! settle restarted
+                      let lean = List.exactlyOne f.model.Requests.Tail
+                      Expect.equal lean.messages.Head path.Head "full history goes to the lean request"
+                      Expect.equal lean.messages[2] old "lean manual request sees the original result"
+                      Expect.isFalse (report ()).anchoredToReported "summary usage cannot supply an anchor"
+
+                  f.model.Reply(fun _ -> turn "after summary" [])
+                  send restarted s.id "next"
+                  do! settle restarted
+
+                  match f.model.Requests.Tail with
+                  | [ summary; normal ] ->
+                      Expect.equal summary.instructions Loop.compactionInstructions "first request was a lean summary"
+
+                      match normal.messages.Head.body with
+                      | MessageBody.Summary _ -> ()
+                      | other -> failtestf "Expected normal replay after summary, got %A." other
+                  | requests -> failtestf "Expected summary then normal request, got %d." requests.Length
+
+                  Expect.isTrue (report ()).anchoredToReported "the new unpinned normal turn establishes trust"
+
+                  Expect.equal
+                      (host.EstimateContext(current, path))
+                      structural
+                      "a path without the trusted ID uses structural costs"
+
+                  Expect.isOk (host.Rewind(s.id, current.head)) "rewind onto the pre-summary history"
+                  Expect.isFalse (report ()).anchoredToReported "the abandoned turn cannot anchor the rewound branch"
+                  Expect.equal (report ()).estimatedInput structural "the old pinned reply is still untrusted"
+              }
+
       testCaseTask "microcompaction falls through at eighty percent and the summary records touched files"
       <| fun () ->
           task {
@@ -779,8 +965,9 @@ let private compactionTests =
                   | requests -> failtestf "Expected summary and resumed request, got %d." requests.Length
 
               Expect.equal summarize.instructions Loop.compactionInstructions "the model performs full compaction"
+              Expect.isEmpty summarize.tools "the proactive summary offers no tools"
               let candidate = summarize.messages |> List.take (summarize.messages.Length - 1)
-              let estimate = Context.estimateInput false 0 [] candidate + 100L
+              let estimate = Context.estimateInput None 0 [] candidate + 100L
 
               Expect.isTrue
                   (estimate >= 800L && estimate < 1_000L)
@@ -886,7 +1073,497 @@ let private compactionFallbackTests =
           started = started
           retryAfter = None }
 
-    [ testCaseTask "summary retries microcompact and trim while session history keeps original messages"
+    let invalidTurns =
+        [ turn "call instead" [ call "bad" "probe" "{}" ]
+          turn "  \t" []
+          { turn "partial output" [] with
+              stop = StopReason.OutputLimit }
+          { turn "partial context" [] with
+              stop = StopReason.ContextLimit }
+          { turn "incomplete tool use" [] with
+              stop = StopReason.ToolUse }
+          { turn "partial reply" [] with
+              stop = StopReason.Other "pause_turn" } ]
+
+    [ testCaseTask "manual compaction reuses frozen instructions, ordered tools and the pinned message prefix"
+      <| fun () ->
+          task {
+              let mutable instructions = "first instructions"
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          contextWindow = fun _ -> 1_000L
+                          reservedOutput = fun _ -> 100L
+                          instructions = fun _ -> instructions })
+
+              let s =
+                  createdIn
+                      f
+                      { settings PermissionMode.Ask with
+                          tools = set [ "run"; "probe" ] }
+
+              let old, _, _ = seedCompaction f s.id 1_200
+
+              let answer =
+                  { turn "answer" [] with
+                      usage = { Usage.zero with input = 2_000L } }
+
+              f.model.Reply(fun _ -> answer)
+              send f s.id "continue"
+              do! settle f
+
+              let normal = List.exactlyOne f.model.Requests
+              let latest = List.last (f.store.Path s.id)
+              instructions <- "changed instructions"
+              f.model.Reply(fun _ -> turn "summary" [])
+              Expect.isOk (f.host.Compact s.id) "manual compaction starts"
+              do! settle f
+
+              let candidate = List.item 1 f.model.Requests
+              let prompt = List.last candidate.messages
+              Expect.equal (normal.tools |> List.map _.name) [ "probe"; "run" ] "normal tool order"
+              Expect.notEqual normal.messages[2] old "normal turn pinned the cutoff"
+
+              Expect.equal
+                  candidate
+                  { normal with
+                      messages = normal.messages @ [ latest; prompt ] }
+                  "prefix identity"
+
+              Expect.equal
+                  prompt.body
+                  (MessageBody.Input(Source.Harness "compaction", [ Part.Text Loop.compactionInstructions ]))
+                  "structured summary prompt"
+
+              Expect.stringContains Loop.compactionInstructions "summary text only" "requires a text response"
+              Expect.stringContains Loop.compactionInstructions "do not call any tools" "forbids tool use"
+
+              f.model.Reply(fun _ -> turn "resumed" [])
+              send f s.id "next"
+              do! settle f
+
+              Expect.equal
+                  (List.last f.model.Requests).instructions
+                  instructions
+                  "successful compaction refreshes the snapshot"
+          }
+
+      testCaseTask "manual compaction counts the appended prompt and reserved output at exact admission capacity"
+      <| fun () ->
+          task {
+              let mutable window = 10_000L
+              let reserved = 100L
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          contextWindow = fun _ -> window
+                          reservedOutput = fun _ -> reserved })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "answer" [])
+              send f s.id "question"
+              do! settle f
+
+              let normal = List.exactlyOne f.model.Requests
+              let path = f.store.Path s.id
+
+              let prompt =
+                  { path.Head with
+                      body = MessageBody.Input(Source.Harness "compaction", [ Part.Text Loop.compactionInstructions ]) }
+
+              let estimate = Context.estimate (f.store.Session s.id).Value.head
+
+              let input =
+                  estimate
+                      { normal with
+                          messages = path @ [ prompt ] }
+
+              window <- input + reserved
+              Expect.isLessThan input window "the input alone fits"
+
+              Expect.isLessThan
+                  (estimate { normal with messages = path } + reserved)
+                  window
+                  "the path without the prompt fits"
+
+              f.model.Reply(fun _ -> turn "summary" [])
+              Expect.isOk (f.host.Compact s.id) "manual compaction starts"
+              do! settle f
+              let summary = List.exactlyOne f.model.Requests.Tail
+              Expect.isEmpty summary.tools "goes directly to the lean request"
+              Expect.equal summary.instructions Loop.compactionInstructions "dedicated instructions"
+          }
+
+      testCaseTask "manual prefix failures fall back once, charge every returned turn and never dispatch"
+      <| fun () ->
+          task {
+              for invalid in None :: List.map Some invalidTurns do
+                  use f = fixture id
+                  let root = createdIn f (settings PermissionMode.Ask)
+                  let child = childOf f root
+
+                  f.store.Append(child.id, MessageBody.Notice "history", DateTimeOffset.UnixEpoch)
+                  |> ignore
+
+                  let discarded =
+                      { input = 44L
+                        output = 9L
+                        cacheRead = 17L
+                        cacheWrite = 4L }
+
+                  let accepted =
+                      { input = 21L
+                        output = 6L
+                        cacheRead = 8L
+                        cacheWrite = 2L }
+
+                  match invalid with
+                  | None -> f.model.Fail(contextLimit false)
+                  | Some turn -> f.model.Reply(fun _ -> { turn with usage = discarded })
+
+                  f.model.Reply(fun _ ->
+                      { turn "usable" [] with
+                          usage = accepted })
+
+                  Expect.isOk (f.host.Compact child.id) "manual compaction starts"
+                  do! settle f
+
+                  let prefix, lean =
+                      match f.model.Requests with
+                      | [ prefix; lean ] -> prefix, lean
+                      | requests -> failtestf "Expected prefix and lean requests, got %d." requests.Length
+
+                  Expect.isNonEmpty prefix.tools "the child offers its usual tools"
+                  Expect.isEmpty lean.tools "fallback offers no tools"
+                  Expect.equal lean.instructions Loop.compactionInstructions "dedicated instructions"
+                  Expect.equal lean.messages.Head prefix.messages.Head "fallback starts with the same history"
+
+                  Expect.equal
+                      (f.Bodies child.id)
+                      [ summaryWithHistory "usable" ]
+                      "only the accepted summary is committed"
+
+                  let expected =
+                      if invalid.IsSome then
+                          Usage.add discarded accepted
+                      else
+                          accepted
+
+                  for id in [ child.id; root.id ] do
+                      Expect.equal (f.store.Session id).Value.spent expected "each returned turn is charged once"
+
+                  Expect.isEmpty (f.store.Tasks child.id) "no tool was dispatched"
+
+                  Expect.isFalse
+                      (f.events
+                       |> Seq.exists (function
+                           | Event.Delta _ -> true
+                           | _ -> false))
+                      "no speculative summary is streamed"
+          }
+
+      testCaseTask "root compaction retries a shorter suffix even when its synthetic prefix costs more"
+      <| fun () ->
+          task {
+              let mutable stops = 0
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          stop =
+                              fun _ _ _ ->
+                                  stops <- stops + 1
+                                  Task.FromResult(Ok()) })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+
+              let append body =
+                  (f.store.Append(s.id, body, DateTimeOffset.UnixEpoch)).message
+
+              let first = append (MessageBody.Input(Source.User, [ Part.Text "x" ]))
+              let last = append (MessageBody.Assistant(turn "y" []))
+              f.model.Fail(contextLimit false)
+              f.model.Fail(contextLimit false)
+              f.model.Reply(fun _ -> turn "complete" [])
+              Expect.isOk (f.host.Compact s.id) "root compaction starts"
+              do! settle f
+
+              match f.model.Requests with
+              | [ _; lean; reduced ] ->
+                  let prompt = List.last lean.messages
+                  Expect.equal lean.messages [ first; last; prompt ] "full lean request"
+                  Expect.equal reduced.messages.Head.id (MessageId "compaction-prefix") "synthetic user prefix"
+                  Expect.equal reduced.messages.Tail [ last; prompt ] "the retained original suffix"
+                  Expect.isNone (Context.trimForCompaction [ reduced.messages.Head; last ]) "no shorter suffix remains"
+
+                  Expect.isGreaterThan
+                      (Context.estimate None reduced)
+                      (Context.estimate None lean)
+                      "token estimate increases"
+              | other -> failtestf "Expected prefix, lean and trimmed requests, got %d." other.Length
+
+              Expect.equal (f.Bodies s.id) [ summaryWithHistory "complete" ] "the trimmed retry succeeded"
+              Expect.equal stops 0 "manual compaction bypasses the root Stop hook"
+          }
+
+      testCaseTask "oversized manual prefix leaves unsent instructions unfrozen"
+      <| fun () ->
+          task {
+              let mutable rendered = "before"
+              let mutable window = 100L
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          instructions = fun _ -> rendered
+                          contextWindow = fun _ -> window
+                          reservedOutput = fun _ -> 0L })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+
+              f.store.Append(s.id, MessageBody.Notice "history", DateTimeOffset.UnixEpoch)
+              |> ignore
+
+              f.model.Reply(fun _ ->
+                  { turn "unfinished" [] with
+                      stop = StopReason.Other "content_filter" })
+
+              Expect.isOk (f.host.Compact s.id) "manual compaction starts"
+              do! settle f
+              let lean = List.exactlyOne f.model.Requests
+              Expect.equal lean.instructions Loop.compactionInstructions "the oversized prefix was skipped"
+
+              rendered <- "updated before the first normal request"
+              window <- 100_000L
+              f.model.Reply(fun _ -> turn "answer" [])
+              send f s.id "continue"
+              do! settle f
+
+              Expect.equal
+                  (List.last f.model.Requests).instructions
+                  rendered
+                  "first normal request reads current instructions"
+          }
+
+      testCase "manual compaction refuses a spent Session or root budget before reserving a step"
+      <| fun () ->
+          use f = fixture id
+          let root = createdIn f (settings PermissionMode.Ask)
+          let child = childOf f root
+          f.store.AddSpend(child.id, (turn "previous" []).usage)
+
+          for limited in [ child.id; root.id ] do
+              f.store.UpdateSession(
+                  limited,
+                  fun s ->
+                      { s with
+                          budget = Some(Usage.spent s.spent) }
+              )
+              |> ignore
+
+              for id in
+                  (if limited = root.id then
+                       [ root.id; child.id ]
+                   else
+                       [ child.id ]) do
+                  Expect.equal (f.host.Compact id) (Error "The Session budget is spent.") "refused at admission"
+                  Expect.isFalse (f.host.IsStepping id) "no step reserved"
+
+              f.store.UpdateSession(limited, fun s -> { s with budget = None }) |> ignore
+
+          Expect.isEmpty f.model.Requests "no provider spend"
+
+      testCaseTask "invalid lean summaries preserve the active history and frozen instructions and count their usage"
+      <| fun () ->
+          task {
+              for invalid in invalidTurns do
+                  let mutable instructions = "frozen"
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              instructions = fun _ -> instructions })
+
+                  let s = createdIn f (settings PermissionMode.Ask)
+                  let answer = turn "answer" []
+                  f.model.Reply(fun _ -> answer)
+                  send f s.id "question"
+                  do! settle f
+                  let history = f.store.Path s.id
+                  instructions <- "changed"
+                  f.model.Fail(contextLimit false)
+
+                  let usage =
+                      { input = 19L
+                        output = 3L
+                        cacheRead = 5L
+                        cacheWrite = 2L }
+
+                  f.model.Reply(fun _ -> { invalid with usage = usage })
+                  Expect.isOk (f.host.Compact s.id) "manual compaction starts"
+                  do! settle f
+
+                  let path = f.store.Path s.id
+                  Expect.equal (List.take history.Length path) history "previous history stays active"
+
+                  match List.skip history.Length path with
+                  | [ { body = MessageBody.Notice reason } ] ->
+                      Expect.stringStarts reason "Compaction failed: " "visible failure"
+                  | other -> failtestf "Expected only a failure notice, got %A." other
+
+                  Expect.equal f.model.Requests.Length 3 "one fallback"
+
+                  Expect.equal
+                      (f.store.Session s.id).Value.spent
+                      (Usage.add answer.usage usage)
+                      "invalid lean turn is charged once"
+
+                  Expect.isEmpty (f.store.Tasks s.id) "no tool was dispatched"
+                  f.model.Reply(fun _ -> answer)
+                  send f s.id "continue"
+                  do! settle f
+                  Expect.equal (List.last f.model.Requests).instructions "frozen" "failed compaction keeps the snapshot"
+          }
+
+      testCaseTask "reactive recovery uses the newly prepared messages after a pinned cutoff or proactive summary"
+      <| fun () ->
+          task {
+              for proactive in [ false; true ] do
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              contextWindow = fun _ -> 1_000L
+                              reservedOutput = fun _ -> 100L })
+
+                  let s =
+                      createdIn
+                          f
+                          { settings PermissionMode.Ask with
+                              tools = Set.singleton "probe" }
+
+                  let old, _, _ = seedCompaction f s.id (if proactive then 2_500 else 1_200)
+
+                  if proactive then
+                      f.model.Reply(fun _ -> turn "proactive summary" [])
+
+                  f.model.Fail(contextLimit false)
+                  f.model.Fail(contextLimit false)
+                  f.model.Reply(fun _ -> turn "reactive summary" [])
+                  f.model.Fail(contextLimit false)
+                  send f s.id "pending input"
+                  do! settle f
+
+                  let requests = f.model.Requests
+
+                  let failed, lean, reduced, retried =
+                      match (if proactive then requests.Tail else requests) with
+                      | [ failed; lean; reduced; retried ] -> failed, lean, reduced, retried
+                      | rest -> failtestf "Expected four requests including one normal retry, got %d." rest.Length
+
+                  if proactive then
+                      Expect.isEmpty requests.Head.tools "proactive compaction stays lean"
+
+                      Expect.hasLength
+                          failed.messages
+                          2
+                          "only the proactive summary and pending input reach the normal step"
+
+                      Expect.equal
+                          failed.messages.Head.body
+                          (summaryWithHistory "proactive summary\n\nRecently referenced files:\n- second.fs\n- first.fs")
+                          "freshly summarized history"
+                  else
+                      Expect.notEqual failed.messages[2] old "normal step used the new cutoff"
+
+                  let prompt = List.last lean.messages
+
+                  Expect.equal
+                      lean.messages
+                      (failed.messages @ [ prompt ])
+                      "lean starts from exactly the rejected request"
+
+                  let trimmed = Context.trimForCompaction failed.messages |> Option.get
+                  Expect.equal reduced.messages (trimmed @ [ prompt ]) "reduction trims the prepared history"
+
+                  for request in [ lean; reduced ] do
+                      Expect.equal request.instructions Loop.compactionInstructions "lean summary instructions"
+                      Expect.isEmpty request.tools "no tools during recovery"
+
+                  Expect.equal retried.tools failed.tools "the single normal retry restores the offered tools"
+
+                  Expect.equal
+                      (List.last (f.Bodies s.id))
+                      (MessageBody.Notice "The model request failed: window exceeded")
+                      "a second normal failure ends recovery"
+          }
+
+      testCaseTask "reactive lean fallback can advance an older pinned cutoff before trimming"
+      <| fun () ->
+          task {
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          contextWindow = fun _ -> 1_000L
+                          reservedOutput = fun _ -> 100L })
+
+              let s =
+                  createdIn
+                      f
+                      { settings PermissionMode.Ask with
+                          tools = Set.empty }
+
+              let old, recent, _ = seedCompaction f s.id 1_200
+              f.model.Reply(fun _ -> turn "first answer" [])
+              send f s.id "continue"
+              do! settle f
+
+              f.model.Fail(contextLimit false)
+              f.model.Fail(contextLimit false)
+              f.model.Reply(fun _ -> turn "summary" [])
+              f.model.Reply(fun _ -> turn "resumed" [])
+              send f s.id "next"
+              do! settle f
+
+              match f.model.Requests with
+              | [ first; failed; lean; reduced; _ ] ->
+                  let prompt = List.last lean.messages
+                  Expect.notEqual first.messages[2] old "the first turn pinned the old cutoff"
+                  Expect.equal failed.messages[2] first.messages[2] "the failed turn still had the pinned view"
+                  Expect.equal failed.messages[4] recent "the later result is still verbatim"
+                  Expect.equal lean.messages (failed.messages @ [ prompt ]) "the initial lean attempt keeps that view"
+
+                  Expect.equal
+                      reduced.messages
+                      (Context.applyMicrocompact (Some recent.id) failed.messages @ [ prompt ])
+                      "the reduction clears the later result in place and keeps the tool pairs"
+
+                  Expect.notEqual reduced.messages[4] recent "the later result is now a placeholder"
+
+                  Expect.isTrue
+                      (f.host.ContextBreakdown(s.id).Value.anchoredToReported)
+                      "the unpinned reactive retry establishes trust"
+              | requests -> failtestf "Expected five requests, got %d." requests.Length
+          }
+
+      testCaseTask "a started normal context failure stops without summarizing"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Fail(contextLimit true)
+              send f s.id "question"
+              do! settle f
+              Expect.hasLength f.model.Requests 1 "only one normal request"
+
+              Expect.equal
+                  (List.last (f.Bodies s.id))
+                  (MessageBody.Notice "The model request failed: window exceeded")
+                  "the failure is reported"
+          }
+
+      testCaseTask "summary retries microcompact and trim while session history keeps original messages"
       <| fun () ->
           task {
               use f = fixture id
@@ -919,6 +1596,8 @@ let private compactionFallbackTests =
               expectNoArchive f s.id
 
               for request in [ summary; lighter; trimmed ] do
+                  Expect.isEmpty request.tools "recovery never offers tools"
+
                   Expect.equal
                       request.instructions
                       Loop.compactionInstructions
@@ -968,7 +1647,7 @@ let private compactionFallbackTests =
       testCaseTask "summary retries stop after two attempts to reduce context and never retry a started request"
       <| fun () ->
           task {
-              for started, expected in [ false, 3; true, 1 ] do
+              for started, expected in [ false, 4; true, 1 ] do
                   use f = fixture id
                   let s = createdIn f (settings PermissionMode.Ask)
 
@@ -986,7 +1665,7 @@ let private compactionFallbackTests =
 
                   Expect.equal
                       lengths
-                      (List.take expected [ 9; 5; 3 ])
+                      (List.take expected [ 9; 9; 5; 3 ])
                       "only unstarted context failures shrink the path"
 
                   Expect.equal
@@ -2439,7 +3118,7 @@ let private lifecycleRegressions =
 
                   do! settle f
                   let current, path = (f.store.Session s.id).Value, f.store.Path s.id
-                  let expected = Context.estimateInput true 0 [] path
+                  let expected = Context.estimateInput None 0 [] path
 
                   Expect.equal
                       (f.host.EstimateContext(current, path))
@@ -3485,7 +4164,18 @@ let tests =
                         f.model.Reply(fun _ -> turn "answer" [])
                         send f s.id "question"
                         do! settle f
-                        f.model.Block()
+                        let before = (f.store.Session s.id).Value.spent
+                        let late = turn "late summary" []
+
+                        f.model.ReplyAsync(fun _ cancellation ->
+                            task {
+                                use _registration =
+                                    cancellation.Register(fun () -> f.release.TrySetResult() |> ignore)
+
+                                do! f.release.Task.WaitAsync within
+                                return late
+                            })
+
                         Expect.equal (f.host.Compact s.id) (Ok()) "compaction starts"
                         do! eventually (fun () -> f.model.Requests.Length = 2) "summary request started"
                         Expect.isError (f.host.Compact s.id) "a second compaction is refused while busy"
@@ -3496,6 +4186,11 @@ let tests =
                             (List.last (f.Bodies s.id))
                             (MessageBody.Notice "Compaction interrupted.")
                             "an interrupt stops compaction"
+
+                        Expect.equal
+                            (f.store.Session s.id).Value.spent
+                            (Usage.add before late.usage)
+                            "a late return is charged"
 
                         f.model.Reply(fun _ -> turn "the summary" [])
                         Expect.equal (f.host.Compact s.id) (Ok()) "compaction starts again"
@@ -3509,7 +4204,6 @@ let tests =
                             "the active path starts at the summary"
 
                         Expect.equal (f.store.Messages s.id).Count 4 "earlier messages are kept"
-                        Expect.isEmpty (f.model.Requests |> List.last).tools "the summary request offers no tools"
 
                         f.model.Reply(fun _ -> turn "new summary" [])
                         Expect.isOk (f.host.Compact s.id) "the summary can be compacted again"

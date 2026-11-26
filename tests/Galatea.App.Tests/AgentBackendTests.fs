@@ -51,7 +51,7 @@ let private context: ProjectionContext =
       subject = fun _ arguments -> Some arguments
       toolKind = fun _ -> None
       suggest = fun _ _ _ -> None
-      estimateContext = fun session path -> Context.estimate (Context.build session.settings "" [] path)
+      estimateContext = fun session path -> Context.estimate None (Context.build session.settings "" [] path)
       contextWindow = fun _ -> 1000L
       profile = fun _ -> None }
 
@@ -2652,7 +2652,11 @@ let private e2eTests =
                               "snapshot with the first input attached"
                           )
 
-                      Expect.equal fresh.context.estimated_tokens (Some(Context.estimate request)) "fresh estimate"
+                      Expect.equal
+                          fresh.context.estimated_tokens
+                          (Some(Context.estimate None request))
+                          "fresh estimate"
+
                       let! idle = client.Idle(session, position + 1L)
 
                       let querySession id query =
@@ -2702,6 +2706,7 @@ let private e2eTests =
 
                       let expected =
                           Context.estimate
+                              None
                               { request with
                                   messages = [ summaryMessage ] }
 

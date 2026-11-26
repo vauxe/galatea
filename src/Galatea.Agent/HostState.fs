@@ -11,7 +11,7 @@ type internal TaskSlot =
 type internal HostState =
     { stepping: Set<SessionId>
       rerun: Set<SessionId>
-      microcompactCutoff: Map<SessionId, MessageId>
+      contextViews: Map<SessionId, ContextView>
       stopBlocks: Map<SessionId, int>
       turnSteps: Map<SessionId, int>
       consecutiveToolFailures: Map<SessionId, int>
@@ -33,19 +33,34 @@ module internal HostState =
     let empty =
         { stepping = Set.empty
           rerun = Set.empty
-          microcompactCutoff = Map.empty
+          contextViews = Map.empty
           stopBlocks = Map.empty
           turnSteps = Map.empty
           consecutiveToolFailures = Map.empty
           tasks = Map.empty }
 
+    let contextView id state =
+        state.contextViews.TryFind id |> Option.defaultValue (ContextView.Full None)
+
     let setMicrocompactCutoff id cutoff state =
         { state with
-            microcompactCutoff = state.microcompactCutoff.Add(id, cutoff) }
+            contextViews = state.contextViews.Add(id, ContextView.Microcompacted cutoff) }
 
-    let clearMicrocompactCutoff id state =
+    let recordReportedInput id message state =
+        match contextView id state with
+        | ContextView.Microcompacted _ -> state
+        | ContextView.Full _ ->
+            { state with
+                contextViews = state.contextViews.Add(id, ContextView.Full(Some message)) }
+
+    let clearContext id state =
         { state with
-            microcompactCutoff = state.microcompactCutoff.Remove id }
+            contextViews = state.contextViews.Remove id }
+
+    let invalidateReportedInput id state =
+        match contextView id state with
+        | ContextView.Full(Some _) -> clearContext id state
+        | _ -> state
 
     let stopBlockCount id state =
         state.stopBlocks |> Map.tryFind id |> Option.defaultValue 0
@@ -85,7 +100,7 @@ module internal HostState =
         |> resetTurnSteps id
 
     let clearSession id state =
-        clearMicrocompactCutoff id state |> resetStopBlocks id |> resetSessionMetrics id
+        clearContext id state |> resetStopBlocks id |> resetSessionMetrics id
 
     /// Starts a loop unless one runs; a wake during a loop asks it to run once more.
     let wake id state =

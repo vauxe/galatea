@@ -124,7 +124,11 @@ module internal MessagesDialect =
         | MessageBody.Assistant turn ->
             match Native.matching model turn.native with
             | Some(NativeData.MessagesContent saved) ->
-                saved |> List.map (fun item -> "assistant", valueNode item |> nonNull)
+                saved
+                |> List.map (fun item ->
+                    let block = (valueNode item |> nonNull).AsObject()
+                    block.Remove "cache_control" |> ignore
+                    "assistant", block :> JsonNode)
             | Some(NativeData.ResponsesItems _)
             | Some(NativeData.ChatReasoning _)
             | None ->
@@ -166,11 +170,11 @@ module internal MessagesDialect =
             |> List.filter (snd >> nonEmptyText)
             |> group
 
-        // The request's own fresh nodes: marking the last cacheable block changes nothing shared.
         grouped
-        |> List.collect snd
-        |> List.tryFindBack cacheable
-        |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
+        |> List.rev
+        |> Seq.choose (snd >> List.tryFindBack cacheable)
+        |> Seq.truncate 2
+        |> Seq.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
 
         let declared = tools request
 

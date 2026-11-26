@@ -56,7 +56,7 @@ Completed work, key errors, and the current state.
 ## Next steps
 Remaining tasks in order.
 
-Keep exact file paths, identifiers, commands, and short code snippets where they matter."""
+Keep exact file paths, identifiers, commands, and short code snippets where they matter. Respond with the summary text only and do not call any tools."""
 
     let internal formatTranscript messages =
         Transcript.formatMessages false None messages
