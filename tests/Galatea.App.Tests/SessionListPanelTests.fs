@@ -79,7 +79,6 @@ let private withSessionPanel entries check =
 
             { initial with panel = Some panel }
 
-        let mutable invalidate = ignore
 
         let actions =
             { dispatch =
@@ -89,8 +88,7 @@ let private withSessionPanel entries check =
                     if next.selected <> state.selected then
                         selected.Enqueue next.selected
 
-                    state <- next
-                    invalidate ())
+                    state <- next)
               palette = TerminalTheme.createForBackground None }
 
         let panels = actions
@@ -107,33 +105,24 @@ let private withSessionPanel entries check =
                         Ui.empty)
                 cancellation.Token
 
-        invalidate <- app.Invalidate
 
         let updateRows nextEntries =
-            task {
+            app.Post(fun () ->
                 state <-
                     state
                     |> ClientPanels.update (fun panel ->
                         { ClientPanel.acceptSessions SessionsQuery.empty (panelResponse nextEntries) panel with
-                            request = None })
-
-                app.Invalidate()
-                return! Task.Delay(50, cancellation.Token)
-            }
+                            request = None }))
 
         let updateStatus request notice =
-            task {
+            app.Post(fun () ->
                 state <-
                     ClientPanels.update
                         (fun panel ->
                             { panel with
                                 request = request
                                 notice = notice })
-                        state
-
-                app.Invalidate()
-                return! Task.Delay(50, cancellation.Token)
-            }
+                        state)
 
         use _viewLifetime =
             { new IAsyncDisposable with
@@ -150,40 +139,20 @@ let private withSessionPanel entries check =
     }
 
 let private focusSessionList (presentation: TestPresentation) (cancellation: CancellationToken) =
-    task {
-        let hasFocus () =
-            presentation.FocusedNode
-            |> Option.exists (fun node -> node.MetricName = "sessions:list")
+    presentation.TabToMetric("sessions:list", cancellation)
 
-        let mutable observations = 0
-
-        while not (hasFocus ()) && observations < 16 do
-            cancellation.ThrowIfCancellationRequested()
-            presentation.Push "\t"
-            do! Task.Delay(40, cancellation)
-            observations <- observations + 1
-
-        return Expect.isTrue (hasFocus ()) "keyboard navigation reaches the Session list"
-    }
-
-/// Wait until the focused Session row shows a title or notice.
 let private waitForFocusedSession (presentation: TestPresentation) (shown: string) (cancellation: CancellationToken) =
     task {
-        let focusedRow () =
-            presentation.FocusedListItem
-            |> Option.exists (fun row -> row.Contains(shown, StringComparison.Ordinal))
+        while presentation.FocusedListItem
+              |> Option.exists (fun row -> row.Contains(shown, StringComparison.Ordinal))
+              |> not do
+            do! Task.Delay(10, cancellation)
+    }
 
-        let mutable observations = 0
-
-        while not (focusedRow ()) && observations < 30 do
-            cancellation.ThrowIfCancellationRequested()
-            do! Task.Delay(20, cancellation)
-            observations <- observations + 1
-
-        return
-            Expect.isTrue
-                (focusedRow ())
-                (sprintf "the Session row showing %s has focus: %A" shown presentation.FocusedListItem)
+let private waitForSelection (selected: ConcurrentQueue<string>) (cancellation: CancellationToken) =
+    task {
+        while selected.IsEmpty do
+            do! Task.Delay(10, cancellation)
     }
 
 let tests =
@@ -800,14 +769,14 @@ let tests =
                         do!
                             withSessionPanel [] (fun presentation _ _ updateStatus cancellation ->
                                 task {
-                                    do! updateStatus (Some "pending") None
+                                    updateStatus (Some "pending") None
                                     do! (presentation.WaitFor("Loading Sessions", cancellation))
 
                                     Expect.isFalse
                                         (presentation.ScreenContains "No matching Sessions.")
                                         "loading is not an empty result"
 
-                                    do! updateStatus None (Some "Backend unavailable")
+                                    updateStatus None (Some "Backend unavailable")
                                     do! (presentation.WaitFor("Session search failed", cancellation))
 
                                     Expect.stringContains
@@ -819,7 +788,7 @@ let tests =
                                         (presentation.ScreenContains "No matching Sessions.")
                                         "failure is not an empty result"
 
-                                    do! updateStatus None None
+                                    updateStatus None None
                                     do! (presentation.WaitFor("No matching Sessions.", cancellation))
 
                                     return
@@ -847,10 +816,19 @@ let tests =
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\u001b[B"
                                     do! waitForFocusedSession presentation "Project B" cancellation
-                                    do! updateRows reordered
+                                    updateRows reordered
+
+                                    do!
+                                        Fixtures.eventually 5. "the refreshed list shows B before A" (fun () ->
+                                            let screen = presentation.Screen
+                                            let first = screen.IndexOf("Project B", StringComparison.Ordinal)
+
+                                            first >= 0
+                                            && first < screen.IndexOf("Project A", StringComparison.Ordinal))
+
                                     do! waitForFocusedSession presentation "Project B" cancellation
                                     presentation.Push "\r"
-                                    do! Task.Delay(100, cancellation)
+                                    do! waitForSelection selected cancellation
 
                                     return
                                         Expect.equal
@@ -876,7 +854,7 @@ let tests =
 
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\u001b[C"
-                                    do! Task.Delay(100, cancellation)
+                                    do! waitForSelection selected cancellation
 
                                     return
                                         Expect.equal (selected.ToArray()) [| "root" |] "Right opens the root Session"
@@ -888,7 +866,7 @@ let tests =
                                 task {
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\r"
-                                    do! Task.Delay(100, cancellation)
+                                    do! waitForSelection selected cancellation
 
                                     return
                                         Expect.equal (selected.ToArray()) [| "root" |] "Enter opens the root Session"
@@ -899,21 +877,7 @@ let tests =
                             withSessionPanel entries (fun presentation selected _ _ cancellation ->
                                 task {
                                     do! focusSessionList presentation cancellation
-                                    let mutable observations = 0
-
-                                    while presentation.FocusedNode
-                                          |> Option.exists (fun node ->
-                                              node.MetricName = "sessions:button:toggle-children")
-                                          |> not
-                                          && observations < 10 do
-                                        presentation.Push "\t"
-                                        do! Task.Delay(40, cancellation)
-                                        observations <- observations + 1
-
-                                    Expect.equal
-                                        (presentation.FocusedNode |> Option.map _.MetricName)
-                                        (Some "sessions:button:toggle-children")
-                                        "disclosure is a separate focusable action"
+                                    do! presentation.TabToMetric("sessions:button:toggle-children", cancellation)
 
                                     presentation.Push "\r"
                                     do! presentation.WaitFor("Inspect", cancellation)
@@ -938,7 +902,7 @@ let tests =
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\u001b[B"
                                     do! waitForFocusedSession presentation "Project B" cancellation
-                                    do! updateRows refreshed
+                                    updateRows refreshed
 
                                     do! presentation.WaitFor("Selected Session is unavailable", cancellation)
 
@@ -950,16 +914,15 @@ let tests =
                                             cancellation
 
                                     presentation.Push "\r"
-                                    do! Task.Delay(100, cancellation)
+                                    presentation.Push "\u001b[B"
+                                    do! waitForFocusedSession presentation "Project A" cancellation
 
                                     Expect.isEmpty
                                         (selected.ToArray())
                                         "Enter on the disabled row cannot select another Session"
 
-                                    presentation.Push "\u001b[B"
-                                    do! waitForFocusedSession presentation "Project A" cancellation
                                     presentation.Push "\r"
-                                    do! Task.Delay(100, cancellation)
+                                    do! waitForSelection selected cancellation
 
                                     return
                                         Expect.equal

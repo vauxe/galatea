@@ -1393,12 +1393,14 @@ type private Client(connection: IClientConnection, cancellation: CancellationTok
 
     member _.Received = List.ofSeq received
 
-    member _.Wait(pick, label) =
+    member _.Wait(pick, label, ?token: CancellationToken) =
         task {
             let mutable found = None
 
             do!
                 eventually 8. label (fun () ->
+                    (defaultArg token cancellation).ThrowIfCancellationRequested()
+
                     if reading.IsFaulted then
                         raise (nonNull reading.Exception)
 
@@ -1408,9 +1410,9 @@ type private Client(connection: IClientConnection, cancellation: CancellationTok
             return found.Value
         }
 
-    member this.Ask request =
+    member this.AskWithToken(request, token) =
         task {
-            let! sent = connection.Send(request, cancellation)
+            let! sent = connection.Send(request, token)
             sent |> ok
 
             return!
@@ -1420,16 +1422,23 @@ type private Client(connection: IClientConnection, cancellation: CancellationTok
                             Some notice
                         else
                             None),
-                    "response " + Request.id request
+                    "response " + Request.id request,
+                    token
                 )
         }
 
-    member this.Channel request =
+    member this.Ask request =
+        this.AskWithToken(request, cancellation)
+
+    member this.ChannelWithToken(request, token) =
         task {
-            match! this.Ask(Request.Channel(Guid.NewGuid().ToString("N"), request)) with
+            match! this.AskWithToken(Request.Channel(Guid.NewGuid().ToString("N"), request), token) with
             | Notification.Channel(_, reply) -> return reply
             | other -> return failtestf "Expected channel reply, got %A" other
         }
+
+    member this.Channel request =
+        this.ChannelWithToken(request, cancellation)
 
     member this.Save role =
         task {
@@ -1852,9 +1861,9 @@ let private coordinatorRoundTrips =
                         do!
                             waitUntil
                                 (TimeSpan.FromSeconds 8.)
-                                (fun () ->
+                                (fun token ->
                                     task {
-                                        let! found = client.Channel(ChannelRequest.Get channel)
+                                        let! found = client.ChannelWithToken(ChannelRequest.Get channel, token)
 
                                         let coord =
                                             actor
@@ -2623,9 +2632,11 @@ let private groupTests =
                               do!
                                   waitUntil
                                       (TimeSpan.FromSeconds 10.)
-                                      (fun () ->
+                                      (fun token ->
                                           task {
-                                              match! client.Channel(ChannelRequest.List(None, 16)) with
+                                              match!
+                                                  client.ChannelWithToken(ChannelRequest.List(None, 16), token)
+                                              with
                                               | ChannelReply.Listed([ snapshot ], None) ->
                                                   dm <- snapshot.channel_id
                                                   let! history = client.History dm

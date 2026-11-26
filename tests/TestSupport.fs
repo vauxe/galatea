@@ -35,14 +35,15 @@ let throwsTask<'T when 'T :> exn> (action: unit -> Task<unit>) message =
         | None -> failtestf "%s Expected %s; no exception was raised." message typeof<'T>.FullName
     }
 
-let waitUntil timeout (sample: unit -> Task<bool>) message =
+let waitUntil timeout (sample: CancellationToken -> Task<bool>) message =
     task {
         use deadline = new CancellationTokenSource(timeout: TimeSpan)
         let mutable ready = false
 
         try
             while not ready do
-                let! value = sample ()
+                deadline.Token.ThrowIfCancellationRequested()
+                let! value = (sample deadline.Token).WaitAsync(deadline.Token)
                 ready <- value
 
                 if not ready then

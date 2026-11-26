@@ -22,7 +22,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 - File tools run on the host under the backend account and permission rules.
 - Tool reload applies to the mounted catalog and open root Sessions. A subprocess keeps the environment it received at launch.
-- Linux sandbox mounts and network isolation are tested with bubblewrap. The offline seccomp filter supports x86-64 and arm64. macOS Seatbelt execution still needs a host run.
+- Linux sandbox mounts and network isolation are tested with bubblewrap. A shell can fail to start if a host socket disappears while bubblewrap prepares its mounts. The offline seccomp filter supports x86-64 and arm64. macOS Seatbelt execution still needs a host run.
 - Background shell commands end when the host exits. Recovery marks them `Unknown`, while their output files remain readable.
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - ChatGPT account selection, consent, model discovery, and sign-out are CLI-only (`galatea auth`); the terminal client has no account controls.

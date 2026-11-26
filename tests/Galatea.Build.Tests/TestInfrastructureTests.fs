@@ -21,6 +21,17 @@ let private start mode root =
 
 let tryRun argv =
     match argv with
+    | args when Array.tryHead args = Some "--suite-fixture" ->
+        let failed = testCase "fixture failure" (fun () -> failtest "intentional failure")
+
+        runTests
+            args[1..]
+            (testList
+                "fixture"
+                [ testList "unit" [ failed ]
+                  testList "integration" [ failed ]
+                  testList "e2e" [ testCase "fixture success" ignore ] ])
+        |> Some
     | [| "--test-fixture"; mode; root |] ->
         if mode = "git" then
             Galatea.GitFixture.run root [ "init"; "-q" ]
@@ -182,6 +193,36 @@ let tests =
                             (runTests [| "--filter-test-list"; "unit" |] tree)
                             2
                             "filtering cannot hide focused tests")
+                testCaseTask
+                    "polling stops at its deadline even when an asynchronous sample ignores cancellation"
+                    (fun () ->
+                        task {
+                            let stalled =
+                                TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let mutable observed = CancellationToken.None
+
+                            try
+                                let polling =
+                                    waitUntil
+                                        (TimeSpan.FromMilliseconds 200.)
+                                        (fun token ->
+                                            observed <- token
+                                            stalled.Task)
+                                        "sample deadline"
+
+                                do!
+                                    throwsTask<AssertException>
+                                        (fun () -> polling.WaitAsync(TimeSpan.FromSeconds 5.))
+                                        "poll deadline"
+
+                                Expect.isTrue
+                                    observed.IsCancellationRequested
+                                    "the predicate received the deadline token"
+                            finally
+                                stalled.TrySetResult true |> ignore
+                        })
+
                 testCase "every case needs exactly one kind from its lists" (fun () ->
                     let ordinary = testList "unit" [ testCase "ordinary" ignore ]
 
@@ -243,7 +284,51 @@ let tests =
                         "pending cases and separated labels remain discoverable") ]
           testList
               "integration"
-              [ testCase "task tests leave workers available for their continuations" (fun () ->
+              [ testCase "suite runner retains every report and summarizes the failed suites" (fun () ->
+                    temporary (fun (root: string) ->
+                        let project = "Fixture.fsproj"
+
+                        let assembly =
+                            Security.SecurityElement.Escape(Assembly.GetExecutingAssembly().Location)
+
+                        File.WriteAllText(
+                            Path.Combine(root, project),
+                            $"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+<TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType>
+<RunCommand>dotnet</RunCommand><RunArguments>"{assembly}" --suite-fixture</RunArguments>
+</PropertyGroup></Project>"""
+                        )
+
+                        let kinds = [ "unit"; "integration"; "e2e" ]
+
+                        let failure =
+                            try
+                                TestSuites.run root [ project, Set.ofList kinds ] kinds
+                                None
+                            with error ->
+                                Some error.Message
+
+                        let summary =
+                            failure |> Option.defaultWith (fun () -> failtest "expected failed suites")
+
+                        for kind in kinds do
+                            let label = $"Fixture-{kind}"
+                            let failed = kind <> "e2e"
+                            Expect.equal (summary.Contains label) failed "only failed suites appear in the summary"
+                            let prefix = Path.Combine(root, "artifacts/test-results", label)
+                            let cases = XDocument.Load(prefix + ".xml").Descendants(XName.Get "testcase")
+                            let result = Seq.exactlyOne cases
+
+                            Expect.equal
+                                (result.Element(XName.Get "failure") |> isNull |> not)
+                                failed
+                                "each suite wrote its result"
+
+                            Expect.stringContains
+                                (File.ReadAllText(prefix + ".log"))
+                                "EXPECTO!"
+                                "each suite wrote its log"))
+                testCase "task tests leave workers available for their continuations" (fun () ->
                     temporary (fun root ->
                         let command = start "pool" root
                         command.Environment["DOTNET_PROCESSOR_COUNT"] <- "1"

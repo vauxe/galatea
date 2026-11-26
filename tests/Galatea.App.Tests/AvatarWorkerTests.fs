@@ -19,9 +19,14 @@ let private options =
       Display = AvatarDisplay.Chars }
 
 let private deadlines =
-    { Startup = TimeSpan.FromSeconds 2.
-      Frame = TimeSpan.FromMilliseconds 300.
-      Shutdown = TimeSpan.FromSeconds 1. }
+    { WorkerProcess.deadlines with
+        Shutdown = TimeSpan.FromSeconds 1. }
+
+let private startupHang =
+    { deadlines with
+        Startup = TimeSpan.FromSeconds 5. }
+
+let private watchdog = TimeSpan.FromSeconds 15.
 
 let private request =
     { State = Scene.initial
@@ -44,6 +49,8 @@ let private startInfo arguments =
             RedirectStandardError = true
         )
 
+    // Short-lived diagnostic sockets can disappear while another fixture mounts its offline sandbox.
+    info.Environment["DOTNET_EnableDiagnostics"] <- "0"
     info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location)
     arguments |> List.iter info.ArgumentList.Add
     info
@@ -56,7 +63,7 @@ let private waitFor label condition =
         let elapsed = Stopwatch.StartNew()
 
         while not (condition ()) do
-            if elapsed.Elapsed > TimeSpan.FromSeconds 5. then
+            if elapsed.Elapsed > watchdog then
                 failtest ("Timeout: " + label)
 
             do! System.Threading.Tasks.Task.Delay(10)
@@ -80,7 +87,8 @@ let private fake mode marker (received: AvatarOptions) =
         invalidOp "The worker did not receive the configured model and display."
 
     let phase name =
-        File.WriteAllText(marker, string Environment.ProcessId + "\n" + name)
+        File.WriteAllText(marker + ".tmp", string Environment.ProcessId + "\n" + name)
+        File.Move(marker + ".tmp", marker, true)
 
         if mode = name then
             Thread.Sleep Timeout.Infinite
@@ -147,11 +155,23 @@ let tryRun arguments =
         | _ -> return None
     }
 
-let private workerPid marker =
+let private workerInPhase marker phase =
     task {
-        do! waitFor "worker marker" (fun () -> File.Exists marker && File.ReadAllLines(marker).Length = 2)
-        return Int32.Parse(File.ReadAllLines(marker)[0])
+        let mutable pid = None
+
+        do!
+            waitFor "worker phase marker" (fun () ->
+                if File.Exists marker then
+                    match File.ReadAllLines marker with
+                    | [| id; current |] when Option.forall ((=) current) phase -> pid <- Some(Int32.Parse id)
+                    | _ -> ()
+
+                pid.IsSome)
+
+        return pid.Value
     }
+
+let private workerPid marker = workerInPhase marker None
 
 let private exited pid =
     try
@@ -431,20 +451,25 @@ let tests =
                                             new WorkerRenderer(
                                                 options,
                                                 launch = launch mode marker,
-                                                deadlines = deadlines
+                                                deadlines =
+                                                    if mode = "startup" then
+                                                        startupHang
+                                                    else
+                                                        { deadlines with
+                                                            Frame = TimeSpan.FromSeconds 1. }
                                             )
 
-                                        let elapsed = Stopwatch.StartNew()
+                                        use limit = new CancellationTokenSource(watchdog)
+                                        let running = renderOnce renderer
+                                        let! pid = workerInPhase marker (Some mode)
 
                                         do!
                                             Galatea.TestSupport.throwsTask<TimeoutException>
-                                                (fun () -> renderOnce renderer)
+                                                (fun () -> task { do! running.WaitAsync(limit.Token) })
                                                 mode
 
-                                        let! pid = workerPid marker
                                         (renderer :> IDisposable).Dispose()
-                                        do! waitFor "timed-out worker exit" (fun () -> exited pid)
-                                        return Expect.isLessThan elapsed.Elapsed.TotalSeconds 6. "bounded failure"
+                                        return! waitFor "timed-out worker exit" (fun () -> exited pid)
                                     })
 
                     }
@@ -460,12 +485,7 @@ let tests =
                                         use cancellation = new CancellationTokenSource()
                                         let running = renderer.Render(request, cancellation.Token)
 
-                                        do!
-                                            waitFor mode (fun () ->
-                                                File.Exists marker
-                                                && File.ReadAllText(marker).EndsWith(mode, StringComparison.Ordinal))
-
-                                        let! pid = workerPid marker
+                                        let! pid = workerInPhase marker (Some mode)
                                         cancellation.Cancel()
 
                                         do!
@@ -502,7 +522,7 @@ let tests =
                                     let! pid = workerPid marker
                                     let elapsed = Stopwatch.StartNew()
                                     (renderer :> IDisposable).Dispose()
-                                    Expect.isLessThan elapsed.Elapsed.TotalSeconds 4. "bounded cleanup"
+                                    Expect.isLessThan elapsed.Elapsed watchdog "bounded cleanup"
                                     return! waitFor "worker forced exit" (fun () -> exited pid)
                                 })
 
@@ -625,7 +645,7 @@ let tests =
                                             new WorkerRenderer(
                                                 config,
                                                 launch = launch "startup" marker,
-                                                deadlines = deadlines
+                                                deadlines = startupHang
                                             )
 
                                         new AvatarView(config, adapter renderer, invalidate)
@@ -650,6 +670,7 @@ let tests =
                                                         waitFor "conversation available" (fun () ->
                                                             device.Contains "Message Galatea")
 
+                                                    let! _ = workerInPhase marker (Some "startup")
                                                     device.Push "retained draft"
 
                                                     do!

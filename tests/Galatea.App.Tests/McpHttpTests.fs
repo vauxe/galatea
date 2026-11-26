@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Net
 open System.Net.Http
-open System.Net.Sockets
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -258,143 +257,187 @@ let private stdioCases =
                       failtest "Invalid tool metadata was published."
           } ]
 
-let private streamableHttp =
-    testCaseTask "MCP Streamable HTTP preserves typed arguments and reconnects after session expiry"
-    <| fun () ->
-        task {
-            use port = new TcpListener(IPAddress.Loopback, 0)
-            port.Start()
-            let number = (port.LocalEndpoint :?> IPEndPoint).Port
-            port.Stop()
-            let url = $"http://127.0.0.1:%d{number}/"
-            use listener = new HttpListener()
-            listener.Prefixes.Add url
-            listener.Start()
-            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-            let authorization = "GALATEA_MCP_TEST_" + Guid.NewGuid().ToString("N")
-            let storage = Directory.CreateTempSubdirectory("mcp-http-")
-            Environment.SetEnvironmentVariable(authorization, "fixture-token")
+let private serveSessions
+    (listener: HttpListener)
+    (arguments: string)
+    withholdDelete
+    (cancellation: CancellationToken)
+    =
+    task {
+        use expected = JsonDocument.Parse arguments
+        let mutable session = 0
+        let mutable calls = 0
 
-            try
-                let options =
-                    { mountOptions (McpMountTransport.Http(maximum, url)) with
-                        auth = bearer authorization }
+        let post (request: HttpListenerContext) =
+            task {
+                let response = request.Response
+                use! body = JsonDocument.ParseAsync(request.Request.InputStream, cancellationToken = cancellation)
 
-                let arguments = """{"number":3.25,"flag":true,"list":[0,null],"object":{"x":"y"}}"""
+                let root = body.RootElement
+                let methodName = root.GetProperty("method").GetString()
 
-                let server =
+                let respond result stream =
                     task {
-                        let mutable session = 0
-                        let mutable calls = 0
+                        let envelope =
+                            "{\"jsonrpc\":\"2.0\",\"id\":"
+                            + root.GetProperty("id").GetRawText()
+                            + ",\"result\":"
+                            + result
+                            + "}"
 
-                        let mutable closed = false
+                        let bytes = Utf8.encode (if stream then "data: " + envelope + "\n\n" else envelope)
 
-                        while not closed do
-                            let! request = listener.GetContextAsync().WaitAsync stop.Token
-                            use response = request.Response
-                            response.ContentLength64 <- 0L
+                        response.ContentType <- if stream then "text/event-stream" else "application/json"
 
-                            Expect.equal
-                                request.Request.Headers["Authorization"]
-                                "Bearer fixture-token"
-                                "configured bearer header"
-
-                            if request.Request.HttpMethod = "POST" then
-                                use! body =
-                                    JsonDocument.ParseAsync(request.Request.InputStream, cancellationToken = stop.Token)
-
-                                let root = body.RootElement
-                                let methodName = root.GetProperty("method").GetString()
-
-                                let respond result stream =
-                                    task {
-                                        let envelope =
-                                            "{\"jsonrpc\":\"2.0\",\"id\":"
-                                            + root.GetProperty("id").GetRawText()
-                                            + ",\"result\":"
-                                            + result
-                                            + "}"
-
-                                        let bytes =
-                                            Utf8.encode (if stream then "data: " + envelope + "\n\n" else envelope)
-
-                                        response.ContentType <-
-                                            if stream then "text/event-stream" else "application/json"
-
-                                        response.ContentLength64 <- int64 bytes.Length
-                                        do! response.OutputStream.WriteAsync(bytes, stop.Token)
-                                    }
-
-                                match methodName with
-                                | "server/discover" -> response.StatusCode <- 400
-                                | "initialize" ->
-                                    session <- session + 1
-                                    response.Headers["Mcp-Session-Id"] <- string session
-                                    do! respond initialization false
-                                | "notifications/initialized" -> response.StatusCode <- 202
-                                | "tools/list" -> do! respond (listResult [ declaration ]) false
-                                | "tools/call" ->
-                                    calls <- calls + 1
-
-                                    Expect.equal
-                                        request.Request.Headers["Mcp-Session-Id"]
-                                        (string session)
-                                        "SDK tracks the session"
-
-                                    let actual = root.GetProperty("params").GetProperty("arguments")
-                                    use expected = JsonDocument.Parse arguments
-
-                                    Expect.isTrue
-                                        (JsonElement.DeepEquals(actual, expected.RootElement))
-                                        "argument JSON types are preserved"
-
-                                    if calls = 2 then
-                                        response.StatusCode <- 404
-                                    else
-                                        do! respond echoResult true
-                                | other -> failtestf "Unexpected MCP method %s." other
-                            elif request.Request.HttpMethod = "DELETE" then
-                                response.StatusCode <- 204
-                                closed <- calls = 3 && request.Request.Headers["Mcp-Session-Id"] = string session
-                            else
-                                response.StatusCode <- 405
-
-                        Expect.equal session 2 "an expired session is initialized once, on the next call"
+                        response.ContentLength64 <- int64 bytes.Length
+                        do! response.OutputStream.WriteAsync(bytes, cancellation)
                     }
 
-                let! mounted =
-                    McpToolAdapters.mount (ExecutionEnvironment.keepEnvironment Set.empty) noImages options stop.Token
+                match methodName with
+                | "server/discover" -> response.StatusCode <- 400
+                | "initialize" ->
+                    session <- session + 1
+                    response.Headers["Mcp-Session-Id"] <- string session
+                    do! respond initialization false
+                | "notifications/initialized" -> response.StatusCode <- 202
+                | "tools/list" -> do! respond (listResult [ declaration ]) false
+                | "tools/call" ->
+                    calls <- calls + 1
 
-                use mount = Result.defaultWith failtest mounted
-                let tool = List.exactlyOne mount.tools
-                validateTool tool
+                    Expect.equal request.Request.Headers["Mcp-Session-Id"] (string session) "SDK tracks the session"
 
-                let run () =
-                    tool.run
-                        { context with
-                            sessionDirectory = storage.FullName }
-                        arguments
-                        stop.Token
+                    let actual = root.GetProperty("params").GetProperty("arguments")
 
-                let! first = run ()
-                Expect.equal first (Outcome.Returned [ Part.Text "echoed" ]) "SSE tool response"
-                let! expired = run ()
+                    Expect.isTrue
+                        (JsonElement.DeepEquals(actual, expected.RootElement))
+                        "argument JSON types are preserved"
 
-                match expired with
-                | Outcome.Failed _ -> ()
-                | other -> failtestf "Expected session expiry but received %A." other
+                    if calls = 2 then
+                        Expect.equal session 1 "call two uses the expired session"
+                        response.StatusCode <- 404
+                    else
+                        do! respond echoResult true
+                | other -> failtestf "Unexpected MCP method %s." other
+            }
 
-                let! recovered = run ()
-                Expect.equal recovered first "the next call succeeds after reconnect"
-                do! mount.close ()
-                do! server
-            finally
-                Environment.SetEnvironmentVariable(authorization, null)
-                storage.Delete(true)
-        }
+        let mutable heldDelete: HttpListenerResponse option = None
+        let mutable closed = false
+
+        try
+            while not closed do
+                let! request = listener.GetContextAsync().WaitAsync cancellation
+                let response = request.Response
+
+                try
+                    Expect.equal
+                        request.Request.Headers["Authorization"]
+                        "Bearer fixture-token"
+                        "configured bearer header"
+
+                    response.ContentLength64 <- 0L
+                    let id = request.Request.Headers["Mcp-Session-Id"]
+
+                    match request.Request.HttpMethod with
+                    | "DELETE" when withholdDelete && id = "1" ->
+                        Expect.isNone heldDelete "the expired session is deleted once"
+                        heldDelete <- Some response
+                    | methodName ->
+                        match methodName with
+                        | "POST" -> do! post request
+                        | "GET" -> response.StatusCode <- 405
+                        | "DELETE" ->
+                            response.StatusCode <- 204
+                            closed <- id = "2"
+                        | other -> failtestf "Unexpected HTTP method %s." other
+
+                        response.Close()
+                with failure ->
+                    response.Abort()
+                    return Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+
+            Expect.equal calls 3 "no tool call was replayed"
+            Expect.equal session 2 "an expired session is initialized once, on the next call"
+            Expect.equal heldDelete.IsSome withholdDelete "the expired session DELETE was received"
+        finally
+            heldDelete |> Option.iter _.Abort()
+    }
+
+let private streamableHttp withholdDelete =
+    task {
+        let httpListener, url = Fixtures.listenHttp ()
+        use listener = httpListener
+        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+        let authorization = "GALATEA_MCP_TEST_" + Guid.NewGuid().ToString("N")
+        let storage = Directory.CreateTempSubdirectory("mcp-http-")
+        Environment.SetEnvironmentVariable(authorization, "fixture-token")
+
+        try
+            let options =
+                { mountOptions (McpMountTransport.Http(maximum, url)) with
+                    auth = bearer authorization }
+
+            let arguments = """{"number":3.25,"flag":true,"list":[0,null],"object":{"x":"y"}}"""
+
+            let server = serveSessions listener arguments withholdDelete stop.Token
+
+            let client =
+                task {
+                    let! mounted =
+                        McpToolAdapters.mount
+                            (ExecutionEnvironment.keepEnvironment Set.empty)
+                            noImages
+                            options
+                            stop.Token
+
+                    use mount = Result.defaultWith failtest mounted
+                    let tool = List.exactlyOne mount.tools
+                    validateTool tool
+
+                    let run () =
+                        tool.run
+                            { context with
+                                sessionDirectory = storage.FullName }
+                            arguments
+                            stop.Token
+
+                    let! first = run ()
+                    Expect.equal first (Outcome.Returned [ Part.Text "echoed" ]) "SSE tool response"
+                    let! expired = run ()
+
+                    Expect.equal
+                        expired
+                        (Outcome.Failed "MCP HTTP request failed with status 404.")
+                        "the second call received the expiry response"
+
+                    let! recovered = (run ()).WaitAsync(options.callTimeout)
+                    Expect.equal recovered first "the next call succeeds after reconnect"
+                    do! mount.close ()
+                }
+
+            let joined = Task.WhenAll([| server :> Task; client :> Task |])
+            let! first = Task.WhenAny(server, client)
+
+            if not first.IsCompletedSuccessfully then
+                stop.Cancel()
+
+            try
+                do! joined
+            with _ when joined.IsFaulted ->
+                return raise (nonNull joined.Exception)
+        finally
+            Environment.SetEnvironmentVariable(authorization, null)
+            storage.Delete(true)
+    }
 
 let tests =
     testList
         "MCP SDK adapters"
         [ testList "unit" [ credentials; responseLimit ]
-          testList "integration" (streamableHttp :: stdioCases) ]
+          testList
+              "integration"
+              [ testCaseTask
+                    "MCP Streamable HTTP preserves typed arguments and reconnects after session expiry"
+                    (fun () -> streamableHttp false)
+                testCaseTask "MCP reconnect finishes while the expired session DELETE withholds headers" (fun () ->
+                    streamableHttp true)
+                yield! stdioCases ] ]

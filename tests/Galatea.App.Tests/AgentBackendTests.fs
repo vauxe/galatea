@@ -852,14 +852,17 @@ type private Client(connection: IClientConnection) =
 
     member _.Received = List.ofSeq received
 
-    member this.WaitFor(pick: Notification -> 'T option, message: string, ?after: int) =
+    member this.WaitFor
+        (pick: Notification -> 'T option, message: string, ?after: int, ?cancellation: CancellationToken)
+        =
         task {
             let mutable found = None
 
             do!
                 waitUntil
                     within
-                    (fun () ->
+                    (fun _ ->
+                        (defaultArg cancellation CancellationToken.None).ThrowIfCancellationRequested()
                         found <- this.Received |> List.skip (defaultArg after 0) |> List.tryPick pick
                         Task.FromResult found.IsSome)
                     message
@@ -868,12 +871,19 @@ type private Client(connection: IClientConnection) =
         }
 
     /// Sends a request and returns its response.
-    member this.Ask(request: Request) =
+    member this.Ask(request: Request, ?cancellation) =
         task {
             let after = received.Count
-            let! sent = connection.Send(request, CancellationToken.None)
+            let! sent = connection.Send(request, defaultArg cancellation CancellationToken.None)
             Expect.isOk sent "request sent"
-            return! this.WaitFor((fun n -> if Response.matches request n then Some n else None), "response", after)
+
+            return!
+                this.WaitFor(
+                    (fun n -> if Response.matches request n then Some n else None),
+                    "response",
+                    after,
+                    ?cancellation = cancellation
+                )
         }
 
     member this.Subscribe(target) =
@@ -930,7 +940,7 @@ let private problemOf =
     | Notification.Problem problem -> problem.text
     | other -> failtestf "expected a problem, got %A" other
 
-let private historyOf (client: Client) id session =
+let private readHistory (client: Client) id session token =
     task {
         match!
             client.Ask(
@@ -938,13 +948,17 @@ let private historyOf (client: Client) id session =
                     id,
                     { session = session
                       view = HistoryReadView.Conversation ConversationQuery.empty }
-                )
+                ),
+                cancellation = token
             )
         with
         | Notification.History(_, HistoryReply.Conversation page) ->
             return Galatea.Tui.RecordProjection.items page.messages page.tasks
         | other -> return failtestf "expected history, got %A" other
     }
+
+let private historyOf client id session =
+    readHistory client id session CancellationToken.None
 
 /// Runs one backend on `directory` with `body` as its client.
 let private backendWithWorkspace configure directory workdir (model: FakeModel) (body: Client -> string -> Task<unit>) =
@@ -1801,7 +1815,7 @@ let private e2eTests =
                                   do!
                                       waitUntil
                                           within
-                                          (fun () ->
+                                          (fun _ ->
                                               store.Messages id
                                               |> Map.exists (fun _ message ->
                                                   match message.body with
@@ -2080,9 +2094,9 @@ let private e2eTests =
                       do!
                           waitUntil
                               within
-                              (fun () ->
+                              (fun token ->
                                   task {
-                                      let! entries = historyOf client (Guid.NewGuid().ToString "N") session
+                                      let! entries = readHistory client (Guid.NewGuid().ToString "N") session token
 
                                       return
                                           entries
@@ -2133,9 +2147,9 @@ let private e2eTests =
                       do!
                           waitUntil
                               within
-                              (fun () ->
+                              (fun token ->
                                   task {
-                                      let! entries = historyOf client (Guid.NewGuid().ToString "N") session
+                                      let! entries = readHistory client (Guid.NewGuid().ToString "N") session token
 
                                       return entries |> List.exists (fun item -> item.text = "building release")
                                   })
@@ -2182,9 +2196,10 @@ let private e2eTests =
                           let returned count =
                               waitUntil
                                   within
-                                  (fun () ->
+                                  (fun token ->
                                       task {
-                                          let! entries = historyOf client (Guid.NewGuid().ToString "N") session
+                                          let! entries =
+                                              readHistory client (Guid.NewGuid().ToString "N") session token
 
                                           return
                                               (entries
@@ -2456,13 +2471,16 @@ let private e2eTests =
                                           do!
                                               waitUntil
                                                   within
-                                                  (fun () -> Task.FromResult(model.Requests.Length = 2))
+                                                  (fun _ -> Task.FromResult(model.Requests.Length = 2))
                                                   "the follow-up model step starts"
 
-                                      let rewind id =
-                                          client.Ask(Request.Control(id, ControlRequest.Rewind(session, input)))
+                                      let rewind id cancel =
+                                          client.Ask(
+                                              Request.Control(id, ControlRequest.Rewind(session, input)),
+                                              cancel
+                                          )
 
-                                      let! refused = rewind "busy"
+                                      let! refused = rewind "busy" CancellationToken.None
 
                                       Expect.equal
                                           (problemOf refused)
@@ -2511,10 +2529,10 @@ let private e2eTests =
                                               do!
                                                   waitUntil
                                                       within
-                                                      (fun () ->
+                                                      (fun token ->
                                                           task {
                                                               attempt <- attempt + 1
-                                                              let! reply = rewind (sprintf "rewind-%d" attempt)
+                                                              let! reply = rewind (sprintf "rewind-%d" attempt) token
 
                                                               match reply with
                                                               | Notification.Problem { text = "Stop the Session before rewinding it." } ->
@@ -2614,7 +2632,7 @@ let private e2eTests =
                       let! _ = client.Subscribe(Some "main")
                       let! reply = client.Ask(message "m1" "main" workdir "hello")
                       let session, input, position = acceptedOf reply
-                      do! waitUntil within (fun () -> Task.FromResult(not model.Requests.IsEmpty)) "the request starts"
+                      do! waitUntil within (fun _ -> Task.FromResult(not model.Requests.IsEmpty)) "the request starts"
                       let request = model.Requests.Head
 
                       Expect.isTrue
@@ -2914,11 +2932,12 @@ let private delegationTests =
                                           do!
                                               waitUntil
                                                   within
-                                                  (fun () ->
+                                                  (fun token ->
                                                       task {
                                                           match!
                                                               client.Ask(
-                                                                  Request.HostStatus(Guid.NewGuid().ToString("N"))
+                                                                  Request.HostStatus(Guid.NewGuid().ToString("N")),
+                                                                  token
                                                               )
                                                           with
                                                           | Notification.HostStatus(_, status) ->
@@ -2981,7 +3000,7 @@ let private delegationTests =
                                           do!
                                               waitUntil
                                                   within
-                                                  (fun () ->
+                                                  (fun _ ->
                                                       Task.FromResult(
                                                           File.Exists(Path.Combine(copy, "follow-up.txt"))
                                                       ))

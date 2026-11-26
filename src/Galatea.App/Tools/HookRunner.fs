@@ -128,10 +128,10 @@ module internal HookRunner =
                 ()
         }
 
-    let private run workdir input hook (cancellation: CancellationToken) =
+    let private run armTimeout workdir input hook (cancellation: CancellationToken) =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            deadline.CancelAfter hook.timeoutMs
+            armTimeout hook.timeoutMs deadline
 
             try
                 deadline.Token.ThrowIfCancellationRequested()
@@ -181,7 +181,7 @@ module internal HookRunner =
             | :? TimeoutException -> return HookOutcome.Continue None
         }
 
-    let create config event (cancellation: CancellationToken) =
+    let createWithTimeout armTimeout config event (cancellation: CancellationToken) =
         let workdir, selected =
             match event with
             | HookEvent.PreToolUse(_, workdir, call) ->
@@ -206,7 +206,7 @@ module internal HookRunner =
                 |> Task.FromResult
             | hook :: rest ->
                 task {
-                    match! run workdir input hook cancellation with
+                    match! run armTimeout workdir input hook cancellation with
                     | HookOutcome.Block _ as outcome -> return outcome
                     | HookOutcome.Continue text ->
                         let feedback =
@@ -221,6 +221,9 @@ module internal HookRunner =
         | [] -> Task.FromResult(HookOutcome.Continue None)
         | _ -> runHooks (Encoding.UTF8.GetBytes(payload event)) [] selected
 
+
+    let create config =
+        createWithTimeout (fun (ms: int) (source: CancellationTokenSource) -> source.CancelAfter ms) config
 
     let stop config (session: Session) text cancellation =
         task {

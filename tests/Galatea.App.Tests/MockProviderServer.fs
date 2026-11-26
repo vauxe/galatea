@@ -3,7 +3,6 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Net
-open System.Net.Sockets
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -13,7 +12,7 @@ open Expecto
 
 /// Loopback Responses HTTP SSE endpoint for tests running the real executable.
 type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?emitDeltas: bool) =
-    let listener = new HttpListener()
+    let listener, endpoint = Fixtures.listenHttp ()
     let stop = new CancellationTokenSource()
 
     let entered =
@@ -36,19 +35,10 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
                   name = "shell"
                   arguments = JsonSerializer.Serialize {| command = command |} }))
 
-    let endpoint =
-        use reservation = new TcpListener(IPAddress.Loopback, 0)
-        reservation.Start()
-        let port = (reservation.LocalEndpoint :?> IPEndPoint).Port
-        $"http://127.0.0.1:%d{port}/"
-
-    do
-        listener.Prefixes.Add endpoint
-        listener.Start()
-
-    let handle (context: HttpListenerContext) =
+    let respond (context: HttpListenerContext) =
         task {
-            use response = context.Response
+            let response = context.Response
+
             Expect.equal context.Request.HttpMethod "POST" "provider request method"
             Expect.equal context.Request.RawUrl "/responses" "provider request path"
             Expect.equal context.Request.Headers["Authorization"] "Bearer local-fixture" "fixture credentials"
@@ -130,14 +120,21 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
                 |> String.concat ""
                 |> Encoding.UTF8.GetBytes
 
+            response.ContentType <- "text/event-stream"
+            response.ContentLength64 <- int64 bytes.Length
+            do! response.OutputStream.WriteAsync(bytes.AsMemory(), stop.Token)
+        }
+
+    let handle (context: HttpListenerContext) =
+        task {
+            let response = context.Response
+
             try
-                response.ContentType <- "text/event-stream"
-                response.ContentLength64 <- int64 bytes.Length
-                do! response.OutputStream.WriteAsync(bytes.AsMemory(), stop.Token)
-            with
-            | :? IOException
-            | :? ObjectDisposedException
-            | :? HttpListenerException -> ()
+                do! respond context
+                response.Close()
+            with failure ->
+                response.Abort()
+                return Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
         }
 
     let serving =

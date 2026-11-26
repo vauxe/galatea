@@ -160,14 +160,23 @@ module McpToolAdapters =
         { new IAsyncDisposable with
             member _.DisposeAsync() = ValueTask(release ()) }
 
-    type private Connection(client: McpClient, release: unit -> Task) =
+    type private Connection(client: McpClient, release: unit -> Task, http: HttpClient option) =
         let mutable retired = false
         member _.Client = client
         member _.IsClosed = Volatile.Read(&retired) || client.Completion.IsCompleted
         member _.Retire() = Volatile.Write(&retired, true)
 
-        member _.Close() : Task =
+        member _.Close(cancellation: CancellationToken) : Task =
             task {
+                use cleanup = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                // The SDK sends DELETE without a cancellation token. Disposing this session's HTTP client aborts it.
+                use _abort =
+                    match http with
+                    | Some client ->
+                        cleanup.CancelAfter(TimeSpan.FromSeconds 1.)
+                        cleanup.Token.Register(fun () -> client.Dispose())
+                    | None -> new CancellationTokenRegistration()
+
                 use _transport = asyncResource release
                 do! client.DisposeAsync()
             }
@@ -176,7 +185,7 @@ module McpToolAdapters =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            let transport, release =
+            let transport, release, http =
                 match options.transport with
                 | McpMountTransport.Stdio(maximum, command, args, passed) ->
                     let child, input =
@@ -204,7 +213,7 @@ module McpToolAdapters =
                         }
                         :> Task
 
-                    StreamClientTransport(input, output) :> IClientTransport, release
+                    StreamClientTransport(input, output) :> IClientTransport, release, None
                 | McpMountTransport.Http(maximum, url) ->
                     let endpoint = Uri url
 
@@ -226,7 +235,7 @@ module McpToolAdapters =
                         )
 
                     let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
-                    transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask())
+                    transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask()), Some http
 
             try
                 let clientOptions =
@@ -237,7 +246,7 @@ module McpToolAdapters =
                 | McpMountTransport.Http _ -> ()
 
                 let! client = McpClient.CreateAsync(transport, clientOptions, cancellationToken = cancellation)
-                return Connection(client, release)
+                return Connection(client, release, http)
             // boundary: failed SDK initialization releases the transport before propagating.
             with failure ->
                 do! release ()
@@ -251,12 +260,12 @@ module McpToolAdapters =
         let connections = AsyncResourceGate(stopped.Token)
         let mutable current = Some first
 
-        let disconnect () =
+        let disconnect cancellation =
             let previous = current
             current <- None
 
             match previous with
-            | Some connection -> connection.Close()
+            | Some connection -> connection.Close(cancellation)
             | None -> Task.CompletedTask
 
         let close =
@@ -266,7 +275,7 @@ module McpToolAdapters =
                     stopped.Cancel()
                     do! calls.Close()
                     do! connections.Close()
-                    do! disconnect ()
+                    do! disconnect CancellationToken.None
                 }
                 :> Task)
 
@@ -278,7 +287,7 @@ module McpToolAdapters =
                         match current with
                         | Some connection when not connection.IsClosed -> return connection
                         | _ ->
-                            do! disconnect ()
+                            do! disconnect stopped
                             use deadline = CancellationTokenSource.CreateLinkedTokenSource stopped
                             deadline.CancelAfter options.discoveryTimeout
                             let! next = connect environment options deadline.Token
@@ -322,13 +331,22 @@ module McpToolAdapters =
             || invalid.Message.StartsWith("MCP discovery ", StringComparison.Ordinal)
             ->
             invalid.Message
-        | :? HttpRequestException as http when http.StatusCode.HasValue ->
-            $"MCP HTTP request failed with status %d{int http.StatusCode.Value}."
+        | :? HttpIOException as http -> $"MCP HTTP transport failed (%O{http.HttpRequestError})."
         | :? OperationCanceledException
         | :? TimeoutException -> "MCP request timed out or the connection closed."
+        | :? Sockets.SocketException as socket -> $"MCP socket failed (%O{socket.SocketErrorCode})."
         | :? System.ComponentModel.Win32Exception -> "The MCP server process could not be started or stopped."
         | :? McpProtocolException -> "The MCP server rejected the protocol request."
-        | _ -> "The MCP connection closed or returned an invalid response."
+        | _ ->
+            let rec transportReason (error: exn | null) =
+                match error with
+                | null -> "The MCP connection closed or returned an invalid response."
+                | :? HttpRequestException as http when http.StatusCode.HasValue ->
+                    $"MCP HTTP request failed with status %d{int http.StatusCode.Value}."
+                | :? HttpRequestException as http -> $"MCP HTTP transport failed (%O{http.HttpRequestError})."
+                | other -> transportReason other.InnerException
+
+            transportReason failure
 
     let private responseLimit =
         function
@@ -556,14 +574,14 @@ module McpToolAdapters =
                             return specs options.prefix tools
                         // boundary: failed discovery closes the initialized client before propagating.
                         with failure ->
-                            do! first.Close()
+                            do! first.Close(deadline.Token)
                             ExceptionDispatchInfo.Throw failure
                             return raise failure
                     }
 
                 match discovered with
                 | Error reason ->
-                    do! first.Close()
+                    do! first.Close(deadline.Token)
                     return Error reason
                 | Ok declarations ->
                     let connection = MountConnection(environment, options, first)

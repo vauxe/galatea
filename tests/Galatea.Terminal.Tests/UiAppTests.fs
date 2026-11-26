@@ -33,6 +33,32 @@ let private waitScreen (device: TestTerminalDevice) (text: string) =
         return ()
     }
 
+let private onDedicatedThread action =
+    Task.Factory.StartNew(
+        Action(action),
+        CancellationToken.None,
+        TaskCreationOptions.LongRunning,
+        TaskScheduler.Default
+    )
+
+// F12 follows the tested input through the same decoder and dispatch queue.
+type private InputCheckpoint(device: TestTerminalDevice) =
+    let reached = new SemaphoreSlim(0, 1)
+
+    member _.Bind element =
+        element
+        |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> reached.Release() |> ignore))
+
+    member _.Push input =
+        task {
+            device.Push(input + "\u001b[24~")
+            let! handled = reached.WaitAsync(TimeSpan.FromSeconds 3.)
+            Expect.isTrue handled "input was dispatched through the checkpoint"
+        }
+
+    interface IDisposable with
+        member _.Dispose() = reached.Dispose()
+
 type private Sample() =
     member val Editor = TextEditor() with get, set
     member val Activated = ResizeArray<string>()
@@ -241,9 +267,8 @@ type private BlockingFrameDevice
         [<CLIEvent>]
         member _.Resized = (inner :> ITerminalDevice).Resized
 
-type private CountingInputDevice(inner: TestTerminalDevice) =
+type private CountingInputDevice(inner: TestTerminalDevice, onRead: int -> unit) =
     let mutable reads = 0
-    member _.Reads = Volatile.Read(&reads)
 
     interface ITerminalDevice with
         member _.Size = (inner :> ITerminalDevice).Size
@@ -251,8 +276,14 @@ type private CountingInputDevice(inner: TestTerminalDevice) =
         member _.Stop() = (inner :> ITerminalDevice).Stop()
 
         member _.Read(token) =
-            Interlocked.Increment(&reads) |> ignore
-            (inner :> ITerminalDevice).Read token
+            task {
+                let! bytes = (inner :> ITerminalDevice).Read token
+
+                if bytes.Length = 8192 then
+                    onRead (Interlocked.Increment(&reads))
+
+                return bytes
+            }
 
         member _.Write(text, token) =
             (inner :> ITerminalDevice).Write(text, token)
@@ -616,8 +647,9 @@ let tests =
                             fun () ->
                                 Expect.isFalse (Monitor.IsEntered gate) "publication is outside the drawing lock"
                                 published <- value
-                                updated.Set()
-                                Expect.isTrue (release.Wait(TimeSpan.FromSeconds 3.)) "test permits the next frame"
+
+                                if value = 42 then
+                                    hold updated release ()
 
                         let mutable composedValue = 0
                         app.BeforeFrame <- fun () -> composedValue <- published
@@ -639,18 +671,20 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! waitScreen device "0"
-                                        app.Post(fun () -> value <- 42)
 
-                                        let! awaited15 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                updated.WaitHandle,
-                                                TimeSpan.FromSeconds 2.
-                                            )
+                                        do!
+                                            onDedicatedThread (fun () ->
+                                                try
+                                                    app.Post(fun () -> value <- 42)
 
-                                        Expect.isTrue (awaited15) "mutation is published without requiring a frame"
-                                        Expect.equal published 42 "the input snapshot is current"
-                                        Expect.isFalse (device.Contains "42") "drawing has not started"
-                                        release.Set()
+                                                    Expect.isTrue
+                                                        (updated.Wait(TimeSpan.FromSeconds 2.))
+                                                        "mutation is published without requiring a frame"
+
+                                                    Expect.equal published 42 "the input snapshot is current"
+                                                    Expect.isFalse (device.Contains "42") "drawing has not started"
+                                                finally
+                                                    release.Set())
 
                                         let! awaited16 =
                                             Galatea.TestSupport.TestWait.ForSignal(
@@ -690,6 +724,9 @@ let tests =
                         let gate = obj ()
                         let mutable latest, consumed, callbacks = 0, -1, 0
 
+                        let extraFrame =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
                         let app =
                             UiApp(
                                 device,
@@ -702,7 +739,9 @@ let tests =
                             fun () ->
                                 Expect.isFalse (Monitor.IsEntered gate) "conversion must not hold the shared state gate"
                                 consumed <- Volatile.Read(&latest)
-                                Interlocked.Increment(&callbacks) |> ignore
+
+                                if Interlocked.Increment(&callbacks) > 2 then
+                                    extraFrame.TrySetResult() |> ignore
 
                         use posted = new ManualResetEventSlim(false)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
@@ -730,15 +769,13 @@ let tests =
 
                                         Expect.isTrue (awaited19) "updates reach the UI loop"
                                         do! waitScreen device "100"
-                                        let before = Volatile.Read(&callbacks)
-                                        do! System.Threading.Tasks.Task.Delay(150)
+                                        let! redrew = TestWait.ForTask(extraFrame.Task, 150)
+                                        Expect.isFalse redrew "idle output does not call the hook"
 
                                         Expect.equal
                                             (Volatile.Read(&callbacks))
-                                            before
-                                            "idle output does not call the hook"
-
-                                        return Expect.equal before 2 "one scheduled frame consumes all pending updates"
+                                            2
+                                            "one scheduled frame consumes all pending updates"
                                     })
                                 (fun () ->
                                     task {
@@ -761,17 +798,21 @@ let tests =
                                 (fun () -> UiApp(device, (fun () -> Ui.text "idle"), frameInterval = invalid) |> ignore)
                                 "invalid interval is rejected"
 
-                        let mutable draws = 0
                         let mutable label = "idle"
+                        let mutable idleFrames = 0
 
-                        let app =
-                            UiApp(
-                                device,
-                                (fun () ->
-                                    draws <- draws + 1
-                                    Ui.text label),
-                                frameInterval = TimeSpan.Zero
-                            )
+                        let extraFrame =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let app = UiApp(device, (fun () -> Ui.text label), frameInterval = TimeSpan.Zero)
+
+                        app.BeforeFrame <-
+                            fun () ->
+                                if label = "idle" then
+                                    idleFrames <- idleFrames + 1
+
+                                    if idleFrames > 1 then
+                                        extraFrame.TrySetResult() |> ignore
 
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let running = app.RunAsync cancellation.Token
@@ -781,13 +822,8 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! waitScreen device "idle"
-                                        let before = Volatile.Read(&draws)
-                                        do! System.Threading.Tasks.Task.Delay(60)
-
-                                        Expect.equal
-                                            (Volatile.Read(&draws))
-                                            before
-                                            "zero interval does not continuously redraw"
+                                        let! redrew = TestWait.ForTask(extraFrame.Task, 60)
+                                        Expect.isFalse redrew "zero interval does not continuously redraw"
 
                                         app.Post(fun () -> label <- "updated")
                                         return! waitScreen device "updated"
@@ -1285,7 +1321,19 @@ let tests =
                 <| fun () ->
                     task {
                         let inner = TestTerminalDevice(24, 4)
-                        let device = CountingInputDevice(inner)
+                        use full = new ManualResetEventSlim(false)
+                        use overflow = new ManualResetEventSlim(false)
+
+                        let device =
+                            CountingInputDevice(
+                                inner,
+                                fun count ->
+                                    if count = 33 then
+                                        full.Set()
+                                    elif count > 33 then
+                                        overflow.Set()
+                            )
+
                         use entered = new ManualResetEventSlim(false)
                         use release = new ManualResetEventSlim(false)
 
@@ -1303,8 +1351,7 @@ let tests =
                             |> Ui.bind (fun bindings ->
                                 bindings.Text <-
                                     Some(fun _ ->
-                                        entered.Set()
-                                        release.Wait(TimeSpan.FromSeconds 5.) |> ignore
+                                        hold entered release ()
                                         true))
 
                         let app = UiApp(device, view)
@@ -1315,35 +1362,27 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! waitScreen inner "ready"
-                                        let before = device.Reads
-                                        inner.Push(String('q', 8192 * 96))
 
-                                        let! awaited76 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                entered.WaitHandle,
-                                                TimeSpan.FromSeconds 2.
-                                            )
+                                        do!
+                                            onDedicatedThread (fun () ->
+                                                try
+                                                    inner.Push(String('q', 8192 * 96))
 
-                                        Expect.isTrue (awaited76) "input dispatch begins"
+                                                    Expect.isTrue
+                                                        (entered.Wait(TimeSpan.FromSeconds 2.))
+                                                        "input dispatch begins"
 
-                                        do! waitUntil "bounded backlog fills" (fun () -> device.Reads >= before + 30)
+                                                    Expect.isTrue
+                                                        (full.Wait(TimeSpan.FromSeconds 2.))
+                                                        "32 admitted reads and one awaiting admission"
 
-                                        do! System.Threading.Tasks.Task.Delay(50)
-                                        let stoppedAt = device.Reads
-                                        do! System.Threading.Tasks.Task.Delay(50)
+                                                    Expect.isFalse
+                                                        (overflow.Wait(TimeSpan.FromMilliseconds 100.))
+                                                        "full admission prevents the next read"
 
-                                        Expect.equal
-                                            device.Reads
-                                            stoppedAt
-                                            "full admission budget stops further transport reads"
-
-                                        Expect.isLessThanOrEqual
-                                            stoppedAt
-                                            (before + 34)
-                                            "active, queued and pending input stay bounded"
-
-                                        app.Stop()
-                                        release.Set()
+                                                    app.Stop()
+                                                finally
+                                                    release.Set())
 
                                         let! awaited80 =
                                             Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 2.)
@@ -1363,12 +1402,16 @@ let tests =
                                     }))
                     }
 
-                testCaseTask "resize and output completion bypass a long input batch"
+                testCaseTask "resize commits a frame from the middle of a long input batch"
                 <| fun () ->
                     task {
                         let device = TestTerminalDevice(24, 4)
                         let mutable handled = 0
-                        use resized = new ManualResetEventSlim(false)
+                        use entered = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(false)
+
+                        let resized =
+                            TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         let app =
                             UiApp(
@@ -1380,16 +1423,24 @@ let tests =
                                         bindings.Bind(
                                             "Left",
                                             fun () ->
-                                                Interlocked.Increment(&handled) |> ignore
-                                                Thread.Sleep 1
+                                                if Interlocked.Increment(&handled) = 8 then
+                                                    hold entered release ()
                                         ))),
                                 frameInterval = TimeSpan.Zero
                             )
 
+                        let initial =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let mutable frame = 0, 0
+                        app.FrameDrawn <- fun buffer -> frame <- buffer.Width, handled
+
                         app.FrameCompleted <-
                             fun _ ->
-                                if app.Size = struct (30, 5) then
-                                    resized.Set()
+                                match frame with
+                                | 24, 0 -> initial.TrySetResult() |> ignore
+                                | 30, keys -> resized.TrySetResult(keys) |> ignore
+                                | _ -> ()
 
                         let running = app.RunAsync CancellationToken.None
 
@@ -1397,28 +1448,32 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! waitScreen device "keys=0"
-                                        device.Push(String.replicate 1024 "\u001b[D")
+                                        do! initial.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                        do! waitUntil "input starts" (fun () -> Volatile.Read(&handled) >= 8)
+                                        do!
+                                            onDedicatedThread (fun () ->
+                                                try
+                                                    device.Push(String.replicate 1024 "\u001b[D")
 
-                                        device.Resize(30, 5)
+                                                    Expect.isTrue
+                                                        (entered.Wait(TimeSpan.FromSeconds 2.))
+                                                        "input is held mid-batch"
 
-                                        let! awaited84 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                resized.WaitHandle,
-                                                TimeSpan.FromSeconds 1.
-                                            )
+                                                    device.Resize(30, 5)
+                                                finally
+                                                    release.Set())
 
-                                        Expect.isTrue
-                                            (awaited84)
-                                            "resize produces a completed frame without draining input"
+                                        let! handledAtResize = resized.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                        return
-                                            Expect.isLessThan
-                                                (Volatile.Read(&handled))
-                                                1024
-                                                "control notification is not behind the whole input batch"
+                                        Expect.isGreaterThanOrEqual
+                                            handledAtResize
+                                            8
+                                            "resize follows the mid-batch gate"
+
+                                        Expect.isLessThan
+                                            handledAtResize
+                                            1024
+                                            "the committed resize frame includes only part of the input batch"
                                     })
                                 (fun () ->
                                     task {
@@ -1730,6 +1785,10 @@ let tests =
                                 bindings.Bind("Shift+Tab", bindings.Focus.FocusPrevious))
 
                         let app = UiApp(device, view)
+
+                        let redrawn =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
                         app.Focus "back"
                         let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
                         let running = app.RunAsync cancellation.Token
@@ -1753,8 +1812,15 @@ let tests =
                                             "manual scroll can hide focused control"
 
                                         Expect.isTrue (device.Contains "Footer") "scrolling stays inside the viewport"
-                                        app.Invalidate()
-                                        do! System.Threading.Tasks.Task.Delay(60)
+
+                                        app.Post(fun () ->
+                                            app.BeforeFrame <-
+                                                fun () ->
+                                                    app.FrameCompleted <- fun _ -> redrawn.TrySetResult() |> ignore
+
+                                            app.Invalidate())
+
+                                        do! redrawn.Task.WaitAsync(cancellation.Token)
 
                                         Expect.isTrue
                                             (device.Contains "[Bottom]")
@@ -1780,14 +1846,16 @@ let tests =
                 <| fun () ->
                     task {
                         let device = TestTerminalDevice(40, 10)
+                        use checkpoint = new InputCheckpoint(device)
                         let sample = Sample()
                         sample.Dialog <- true
-                        let app, running, cancellation = start device sample
+                        let app = UiApp(device, view sample >> checkpoint.Bind)
+                        let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+                        let running = app.RunAsync cancellation.Token
                         do! waitScreen device "[Close]"
                         Expect.equal app.FocusedKey "close" "focus is inside the modal layer"
                         Expect.equal (app.Targets |> List.map _.Key) [ "close" ] "only modal controls are reachable"
-                        device.Push "\t\t"
-                        do! System.Threading.Tasks.Task.Delay(60)
+                        do! checkpoint.Push "\t\t"
                         Expect.equal app.FocusedKey "close" "Tab stays inside"
                         device.Push "\u001b[<0;1;10M\u001b[<0;1;10m"
                         do! waitUntil "dismissal" (fun () -> sample.Dismissed = 1)
@@ -2238,6 +2306,7 @@ let tests =
                 <| fun () ->
                     task {
                         let device = TestTerminalDevice(20, 3)
+                        use checkpoint = new InputCheckpoint(device)
                         let mutable editor = TextEditor("hello")
 
                         let view () =
@@ -2253,7 +2322,7 @@ let tests =
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 1
 
-                        let app = UiApp(device, view)
+                        let app = UiApp(device, view >> checkpoint.Bind)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let running = app.RunAsync cancellation.Token
 
@@ -2266,8 +2335,7 @@ let tests =
                                         do! waitUntil "editor pressed" (fun () -> editor.Cursor = 0)
                                         device.Push "X"
                                         do! waitUntil "typed text" (fun () -> editor.Text = "Xhello")
-                                        device.Push "\u001b[<0;1;1m"
-                                        do! System.Threading.Tasks.Task.Delay(60)
+                                        do! checkpoint.Push "\u001b[<0;1;1m"
 
                                         Expect.equal
                                             editor.Text
@@ -2280,8 +2348,7 @@ let tests =
 
                                         do! waitUntil "second typed text" (fun () -> editor.Text = "XYhello")
 
-                                        device.Push "\u001b[<32;4;1M"
-                                        do! System.Threading.Tasks.Task.Delay(60)
+                                        do! checkpoint.Push "\u001b[<32;4;1M"
 
                                         return
                                             Expect.equal
@@ -2373,6 +2440,7 @@ let tests =
                 <| fun () ->
                     task {
                         let device = TestTerminalDevice(20, 3)
+                        use checkpoint = new InputCheckpoint(device)
                         let mutable modal = false
                         let mutable starts = 0
                         let mutable moves = 0
@@ -2403,7 +2471,7 @@ let tests =
                                   if modal then
                                       Ui.scrimModal None (Ui.placed 10 0 (Ui.text "Modal" |> Ui.fixedWidth 8)) ]
 
-                        let app = UiApp(device, view)
+                        let app = UiApp(device, view >> checkpoint.Bind)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let running = app.RunAsync cancellation.Token
 
@@ -2416,8 +2484,7 @@ let tests =
                                         do! waitUntil "captured press" (fun () -> starts = 1)
                                         app.Post(fun () -> modal <- true)
                                         do! waitScreen device "Modal"
-                                        device.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
-                                        do! System.Threading.Tasks.Task.Delay(60)
+                                        do! checkpoint.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
                                         Expect.equal moves 0 "drag cannot reach a control covered by a modal"
                                         Expect.equal finishes 0 "covered drag does not finish"
                                         return Expect.equal clicks 0 "covered click is cancelled"
@@ -2648,6 +2715,7 @@ let tests =
                 <| fun () ->
                     task {
                         let device = TestTerminalDevice(20, 3)
+                        use checkpoint = new InputCheckpoint(device)
                         let mutable shown = true
                         let mutable starts = 0
                         let mutable finishes = 0
@@ -2672,7 +2740,7 @@ let tests =
                             else
                                 Ui.text "gone"
 
-                        let app = UiApp(device, view)
+                        let app = UiApp(device, view >> checkpoint.Bind)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let running = app.RunAsync cancellation.Token
 
@@ -2685,8 +2753,7 @@ let tests =
                                         do! waitUntil "anonymous capture" (fun () -> starts = 1)
                                         app.Post(fun () -> shown <- false)
                                         do! waitScreen device "gone"
-                                        device.Push "\u001b[<0;1;1m"
-                                        do! System.Threading.Tasks.Task.Delay(60)
+                                        do! checkpoint.Push "\u001b[<0;1;1m"
                                         Expect.equal finishes 0 "removed anonymous drag does not finish"
                                         return Expect.equal clicks 0 "removed anonymous click does not fire"
                                     })

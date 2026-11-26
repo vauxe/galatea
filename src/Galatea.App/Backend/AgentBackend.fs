@@ -2,7 +2,6 @@ namespace Galatea.App.Backend
 
 open System
 open System.Buffers.Binary
-open System.Diagnostics
 open System.Security.Cryptography
 open System.Text
 open System.IO
@@ -619,6 +618,7 @@ module internal AgentRequests =
 module internal AgentBackend =
     /// Stops the host after `timeout` with no attached client and no running or waiting Session.
     let private exitWhenIdle
+        (clock: TimeProvider)
         (service: AgentService)
         (transport: ClientTransport)
         (timeout: TimeSpan)
@@ -626,7 +626,7 @@ module internal AgentBackend =
         (cancellation: CancellationToken)
         =
         task {
-            let quiet = Stopwatch.StartNew()
+            let mutable quietSince = clock.GetTimestamp()
 
             let period =
                 TimeSpan.FromMilliseconds(min 1000.0 (max 50.0 (timeout.TotalMilliseconds / 4.0)))
@@ -636,8 +636,8 @@ module internal AgentBackend =
                     do! Task.Delay(period, cancellation)
 
                     if transport.Clients > 0 || service.Host.Busy() || service.ChannelWorkReady then
-                        quiet.Restart()
-                    elif quiet.Elapsed >= timeout then
+                        quietSince <- clock.GetTimestamp()
+                    elif clock.GetElapsedTime(quietSince) >= timeout then
                         stop ()
             with :? OperationCanceledException ->
                 ()
@@ -646,7 +646,7 @@ module internal AgentBackend =
     let private run
         directory
         (factory: ServiceFactory)
-        (idleExit: TimeSpan option)
+        (idleExit: (TimeProvider * TimeSpan) option)
         beforeStart
         create
         (cancellation: CancellationToken)
@@ -701,8 +701,14 @@ module internal AgentBackend =
 
                             let watcher =
                                 match idleExit with
-                                | Some timeout ->
-                                    exitWhenIdle service transport timeout (fun () -> shutdown.Cancel()) watching.Token
+                                | Some(clock, timeout) ->
+                                    exitWhenIdle
+                                        clock
+                                        service
+                                        transport
+                                        timeout
+                                        (fun () -> shutdown.Cancel())
+                                        watching.Token
                                 | None -> Task.FromResult()
 
                             let! outcome =
@@ -734,11 +740,14 @@ module internal AgentBackend =
         run directory factory None ignore create cancellation
 
     /// A shared host on a Unix socket. With `idleExit`, it stops after that long without clients or active Sessions.
-    let start factory directory idleExit beforeStart ready cancellation =
+    let startWithClock clock factory directory idleExit beforeStart ready cancellation =
         run
             directory
             factory
-            idleExit
+            (idleExit |> Option.map (fun timeout -> clock, timeout))
             beforeStart
             (fun config -> SocketInput.create directory config.maxClients ready)
             cancellation
+
+    let start factory =
+        startWithClock TimeProvider.System factory

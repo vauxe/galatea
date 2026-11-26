@@ -5,7 +5,6 @@ open System
 open System.IO
 open System.Net
 open System.Net.Http
-open System.Net.Sockets
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -1061,15 +1060,8 @@ let private propertyTests =
 // HTTP fixtures --------------------------------------------------------------------------------
 
 let private listen () =
-    use port = new TcpListener(IPAddress.Loopback, 0)
-    port.Start()
-    let number = (port.LocalEndpoint :?> IPEndPoint).Port
-    port.Stop()
-    let endpoint = $"http://127.0.0.1:%d{number}"
-    let listener = new HttpListener()
-    listener.Prefixes.Add(endpoint + "/")
-    listener.Start()
-    listener, endpoint
+    let listener, endpoint = Fixtures.listenHttp ()
+    listener, endpoint.TrimEnd('/')
 
 let private respond (context: HttpListenerContext) status contentType (headers: (string * string) list) (body: string) =
     task {

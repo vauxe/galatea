@@ -210,27 +210,70 @@ let tests =
                     })
                 integration "timeout stops the owned process tree and later hooks still run" (fun directory ->
                     task {
+                        let marker = Path.Combine(directory, "descendant")
+
                         let scripts =
-                            [ write "sleep 30 & printf '%s' \"$!\" > descendant; wait" 1_500
+                            [ write
+                                  "sleep 60 & printf '%s' \"$!\" > descendant.tmp; mv descendant.tmp descendant; wait"
+                                  150
                               write "printf 'after timeout'" 5_000 ]
 
-                        let runner =
-                            HookRunner.create
+                        let first =
+                            TaskCompletionSource<unit -> unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let armTimeout (ms: int) (source: CancellationTokenSource) =
+                            if ms = 150 then
+                                first.SetResult(fun () -> source.CancelAfter ms)
+                            else
+                                source.CancelAfter ms
+
+                        use watchdog = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+                        let running =
+                            HookRunner.createWithTimeout
+                                armTimeout
                                 { HooksConfiguration.empty with
                                     stop = scripts }
+                                (HookEvent.Stop(session, directory, "answer"))
+                                watchdog.Token
 
-                        let! result = runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
-                        Expect.equal result (HookOutcome.Continue(Some "after timeout")) "timeout is nonblocking"
-                        let pid = Int32.Parse(File.ReadAllText(Path.Combine(directory, "descendant")))
+                        do!
+                            Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! startTimeout = first.Task.WaitAsync watchdog.Token
 
-                        let alive =
-                            try
-                                use child = Process.GetProcessById pid
-                                not child.HasExited
-                            with :? ArgumentException ->
-                                false
+                                        do!
+                                            Fixtures.eventually 10. "descendant publishes its PID" (fun () ->
+                                                File.Exists marker)
 
-                        Expect.isFalse alive "descendant was stopped"
+                                        let pid = Int32.Parse(File.ReadAllText marker)
+                                        startTimeout ()
+                                        let! result = running
+
+                                        Expect.equal
+                                            result
+                                            (HookOutcome.Continue(Some "after timeout"))
+                                            "timeout is nonblocking"
+
+                                        do!
+                                            Fixtures.eventually 5. "descendant was stopped" (fun () ->
+                                                try
+                                                    use child = Process.GetProcessById pid
+                                                    child.HasExited
+                                                with :? ArgumentException ->
+                                                    true)
+                                    })
+                                (fun () ->
+                                    task {
+                                        watchdog.Cancel()
+
+                                        try
+                                            let! _ = running
+                                            return ()
+                                        with :? OperationCanceledException when watchdog.IsCancellationRequested ->
+                                            return ()
+                                    })
                     })
                 integration "caller cancellation interrupts the running hook and stops the hook chain" (fun directory ->
                     task {

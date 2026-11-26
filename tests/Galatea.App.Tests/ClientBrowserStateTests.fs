@@ -456,7 +456,7 @@ let tests =
                         let waitFor text =
                             waitUntil
                                 (TimeSpan.FromSeconds 2.)
-                                (fun () -> Task.FromResult(device.Contains text))
+                                (fun _ -> Task.FromResult(device.Contains text))
                                 ("expected to see " + text)
 
                         do!

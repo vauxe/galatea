@@ -43,8 +43,10 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
     do owner.Attach(ui, terminal.Attach)
     let running = owner.Run(ui, owner.Receive())
 
-    member _.Invoke(action: ClientRun -> 'T) : Task<'T> =
+    member _.Invoke(action: ClientRun -> 'T, ?cancellation: CancellationToken) : Task<'T> =
         task {
+            let token = defaultArg cancellation lifetime.Token
+
             let completion =
                 TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
 
@@ -55,14 +57,16 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
                             completion.TrySetResult(action owner) |> ignore
                         with failure ->
                             completion.TrySetException failure |> ignore),
-                    lifetime.Token
+                    token
                 )
 
             Expect.isTrue accepted "live client accepts the operation"
-            return! completion.Task.WaitAsync(lifetime.Token)
+            return! completion.Task.WaitAsync(token)
         }
 
-    member this.Snapshot() = this.Invoke(fun run -> run.State)
+    member this.Snapshot(?cancellation) =
+        this.Invoke((fun run -> run.State), ?cancellation = cancellation)
+
     member _.Terminal = terminal
     member _.Push text = terminal.Push text
     member _.Notify event = peer.Notify(event, lifetime.Token)
@@ -303,9 +307,9 @@ let tests =
                       do!
                           waitUntil
                               (TimeSpan.FromSeconds 5.)
-                              (fun () ->
+                              (fun token ->
                                   task {
-                                      let! state = client.Snapshot()
+                                      let! state = client.Snapshot(token)
                                       return state.preferencesPending.IsNone
                                   })
                               ("preference save " + id + " completes")
@@ -402,9 +406,9 @@ let tests =
                   do!
                       waitUntil
                           (TimeSpan.FromSeconds 5.)
-                          (fun () ->
+                          (fun token ->
                               task {
-                                  let! state = client.Snapshot()
+                                  let! state = client.Snapshot(token)
                                   return state.conversations["source"].items.ContainsKey "stream:prompt"
                               })
                           "the originating conversation receives the retained reply"
@@ -441,9 +445,9 @@ let tests =
                   do!
                       waitUntil
                           (TimeSpan.FromSeconds 5.)
-                          (fun () ->
+                          (fun token ->
                               task {
-                                  let! state = client.Snapshot()
+                                  let! state = client.Snapshot(token)
                                   return state.feedback.conditions.ContainsKey owner
                               })
                           "the clipboard helper failure reaches the originating Session"
@@ -520,9 +524,9 @@ let tests =
                   do!
                       waitUntil
                           (TimeSpan.FromSeconds 5.)
-                          (fun () ->
+                          (fun token ->
                               task {
-                                  let! snapshot = client.Snapshot()
+                                  let! snapshot = client.Snapshot(token)
                                   return snapshot.interaction.clipboardPending.IsNone
                               })
                           "clipboard failure reaches its owner"
@@ -542,9 +546,9 @@ let tests =
                   do!
                       waitUntil
                           (TimeSpan.FromSeconds 5.)
-                          (fun () ->
+                          (fun token ->
                               task {
-                                  let! snapshot = client.Snapshot()
+                                  let! snapshot = client.Snapshot(token)
                                   return snapshot.interaction.clipboardPending.IsNone
                               })
                           "retry reaches completion"

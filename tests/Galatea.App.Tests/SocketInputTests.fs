@@ -719,36 +719,80 @@ let tests =
 
           testCaseTask "a background host exits after its idle period and stays while a client is attached"
           <| fun () ->
-              task {
-                  let root = TestPaths.temporaryPath "galatea-idle-"
+              withDirectory "galatea-idle-" (fun root ->
+                  task {
+                      let directory = Path.Combine(root, "data")
+                      AgentDirectory.initialize directory
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+                      let idle = TimeSpan.FromMilliseconds 600.
+                      let mutable advancing = false
+                      let mutable ticks = 0L
 
-                  let directory = Path.Combine(root, "data")
-                  Directory.CreateDirectory root |> ignore
-                  AgentDirectory.initialize directory
-                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+                      let sampled =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                  try
+                      let clock =
+                          { new TimeProvider() with
+                              override _.TimestampFrequency = TimeSpan.TicksPerSecond
+
+                              override _.GetTimestamp() =
+                                  if Volatile.Read(&advancing) then
+                                      let now = Interlocked.Add(&ticks, idle.Ticks)
+                                      sampled.TrySetResult() |> ignore
+                                      now
+                                  else
+                                      0L }
+
                       let server =
-                          AgentBackend.start
+                          AgentBackend.startWithClock
+                              clock
                               Fixtures.services
                               directory
-                              (Some(TimeSpan.FromMilliseconds 600.))
+                              (Some idle)
                               ignore
                               ignore
                               stop.Token
 
-                      let! _ = ready directory server
-                      let! attached = SocketClientConnection.AttachRunning(directory, stop.Token)
-                      let connection = attached |> Result.defaultWith failtest
-                      do! Task.Delay 1500
-                      Expect.isFalse server.IsCompleted "an attached client keeps the host alive"
-                      do! connection.Close()
-                      let! finished = Task.WhenAny(server, Task.Delay(TimeSpan.FromSeconds 10.))
-                      Expect.isTrue (obj.ReferenceEquals(finished, server)) "the idle host exits"
-                      let! outcome = server
-                      Expect.equal outcome (Ok()) "idle exit is an ordinary shutdown"
-                      Expect.isFalse (Fixtures.hasSharedHost directory) "idle exit unlinks the socket"
-                  finally
-                      stop.Cancel()
-                      Directory.Delete(root, true)
-              } ]
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! _ = ready directory server
+                                      let! attached = SocketClientConnection.AttachRunning(directory, stop.Token)
+                                      let connection = attached |> Result.defaultWith failtest
+
+                                      do!
+                                          withAsyncCleanup
+                                              (fun () ->
+                                                  task {
+                                                      Volatile.Write(&advancing, true)
+                                                      do! sampled.Task.WaitAsync stop.Token
+                                                      let request = Request.HostStatus "still-attached"
+                                                      let! sent = connection.Send(request, stop.Token)
+                                                      sent |> ok
+                                                      let mutable answered = false
+
+                                                      while not answered do
+                                                          let! received = connection.Read stop.Token
+
+                                                          let packet =
+                                                              received
+                                                              |> Option.defaultWith (fun () ->
+                                                                  failtest "attached host stopped")
+                                                              |> ok
+
+                                                          answered <- Response.matches request packet
+                                                  })
+                                              (fun () -> task { do! connection.Close() })
+
+                                      let! outcome = server.WaitAsync(TimeSpan.FromSeconds 10.)
+                                      Expect.equal outcome (Ok()) "idle exit is an ordinary shutdown"
+                                      Expect.isFalse (Fixtures.hasSharedHost directory) "idle exit unlinks the socket"
+                                  })
+                              (fun () ->
+                                  task {
+                                      stop.Cancel()
+                                      let! _ = server.WaitAsync(TimeSpan.FromSeconds 10.)
+                                      return ()
+                                  })
+                  }) ]

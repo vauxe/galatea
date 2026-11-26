@@ -50,6 +50,8 @@ type private TargetSpec =
       Dependencies: string list
       Action: unit -> unit }
 
+let private fullKinds = [ "integration"; "e2e" ]
+
 let private targets =
     [ { Name = "restore"
         Description = "Locked NuGet restore for the solution"
@@ -106,11 +108,11 @@ let private targets =
       { Name = "full"
         Description = "Build and run integration and end-to-end test suites"
         Dependencies = [ "build" ]
-        Action = fun () -> tests [ "integration"; "e2e" ] }
+        Action = fun () -> tests fullKinds }
       { Name = "check"
         Description = "Run lint, unit, and full checks"
-        Dependencies = [ "lint"; "unit"; "full" ]
-        Action = ignore } ]
+        Dependencies = [ "lint"; "build" ]
+        Action = fun () -> tests ("unit" :: fullKinds) } ]
 
 let private targetsByName =
     targets |> List.map (fun target -> target.Name, target) |> dict

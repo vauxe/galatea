@@ -1558,7 +1558,7 @@ let tests =
                                         do!
                                             waitUntil
                                                 (TimeSpan.FromSeconds 2.)
-                                                (fun () -> Task.FromResult ui.Running)
+                                                (fun _ -> Task.FromResult ui.Running)
                                                 "terminal started"
 
                                         terminal.Push "\u001b[O"
@@ -1569,7 +1569,7 @@ let tests =
                                         do!
                                             waitUntil
                                                 (TimeSpan.FromSeconds 2.)
-                                                (fun () -> Task.FromResult(sent "first"))
+                                                (fun _ -> Task.FromResult(sent "first"))
                                                 "first attention emitted"
 
                                         ui.NotifyAttention("older", false)
@@ -1586,7 +1586,7 @@ let tests =
                                         do!
                                             waitUntil
                                                 (TimeSpan.FromSeconds 4.)
-                                                (fun () -> Task.FromResult(sent "newer"))
+                                                (fun _ -> Task.FromResult(sent "newer"))
                                                 "the idle loop wakes at the attention deadline"
 
                                         Expect.isFalse (sent "older") "the queued attention was coalesced"
@@ -1635,7 +1635,7 @@ let tests =
                                     terminal.Push "\u001b[O"
                                     do! lost.Task.WaitAsync deadline.Token
                                     ui.NotifyAttention("before", true)
-                                    do! waitUntil (TimeSpan.FromSeconds 2.) (fun () -> sent 1) "first bell"
+                                    do! waitUntil (TimeSpan.FromSeconds 2.) (fun _ -> sent 1) "first bell"
                                 })
 
                         do!
@@ -1644,7 +1644,7 @@ let tests =
                                     do! gained.Task.WaitAsync deadline.Token
                                     Expect.isTrue ui.WindowFocused "a fresh run starts focused"
                                     ui.NotifyAttention("after", true)
-                                    do! waitUntil (TimeSpan.FromSeconds 1.) (fun () -> sent 2) "bell in the new run"
+                                    do! waitUntil (TimeSpan.FromSeconds 1.) (fun _ -> sent 2) "bell in the new run"
                                 })
                     }
 

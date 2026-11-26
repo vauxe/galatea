@@ -99,6 +99,8 @@ let run repo (projects: (string * Set<string>) list) (kinds: string list) =
     Directory.CreateDirectory directory |> ignore
     printfn "Test reports and logs: %s" directory
 
+    let failures = ResizeArray<string>()
+
     for kind in kinds do
         for project, available in projects do
             let label = $"{Path.GetFileNameWithoutExtension project}-{kind}"
@@ -121,7 +123,7 @@ let run repo (projects: (string * Set<string>) list) (kinds: string list) =
                             log
 
                     if code <> 0 then
-                        failwithf "%s failed (exit %d)." label code
+                        failwithf "exit %d" code
 
                     let cases = XDocument.Load(report).Descendants(XName.Get "testcase") |> Seq.toArray
 
@@ -134,7 +136,7 @@ let run repo (projects: (string * Set<string>) list) (kinds: string list) =
                         cases.Length = 0
                         || cases |> Array.exists (fun item -> has "failure" item || has "error" item)
                     then
-                        failwithf "%s produced an empty or failing test report." label
+                        failwith "empty or failing test report"
 
                     printfn
                         "%s: %d passed, %d skipped (%.2fs)"
@@ -142,6 +144,10 @@ let run repo (projects: (string * Set<string>) list) (kinds: string list) =
                         (cases.Length - skipped)
                         skipped
                         timer.Elapsed.TotalSeconds
-                with _ ->
+                with failure ->
                     reportFailure log
-                    reraise ()
+                    failures.Add($"{label}: {failure.Message}")
+
+    if failures.Count > 0 then
+        let summary = String.concat Environment.NewLine failures
+        failwith $"Failed test suites:{Environment.NewLine}{summary}"

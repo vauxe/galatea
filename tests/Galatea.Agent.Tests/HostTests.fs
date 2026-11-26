@@ -205,7 +205,7 @@ let private settle (f: Fixture) =
     }
 
 let private eventually (check: unit -> bool) message =
-    waitUntil within (fun () -> Task.FromResult(check ())) message
+    waitUntil within (fun _ -> Task.FromResult(check ())) message
 
 let private send (f: Fixture) session text =
     match f.host.Send(session, [ Part.Text text ]) with
