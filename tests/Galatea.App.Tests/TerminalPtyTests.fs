@@ -1677,6 +1677,20 @@ printf 'edited PTY draft' > "$1"
                                         readScreen ()
                                         screen.Contains text
 
+                                    let waitForExitCondition label condition =
+                                        task {
+                                            try
+                                                do!
+                                                    Fixtures.eventually 8. label (fun () ->
+                                                        readScreen ()
+                                                        condition ())
+                                            with :? AssertException as failure ->
+                                                failtestf
+                                                    "%s\nScreen:\n%s"
+                                                    failure.Message
+                                                    (String.concat "\n" screen.Rows)
+                                        }
+
                                     try
                                         match previous with
                                         | None ->
@@ -1687,7 +1701,7 @@ printf 'edited PTY draft' > "$1"
                                             write "PTY provider smoke\r"
 
                                             do!
-                                                Fixtures.eventually 8. "SSE model reply and idle Session" (fun () ->
+                                                Fixtures.eventually 8. "SSE model reply and token usage" (fun () ->
                                                     screenShows "Mock reply: PTY provider smoke"
                                                     && screen.Contains "20 tok")
                                         | Some expected ->
@@ -1822,11 +1836,29 @@ printf 'edited PTY draft' > "$1"
                                                 (File.Exists imagePath)
                                                 "sending the staged image preserves the source"
 
+                                        // Each mock response charges 20 tokens. The previous idle frame can still be visible.
+                                        let usage = if editAndAttach then "40 tok" else "20 tok"
+
+                                        do!
+                                            waitForExitCondition
+                                                ("idle composer and " + usage + " before Ctrl+D")
+                                                (fun () ->
+                                                    let rows = screen.Rows
+                                                    let composer = rows[rows.Length - 3]
+                                                    let horizon = rows[rows.Length - 4]
+
+                                                    horizon.Contains usage
+                                                    && composer.StartsWith("┃ ", StringComparison.Ordinal)
+                                                    && composer.Contains "Message Galatea"
+                                                    && not (
+                                                        screen.Contains "Working"
+                                                        || screen.Contains "Waiting for model"
+                                                    ))
+
                                         write "\u0004"
 
                                         do!
-                                            Fixtures.eventually 8. "the attached client exits" (fun () ->
-                                                readScreen ()
+                                            waitForExitCondition "the attached client exits" (fun () ->
                                                 let mutable status = 0
                                                 exited <- Linux.waitpid (pid, &status, 1) = pid
 
