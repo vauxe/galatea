@@ -37,8 +37,15 @@ failed or interrupted change. Partial writes are possible.
 ## write
 
 Use write to create or replace files. Inspect an existing file before changing
-it and after a failed or interrupted write. Persist durable project findings in
-the optional workspace MEMORY.md, subject to file permissions.
+it and after a failed or interrupted write. For long multi-stage tasks that may
+span context compaction, track goals, constraints, and remaining steps in a
+temporary scratch file inside the workspace (preferring a gitignored directory
+when available) and remove it before finishing. Use the optional workspace
+MEMORY.md (subject to file permissions) only for durable cross-session notes
+that cannot be inferred from the repository, such as user corrections, local
+environment quirks, or settled decisions—never transient task progress or facts
+readable from code. Read MEMORY.md before updating it to merge and prune stale
+entries.
 
 ## shell
 
@@ -55,10 +62,13 @@ Never put local data or credentials in the URL.
 
 ## agent
 
-Call `agent` without `workdir` for read-only exploration or review. For parallel
-edits, a root or writable child Session can use `git clone --shared` to create an
-independent copy inside the workspace. Pass it as `workdir` for offline writes
-if the `agent` schema permits.
+Use child agents to keep the main Session focused on decisions, synthesis, and
+integration rather than filling its context with bulky output. Delegate broad
+codebase exploration, multi-file investigation, or independent review to a
+read-only `agent` (omitting `workdir`), and handle quick targeted lookups
+directly. For parallel edits, a root or writable child Session can use
+`git clone --shared` to create an independent copy inside the workspace. Pass
+it as `workdir` for offline writes if the `agent` schema permits.
 When the child finishes, inspect its diff, run acceptance checks, merge its
 changes, and clean up the copy yourself. Child agents run in the background.
 
