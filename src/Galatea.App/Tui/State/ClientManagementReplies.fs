@@ -175,6 +175,34 @@ module internal ClientManagementReplies =
         let pending, retired =
             state.pending |> Map.partition (fun _ request -> keep request.target)
 
+        let drafts, retiredDrafts =
+            state.drafts
+            |> Map.partition (fun id draft ->
+                not (retired.ContainsKey id)
+                && (match draft with
+                    | PromptDraft.Submitted(ActiveSurface.Session key, _)
+                    | PromptDraft.Recovered { surface = ActiveSurface.Session key } -> keep key
+                    | _ -> true))
+
+        let released =
+            [ for KeyValue(target, view) in state.conversations do
+                  if not (keep target) then
+                      yield! List.map _.path view.attachments
+
+                      for queued in view.queued do
+                          yield! queued.message.attachments
+
+              for KeyValue(_, draft) in retiredDrafts do
+                  match draft with
+                  | PromptDraft.Submitted(_, submitted) -> yield! List.map _.path submitted.attachments
+                  | PromptDraft.Recovered recovered -> yield! List.map _.path recovered.attachments
+
+              for KeyValue(_, pending) in retired do
+                  match pending.request with
+                  | Request.Message message -> yield! message.attachments
+                  | _ -> () ]
+            |> List.distinct
+
         let keepEditor key _ =
             match key with
             | EditorKey.ChannelMessage _ -> true
@@ -196,19 +224,13 @@ module internal ClientManagementReplies =
             { state with
                 conversations = filter state.conversations
                 sessions = state.sessions |> Map.filter (fun id _ -> keepSession id)
+                liveSessions = Set.difference state.liveSessions ids
                 records = state.records |> Map.filter (fun id _ -> keepSession id)
                 attention = Set.difference state.attention ids
                 presentationUpdates = Set.difference state.presentationUpdates targets
                 pending = pending
                 messageOrder = state.messageOrder |> List.filter (retired.ContainsKey >> not)
-                drafts =
-                    state.drafts
-                    |> Map.filter (fun id draft ->
-                        not (retired.ContainsKey id)
-                        && (match draft with
-                            | PromptDraft.Submitted(ActiveSurface.Session key, _)
-                            | PromptDraft.Recovered { surface = ActiveSurface.Session key } -> keep key
-                            | _ -> true))
+                drafts = drafts
                 pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
                 metadataRefresh = List.filter keep state.metadataRefresh
                 recordProgress = state.recordProgress |> Map.filter (fun (target, _, _) _ -> keep target)
@@ -264,7 +286,10 @@ module internal ClientManagementReplies =
         [ for KeyValue(target, view) in state.conversations do
               if not (keep target) then
                   for shell in Option.toList view.shellRunning do
-                      ClientEffect.InterruptShell shell ]
+                      yield ClientEffect.InterruptShell shell
+
+          if not released.IsEmpty then
+              yield ClientEffect.ReleaseAttachments released ]
 
     let deleted id session count (state: ClientSnapshot) =
         let next =

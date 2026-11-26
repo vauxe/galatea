@@ -205,6 +205,7 @@ module internal ClientRuntimeEvents =
         let next =
             { state with
                 connected = true
+                liveSessions = Set.empty
                 sessionInstance = None
                 host = None
                 hostStatus = None
@@ -226,6 +227,7 @@ module internal ClientRuntimeEvents =
             | Some { state = PanelState.Status } ->
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.HostStatus id) next
+            | Some { state = PanelState.Context _ } -> requestContext next
             | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) | PanelState.ChannelDetail(ChannelDetail.Add(_,
                                                                                                                                                                 ChannelAddSource.Profile _)) } ->
                 listProfiles next

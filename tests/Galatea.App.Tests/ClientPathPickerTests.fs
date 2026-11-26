@@ -414,7 +414,9 @@ let tests =
 
                     let configured =
                         { initial () with
-                            preferences = { avatar = Some options } }
+                            preferences =
+                                { ClientPreferences.defaults with
+                                    avatar = Some options } }
 
                     let geometry width (state: ClientSnapshot) buttons =
                         let panel = state.panel |> Option.get
@@ -631,6 +633,17 @@ let tests =
                                                 PanelControlKey.button
                                                     PanelKind.Status
                                                     (PanelButton.Tab PanelKind.Status),
+                                                lifetime.Token
+                                            )
+
+                                        presentation.Push "\u001b[C"
+                                        do! shown "◂Context▸"
+
+                                        do!
+                                            presentation.WaitForFocusedMetric(
+                                                PanelControlKey.button
+                                                    PanelKind.Context
+                                                    (PanelButton.Tab PanelKind.Context),
                                                 lifetime.Token
                                             )
 

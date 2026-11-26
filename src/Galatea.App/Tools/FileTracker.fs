@@ -23,6 +23,27 @@ type internal FileTracker() =
     let changed =
         "The file changed on disk since this Session last read or wrote it (modified externally or by another Session). Read it again before modifying."
 
+    let acquirePath canonicalPath =
+        lock gate (fun () ->
+            match pathLocks.TryGetValue canonicalPath with
+            | true, (semaphore, count) ->
+                pathLocks[canonicalPath] <- semaphore, count + 1
+                semaphore
+            | false, _ ->
+                let semaphore = new SemaphoreSlim(1, 1)
+                pathLocks.Add(canonicalPath, (semaphore, 1))
+                semaphore)
+
+    let releasePath canonicalPath =
+        lock gate (fun () ->
+            let semaphore, count = pathLocks[canonicalPath]
+
+            if count = 1 then
+                pathLocks.Remove canonicalPath |> ignore
+                semaphore.Dispose()
+            else
+                pathLocks[canonicalPath] <- semaphore, count - 1)
+
     member _.Record(session: SessionId, canonicalPath: string, bytes: byte array, ?commit: (unit -> unit) -> unit) =
         let fingerprint = SHA256.HashData bytes
 
@@ -75,33 +96,19 @@ type internal FileTracker() =
 
     member _.WithPathLock(canonicalPath: string, work: unit -> 'T, ?cancellation: CancellationToken) =
         task {
-            let semaphore =
-                lock gate (fun () ->
-                    match pathLocks.TryGetValue canonicalPath with
-                    | true, (semaphore, count) ->
-                        pathLocks[canonicalPath] <- semaphore, count + 1
-                        semaphore
-                    | false, _ ->
-                        let semaphore = new SemaphoreSlim(1, 1)
-                        pathLocks.Add(canonicalPath, (semaphore, 1))
-                        semaphore)
+            let cancellation = defaultArg cancellation CancellationToken.None
+            let semaphore = acquirePath canonicalPath
 
             try
-                do! semaphore.WaitAsync(defaultArg cancellation CancellationToken.None)
+                do! semaphore.WaitAsync cancellation
 
                 try
+                    cancellation.ThrowIfCancellationRequested()
                     return work ()
                 finally
                     semaphore.Release() |> ignore
             finally
-                lock gate (fun () ->
-                    let _, count = pathLocks[canonicalPath]
-
-                    if count = 1 then
-                        pathLocks.Remove canonicalPath |> ignore
-                        semaphore.Dispose()
-                    else
-                        pathLocks[canonicalPath] <- semaphore, count - 1)
+                releasePath canonicalPath
         }
 
     member _.ClearSession(session: SessionId) =

@@ -32,17 +32,57 @@ type internal AgentService
         ChannelReadTool.create (fun session target after seqs limit ->
             this.ReadChannel(session, target, after, seqs, limit))
 
-    let model, tools = services.model, channelTool :: channelReadTool :: services.tools
+    let model = services.model
     let gate = obj ()
     let publicationGate = transport.PublicationGate
     let profileGate = obj ()
     let sessionChanges = new ReaderWriterLockSlim()
+    let settingsChanges = AsyncResourceGate(CancellationToken.None)
     let mutable presentation = Presentation.empty
+
+    let catalog adapters =
+        [ for tool in adapters do
+              tool.spec.name, (tool.spec, tool.source)
+          for spec in Host.BuiltInTools do
+              spec.name, (spec, "Galatea") ]
+        |> Map.ofList
+
+    let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
+
+    let catalogWithChannels (snapshot: ToolSnapshot) =
+        let snapshot =
+            { snapshot with
+                tools = channelTool :: channelReadTool :: snapshot.tools
+                planTools = channelReadTool :: snapshot.planTools }
+
+        let root = catalog snapshot.tools
+
+        snapshot,
+        (root, catalog snapshot.planTools, catalog snapshot.childTools, catalog snapshot.writableChildTools),
+        toolNames root
+
+    let mutable available =
+        catalogWithChannels
+            { tools = services.tools
+              planTools = services.planTools
+              childTools = services.childTools
+              writableChildTools = services.writableChildTools }
+
+    let currentTools () =
+        let snapshot, _, _ = Volatile.Read(&available)
+        snapshot
+
+    let rootNames () =
+        let _, _, names = Volatile.Read(&available)
+        names
+
+    let findTool name =
+        (currentTools ()).tools
+        |> List.tryFind (fun adapter -> adapter.spec.name = name)
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
     let suggest (session, directory) name arguments =
-        tools
-        |> List.tryFind (fun adapter -> adapter.spec.name = name)
+        findTool name
         |> Option.bind (fun adapter ->
             adapter.target
                 { directory = directory
@@ -55,18 +95,6 @@ type internal AgentService
                       kind = adapter.kind
                       target = target }))
         |> Option.map (List.map Permissions.format)
-
-    let catalog adapters =
-        [ for tool in adapters do
-              tool.spec.name, (tool.spec, tool.source)
-          for spec in Host.BuiltInTools do
-              spec.name, (spec, "Galatea") ]
-        |> Map.ofList
-
-    let rootCatalog = catalog tools
-    let childCatalog = catalog services.childTools
-    let writableChildCatalog = catalog services.writableChildTools
-    let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
 
     let stateOf (agent: Host) id =
         agent.State id |> Option.defaultValue SessionState.Idle
@@ -119,19 +147,40 @@ type internal AgentService
             | Some _ -> review { request with settings = binding } cancellation
             | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
-    let instructions (settings: Settings) profile =
-        AgentInstructions.build directory settings.directory settings.tools profile settings.instructions
+    let toolCatalog mode parent writable =
+        let _, (rootCatalog, planCatalog, childCatalog, writableChildCatalog), _ =
+            Volatile.Read(&available)
+
+        match mode, parent, writable with
+        | PermissionMode.Plan, None, _ -> planCatalog
+        | PermissionMode.Plan, Some _, _
+        | _, Some _, false -> childCatalog
+        | _, None, _ -> rootCatalog
+        | _, Some _, true -> writableChildCatalog
+
+    let instructions (settings: Settings) available profile =
+        let tools = Set.intersect settings.tools (toolNames available)
+
+        AgentInstructions.build directory settings.directory tools profile settings.instructions
+        |> AgentInstructions.forMode settings.mode
 
     let hostConfig =
-        { HostConfig.defaults model tools with
+        let snapshot = currentTools ()
+
+        { HostConfig.defaults model snapshot.tools with
             instructions =
                 fun session ->
-                    instructions session.settings (channels.Profile(BackendProjection.sessionText session.root))
-            childTools = services.childTools
-            writableChildTools = services.writableChildTools
+                    instructions
+                        session.settings
+                        (toolCatalog session.settings.mode session.parent session.workspaceWrite)
+                        (channels.Profile(BackendProjection.sessionText session.root))
+            planTools = snapshot.planTools
+            childTools = snapshot.childTools
+            writableChildTools = snapshot.writableChildTools
+            toolSnapshot = services.liveTools |> Option.map (fun _ -> currentTools)
             childDirectory = HostFilePath.childDirectory directory
             stop = services.stop
-            onSessionCleared = services.onSessionCleared
+            onSessionCleared = services.fileTracker.ClearSession
             permissionScope =
                 fun scope ->
                     result {
@@ -166,6 +215,7 @@ type internal AgentService
           profile = BackendProjection.sessionText >> channels.Profile >> Option.bind _.name
           // A display subject: the command or path exactly as the call wrote it.
           subject = fun _ arguments -> CallArguments.displaySubject arguments
+          toolKind = fun name -> findTool name |> Option.map _.kind
           suggest = suggest
           estimateContext = fun session path -> agent.EstimateContext(session, path)
           // Compaction runs when the request plus the reserved output reaches the window, so clients
@@ -369,18 +419,17 @@ type internal AgentService
         | Approval.Once -> agent.Answer(task, true)
         | Approval.Deny -> agent.Answer(task, false)
 
-    member _.RootToolNames = toolNames rootCatalog
+    member _.RootToolNames = rootNames ()
 
     member _.ToolCatalog(session: Session) =
-        match session.parent, session.workspaceWrite with
-        | None, _ -> rootCatalog
-        | Some _, false -> childCatalog
-        | Some _, true -> writableChildCatalog
+        toolCatalog session.settings.mode session.parent session.workspaceWrite
 
     member _.Notices =
         [ if configuration.Current.model.IsNone then
               SettingsSnapshot.noModelNotice
-          yield! services.notices ]
+          match services.liveTools with
+          | Some tools -> yield! tools.notices
+          | None -> yield! services.notices ]
 
     member _.CloseSession id =
         agent.Close id
@@ -401,6 +450,93 @@ type internal AgentService
                 sessionChanges.ExitWriteLock()
             else
                 sessionChanges.ExitReadLock()
+
+    member private this.ReloadTools(tools: ToolSet, mounts, cancellation) =
+        let publish retired snapshot replace =
+            let next = catalogWithChannels snapshot
+            let _, _, names = next
+
+            this.ChangeSession(
+                (fun () ->
+                    let sessions = store.OpenRootSessions()
+                    let prior = rootNames ()
+
+                    let drained =
+                        agent.ReplaceToolSnapshot(
+                            retired,
+                            fun () ->
+                                replace ()
+                                Volatile.Write(&available, next)
+
+                                let removed = Set.difference prior names
+                                let added = Set.difference names prior
+
+                                let change selected =
+                                    let kept = Set.difference selected removed
+
+                                    if Set.isSubset prior selected then
+                                        Set.union kept added
+                                    else
+                                        kept
+
+                                for session in sessions do
+                                    agent.SyncTools(session.id, change) |> ignore
+                        )
+
+                    configuration.MarkMcpLoaded mounts
+
+                    for session in sessions do
+                        publishSession session.id
+
+                    drained),
+                exclusive = true
+            )
+
+        tools.reload mounts publish cancellation
+
+    member this.UpdateSettings(expected, edits, cancellation) =
+        settingsChanges.Run(
+            cancellation,
+            fun token ->
+                task {
+                    match configuration.Update(expected, edits), services.liveTools with
+                    | Ok _, Some tools when
+                        edits
+                        |> List.exists (function
+                            | ConfigurationSection.Mcp _ -> true
+                            | _ -> false)
+                        ->
+                        let! reloaded = this.ReloadTools(tools, configuration.Current.mcp, token)
+
+                        let notices =
+                            match reloaded with
+                            | Ok notices -> notices
+                            | Error reason -> [ "MCP and Skills reload failed: " + reason ]
+
+                        return
+                            configuration.Get None
+                            |> Result.bind (fun latest -> configuration.WithReloadNotices(latest, notices))
+                    | outcome, _ -> return outcome
+                }
+        )
+
+    member this.ReloadSettings(cancellation) =
+        settingsChanges.Run(
+            cancellation,
+            fun token ->
+                task {
+                    match configuration.Reload(), services.liveTools with
+                    | Error reason, _ -> return Error reason
+                    | _, None -> return Error "Live MCP and Skills reload is unavailable."
+                    | Ok saved, Some tools ->
+                        match! this.ReloadTools(tools, saved.mcp, token) with
+                        | Error reason -> return Error reason
+                        | Ok notices ->
+                            return
+                                configuration.Get None
+                                |> Result.bind (fun view -> configuration.WithReloadNotices(view, notices))
+                }
+        )
 
     member this.DeleteSession(target, force) =
         let finalize remove =
@@ -444,6 +580,9 @@ type internal AgentService
         store.Observe id
         |> Option.map (fun (session, log, tasks) -> BackendProjection.ofLog session log tasks)
         |> ofOption "Session is unavailable."
+
+    member _.ContextBreakdown(id) =
+        agent.ContextBreakdown id |> ofOption "Session is unavailable."
 
     member _.SendInput(id, parts, client, contextOnly) =
         lock gate (fun () ->
@@ -540,8 +679,19 @@ type internal AgentService
 
     /// Reads the instructions before creating the Session so publication can use the cached context estimate.
     member _.PrepareRootSession
-        (settings, profile, id, selector, title, existing: Session -> Result<Session, string>, ?publishImmediately: bool) =
-        let length = instructions settings profile |> String.length
+        (
+            settings,
+            profile,
+            id,
+            selector,
+            title,
+            existing: Session -> Result<Session, string>,
+            ?publishImmediately: bool,
+            ?budget: int64
+        ) =
+        let length =
+            instructions settings (toolCatalog settings.mode (None: SessionId option) false) profile
+            |> String.length
 
         let publish () = publishSession id
 
@@ -564,6 +714,7 @@ type internal AgentService
                                 id = id,
                                 selector = selector,
                                 ?title = title,
+                                ?budget = budget,
                                 preparedInstructionLength = length
                             )
                         with _ ->
@@ -603,6 +754,7 @@ type internal AgentService
                 disposed <- true
 
                 try
+                    settingsChanges.Close().GetAwaiter().GetResult()
                     router.Stop()
                     (agent :> IDisposable).Dispose()
                 finally

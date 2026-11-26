@@ -56,12 +56,13 @@ module internal HookRunner =
         | Outcome.Returned parts ->
             let content =
                 parts
-                |> List.map (function
-                    | Part.Text text -> dict [ "type", box "text"; "text", box text ]
+                |> List.choose (function
+                    | Part.Text text -> Some(dict [ "type", box "text"; "text", box text ])
                     | Part.Image(FileRef path, mediaType) ->
-                        dict [ "type", box "image"; "path", box path; "media_type", box mediaType ]
+                        Some(dict [ "type", box "image"; "path", box path; "media_type", box mediaType ])
                     | Part.Saved(FileRef path, preview) ->
-                        dict [ "type", box "saved"; "path", box path; "preview", box preview ])
+                        Some(dict [ "type", box "saved"; "path", box path; "preview", box preview ])
+                    | Part.Diff _ -> None)
 
             dict [ "kind", box "returned"; "parts", box content ]
         | Outcome.Failed text -> reason "failed" text

@@ -143,6 +143,7 @@ module RecordProjection =
           arguments = None
           summary = None
           metadata = None
+          diff = None
           fullText = Map.empty
           availability = Some(availability complete) }
 
@@ -186,6 +187,7 @@ module RecordProjection =
             state = state
             call = Some key
             turn = Some(turnAfter entry.assistant.session entry.assistant.parent)
+            diff = outcome |> Option.bind _.diff
             arguments = Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments)
             summary =
                 entry.task

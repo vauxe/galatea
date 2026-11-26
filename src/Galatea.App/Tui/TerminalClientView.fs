@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Runtime.CompilerServices
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -16,21 +15,6 @@ module internal TerminalClientView =
           currentReader: ReaderKey -> TranscriptState
           prepareReader: ReaderKey -> TranscriptState -> unit
           renderAvatar: (int -> int -> AvatarInteraction -> Element * Element option) option }
-
-    let private streaming =
-        ConditionalWeakTable<Map<string, ClientItem>, StrongBox<bool>>()
-
-    let private assistantStreaming items =
-        streaming
-            .GetValue(
-                items,
-                fun source ->
-                    StrongBox(
-                        source
-                        |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming)
-                    )
-            )
-            .Value
 
     let private safe = CommandSuggestions.safe
     let private bindAction = TerminalKeys.bindAction
@@ -180,13 +164,19 @@ module internal TerminalClientView =
 
             bindings.Bind(KeyPress.Of Key.Backspace, fun () -> dispatch ClientAction.ComposerBackspace)
 
+            if snapshot.panel.IsNone && not (ClientState.omniPaletteVisible snapshot) then
+                bindAction bindings KeyActionId.OpenExternalEditor (fun () -> dispatch ClientAction.OpenExternalEditor)
+
+                if snapshot.activeChannel.IsNone && not shell then
+                    bindAction bindings KeyActionId.PasteImage (fun () -> dispatch ClientAction.PasteImage)
+
             for key, delta in [ Key.Up, -1; Key.Down, 1 ] do
                 let textColumns = max 1 (bindings.Bounds.Width - TextWidth.measure prompt)
                 bindings.Bind(KeyPress.Of key, fun () -> dispatch (ClientAction.ComposerVertical(delta, textColumns)))
 
             bindings.Bind(KeyPress.Of Key.Tab, fun () -> dispatch ClientAction.ComposerTab)
 
-            if ClientState.panelFree snapshot then
+            if ClientState.panelFree snapshot && snapshot.activeChannel.IsNone && not shell then
                 bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
                     dispatch ClientAction.CyclePermissionMode)
 
@@ -289,7 +279,7 @@ module internal TerminalClientView =
         |> Ui.composerKey ComposerControl.Editor
         |> Ui.bind configureComposer
 
-    let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) backdropActive columns =
+    let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) backdropActive =
         let dispatch = inputs.dispatch
         let conversation = ClientState.conversation snapshot
         let readerKey = snapshot.readerKey
@@ -314,9 +304,6 @@ module internal TerminalClientView =
             else
                 None
 
-        let choreo =
-            OscilloscopeView.choreographyWithStreaming (Some(assistantStreaming conversation.items)) snapshot
-
         let rewindScrub = RewindPanel.rewindScrub snapshot
 
         let spineTip =
@@ -324,19 +311,9 @@ module internal TerminalClientView =
             | Some(_, desc) when reader.Follow ->
                 let glyph = ClientChrome.pulseGlyph framePulse
 
-                let waveTail =
-                    if not backdropActive && columns >= 64 then
-                        [ Ui.span
-                              ("  " + OscilloscopeView.compactStrip choreo framePulse)
-                              (TerminalTheme.foreground inputs.palette.Accent
-                               |> Style.withAttributes TextAttributes.Dim) ]
-                    else
-                        []
-
                 Some(
                     [ Ui.span ("  " + glyph + " ") (TerminalTheme.foreground inputs.palette.Accent)
                       Ui.span desc (TerminalTheme.foreground inputs.palette.Muted) ]
-                    @ waveTail
                 )
             | _ -> None
 
@@ -359,7 +336,11 @@ module internal TerminalClientView =
             (fun bindings ->
                 TerminalKeys.configureNavigation bindings
 
-                if ClientState.panelFree snapshot then
+                if
+                    ClientState.panelFree snapshot
+                    && snapshot.activeChannel.IsNone
+                    && not (ClientState.shellMode snapshot)
+                then
                     bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
                         dispatch ClientAction.CyclePermissionMode)
 
@@ -376,7 +357,6 @@ module internal TerminalClientView =
                         setReader ((currentReader ()).ClearSelection())))
             emptySigil
             spineTip
-            (choreo, framePulse)
             rewindScrub
         |> Ui.inRegion FocusRegion.Conversation
         |> Ui.fill
@@ -726,7 +706,7 @@ module internal TerminalClientView =
             if backdropActive && emptyLanding then
                 Ui.empty |> Ui.fill
             else
-                conversationWidget inputs snapshot backdropActive columns
+                conversationWidget inputs snapshot backdropActive
 
         let editorWidget = composerWidget inputs.palette dispatch snapshot
 

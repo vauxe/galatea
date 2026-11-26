@@ -29,6 +29,7 @@ let private item id kind text availability =
       parts = []
       availability = availability
       partCount = None
+      diff = None
       fullText = Map.empty
       metadata = None }
 

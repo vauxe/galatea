@@ -102,7 +102,7 @@ module internal ClientChannels =
             channelQuestion = None
             feedback =
                 { state.feedback with
-                    transient = None
+                    progress = None
                     actionOwner = None } }
         |> ClientPanels.showConversation
 
@@ -385,7 +385,7 @@ module internal ClientChannels =
                 |> ClientDrafts.track
                     id
                     (ActiveSurface.Channel cid)
-                    (SubmittedPrompt.Editor(editor, Some cleared.Version)),
+                    (SubmittedPrompt.Editor(editor, Some cleared.Version, [])),
                 effects
 
     let fail id request state =
@@ -451,6 +451,7 @@ module internal ClientChannels =
                     id
                     (ActiveSurface.Channel cid)
                     editor
+                    []
                     AdmissionState.NotSent
                     { next with
                         feedback =

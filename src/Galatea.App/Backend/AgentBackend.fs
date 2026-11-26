@@ -24,6 +24,10 @@ module internal AgentRequests =
     let private accepted id (session: SessionId) input sequence =
         Notification.Accepted(id, text session, input, sequence)
 
+    let private acknowledge (service: AgentService) id (session: Session) =
+        service.PublishSession session.id
+        accepted id session.id ("control-" + id) (service.Store.LatestSequence session.id)
+
     let private usable (session: Session) =
         check (not session.closed) "The Session is closed."
 
@@ -95,7 +99,7 @@ module internal AgentRequests =
                 let existing session =
                     check
                         ({ setup with workdir = None } = SessionSetup.empty)
-                        "Model, instructions and profile options are accepted only with a new root selector."
+                        "Session creation options are accepted only with a new root selector."
                     |> Result.map (fun () -> session)
 
                 let id = Selectors.session selector
@@ -106,7 +110,15 @@ module internal AgentRequests =
                     let! settings, binding, title = prepareSession service setup
 
                     let create, _ =
-                        service.PrepareRootSession(settings, binding, id, selector, title, existing)
+                        service.PrepareRootSession(
+                            settings,
+                            binding,
+                            id,
+                            selector,
+                            title,
+                            existing,
+                            ?budget = setup.max_budget
+                        )
 
                     return! create ()
             }
@@ -213,6 +225,10 @@ module internal AgentRequests =
         List.iter stringValue request.attachments
         flag request.context_only
 
+        match request.target with
+        | MessageTarget.Selector(_, { max_budget = Some budget }) -> stringValue (string<int64> budget)
+        | _ -> ()
+
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
     /// The Session a message names, without checking whether it may receive input.
@@ -293,9 +309,7 @@ module internal AgentRequests =
             let! session = service.Resolve named
             let agent = service.Host
 
-            let acknowledge (session: Session) =
-                service.PublishSession session.id
-                accepted id session.id ("control-" + id) (service.Store.LatestSequence session.id)
+            let acknowledge = acknowledge service id
 
             match action with
             | ControlAction.Stop ->
@@ -309,8 +323,8 @@ module internal AgentRequests =
                 return acknowledge session
             | ControlAction.Rewind before ->
                 let! view = service.Observe session.id
-                let! head = Controls.rewindHead view (agent.IsStepping session.id) before
-                do! agent.Rewind(session.id, head)
+                let! head = Controls.rewindTarget view before
+                do! agent.Rewind(session.id, head, expectedHead = view.session.head)
                 return acknowledge session
             | ControlAction.Fork(selector, before) ->
                 let! view = service.Observe session.id
@@ -327,7 +341,16 @@ module internal AgentRequests =
                 let! directory = change.workdir |> traverseOption existingDirectory
 
                 let! applyBinding =
-                    Controls.bind (service.ToolCatalog session |> Map.keys |> Set.ofSeq) change directory
+                    Controls.bind
+                        (service.ToolCatalog
+                            { session with
+                                settings =
+                                    { session.settings with
+                                        mode = PermissionMode.Auto } }
+                         |> Map.keys
+                         |> Set.ofSeq)
+                        change
+                        directory
 
                 let! provider =
                     change.provider
@@ -364,7 +387,7 @@ module internal AgentRequests =
             let! session = service.Resolve selected
 
             let tasks, position = service.Store.ObserveUnfinishedTasks session.id
-            let! task, approval = Answers.decide service.Context tasks question reply
+            let! task, approval = Answers.decide service.Context session tasks question reply
 
             do! service.Answer(task, approval)
 
@@ -401,6 +424,10 @@ module internal AgentRequests =
             let! session = service.Resolve request.session
 
             match request.view with
+            | HistoryReadView.Context ->
+                return!
+                    service.ContextBreakdown session.id
+                    |> Result.map (BackendProjection.contextBreakdown >> HistoryReply.Context)
             | HistoryReadView.Conversation query ->
                 let! view = service.Observe session.id
 
@@ -409,7 +436,13 @@ module internal AgentRequests =
                     |> Result.map HistoryReply.Conversation
             | HistoryReadView.RecordText(record, field, range) ->
                 let message, call = BackendProjection.recordKey record
-                let resultCall = if field = RecordField.Text then call else None
+
+                let resultCall =
+                    if field = RecordField.Text || field = RecordField.Diff then
+                        call
+                    else
+                        None
+
                 let stored = service.Store.ReadRecord(session.id, message, ?callId = resultCall)
                 let! source = BackendProjection.fieldText stored call field
 
@@ -451,7 +484,7 @@ module internal AgentRequests =
             | Request.Message request -> return! service.ChangeSession(fun () -> message service request)
             | Request.Answer(id, session, question, reply) ->
                 return! service.ChangeSession(fun () -> answer service id session question reply)
-            | Request.Control(id, (ControlRequest.Close _ as request)) ->
+            | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ as request)) ->
                 return! service.ChangeSession((fun () -> control service id request), exclusive = true)
             | Request.Control(id, request) -> return! service.ChangeSession(fun () -> control service id request)
             | Request.Rename(id, request) -> return! service.ChangeSession(fun () -> rename service id request)
@@ -489,10 +522,8 @@ module internal AgentRequests =
                 return!
                     service.Configuration.Get workdir
                     |> Result.map (fun output -> Notification.Settings(id, output))
-            | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
-                return!
-                    service.Configuration.Update(expected, edits)
-                    |> Result.map (fun output -> Notification.Settings(id, output))
+            | Request.Settings(_, (SettingsRequest.Update _ | SettingsRequest.Reload)) ->
+                return invalidOp "Settings changes use the asynchronous handler."
             | Request.QuitAgent id -> return Notification.Quitting id
         }
 
@@ -529,6 +560,21 @@ module internal AgentRequests =
         | Request.DeleteSession(id, target, force) ->
             Task.Run<Result<Notification, string>>(
                 (fun () -> deleteSession service id target force cancellation),
+                cancellation
+            )
+        | Request.Settings(id, (SettingsRequest.Update _ | SettingsRequest.Reload as settings)) ->
+            Task.Run<Result<Notification, string>>(
+                (fun () ->
+                    task {
+                        let! outcome =
+                            match settings with
+                            | SettingsRequest.Update(expected, edits) ->
+                                service.UpdateSettings(expected, edits, cancellation)
+                            | SettingsRequest.Reload -> service.ReloadSettings cancellation
+                            | _ -> invalidOp "Only settings changes use the asynchronous handler."
+
+                        return outcome |> Result.map (fun output -> Notification.Settings(id, output))
+                    }),
                 cancellation
             )
         | _ -> Task.Run((fun () -> handleSync service request cancellation), cancellation)

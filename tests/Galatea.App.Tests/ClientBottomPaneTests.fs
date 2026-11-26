@@ -48,6 +48,26 @@ let tests =
                                 Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
                                 Expect.equal shared.supportingRows full.supportingRows "supporting controls"
                                 Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
+                testCase "image-only draft retains the supporting Send row in a short terminal"
+                <| fun () ->
+                    let initial = draft ""
+
+                    let attached =
+                        ClientConversations.change
+                            initial.selected
+                            (fun view ->
+                                { view with
+                                    attachments =
+                                        [ { id = "image"
+                                            path = "/project/image.png"
+                                            label = "image.png" } ] })
+                            initial
+
+                    let layout = ClientComposer.layout 60 8 attached
+                    Expect.equal layout.attachmentRows 1 "the image occupies one row"
+                    Expect.equal layout.supportingRows 1 "the image-only draft still gets a footer"
+                    Expect.stringContains (footer 60 attached).text "Send" "the footer offers Send"
+
                 testCase "idle footer advertises commands and shortcuts"
                 <| fun _ ->
                     let empty = draft ""

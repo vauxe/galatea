@@ -11,6 +11,7 @@ type internal UiSignal =
     | Invalidate = 1
     | Resize = 2
     | OutputReady = 4
+    | Attention = 8
 
 type internal UiMessage =
     | Input of InputEvent list
@@ -38,6 +39,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     let mutable actions = 0
     let mutable signals = UiSignal.None
     let mutable closed = false
+    let mutable attention: string option = None
 
     let completion () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -185,6 +187,23 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                     signals <- combined
                     wake ())
 
+    member _.NotifyAttention(control) =
+        lock gate (fun () ->
+            if not closed then
+                attention <- Some control
+
+                if signals &&& UiSignal.Attention = UiSignal.None then
+                    signals <- signals ||| UiSignal.Attention
+                    wake ())
+
+    member _.HasAttention = lock gate (fun () -> attention.IsSome)
+
+    member _.TakeAttention() =
+        lock gate (fun () ->
+            let current = attention
+            attention <- None
+            current)
+
     member _.TakeSignals() =
         lock gate (fun () ->
             let result = signals
@@ -199,6 +218,13 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                 Some delivery
             else
                 None)
+
+    member _.DrainTo(buffer: Collections.Generic.Queue<UiDelivery>) =
+        lock gate (fun () ->
+            let mutable delivery = Unchecked.defaultof<UiDelivery>
+
+            while queue.Reader.TryRead(&delivery) do
+                buffer.Enqueue delivery)
 
     member _.WaitAsync(cancellation: CancellationToken) =
         let pending =

@@ -68,7 +68,8 @@ module ClientPresentation =
 
         [ if awaitingApproval item then
               TranscriptPresentation.awaitingApproval
-          yield! Option.toList result ]
+          yield! Option.toList result
+          yield! Option.toList (ToolPresentation.diffText item) ]
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 

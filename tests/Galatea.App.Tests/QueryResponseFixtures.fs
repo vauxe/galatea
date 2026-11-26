@@ -49,6 +49,31 @@ let hostStatus: HostStatusSnapshot =
       leaf_tasks_limit = 4
       sessions = [] }
 
+let context: ContextBreakdownSnapshot =
+    { context_window = 1152L
+      reserved_output = 152L
+      usable_window = 1000L
+      estimated_input = 420L
+      anchored_to_reported = true
+      system_instructions_tokens = 100L
+      builtin_tools_tokens = 20L
+      mcp_tools_tokens = 60L
+      user_tokens = 10L
+      assistant_tokens = 30L
+      tool_results_tokens = 100L
+      summary_and_notices_tokens = 10L
+      microcompacted_results = 0
+      image_parts = 0
+      spent =
+        { input = 400L
+          output = 50L
+          cache_read = 100L
+          cache_write = 10L }
+      top_consumers =
+        [ { kind = "mcp"
+            label = "fixture"
+            estimated_tokens = 60L } ] }
+
 // Compact UI fixtures supply only the fields relevant to their interaction.
 // Complete snapshot fixtures retain missing synchronization fields for rejection tests.
 let private entryJson (data: JsonElement) =

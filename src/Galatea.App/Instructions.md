@@ -47,6 +47,12 @@ default. Set `network: true` only when needed and offered by the `shell` schema.
 Shell calls with `background: true` return immediately. In the final batch shell
 waits up to three seconds. Long-running calls return a task handle and an output file.
 
+## web_fetch
+
+Use web_fetch to read a public HTTP or HTTPS URL. It extracts Markdown from HTML
+and returns text, JSON, or XML. Include only URL parameters needed for the task.
+Never put local data or credentials in the URL.
+
 ## agent
 
 Call `agent` without `workdir` for read-only exploration or review. For parallel
@@ -105,3 +111,7 @@ Use channel_read with target #<channel_id> to read the history of a channel
 you belong to. Read forward with after (an exclusive sequence cursor) or
 request specific messages with seqs. The limit defaults to 32 and can be
 at most 64. If a forward read is truncated, continue using next_after.
+
+## plan_mode
+
+Explore with read-only tools. Gather the facts needed to propose a clear, actionable plan and ask the user to approve it. Wait for the user to switch out of Plan mode before implementing changes.

@@ -173,13 +173,34 @@ module internal ClientDetails =
         ClientPanels.update (ClientPanel.updateSessions (fun browser -> { browser with deletion = value }))
 
     let sessionPermission mode state =
+        let current = permissionMode None state
+
+        let state =
+            if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
+                ClientConversations.change
+                    state.selected
+                    (fun view ->
+                        { view with
+                            previousPermissionMode =
+                                if current = SessionPermissionMode.Bypass then
+                                    None
+                                else
+                                    Some current })
+                    state
+            else
+                state
+
         match (conversation state).session with
         | None ->
-            setSetup
-                (fun setup ->
-                    { setup with
-                        permissionMode = Some mode })
-                state,
+            let next =
+                setSetup
+                    (fun setup ->
+                        { setup with
+                            permissionMode = Some mode })
+                    state
+
+            { next with
+                feedback = ClientFeedback.permissionMode mode next.feedback },
             []
         | Some _ when
             selectedSession state

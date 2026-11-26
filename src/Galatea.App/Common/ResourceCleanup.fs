@@ -71,7 +71,7 @@ type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
             }
             :> Task)
 
-    member _.Run(cancellation, action: System.Threading.CancellationToken -> Task<'T>) =
+    member _.Use(cancellation, action: System.Threading.CancellationToken -> Task<'T>) =
         task {
             lock sync (fun () ->
                 if closing then
@@ -83,13 +83,8 @@ type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
                 use linked =
                     System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopped)
 
-                do! gate.WaitAsync linked.Token
-
-                try
-                    linked.Token.ThrowIfCancellationRequested()
-                    return! action linked.Token
-                finally
-                    gate.Release() |> ignore
+                linked.Token.ThrowIfCancellationRequested()
+                return! action linked.Token
             finally
                 lock sync (fun () ->
                     active <- active - 1
@@ -97,5 +92,20 @@ type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
                     if closing && active = 0 then
                         drained.SetResult())
         }
+
+    member this.Run(cancellation, action: System.Threading.CancellationToken -> Task<'T>) =
+        this.Use(
+            cancellation,
+            fun linked ->
+                task {
+                    do! gate.WaitAsync linked
+
+                    try
+                        linked.ThrowIfCancellationRequested()
+                        return! action linked
+                    finally
+                        gate.Release() |> ignore
+                }
+        )
 
     member _.Close() = close.Value

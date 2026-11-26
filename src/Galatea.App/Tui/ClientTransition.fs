@@ -305,12 +305,22 @@ module ClientTransition =
 
             if shellMode state && editor.Length = 0 then
                 act (ClientAction.SetShellMode false) state
+            elif editor.Length = 0 && state.activeChannel.IsNone then
+                match (conversation state).attachments |> List.tryLast with
+                | Some image -> act (ClientAction.RemoveAttachment image.id) state
+                | None -> state, []
             else
                 setComposer (editor.DeleteBackward())
         | ClientEvent.Act ClientAction.ComposerDelete ->
             let editor = composerEditor state
 
-            if editor.Length = 0 && state.panel.IsNone then
+            if
+                editor.Length = 0
+                && state.panel.IsNone
+                && (state.activeChannel.IsSome
+                    || shellMode state
+                    || (conversation state).attachments.IsEmpty)
+            then
                 finish actExitEmptyComposer
             else
                 setComposer (editor.DeleteForward())
@@ -370,6 +380,11 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.ConfirmCloseSession -> finish (actSessionControl ControlRequest.Close)
         | ClientEvent.Act(ClientAction.RewindPrompt input) -> finish (actRewindPrompt input)
         | ClientEvent.Act(ClientAction.SetEditor(key, editor)) -> finish (actSetEditor key editor)
+        | ClientEvent.Act ClientAction.OpenExternalEditor -> finish actOpenExternalEditor
+        | ClientEvent.ExternalEditFinished(key, version, result) -> finish (externalEditFinished key version result)
+        | ClientEvent.Act ClientAction.PasteImage -> finish startAttachment
+        | ClientEvent.Act(ClientAction.RemoveAttachment id) -> finish (removeAttachments (fun image -> image.id = id))
+        | ClientEvent.AttachmentRead(id, result) -> finish (finishAttachment id result)
         | ClientEvent.Act(ClientAction.SetExiting exiting) ->
             finish (fun state ->
                 { state with
@@ -450,6 +465,8 @@ module ClientTransition =
             act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
             |> thenAct ClientAction.OpenModelSettings
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
+        | ClientEvent.Act ClientAction.ReloadSettings ->
+            finish (querySettings RequestContext.Default SettingsRequest.Reload)
         | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
         | ClientEvent.Act(ClientAction.Detail action) -> finish (ClientDetails.act action)
         | ClientEvent.Act(ClientAction.Channel action) -> finish (ClientChannelDetails.act action)
@@ -481,6 +498,7 @@ module ClientTransition =
             finish (fun state -> change state.selected (fun v -> { v with shareShell = enabled }) state, [])
         | ClientEvent.Act ClientAction.CompactContext -> finish (actSessionControl ControlRequest.Compact)
         | ClientEvent.Act ClientAction.CyclePermissionMode -> finish actCyclePermissionMode
+        | ClientEvent.Act ClientAction.TogglePlanMode -> finish actTogglePlanMode
         | ClientEvent.Act ClientAction.StopAgent -> finish actStopAgent
         | ClientEvent.Act(ClientAction.CompleteReference path) -> finish (actCompleteReference path)
         | ClientEvent.Act(ClientAction.CopySelection key) ->
@@ -516,6 +534,8 @@ module ClientTransition =
         | ClientEvent.LoadConfiguration -> finish queryConfiguration
         | ClientEvent.LoadInitialSession ->
             finish (fun state -> requestSessionMetadata false state.selected state.selected state)
+        | ClientEvent.TerminalFocusChanged focused ->
+            finish (fun current -> { current with windowFocused = focused }, [])
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)
         | ClientEvent.ClipboardBusy target ->

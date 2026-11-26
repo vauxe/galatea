@@ -299,10 +299,11 @@ module internal Presentation =
     /// Assistant text for neutral (non-native) replay.
     let assistantText (parts: Part list) =
         parts
-        |> List.map (function
-            | Part.Text value -> value
-            | Part.Saved(file, preview) -> saved file preview
-            | Part.Image(file, _) -> imageNote file "image output")
+        |> List.choose (function
+            | Part.Text value -> Some value
+            | Part.Saved(file, preview) -> Some(saved file preview)
+            | Part.Image(file, _) -> Some(imageNote file "image output")
+            | Part.Diff _ -> None)
         |> String.concat ""
 
 /// Image bytes the shell read for one request, keyed by owning Session and file.
@@ -324,18 +325,19 @@ module internal Blocks =
 
     let ofParts (model: RequestModel) (images: Images) (session: SessionId) (parts: Part list) =
         parts
-        |> List.map (function
-            | Part.Text value -> Block.Text value
-            | Part.Saved(file, preview) -> Block.Text(Presentation.saved file preview)
+        |> List.choose (function
+            | Part.Diff _ -> None
+            | Part.Text value -> Some(Block.Text value)
+            | Part.Saved(file, preview) -> Some(Block.Text(Presentation.saved file preview))
             | Part.Image(file, _) when not (acceptsImages model) ->
-                Block.Text(Presentation.imageNote file "omitted; the selected model does not accept images")
+                Some(Block.Text(Presentation.imageNote file "omitted; the selected model does not accept images"))
             | Part.Image(file, mediaType) when not (Presentation.isImageType mediaType) ->
-                Block.Text(Presentation.imageNote file $"omitted; media type %s{mediaType} cannot be presented")
+                Some(Block.Text(Presentation.imageNote file $"omitted; media type %s{mediaType} cannot be presented"))
             | Part.Image(file, mediaType) ->
                 match Map.tryFind (session, file) images with
-                | Some(Ok data) -> Block.Image(mediaType.ToLowerInvariant(), data)
-                | Some(Error reason) -> Block.Text(Presentation.imageNote file ("could not be read: " + reason))
-                | None -> Block.Text(Presentation.imageNote file "was not loaded"))
+                | Some(Ok data) -> Some(Block.Image(mediaType.ToLowerInvariant(), data))
+                | Some(Error reason) -> Some(Block.Text(Presentation.imageNote file ("could not be read: " + reason)))
+                | None -> Some(Block.Text(Presentation.imageNote file "was not loaded")))
 
     let withHeader source blocks =
         match Presentation.sourceHeader source, blocks with
@@ -373,8 +375,10 @@ module internal Blocks =
     let ofReply model images session reply =
         match reply with
         | TaskReply.Started(task, output) -> [ Block.Text(Presentation.started task output) ]
-        | TaskReply.Finished(Outcome.Returned []) -> [ Block.Text Presentation.emptyResult ]
-        | TaskReply.Finished(Outcome.Returned parts) -> ofParts model images session parts
+        | TaskReply.Finished(Outcome.Returned parts) ->
+            match ofParts model images session parts with
+            | [] -> [ Block.Text Presentation.emptyResult ]
+            | blocks -> blocks
         | TaskReply.Finished outcome ->
             [ Block.Text(Presentation.outcome outcome |> Option.defaultValue Presentation.emptyResult) ]
 
@@ -395,7 +399,8 @@ module internal Blocks =
                 | Part.Image(file, mediaType) when presents model mediaType -> Some(session, file)
                 | Part.Image _
                 | Part.Text _
-                | Part.Saved _ -> None)
+                | Part.Saved _
+                | Part.Diff _ -> None)
 
         request.messages
         |> List.collect (fun message ->

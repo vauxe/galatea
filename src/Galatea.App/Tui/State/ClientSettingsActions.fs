@@ -8,7 +8,7 @@ module internal ClientSettingsActions =
     open ClientRequests
     open ClientState
 
-    let private cycleChoice (choices: string list) (currentVal: string) (delta: int) =
+    let private cycleChoice (choices: 'T list) (currentVal: 'T) (delta: int) =
         if choices.IsEmpty then
             None
         else
@@ -173,10 +173,16 @@ module internal ClientSettingsActions =
             | Ok() ->
                 let saved = pending.preferences
 
+                let notificationEdit = saved.notifications <> state.preferences.notifications
+                let avatarEdit = saved.avatar <> state.preferences.avatar
+
+                let avatarRetry =
+                    not notificationEdit && saved.avatar.IsSome && state.interaction.avatar.IsNone
+
                 let summary =
-                    match saved.avatar with
-                    | Some _ -> "Avatar settings saved."
-                    | None -> "Avatar disabled."
+                    if notificationEdit then "Notification preferences saved."
+                    elif saved.avatar.IsSome then "Avatar settings saved."
+                    else "Avatar disabled."
 
                 let next =
                     { next with
@@ -186,7 +192,10 @@ module internal ClientSettingsActions =
                             | None -> { next.interaction with avatar = None }
                             | Some _ -> next.interaction }
                     |> resolveOperation ClientOperation.Preferences
-                    |> resolveOperation ClientOperation.Avatar
+                    |> (if avatarEdit then
+                            resolveOperation ClientOperation.Avatar
+                        else
+                            id)
                     |> updateOrigin (fun panel ->
                         match pending.inlineEditorVersion, panel.settingField with
                         | Some version, Some field when panel.editors[field].Version = version ->
@@ -195,7 +204,8 @@ module internal ClientSettingsActions =
 
                 { next with
                     feedback = ClientFeedback.progress summary next.feedback },
-                [ ClientEffect.ApplyAvatar saved.avatar ]
+                [ if avatarEdit || avatarRetry then
+                      ClientEffect.ApplyAvatar saved.avatar ]
         | _ -> state, []
 
     let private submitBudget (value: string) state =
@@ -357,6 +367,17 @@ module internal ClientSettingsActions =
             | Some value when value <> current ->
                 let version = settings |> Option.map _.version |> Option.defaultValue ""
                 applyDefault RequestContext.Default version name value state
+            | _ -> state, []
+        | PanelField.Notifications when state.preferencesPending.IsNone ->
+            let current = state.preferences.notifications
+
+            match cycleChoice NotificationSetting.choices current delta with
+            | Some mode when mode <> current ->
+                savePreferences
+                    None
+                    { state.preferences with
+                        notifications = mode }
+                    state
             | _ -> state, []
         | PanelField.Avatar name ->
             let current = AvatarSettingFields.rawValue name state.preferences.avatar

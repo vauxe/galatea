@@ -31,7 +31,8 @@ let defaults: SettingsSnapshot =
       project = None
       model_choices = []
       reasoning_choices = []
-      restart_required = false }
+      restart_required = false
+      notices = None }
 
 let unconfigured =
     { defaults with
@@ -89,4 +90,5 @@ let handle directory startup request =
     match request with
     | SettingsRequest.Get workdir -> state.Get workdir
     | SettingsRequest.Update(expectedVersion, sections) -> state.Update(expectedVersion, sections)
+    | SettingsRequest.Reload -> state.Get None
     | SettingsRequest.Capabilities _ -> Error "Capabilities use the catalog handler."

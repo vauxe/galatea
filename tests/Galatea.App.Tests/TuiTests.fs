@@ -642,12 +642,13 @@ let tests =
 
                     let _, effects = act (ClientAction.LoadHistory(None, None)) bound
                     Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
-                testCase "permission mode switches Auto and Ask without entering Bypass"
+                testCase "permission mode cycles Auto, Ask, and Plan without entering Bypass"
                 <| fun () ->
                     for current, expected in
-                        [ SessionPermissionMode.Ask, SessionPermissionMode.Auto
+                        [ SessionPermissionMode.Ask, SessionPermissionMode.Plan
                           SessionPermissionMode.Auto, SessionPermissionMode.Ask
-                          SessionPermissionMode.Bypass, SessionPermissionMode.Auto ] do
+                          SessionPermissionMode.Plan, SessionPermissionMode.Auto
+                          SessionPermissionMode.Bypass, SessionPermissionMode.Ask ] do
                         let snapshot =
                             { session with
                                 binding =
@@ -673,7 +674,81 @@ let tests =
                             Expect.isNone change.model "only the mode changes"
                         | other -> failtestf "expected a bind control, got %A" other
 
-                testCase "accepted permission mode binding keeps the idle footer"
+                testCase "/plan toggles draft and bound Session modes back to Ask"
+                <| fun () ->
+                    let draft = ClientState.create "/tmp" "main"
+                    let ask, _ = act ClientAction.CyclePermissionMode draft
+                    let plan, _ = act ClientAction.TogglePlanMode ask
+                    Expect.equal (ClientState.permissionMode None plan) SessionPermissionMode.Plan "unbound Plan"
+
+                    let restored, _ = act ClientAction.TogglePlanMode plan
+
+                    Expect.equal
+                        (ClientState.permissionMode None restored)
+                        SessionPermissionMode.Ask
+                        "draft returns to Ask"
+
+                    let bound, _ =
+                        ClientTransition.update (ClientEvent.Received(Notification.Session session)) draft
+
+                    let entering, effects = act ClientAction.TogglePlanMode bound
+
+                    let binding effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, change))) ->
+                                change.permission_mode
+                            | _ -> None)
+
+                    Expect.equal (binding effects) SessionPermissionMode.Plan "bound Plan request"
+
+                    let snapshot =
+                        { session with
+                            binding =
+                                { session.binding with
+                                    permission_mode = SessionPermissionMode.Plan } }
+
+                    let plan, _ =
+                        ClientTransition.update (ClientEvent.Received(Notification.Session snapshot)) entering
+
+                    let _, effects = act ClientAction.TogglePlanMode plan
+                    Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
+
+                testCase "/plan exits an explicit or configured Bypass through Auto"
+                <| fun () ->
+                    let receive snapshot state =
+                        ClientTransition.update (ClientEvent.Received(Notification.Session snapshot)) state
+                        |> fst
+
+                    let withMode mode =
+                        { session with
+                            binding =
+                                { session.binding with
+                                    permission_mode = mode } }
+
+                    let bypass =
+                        ClientState.create "/tmp" "main"
+                        |> receive (withMode SessionPermissionMode.Bypass)
+
+                    let entering, _ = act ClientAction.TogglePlanMode bypass
+
+                    Expect.isNone
+                        (ClientState.conversation entering).previousPermissionMode
+                        "Bypass is not saved for automatic restoration"
+
+                    let plan = receive (withMode SessionPermissionMode.Plan) entering
+                    let _, effects = act ClientAction.TogglePlanMode plan
+
+                    let left =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, binding))) ->
+                                binding.permission_mode
+                            | _ -> None)
+
+                    Expect.equal left SessionPermissionMode.Auto "leave Plan in Auto"
+
+                testCase "a changed Session permission mode is confirmed with a typed draft"
                 <| fun () ->
                     let receive notification state =
                         ClientTransition.update (ClientEvent.Received notification) state |> fst
@@ -681,7 +756,15 @@ let tests =
                     let bound =
                         ClientState.create "/tmp" "main" |> receive (Notification.Session session)
 
-                    let requesting, effects = act ClientAction.CyclePermissionMode bound
+                    let typed, _ =
+                        act
+                            (ClientAction.SetEditor(
+                                EditorKey.Message "main",
+                                Galatea.Terminal.TextEditor("still typing")
+                            ))
+                            bound
+
+                    let requesting, effects = act ClientAction.CyclePermissionMode typed
 
                     let id =
                         effects
@@ -693,19 +776,23 @@ let tests =
                         { session with
                             binding =
                                 { session.binding with
-                                    permission_mode = SessionPermissionMode.Ask } }
+                                    permission_mode = SessionPermissionMode.Plan } }
 
                     let observed = requesting |> receive (Notification.Session snapshot)
                     Expect.isTrue (observed.pending.ContainsKey id) "binding awaits acceptance"
+                    Expect.equal observed.feedback.transient (Some "Permission mode: plan.") "the change is reported"
 
                     let accepted =
                         observed
                         |> receive (Notification.Accepted(id, session.session, "control-" + id, 0L))
 
                     Expect.isFalse (accepted.pending.ContainsKey id) "acceptance removes the pending binding"
-                    Expect.isNone accepted.feedback.transient "binding receipt leaves transient feedback empty"
-                    Expect.isNone accepted.notice "binding receipt leaves the notice empty"
-                    Expect.stringContains (ClientBottomPane.supporting 120 accepted).text "ask" "idle footer"
+                    Expect.equal (ClientState.composerEditor accepted).Text "still typing" "acceptance keeps the draft"
+
+                    Expect.stringContains
+                        (ClientBottomPane.supporting 120 accepted).text
+                        "Permission mode: plan."
+                        "footer confirms the permission mode with a draft"
 
                 testCase "typed binding controls preserve omitted set and cleared effort"
                 <| fun () ->

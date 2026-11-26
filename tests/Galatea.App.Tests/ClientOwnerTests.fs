@@ -273,7 +273,8 @@ let tests =
                   let model = Path.Combine(Path.GetTempPath(), "avatar.pmx")
 
                   let preferences: ClientPreferences =
-                      { avatar = Some(AvatarSettingFields.defaultsForModel model) }
+                      { ClientPreferences.defaults with
+                          avatar = Some(AvatarSettingFields.defaultsForModel model) }
 
                   let error =
                       Expect.throwsC (fun () -> ClientPreferences.save path preferences |> ignore) (fun failure ->

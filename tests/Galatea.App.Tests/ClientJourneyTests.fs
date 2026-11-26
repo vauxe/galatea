@@ -302,8 +302,8 @@ let tests =
                             | Request.Control(_, ControlRequest.Bind("keys", change)) ->
                                 Expect.equal
                                     change.permission_mode
-                                    (Some SessionPermissionMode.Auto)
-                                    "Shift+Tab selects Auto"
+                                    (Some SessionPermissionMode.Plan)
+                                    "Shift+Tab selects Plan"
                             | other -> failtestf "Expected permission binding, got %A" other
 
                             do!
@@ -313,10 +313,10 @@ let tests =
                                         { session with
                                             binding =
                                                 { session.binding with
-                                                    permission_mode = SessionPermissionMode.Auto } })
+                                                    permission_mode = SessionPermissionMode.Plan } })
                                     cancellation
 
-                            do! presentation.WaitFor("auto", cancellation) |> waitUnit
+                            do! presentation.WaitFor("Plan · read-only", cancellation) |> waitUnit
                             presentation.Push("\u001bp")
 
                             let! model = read reader cancellation
@@ -1739,7 +1739,7 @@ let tests =
                                         do!
                                             send
                                                 writer
-                                                (Notification.Accepted(reqId, "sess-gate", "ans-1", 1L))
+                                                (Notification.Accepted(reqId, "sess-gate", "a1/call-approve", 1L))
                                                 cancellation
                                     | other -> failtestf "Expected Approve once answer request, got %A" other
 
@@ -2013,15 +2013,21 @@ let tests =
                                         "Escape returns to the originating Config row"
 
                                     let statusTab = "status:button:tab:status"
+                                    let contextTab = "context:button:tab:context"
                                     let configTab = "settings:button:tab:settings"
-                                    presentation.Push("\u001b[1;3D")
-                                    do! presentation.WaitForFocusedMetric(statusTab, cancellation)
-                                    presentation.Push("\u001b[C")
-                                    do! presentation.WaitForFocusedMetric(configTab, cancellation)
-                                    presentation.Push("\u001b[D")
-                                    do! presentation.WaitForFocusedMetric(statusTab, cancellation)
-                                    presentation.Push("\u001b[1;3C")
-                                    do! presentation.WaitForFocusedMetric(configTab, cancellation)
+
+                                    for chord, tab in
+                                        [ "\u001b[1;3D", contextTab
+                                          "\u001b[1;3D", statusTab
+                                          "\u001b[C", contextTab
+                                          "\u001b[C", configTab
+                                          "\u001b[D", contextTab
+                                          "\u001b[D", statusTab
+                                          "\u001b[1;3C", contextTab
+                                          "\u001b[1;3C", configTab ] do
+                                        presentation.Push chord
+                                        do! presentation.WaitForFocusedMetric(tab, cancellation)
+
                                     presentation.Push("\u001b[B")
 
                                     do!
@@ -2039,6 +2045,8 @@ let tests =
                                         )
 
                                     presentation.Push("\u001b[1;3D")
+                                    do! presentation.WaitForFocusedMetric(contextTab, cancellation)
+                                    presentation.Push("\u001b[1;3D")
                                     do! presentation.WaitForFocusedMetric(statusTab, cancellation)
 
                                     // Top-level Status: Ctrl+C closes back to composer.
@@ -2051,7 +2059,7 @@ let tests =
                                         "Top-level Status closed to composer"
                                 })
                     }
-                testCaseTask "in-place rewind keeps timeline visible and Down+Enter forks before the selected prompt"
+                testCaseTask "in-place rewind keeps timeline visible and can fork before the selected prompt"
                 <| fun () ->
                     task {
                         do!
@@ -2116,7 +2124,7 @@ let tests =
                                     presentation.Push("/Edit previous prompt\r")
 
                                     do!
-                                        presentation.WaitFor("workspace files are not reverted", cancellation)
+                                        presentation.WaitFor("Restore a prior prompt to the composer", cancellation)
                                         |> waitUnit
 
                                     do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
@@ -2125,7 +2133,8 @@ let tests =
                                         (presentation.ScreenContains "first answer")
                                         "in-place Rewind keeps conversation timeline visible"
 
-                                    presentation.Push("\u001b[B\r")
+                                    do! presentation.TabToMetric("rewind:button:fork-before-prompt", cancellation)
+                                    presentation.Push "\r"
                                     let! forkReq = read reader cancellation
 
                                     match forkReq with

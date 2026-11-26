@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.Net.Sockets
 open System.Runtime.InteropServices
 open System.Text
 open System.Text.Json
@@ -12,10 +13,12 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Agent
+open Galatea.App.Backend
 open Galatea.App.Providers
+open Galatea.App.Tools
 open Galatea.App.Transport
+open Galatea.Protocol
 open Expecto
-open Microsoft.Data.Sqlite
 
 [<DllImport("libc", SetLastError = true)>]
 extern int private kill(int pid, int signal)
@@ -56,34 +59,23 @@ let private alive pid =
 let private start = Fixtures.startApp
 
 type private Client(data, work) =
-    let child = start data work [ "attach" ]
-    let errors = child.StandardError.ReadToEndAsync()
-    let events = Channel.CreateUnbounded<JsonElement>()
-    let mutable closed = false
+    let socket =
+        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
-    let pump =
-        task {
-            try
-                let mutable reading = true
+    let stream =
+        try
+            socket.Connect(UnixDomainSocketEndPoint(Fixtures.sharedSocketPath data))
+            new NetworkStream(socket, ownsSocket = true)
+        with _ ->
+            socket.Dispose()
+            reraise ()
 
-                while reading do
-                    let! line = child.StandardOutput.ReadLineAsync()
+    let reader = new StreamReader(stream, Encoding.UTF8, leaveOpen = true)
+    let writer = new StreamWriter(stream, UTF8Encoding(false))
 
-                    match Option.ofObj line with
-                    | None -> reading <- false
-                    | Some line -> events.Writer.TryWrite(parse line) |> ignore
-
-                events.Writer.TryComplete() |> ignore
-            with error ->
-                events.Writer.TryComplete error |> ignore
-                return raise error
-        }
-
-    member _.Pid = child.Id
-
-    member _.SendRaw line =
-        child.StandardInput.WriteLine(line: string)
-        child.StandardInput.Flush()
+    member _.SendRaw(line: string) =
+        writer.WriteLine line
+        writer.Flush()
 
     member this.Send(value: obj) =
         this.SendRaw(JsonSerializer.Serialize value)
@@ -94,7 +86,14 @@ type private Client(data, work) =
             let mutable found = None
 
             while found.IsNone do
-                let! event = events.Reader.ReadAsync(timeout.Token).AsTask()
+                let! line = reader.ReadLineAsync timeout.Token
+
+                let event =
+                    parse (
+                        line
+                        |> Option.ofObj
+                        |> Option.defaultWith (fun () -> failtest "Host closed the socket.")
+                    )
 
                 if predicate event then
                     found <- Some event
@@ -131,52 +130,13 @@ type private Client(data, work) =
         }
 
     member _.Close() =
-        task {
-            if not closed then
-                closed <- true
-                let awaited5 = child.StandardInput.Close()
-                awaited5
-                let! awaited2 = Galatea.TestSupport.TestWait.ForExit(child, 10000)
-                Expect.isTrue (awaited2) "open exits after receipts"
-                let! awaited6 = errors
-                Expect.equal child.ExitCode 0 (awaited6)
-                return! pump.WaitAsync(TimeSpan.FromSeconds 2.)
-        }
+        try
+            writer.Dispose()
+        finally
+            reader.Dispose()
 
-    member _.Remaining() =
-        let remaining = ResizeArray<JsonElement>()
-        let mutable event = Unchecked.defaultof<JsonElement>
-
-        while events.Reader.TryRead(&event) do
-            remaining.Add event
-
-        Seq.toList remaining
-
-    interface IAsyncDisposable with
-        member _.DisposeAsync() =
-            ValueTask(
-                task {
-                    if not child.HasExited then
-                        child.Kill(true)
-                        do! Galatea.TestSupport.TestWait.Exit(child)
-
-                    let awaited8 = child.Dispose()
-                    return awaited8
-                }
-                :> Task
-            )
-
-let private count database sql =
-    use connection =
-        new SqliteConnection(
-            SqliteConnectionStringBuilder(DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false)
-                .ToString()
-        )
-
-    connection.Open()
-    use command = connection.CreateCommand()
-    command.CommandText <- sql
-    unbox<int64> (command.ExecuteScalar())
+    interface IDisposable with
+        member this.Dispose() = this.Close()
 
 let private withDirectory action =
     task {
@@ -191,13 +151,13 @@ let private withDirectory action =
             Directory.Delete(root, true)
     }
 
-let private command data work arguments =
+let private commandWithInput data work arguments (input: string) =
     task {
         use child = start data work arguments
         let output = child.StandardOutput.ReadToEndAsync()
         let errors = child.StandardError.ReadToEndAsync()
-        let awaited14 = child.StandardInput.Close()
-        awaited14
+        do! child.StandardInput.WriteAsync input
+        child.StandardInput.Close()
 
         return!
             (Galatea.TestSupport.withAsyncCleanup
@@ -216,6 +176,8 @@ let private command data work arguments =
                             return! Galatea.TestSupport.TestWait.Exit(child)
                     }))
     }
+
+let private command data work arguments = commandWithInput data work arguments ""
 
 let private stopHost (child: Process) =
     task {
@@ -247,8 +209,18 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" "$version"
       ;;
     *'"tools/list"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id"
+      case "$mode" in
+        tool) tools='[{"name":"hold","description":"Held call","inputSchema":{"type":"object"}}]' ;;
+        replacement) tools='[{"name":"updated","description":"Replacement tool","inputSchema":{"type":"object"}}]' ;;
+        *) tools='[]' ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$tools"
       if [ "$mode" = busy ]; then sleep 30; fi
+      ;;
+    *'"tools/call"'*)
+      printf '%s\n' "$$" > "$1.calling"
+      while [ ! -e "$4" ]; do sleep 0.01; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"old mount completed"}]}}\n' "$id"
       ;;
   esac
 done
@@ -267,16 +239,1093 @@ let private answered (store: Galatea.Agent.Store) (session: Galatea.Agent.Sessio
         | Galatea.Agent.MessageBody.Assistant _ -> true
         | _ -> false)
 
-/// The store retains its Sessions and the application lock can be taken again.
-let private expectReleased (data: string) expected message =
-    use _claim = BackendDiscovery.claimSupervisor data |> Result.defaultWith failtest
-    use store = agentStore data
-    Expect.equal (store.Sessions().Length) expected message
+let private cliTests =
+    testList
+        "print CLI/unit"
+        [ testCase "print flags parse to typed selections, output formats, and overrides"
+          <| fun () ->
+              let cwd = Directory.GetCurrentDirectory()
+              let parse args = CliArgs.parse cwd (List.toArray args)
+
+              let parsed args =
+                  parse args |> Result.defaultWith failtest
+
+              for print, format, expected in
+                  [ "-p", "text", PrintFormat.Text
+                    "--print", "json", PrintFormat.Json
+                    "-p", "stream-json", PrintFormat.StreamJson ] do
+                  match parsed [ print; "--output-format"; format; "--"; "-prompt" ] with
+                  | CliInvocation.Print options ->
+                      Expect.equal options.format expected "format"
+                      Expect.equal options.prompt (Some "-prompt") "end of option parsing"
+                  | _ -> failtest "Expected a print invocation."
+
+              for flag in [ "-c"; "--continue" ] do
+                  match parsed [ flag; "--workdir"; "." ] with
+                  | CliInvocation.Attach(SessionSelection.ContinueWorkdir workdir) ->
+                      Expect.equal workdir (Path.GetFullPath cwd) "target directory is canonical"
+                  | _ -> failtest "Expected an interactive continue."
+
+              for flag in [ "-r"; "--resume" ] do
+                  Expect.equal
+                      (parsed [ flag; "saved" ])
+                      (CliInvocation.Attach(SessionSelection.Resume "saved"))
+                      "interactive resume"
+
+              match
+                  parsed
+                      [ "-p"
+                        "-r"
+                        "saved"
+                        "prompt"
+                        "--workdir"
+                        "."
+                        "--provider"
+                        "mock"
+                        "--model"
+                        "chosen"
+                        "--effort"
+                        "high"
+                        "--permission-mode"
+                        "plan"
+                        "--max-budget"
+                        "123" ]
+              with
+              | CliInvocation.Print options ->
+                  Expect.equal options.selection (SessionSelection.Resume "saved") "execution targets a stored Session"
+                  Expect.equal options.binding.workdir (Some cwd) "canonical override"
+                  Expect.equal options.binding.provider (Some "mock") "provider"
+                  Expect.equal options.binding.model (Some "chosen") "model"
+                  Expect.equal options.binding.reasoning_effort (Some(Some "high")) "effort"
+                  Expect.equal options.binding.permission_mode (Some Galatea.Protocol.SessionPermissionMode.Plan) "mode"
+                  Expect.equal options.budget (Some 123L) "budget"
+                  Expect.equal options.format PrintFormat.Text "default output"
+              | _ -> failtest "Expected a print invocation."
+
+              for bad in
+                  [ [ "-p"; "-c"; "-r"; "saved" ]
+                    [ "--output-format"; "json"; "-c" ]
+                    [ "-p"; "--output-format"; "csv" ]
+                    [ "-r" ]
+                    [ "-c"; "--model"; "chosen" ]
+                    [ "-p"; "--permission-mode"; "unknown" ]
+                    [ "-p"; "--max-budget"; "0" ]
+                    [ "-p"; "--max-budget"; "9223372036854775808" ]
+                    [ "-p"; "--workdir"; "missing-directory-56391" ] ] do
+                  Expect.isError (parse bad) (sprintf "refused arguments %A" bad) ]
+
+let private printAdmissionTests =
+    testCaseTask "print sends no Cancel after a local send refusal or EOF during admission or retained text"
+    <| fun () ->
+        task {
+            for stage in [ "local refusal"; "admission"; "retained text" ] do
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                use output = new StringWriter()
+                let incoming = Channel.CreateUnbounded<Notification>()
+                let sent = ConcurrentQueue<Request>()
+
+                let connection =
+                    { new IClientConnection with
+                        member _.Read token =
+                            task {
+                                let! ready = incoming.Reader.WaitToReadAsync(token)
+
+                                return
+                                    if ready then
+                                        Some(Ok(incoming.Reader.TryRead() |> snd))
+                                    else
+                                        None
+                            }
+
+                        member _.Reconnect _ =
+                            Task.FromResult(Error "unexpected reconnect")
+
+                        member _.Close() = Task.CompletedTask
+
+                        member _.Send(request, _) =
+                            sent.Enqueue request
+
+                            match request with
+                            | Request.Subscribe(id, _) ->
+                                incoming.Writer.TryWrite(Notification.Subscribed(id, Some "session")) |> ignore
+                                Task.FromResult(Ok())
+                            | Request.Message message when stage = "local refusal" ->
+                                Task.FromResult(
+                                    Error
+                                        { id = Some message.id
+                                          session = None
+                                          code = ProblemCode.TooLarge
+                                          text = "local refusal" }
+                                )
+                            | Request.Message message when stage = "retained text" ->
+                                let retained =
+                                    MessageContent.Assistant(
+                                        { parts = []
+                                          part_count = 1
+                                          complete = false },
+                                        None,
+                                        []
+                                    )
+
+                                [ Notification.Accepted(message.id, "session", "input", 1L)
+                                  Notification.Message(HistoryResponseFixtures.user "session" "input" None 1L "ok")
+                                  Notification.Message
+                                      { session = "session"
+                                        id = "assistant"
+                                        parent = Some "input"
+                                        sequence = 2L
+                                        body = retained } ]
+                                |> List.iter (fun notification -> incoming.Writer.TryWrite notification |> ignore)
+
+                                Task.FromResult(Ok())
+                            | Request.Message _
+                            | Request.ReadHistory _ ->
+                                incoming.Writer.TryComplete() |> ignore
+                                Task.FromResult(Ok())
+                            | Request.Control(id, ControlRequest.Cancel _) ->
+                                incoming.Writer.TryWrite(Notification.Accepted(id, "session", "", 0L)) |> ignore
+                                Task.FromResult(Ok())
+                            | _ -> failtest "unexpected request" }
+
+                let options =
+                    match CliArgs.parse (Directory.GetCurrentDirectory()) [| "-p"; "ok" |] with
+                    | Ok(CliInvocation.Print options) -> options
+                    | _ -> failtest "expected print options"
+
+                let! result =
+                    PrintClient.run
+                        options
+                        "ok"
+                        (PrintClient.RunOutput(options.format, output))
+                        connection
+                        deadline.Token
+
+                Expect.equal
+                    result
+                    (Error(
+                        if stage = "local refusal" then
+                            "local refusal"
+                        else
+                            "The host closed the connection."
+                    ))
+                    "preserve the admission error"
+
+                Expect.equal
+                    (sent
+                     |> Seq.map (function
+                         | Request.Subscribe _ -> "subscribe"
+                         | Request.Message _ -> "message"
+                         | Request.ReadHistory(_, { view = HistoryReadView.RecordText _ }) -> "record_text"
+                         | _ -> "unexpected")
+                     |> Seq.toList)
+                    [ "subscribe"
+                      "message"
+                      if stage = "retained text" then
+                          "record_text" ]
+                    "no Cancel was sent"
+        }
+
+let private printProcessTests =
+    testList
+        "print CLI/e2e"
+        [ testCaseTask "print continue and resume refuse a Session already waiting or running"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      for busy in [ "waiting"; "running" ] do
+                          let data = Path.Combine(root, busy)
+
+                          let question =
+                              { id = "pause"
+                                name = "ask_user"
+                                arguments = """{"question":"Original approval?"}""" }
+
+                          use provider =
+                              new MockProviderServer(?toolCall = (if busy = "waiting" then Some question else None))
+
+                          provider.Configure data
+                          use host = start data root [ "host" ]
+
+                          do!
+                              Galatea.TestSupport.withAsyncCleanup
+                                  (fun () ->
+                                      task {
+                                          let! ready = host.StandardError.ReadLineAsync()
+                                          Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                          use client = new Client(data, root)
+
+                                          let! _ =
+                                              client.Message
+                                                  "original"
+                                                  "shared"
+                                                  (if busy = "waiting" then "ask" else "hold-response")
+
+                                          let! _ =
+                                              client.Until(fun event ->
+                                                  text "kind" event = "session"
+                                                  && text "state" (event.GetProperty "snapshot") = busy)
+
+                                          if busy = "running" then
+                                              do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                          let! originals = client.Sessions "original-state"
+                                          let original = List.exactlyOne originals
+
+                                          for selection in [ [ "-c" ]; [ "-r"; "shared" ] ] do
+                                              let! code, _, errors =
+                                                  command
+                                                      data
+                                                      root
+                                                      ([ "-p" ]
+                                                       @ selection
+                                                       @ [ "--model"
+                                                           "changed"
+                                                           "--max-budget"
+                                                           "17"
+                                                           "do not queue" ])
+
+                                              Expect.equal code 2 errors
+
+                                              Expect.stringContains
+                                                  errors
+                                                  (if busy = "waiting" then
+                                                       "Original approval?"
+                                                   else
+                                                       "Session is currently running")
+                                                  "busy Session is explained"
+
+                                          let! current = client.Sessions "current"
+                                          let snapshot = List.exactlyOne current
+                                          Expect.equal (text "state" snapshot) busy "the interactive turn is intact"
+                                          Expect.equal (text "head" snapshot) (text "head" original) "no head change"
+
+                                          Expect.equal
+                                              (text "model" (snapshot.GetProperty "binding"))
+                                              (text "model" (original.GetProperty "binding"))
+                                              "no override"
+
+                                          Expect.isFalse
+                                              (snapshot.TryGetProperty("budget_limit") |> fst)
+                                              "no budget override"
+
+                                          use store = agentStore data
+                                          let session = store.OpenRootSessions() |> List.exactlyOne
+
+                                          Expect.isEmpty
+                                              (store.Log session.id |> List.filter _.queued)
+                                              "no orphaned input"
+                                      })
+                                  (fun () ->
+                                      provider.Release()
+                                      stopHost host)
+                  })
+
+          testCaseTask "print starts the shared host and supports text JSON NDJSON continue and resume"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      let data = Path.Combine(root, "data")
+                      let other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName
+                      use provider = new MockProviderServer()
+                      provider.Configure data
+
+                      do!
+                          Galatea.TestSupport.withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! code, body, errors =
+                                          commandWithInput data root [ "-p"; "question" ] "guide"
+
+                                      Expect.equal code 0 errors
+
+                                      Expect.equal
+                                          body
+                                          "Mock reply: guide\n\nquestion\n"
+                                          "combined input and streamed text"
+
+                                      let! code, body, errors =
+                                          command
+                                              data
+                                              root
+                                              [ "--print"
+                                                "--output-format"
+                                                "json"
+                                                "--max-budget"
+                                                "1000"
+                                                "remember" ]
+
+                                      Expect.equal code 0 errors
+                                      let json = parse body
+                                      let id = text "session_id" json |> nonNull
+                                      let selector = text "selector" json |> nonNull
+                                      Expect.equal (text "status" json) "ok" body
+                                      Expect.equal (text "text" json) "Mock reply: remember" "text occurs once"
+                                      Expect.equal (json.GetProperty("tokens_charged").GetInt64()) 20L "root spend"
+
+                                      let! code, _, errors = command data other [ "-p"; "other directory" ]
+                                      Expect.equal code 0 errors
+
+                                      let alias = Path.Combine(other, "root")
+                                      Directory.CreateSymbolicLink(alias, root) |> ignore
+
+                                      let! code, body, errors =
+                                          command
+                                              data
+                                              other
+                                              [ "-p"
+                                                "-c"
+                                                "--workdir"
+                                                alias
+                                                "--output-format"
+                                                "json"
+                                                "continue" ]
+
+                                      Expect.equal code 0 errors
+
+                                      Expect.equal
+                                          (text "session_id" (parse body))
+                                          id
+                                          "newest matching canonical directory"
+
+                                      Expect.equal
+                                          ((parse body).GetProperty("tokens_charged").GetInt64())
+                                          40L
+                                          "same root spend"
+
+                                      let! code, body, errors =
+                                          commandWithInput
+                                              data
+                                              other
+                                              [ "-p"; "--resume"; selector; "--output-format"; "stream-json" ]
+                                              "resume stdin"
+
+                                      Expect.equal code 0 errors
+
+                                      let events =
+                                          body.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map parse
+
+                                      let kinds = events |> Array.map (text "kind")
+
+                                      for kind in [ "accepted"; "message"; "delta"; "session" ] do
+                                          Expect.contains kinds kind "stream uses canonical notifications"
+
+                                      Expect.equal
+                                          (text "session" events[0])
+                                          id
+                                          "receipt names the explicitly resumed Session"
+
+                                      Expect.equal
+                                          (text "state" ((Array.last events).GetProperty("snapshot")))
+                                          "idle"
+                                          "last notification settles the turn"
+
+                                      let empty = Directory.CreateDirectory(Path.Combine(root, "empty")).FullName
+                                      let! code, body, errors = command data empty [ "-p"; "--continue"; "missing" ]
+                                      Expect.equal code 2 errors
+                                      Expect.equal body "" "no blank Session or output"
+
+                                      Expect.stringContains
+                                          errors
+                                          ("No open Session in " + empty + " to continue.")
+                                          "explicit no-match diagnostic"
+
+                                      let! code, _, errors = command data root [ "-p" ]
+                                      Expect.equal code 2 errors
+                                      Expect.stringContains errors "Provide a prompt" "blank prompt and EOF refused"
+                                  })
+                              (fun () ->
+                                  task {
+                                      let! code, _, errors = command data root [ "stop" ]
+                                      Expect.equal code 0 errors
+                                  })
+                  })
+
+          testCaseTask "print falls back to committed text when the provider emits no deltas"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      let data = Path.Combine(root, "data")
+                      use provider = new MockProviderServer(emitDeltas = false)
+                      provider.Configure data
+                      use host = start data root [ "host" ]
+                      let! ready = host.StandardError.ReadLineAsync()
+                      Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+
+                      do!
+                          Galatea.TestSupport.withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let prompt = "UTF-8 " + String.replicate 8000 "你好"
+                                      let! code, body, errors = commandWithInput data root [ "--print" ] prompt
+                                      Expect.equal code 0 errors
+
+                                      Expect.equal
+                                          body
+                                          ("Mock reply: " + prompt + "\n")
+                                          "reads the full committed text beyond its preview"
+                                  })
+                              (fun () -> stopHost host)
+                  })
+
+          testCaseTask "print cancels permissions and user questions before disconnecting"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      for name, args, blocked in
+                          [ "ask_user", """{"question":"Continue processing?"}""", "Continue processing?"
+                            "write",
+                            JsonSerializer.Serialize
+                                {| path = Path.Combine(root, "outside")
+                                   content = "blocked" |},
+                            "Authorize write" ] do
+                          let data = Path.Combine(root, name)
+                          let work = Directory.CreateDirectory(Path.Combine(root, "work-" + name)).FullName
+
+                          use provider =
+                              new MockProviderServer(
+                                  toolCall =
+                                      { id = "pause"
+                                        name = name
+                                        arguments = args }
+                              )
+
+                          provider.Configure data
+                          use host = start data work [ "host" ]
+
+                          do!
+                              Galatea.TestSupport.withAsyncCleanup
+                                  (fun () ->
+                                      task {
+                                          let! ready = host.StandardError.ReadLineAsync()
+                                          Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+
+                                          let! code, body, errors =
+                                              command
+                                                  data
+                                                  work
+                                                  [ "-p"
+                                                    "--permission-mode"
+                                                    "ask"
+                                                    "--output-format"
+                                                    "json"
+                                                    "gate" ]
+
+                                          Expect.equal code 2 errors
+                                          Expect.stringContains errors blocked "stderr identifies the prompt"
+                                          let json = parse body
+                                          Expect.equal (text "status" json) "error" body
+
+                                          Expect.stringContains
+                                              (text "error" json |> nonNull)
+                                              blocked
+                                              "JSON carries the blocked prompt"
+
+                                          use client = new Client(data, work)
+
+                                          let! settled =
+                                              client.Until(fun event ->
+                                                  text "kind" event = "session"
+                                                  && text "state" (event.GetProperty "snapshot") = "idle")
+
+                                          let snapshot = settled.GetProperty "snapshot"
+
+                                          Expect.isFalse
+                                              (snapshot.TryGetProperty("question") |> fst)
+                                              "shared host has no orphan prompt"
+
+                                          Expect.equal
+                                              provider.RequestCount
+                                              1
+                                              "interruption never resumes model execution"
+
+                                          Expect.isFalse
+                                              (File.Exists(Path.Combine(root, "outside")))
+                                              "approval did not run"
+                                      })
+                                  (fun () -> stopHost host)
+                  })
+
+          testCaseTask "SIGTERM cancels a live print turn and leaves the host available"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      let data = Path.Combine(root, "data")
+                      use provider = new MockProviderServer()
+                      provider.Configure data
+                      use host = start data root [ "host" ]
+
+                      do!
+                          Galatea.TestSupport.withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! ready = host.StandardError.ReadLineAsync()
+                                      Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                      use child = start data root [ "-p"; "hold-response" ]
+                                      child.StandardInput.Close()
+                                      let errors = child.StandardError.ReadToEndAsync()
+
+                                      do!
+                                          Galatea.TestSupport.withAsyncCleanup
+                                              (fun () ->
+                                                  task {
+                                                      do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 10.)
+
+                                                      Expect.equal
+                                                          (kill (child.Id, 15))
+                                                          0
+                                                          "signal sent to the print client"
+
+                                                      do! Galatea.TestSupport.TestWait.Exit child
+                                                      let! errors = errors
+                                                      Expect.equal child.ExitCode 2 errors
+                                                      Expect.stringContains errors "interrupted" "signal diagnostic"
+                                                      provider.Release()
+
+                                                      use client = new Client(data, root)
+
+                                                      let! _ =
+                                                          client.Until(fun event ->
+                                                              text "kind" event = "session"
+                                                              && text "state" (event.GetProperty "snapshot") = "idle")
+
+                                                      Expect.isFalse host.HasExited "shared host stays up"
+                                                  })
+                                              (fun () -> stopHost child)
+                                  })
+                              (fun () -> stopHost host)
+                  }) ]
+
+let private suspendedRetirementTest =
+    testCaseTask "host shutdown releases retired MCP mounts held by a suspended permission turn"
+    <| fun () ->
+        withDirectory (fun root ->
+            task {
+                let data = Path.Combine(root, "data")
+                let pidFile = Path.Combine(root, "retired.pid")
+                let childPidFile = Path.Combine(root, "retired-child.pid")
+                let script = Path.Combine(root, "mcp.sh")
+                File.WriteAllText(script, mcpFixtureScript)
+
+                use provider =
+                    new MockProviderServer(
+                        toolCall =
+                            { id = "pending"
+                              name = "mcp__fixture__hold"
+                              arguments = "{}" }
+                    )
+
+                Directory.CreateDirectory data |> ignore
+                let configPath = Config.configurationPath data
+
+                File.WriteAllText(
+                    configPath,
+                    JsonSerializer.Serialize
+                        {| providers = provider.Providers
+                           model = provider.ModelConfig
+                           permissions = {| mode = "ask" |}
+                           mcp =
+                            [ {| prefix = "fixture"
+                                 command = "/bin/sh"
+                                 args = [ script; pidFile; "tool"; childPidFile; Path.Combine(root, "release") ]
+                                 required = true |} ] |}
+                )
+
+                use host = start data root [ "host" ]
+
+                do!
+                    Galatea.TestSupport.withAsyncCleanup
+                        (fun () ->
+                            task {
+                                let! ready = host.StandardError.ReadLineAsync()
+                                Expect.stringContains (nonNull ready) "Host ready." "host mounted the fixture"
+                                use client = new Client(data, root)
+                                let! _ = client.Message "prompt" "shared" "Start the MCP tool"
+
+                                let! _ =
+                                    client.Until(fun event ->
+                                        text "kind" event = "session"
+                                        && text "state" (event.GetProperty "snapshot") = "waiting")
+
+                                let pid = File.ReadAllText pidFile |> Int32.Parse
+                                let childPid = File.ReadAllText childPidFile |> Int32.Parse
+                                Expect.isFalse (File.Exists(pidFile + ".calling")) "the tool waits for permission"
+
+                                let saved = Json.Nodes.JsonNode.Parse(File.ReadAllText configPath) |> nonNull
+                                saved["mcp"] <- Json.Nodes.JsonArray()
+                                File.WriteAllText(configPath, saved.ToJsonString())
+
+                                client.Send
+                                    {| kind = "settings"
+                                       id = "retire"
+                                       operation = "reload" |}
+
+                                let! reply = client.Until(hasId "retire")
+                                Expect.equal (text "kind" reply) "settings" (reply.GetRawText())
+
+                                Expect.isTrue
+                                    (alive pid && alive childPid)
+                                    "the suspended turn holds the retired mount"
+
+                                Expect.equal (kill (host.Id, 15)) 0 "request host shutdown"
+                                let! exited = Galatea.TestSupport.TestWait.ForExit(host, 4000)
+                                Expect.isTrue exited "shutdown completes before the retirement timeout"
+                                Expect.equal host.ExitCode 0 "shutdown succeeds"
+
+                                Expect.isFalse
+                                    (alive pid || alive childPid)
+                                    "the retired MCP process group was reaped"
+                            })
+                        (fun () -> stopHost host)
+            })
+
+let private forcedRetirementTest =
+    testCaseTask "ToolSet closes retired MCP processes at shutdown even if their drain never completes"
+    <| fun () ->
+        withDirectory (fun root ->
+            task {
+                let pidFile = Path.Combine(root, "retired.pid")
+                let childPidFile = Path.Combine(root, "retired-child.pid")
+                let script = Path.Combine(root, "mcp.sh")
+                File.WriteAllText(script, mcpFixtureScript)
+
+                let sandbox =
+                    Sandbox.requireLinux (fun _ -> true) "/usr/bin" root
+                    |> Result.defaultWith failtest
+
+                let mount =
+                    { prefix = "fixture"
+                      required = true
+                      auth = None
+                      discoveryTimeout = TimeSpan.FromSeconds 3.
+                      callTimeout = TimeSpan.FromSeconds 30.
+                      transport =
+                        McpMountTransport.Stdio(
+                            1024 * 1024,
+                            "/bin/sh",
+                            [ script; pidFile; "tool"; childPidFile; Path.Combine(root, "release") ],
+                            Set.empty
+                        ) }
+
+                let options =
+                    { shell = sandbox
+                      shellEnvironment = fun _ -> Set.empty, Set.empty
+                      hooks = fun () -> HooksConfiguration.empty
+                      mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
+                      fileRead = Composition.readFile
+                      webRedirectDecision = fun _ _ -> Decision.Ask
+                      prepareImage = fun _ -> failtest "The fixture has no images."
+                      mcp = [ mount ]
+                      skillDirectories = [] }
+
+                let! created = ToolSet.create options CancellationToken.None
+                use tools = created |> Result.defaultWith failtest
+                let pid = File.ReadAllText pidFile |> Int32.Parse
+                let childPid = File.ReadAllText childPidFile |> Int32.Parse
+
+                let context =
+                    { session = SessionId "fixture"
+                      turn = MessageId "turn"
+                      settings =
+                        { providerProfile = None
+                          instructions = None
+                          model = "fixture"
+                          effort = None
+                          directory = root
+                          tools = Set.empty
+                          mode = PermissionMode.Bypass }
+                      directory = root
+                      sessionDirectory = root
+                      reviewedPath = None
+                      commitObservation = fun commit -> commit ()
+                      yieldTurn = ignore
+                      write = ignore
+                      save = fun _ _ -> failtest "The fixture has no files." }
+
+                let adapter =
+                    tools.tools |> List.find (fun tool -> tool.spec.name = "mcp__fixture__hold")
+
+                let running = adapter.run context "{}" CancellationToken.None
+
+                let blocked =
+                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                try
+                    do! waitUntil "retiring MCP call starts" (fun () -> File.Exists(pidFile + ".calling"))
+
+                    let! result =
+                        tools.reload
+                            []
+                            (fun _ _ publish ->
+                                publish ()
+                                blocked.Task)
+                            CancellationToken.None
+
+                    Expect.isOk result "the mount is retired"
+                    Expect.isTrue (alive pid && alive childPid) "retirement waits before shutdown"
+                    do! (tools.close ()).WaitAsync(TimeSpan.FromSeconds 9.)
+                    Expect.isFalse blocked.Task.IsCompleted "the original drain remains blocked"
+                    Expect.isFalse (alive pid || alive childPid) "shutdown force-closes the process group"
+
+                    match! running.WaitAsync(TimeSpan.FromSeconds 1.) with
+                    | Outcome.Failed _ -> ()
+                    | outcome -> failtestf "Expected the forced close to end the call, got %A." outcome
+                finally
+                    blocked.TrySetResult() |> ignore
+            })
+
+let private reloadProcessTests =
+    testList
+        "live tools/e2e"
+        [ testCaseTask "MCP changes reuse, replace and drain mounts while Skills refresh open root Sessions"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      let data = Path.Combine(root, "data")
+                      let oldPid = Path.Combine(root, "old.pid")
+                      let replacementPid = Path.Combine(root, "replacement.pid")
+                      let provisionalPid = Path.Combine(root, "provisional.pid")
+                      let badPid = Path.Combine(root, "bad.pid")
+                      let release = Path.Combine(root, "release")
+                      let server = Path.Combine(root, "mcp.sh")
+                      File.WriteAllText(server, mcpFixtureScript)
+
+                      let mount prefix pid mode =
+                          {| prefix = prefix
+                             command = "/bin/sh"
+                             args = [ server; pid; mode; ""; release ]
+                             required = true |}
+
+                      let original = mount "fixture" oldPid "tool"
+                      let replacement = mount "fixture" replacementPid "replacement"
+                      let oldTool = "mcp__fixture__hold"
+                      let newTool = "mcp__fixture__updated"
+
+                      use provider =
+                          new MockProviderServer(
+                              toolCall =
+                                  { id = "mcp-call"
+                                    name = oldTool
+                                    arguments = "{}" }
+                          )
+
+                      provider.Configure data
+                      use host = start data root [ "host" ]
+
+                      do!
+                          Galatea.TestSupport.withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! ready = host.StandardError.ReadLineAsync()
+                                      Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                      use client = new Client(data, root)
+
+                                      let settings id operation =
+                                          task {
+                                              client.Send
+                                                  {| kind = "settings"
+                                                     id = id
+                                                     operation = operation |}
+
+                                              return! client.Until(hasId id)
+                                          }
+
+                                      let items (event: JsonElement) =
+                                          Expect.equal (text "kind" event) "settings" (event.GetRawText())
+                                          event.GetProperty("items")
+
+                                      let update id version mounts =
+                                          task {
+                                              client.Send
+                                                  {| kind = "settings"
+                                                     id = id
+                                                     operation = "update"
+                                                     expected_version = version
+                                                     values = {| mcp = mounts |} |}
+
+                                              let! reply = client.Until(hasId id)
+                                              return items reply
+                                          }
+
+                                      let initialize selector (selected: string list option) =
+                                          task {
+                                              let payload =
+                                                  JsonSerializer.SerializeToNode(
+                                                      {| kind = "message"
+                                                         id = selector
+                                                         session = selector
+                                                         text = "setup"
+                                                         workdir = root
+                                                         context_only = true |}
+                                                  )
+                                                  |> nonNull
+
+                                              selected
+                                              |> Option.iter (fun tools ->
+                                                  payload["tools"] <- JsonSerializer.SerializeToNode tools)
+
+                                              client.SendRaw(payload.ToJsonString())
+                                              let! reply = client.Until(hasId selector)
+                                              Expect.equal (text "kind" reply) "accepted" (reply.GetRawText())
+                                          }
+
+                                      let selectedTools id =
+                                          task {
+                                              let! sessions = client.Sessions id
+
+                                              return
+                                                  sessions
+                                                  |> List.map (fun snapshot ->
+                                                      let names =
+                                                          snapshot
+                                                              .GetProperty("binding")
+                                                              .GetProperty("tools")
+                                                              .EnumerateArray()
+                                                          |> Seq.map (fun value -> value.GetString() |> nonNull)
+                                                          |> Set.ofSeq
+
+                                                      text "selector" snapshot, names)
+                                                  |> Map.ofList
+                                          }
+
+                                      do! initialize "default" None
+                                      do! initialize "limited" (Some [ "read" ])
+                                      do! initialize "chat" (Some [])
+                                      let! initial = settings "initial" "get"
+                                      let version event = text "version" event
+
+                                      let! added = update "add-mcp" (version (items initial)) [ original ]
+
+                                      Expect.isFalse
+                                          (added.GetProperty("restart_required").GetBoolean())
+                                          "mount applied on save"
+
+                                      let mounted = File.ReadAllText oldPid |> Int32.Parse
+                                      let! unchanged = settings "unchanged" "reload"
+                                      let unchanged = items unchanged
+
+                                      Expect.equal
+                                          (File.ReadAllText oldPid |> Int32.Parse)
+                                          mounted
+                                          "unchanged mount keeps its process"
+
+                                      Expect.isFalse
+                                          (unchanged.GetProperty("restart_required").GetBoolean())
+                                          "reload reports active configuration"
+
+                                      let! rejected =
+                                          update
+                                              "fail-mcp"
+                                              (version unchanged)
+                                              [ original
+                                                mount "provisional" provisionalPid "tool"
+                                                mount "required" badPid "bad" ]
+
+                                      Expect.isTrue
+                                          (rejected.GetProperty("restart_required").GetBoolean())
+                                          "failed required mount leaves saved edits pending"
+
+                                      Expect.stringContains
+                                          (rejected.GetProperty("notices").GetRawText())
+                                          "Required MCP required"
+                                          "failure is returned in the settings reply"
+
+                                      Expect.isTrue (alive mounted) "first mount stayed running"
+                                      let provisional = File.ReadAllText provisionalPid |> Int32.Parse
+
+                                      do!
+                                          waitUntil "provisional MCP mount closes after rollback" (fun () ->
+                                              not (alive provisional))
+
+                                      let! previous = selectedTools "after-failure"
+
+                                      Expect.isTrue
+                                          (previous["default"].Contains oldTool)
+                                          "failed reload preserves prior tools"
+
+                                      let! restored = update "restore-mcp" (version rejected) [ original ]
+
+                                      Expect.isFalse
+                                          (restored.GetProperty("restart_required").GetBoolean())
+                                          "successful reload clears the flag"
+
+                                      use printing =
+                                          start data root [ "-p"; "--permission-mode"; "bypass"; "hold-response" ]
+
+                                      printing.StandardInput.Close()
+                                      let output = printing.StandardOutput.ReadToEndAsync()
+                                      let errors = printing.StandardError.ReadToEndAsync()
+
+                                      do!
+                                          Galatea.TestSupport.withAsyncCleanup
+                                              (fun () ->
+                                                  task {
+                                                      do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 10.)
+                                                      let skills = Path.Combine(data, "skills")
+
+                                                      Directory.CreateSymbolicLink(
+                                                          skills,
+                                                          Path.Combine(root, "missing")
+                                                      )
+                                                      |> ignore
+
+                                                      let! invalid = settings "invalid-skills" "reload"
+
+                                                      Expect.equal
+                                                          (text "kind" invalid)
+                                                          "problem"
+                                                          "a linked Skills directory refuses reload"
+
+                                                      Expect.isTrue
+                                                          (alive mounted)
+                                                          "invalid Skills kept the old catalog"
+
+                                                      File.Delete skills
+
+                                                      let skill =
+                                                          Directory
+                                                              .CreateDirectory(Path.Combine(skills, "example"))
+                                                              .FullName
+
+                                                      File.WriteAllText(
+                                                          Path.Combine(skill, "SKILL.md"),
+                                                          "---\nname: example\ndescription: Example skill\n---\nLocal instructions"
+                                                      )
+
+                                                      let! skillResult = settings "add-skill" "reload"
+                                                      items skillResult |> ignore
+                                                      let! selected = selectedTools "skill-selection"
+
+                                                      Expect.isTrue
+                                                          (selected["default"].Contains "skill")
+                                                          "default root picks up installed Skill"
+
+                                                      Expect.equal
+                                                          selected["limited"]
+                                                          (set [ "read" ])
+                                                          "restricted root persists"
+
+                                                      Expect.isEmpty selected["chat"] "chat-only root persists"
+
+                                                      let path = Config.configurationPath data
+
+                                                      let saved =
+                                                          Json.Nodes.JsonNode.Parse(File.ReadAllText(path))
+                                                          |> nonNull
+
+                                                      saved["mcp"] <- JsonSerializer.SerializeToNode [ replacement ]
+                                                      File.WriteAllText(path, saved.ToJsonString())
+                                                      let! replaced = settings "replace-mcp" "reload"
+                                                      let replaced = items replaced
+
+                                                      Expect.isFalse
+                                                          (replaced.GetProperty("restart_required").GetBoolean())
+                                                          "the replacement is active"
+
+                                                      Expect.isTrue
+                                                          (alive mounted)
+                                                          "the streaming model step retains its old adapter"
+
+                                                      let replacedPid =
+                                                          File.ReadAllText replacementPid |> Int32.Parse
+
+                                                      Expect.notEqual
+                                                          replacedPid
+                                                          mounted
+                                                          "only the modified server reconnects"
+
+                                                      let! selected = selectedTools "replacement-selection"
+
+                                                      Expect.isTrue
+                                                          (selected["default"].Contains newTool)
+                                                          "default root receives the replacement"
+
+                                                      Expect.isFalse
+                                                          (selected["default"].Contains oldTool)
+                                                          "old name is removed"
+
+                                                      provider.Release()
+
+                                                      do!
+                                                          waitUntil "retired MCP tool starts" (fun () ->
+                                                              File.Exists(oldPid + ".calling"))
+
+                                                      Expect.isTrue
+                                                          (alive mounted)
+                                                          "retired mount drains its active call"
+
+                                                      let! removed = update "remove-mcp" (version replaced) []
+
+                                                      Expect.isFalse
+                                                          (removed.GetProperty("restart_required").GetBoolean())
+                                                          "removal is applied live"
+
+                                                      do!
+                                                          waitUntil "replacement MCP exits" (fun () ->
+                                                              not (alive replacedPid))
+
+                                                      Expect.isTrue
+                                                          (alive mounted)
+                                                          "another reload does not truncate the older call"
+
+                                                      File.WriteAllText(release, "")
+                                                      do! Galatea.TestSupport.TestWait.Exit printing
+                                                      let! errors = errors
+                                                      let! output = output
+                                                      Expect.equal printing.ExitCode 0 errors
+
+                                                      Expect.stringContains
+                                                          output
+                                                          "Mock reply:"
+                                                          "the model completes after the retired call settles"
+
+                                                      do!
+                                                          waitUntil "old MCP drains and exits" (fun () ->
+                                                              not (alive mounted))
+
+                                                      use store = agentStore data
+
+                                                      let active =
+                                                          store.OpenRootSessions()
+                                                          |> List.find (fun session ->
+                                                              session.settings.mode = PermissionMode.Bypass)
+
+                                                      let history =
+                                                          store.Path active.id
+                                                          |> List.map (fun message ->
+                                                              Transcript.formatBody message.body)
+                                                          |> String.concat "\n"
+
+                                                      Expect.stringContains
+                                                          history
+                                                          "old mount completed"
+                                                          "the retired MCP call completed without transport interruption"
+
+                                                      File.Delete(Path.Combine(skill, "SKILL.md"))
+                                                      let! rescanned = settings "remove-skill" "reload"
+                                                      items rescanned |> ignore
+                                                      let! selected = selectedTools "skill-removed"
+
+                                                      Expect.isFalse
+                                                          (selected["default"].Contains "skill")
+                                                          "the last Skill disappears from open Sessions"
+                                                  })
+                                              (fun () ->
+                                                  File.WriteAllText(release, "")
+                                                  stopHost printing)
+                                  })
+                              (fun () -> stopHost host)
+                  })
+          suspendedRetirementTest
+          forcedRetirementTest ]
 
 let tests =
     testList
         "host processes"
-        [ testList
+        [ cliTests
+          testList "print admission/unit" [ printAdmissionTests ]
+          printProcessTests
+          reloadProcessTests
+          testList
               "integration"
               [ testCaseTask "CLI guidance help does not initialize application data"
                 <| fun () ->
@@ -314,6 +1363,37 @@ let tests =
 
                     }
 
+                testCaseTask "subcommand help and invalid flags do not start a host or touch the store"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "not-created")
+
+                            for name in [ "attach"; "stop"; "backup"; "restore" ] do
+                                for flag in [ "--help"; "-h" ] do
+                                    let! code, output, errors = command data root [ name; flag ]
+                                    Expect.equal code 0 (name + " help succeeds")
+                                    Expect.stringContains output ("galatea " + name + " ") "help describes the command"
+                                    Expect.isEmpty errors "help writes to stdout"
+
+                            for name, flags in
+                                [ "attach", [ "-c" ]
+                                  "attach", [ "-r"; "main" ]
+                                  "stop", [ "--unknown" ]
+                                  "backup", [ "--unknown" ]
+                                  "restore", [ "--unknown" ] ] do
+                                let! code, output, errors = command data root (name :: flags)
+                                Expect.equal code 2 (name + " rejects invalid flags")
+                                Expect.isEmpty output "usage errors write to stderr"
+                                Expect.stringContains errors ("Usage: galatea " + name) "usage belongs to the command"
+
+                            Expect.isFalse (Directory.Exists data) "commands leave application data untouched"
+
+                            Expect.isEmpty
+                                (Directory.EnumerateFileSystemEntries root)
+                                "commands leave the workdir untouched"
+                        })
+
                 testCaseTask "CLI guidance identifies configuration failures before starting a host"
                 <| fun () ->
                     task {
@@ -347,13 +1427,32 @@ let tests =
 
                     }
 
-                testCaseTask "a standalone process is refused before store creation when the supervisor lock is held"
+                testCaseTask "redirected interactive launches fail before starting a host"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "not-created")
+
+                            for arguments in [ []; [ "attach" ]; [ "attach"; "saved" ]; [ "-c" ]; [ "-r"; "saved" ] ] do
+                                let! code, output, errors = commandWithInput data root arguments "prompt"
+                                Expect.equal code 2 "a terminal is required"
+                                Expect.isEmpty output "the diagnostic is on stderr"
+
+                                Expect.stringContains
+                                    errors
+                                    "Use galatea -p for non-interactive runs."
+                                    "print guidance"
+
+                                Expect.isFalse (Directory.Exists data) "a refused launch does not initialize data"
+                        })
+
+                testCaseTask "a foreground host is refused before store creation when the supervisor lock is held"
                 <| fun () ->
                     withDirectory (fun root ->
                         task {
                             use _claim = BackendDiscovery.claimSupervisor root |> Result.defaultWith failtest
-                            let! code, output, errors = command root root []
-                            Expect.equal code 2 "standalone process refused"
+                            let! code, output, errors = command root root [ "host" ]
+                            Expect.equal code 2 "second host refused"
                             Expect.stringContains errors BackendDiscovery.supervisorBusy "lock refusal"
                             Expect.isEmpty output "refused launch starts no client"
                             Expect.isFalse (Directory.Exists(Config.storeDirectory root)) "store was never opened"
@@ -879,7 +1978,7 @@ let tests =
                                                         1
                                                         "the local provider answered once"
 
-                                                    do! client.Close()
+                                                    client.Close()
                                                     Expect.isFalse host.HasExited "shared host survives client exit"
                                                     do! stopHost host
                                                     let! awaited34 = errors
@@ -951,13 +2050,13 @@ let tests =
                                         })
                                     (fun () -> stopHost host)
                         })
-                testCaseTask "standalone EOF, signal, and host death stop sandboxed commands"
+                testCaseTask "sandboxed commands survive socket detach and stop on host signal or death"
                 <| fun () ->
                     task {
                         if not (OperatingSystem.IsLinux()) then
                             skiptest "Linux PID namespace lifecycle"
 
-                        for ending in [ "eof"; "signal"; "killed" ] do
+                        for ending in [ "signal"; "killed" ] do
                             do!
                                 withDirectory (fun root ->
                                     task {
@@ -972,7 +2071,7 @@ let tests =
 
                                         use provider = new MockProviderServer(command)
                                         provider.Configure data
-                                        use host = start data work []
+                                        use host = start data work [ "host" ]
                                         let output = host.StandardOutput.ReadToEndAsync()
                                         let errors = host.StandardError.ReadToEndAsync()
 
@@ -980,20 +2079,13 @@ let tests =
                                             Galatea.TestSupport.withAsyncCleanup
                                                 (fun () ->
                                                     task {
-                                                        host.StandardInput.WriteLine(
-                                                            JsonSerializer.Serialize
-                                                                {| kind = "message"
-                                                                   id = "launch"
-                                                                   session = "main"
-                                                                   workdir = work
-                                                                   text = "run-shell" |}
-                                                        )
-
-                                                        host.StandardInput.Flush()
-
                                                         do!
-                                                            waitUntil "shell launch or host failure" (fun () ->
-                                                                File.Exists marker || host.HasExited)
+                                                            waitUntil "host listens" (fun () ->
+                                                                Fixtures.hasSharedHost data || host.HasExited)
+
+                                                        use client = new Client(data, work)
+                                                        let! _ = client.Message "launch" "main" "run-shell"
+                                                        do! waitUntil "shell starts" (fun () -> File.Exists marker)
 
                                                         Expect.isTrue
                                                             (File.Exists marker)
@@ -1007,10 +2099,16 @@ let tests =
                                                             waitUntil "model observed shell handle" (fun () ->
                                                                 provider.RequestCount >= 2)
 
-                                                        match ending with
-                                                        | "eof" -> host.StandardInput.Close()
-                                                        | "signal" -> kill (host.Id, 15) |> ignore
-                                                        | _ -> host.Kill()
+                                                        client.Close()
+
+                                                        Expect.isFalse
+                                                            (Fixtures.lockReleased held)
+                                                            "client detach leaves work running"
+
+                                                        if ending = "signal" then
+                                                            kill (host.Id, 15) |> ignore
+                                                        else
+                                                            host.Kill()
 
                                                         let! exited =
                                                             Galatea.TestSupport.TestWait.ForExit(host, 10000)
@@ -1094,10 +2192,10 @@ let tests =
                                                         session
                                                         "other client sees the update"
 
-                                                    do! first.Close()
+                                                    first.Close()
                                                     let! awaited46 = second.Sessions "still-connected"
                                                     awaited46 |> ignore
-                                                    do! second.Close()
+                                                    second.Close()
 
                                                     Expect.isFalse
                                                         host.HasExited
@@ -1119,15 +2217,7 @@ let tests =
 
                                                     Expect.equal (text "title" saved) "共同会话" "same Session persists"
 
-                                                    later.Send
-                                                        {| kind = "sessions"
-                                                           id = "eof-query" |}
-
-                                                    do! later.Close()
-
-                                                    Expect.isTrue
-                                                        (later.Remaining() |> List.exists (hasId "eof-query"))
-                                                        "attached EOF drains request responses"
+                                                    later.Close()
 
                                                     do! System.Threading.Tasks.Task.Delay(1300)
 
@@ -1259,8 +2349,8 @@ let tests =
                                             Expect.equal code 0 ("both launches attach: " + errors)
 
                                         Expect.isTrue (Fixtures.hasSharedHost data) "one host serves the directory"
-                                        let! code, _, errors = command data root []
-                                        Expect.equal code 2 "a standalone host cannot open the same directory"
+                                        let! code, _, errors = command data root [ "host" ]
+                                        Expect.equal code 2 "a second host cannot open the same directory"
                                         Expect.stringContains errors BackendDiscovery.supervisorBusy "lock refusal"
                                     finally
                                         if Fixtures.hasSharedHost data then
@@ -1532,252 +2622,4 @@ let tests =
                             Expect.equal host.ExitCode 0 error
                             let! _ = hostOutput
                             return ()
-                        })
-
-                testCaseTask "standalone script EOF includes the final reply and releases the supervisor lock"
-                <| fun () ->
-                    task {
-                        return!
-                            withDirectory
-                            <| fun root ->
-                                task {
-                                    let data = Path.Combine(root, "data")
-                                    use provider = new MockProviderServer()
-                                    provider.Configure data
-                                    use child = start data root []
-                                    let errors = child.StandardError.ReadToEndAsync()
-                                    let output = child.StandardOutput.ReadToEndAsync()
-
-                                    do!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    child.StandardInput.WriteLine "hello foreground"
-                                                    let awaited54 = child.StandardInput.Close()
-                                                    awaited54
-                                                    let! awaited36 = Galatea.TestSupport.TestWait.ForExit(child, 15000)
-
-                                                    Expect.isTrue
-                                                        (awaited36)
-                                                        "standalone finishes its accepted message"
-
-                                                    let! awaited55 = errors
-                                                    Expect.equal child.ExitCode 0 (awaited55)
-                                                    let! awaited56 = output
-
-                                                    let events =
-                                                        awaited56.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                                                        |> Array.map parse
-
-                                                    let host =
-                                                        events |> Array.find (fun item -> text "kind" item = "host")
-
-                                                    Expect.equal
-                                                        (text "kind" (host.GetProperty("host").GetProperty "mode"))
-                                                        "standalone"
-                                                        "the owning script receives its explicit lifetime mode"
-
-                                                    Expect.isTrue
-                                                        (events
-                                                         |> Array.exists (fun item -> text "kind" item = "accepted"))
-                                                        "admission receipt"
-
-                                                    Expect.isTrue
-                                                        (events
-                                                         |> Array.exists (fun item ->
-                                                             Galatea.Tui.ClientJson.assistantReply item
-                                                             |> Option.exists (fun (_, reply) ->
-                                                                 reply.Contains(
-                                                                     "hello foreground",
-                                                                     StringComparison.Ordinal
-                                                                 ))))
-                                                        "final committed reply survives EOF"
-
-                                                    Expect.isFalse
-                                                        (Fixtures.hasSharedHost data)
-                                                        "standalone never creates a host socket"
-
-                                                    return expectReleased data 1 "store lock released after completion"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    if not child.HasExited then
-                                                        child.Kill(true)
-                                                        return! Galatea.TestSupport.TestWait.Exit(child)
-                                                }))
-                                }
-                    }
-                testCaseTask "standalone script quit stops its host while stdin remains open"
-                <| fun () ->
-                    task {
-                        return!
-                            withDirectory
-                            <| fun root ->
-                                task {
-                                    let data = Path.Combine(root, "data")
-                                    use child = start data root []
-                                    let errors = child.StandardError.ReadToEndAsync()
-                                    let output = child.StandardOutput.ReadToEndAsync()
-
-                                    do!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    child.StandardInput.WriteLine
-                                                        """{"kind":"quit_agent","id":"quit"}"""
-
-                                                    child.StandardInput.Flush()
-                                                    let! awaited38 = Galatea.TestSupport.TestWait.ForExit(child, 10000)
-
-                                                    Expect.isTrue
-                                                        (awaited38)
-                                                        "explicit quit does not wait for script EOF"
-
-                                                    let! awaited58 = errors
-                                                    Expect.equal child.ExitCode 0 (awaited58)
-                                                    let! awaited59 = output
-                                                    awaited59 |> ignore
-
-                                                    use store = agentStore data
-
-                                                    return Expect.isEmpty (store.Sessions()) "quit creates no Session"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    if not child.HasExited then
-                                                        child.Kill(true)
-                                                        return! Galatea.TestSupport.TestWait.Exit(child)
-                                                }))
-                                }
-                    }
-                testCaseTask "standalone completion ignores unrelated Sessions"
-                <| fun () ->
-                    task {
-                        return!
-                            withDirectory
-                            <| fun root ->
-                                task {
-                                    let data = Path.Combine(root, "data")
-                                    use provider = new MockProviderServer()
-                                    provider.Configure data
-
-                                    let run lines =
-                                        task {
-                                            use child = start data root []
-                                            let errors = child.StandardError.ReadToEndAsync()
-                                            let output = child.StandardOutput.ReadToEndAsync()
-
-                                            return!
-                                                (Galatea.TestSupport.withAsyncCleanup
-                                                    (fun () ->
-                                                        task {
-                                                            child.StandardInput.Write(lines: string)
-                                                            let awaited61 = child.StandardInput.Close()
-                                                            awaited61
-
-                                                            let! awaited40 =
-                                                                Galatea.TestSupport.TestWait.ForExit(child, 15000)
-
-                                                            Expect.isTrue (awaited40) "standalone script exits"
-                                                            let! awaited62 = output
-                                                            let! awaited63 = errors
-                                                            return child.ExitCode, awaited62, awaited63
-                                                        })
-                                                    (fun () ->
-                                                        task {
-                                                            if not child.HasExited then
-                                                                child.Kill(true)
-
-                                                                return! Galatea.TestSupport.TestWait.Exit(child)
-
-                                                        }))
-                                        }
-
-                                    let creation =
-                                        JsonSerializer.Serialize
-                                            {| kind = "message"
-                                               id = "old"
-                                               session = "paused"
-                                               workdir = root
-                                               text = "notes"
-                                               context_only = true |}
-
-                                    let! first, firstOutput, firstError =
-                                        run (
-                                            creation
-                                            + "\n"
-                                            + """{"kind":"control","id":"pause","session":"paused","control":"pause"}"""
-                                            + "\n"
-                                        )
-
-                                    Expect.equal first 0 firstError
-
-                                    Expect.stringContains
-                                        firstOutput
-                                        "must be one of"
-                                        "an unknown control answers a problem"
-
-                                    let! completed, output, error = run "new work\n"
-                                    Expect.equal completed 0 error
-
-                                    return
-                                        Expect.stringContains
-                                            output
-                                            "new work"
-                                            "new work completes despite the unrelated paused Session"
-                                }
-                    }
-                testCaseTask "standalone SIGTERM cancels an active request without waiting for its remote reply"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux process regression"
-
-                        return!
-                            withDirectory
-                            <| fun root ->
-                                task {
-                                    let data = Path.Combine(root, "data")
-                                    use provider = new MockProviderServer()
-                                    provider.Configure data
-                                    use child = start data root []
-                                    let errors = child.StandardError.ReadToEndAsync()
-                                    let output = child.StandardOutput.ReadToEndAsync()
-
-                                    return!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    child.StandardInput.WriteLine "hold-response"
-                                                    child.StandardInput.Flush()
-
-                                                    do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 10.)
-
-
-                                                    Expect.isFalse
-                                                        (Fixtures.hasSharedHost data)
-                                                        "no hidden shared host"
-
-                                                    do! stopHost child
-                                                    let! awaited67 = errors
-                                                    Expect.equal child.ExitCode 0 (awaited67)
-
-                                                    return
-                                                        expectReleased
-                                                            data
-                                                            1
-                                                            "shutdown saves history and releases the supervisor lock"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    provider.Release()
-
-                                                    if not child.HasExited then
-                                                        child.Kill(true)
-                                                        do! Galatea.TestSupport.TestWait.Exit(child)
-
-                                                    let! _ = output
-                                                    return ()
-                                                }))
-                                }
-                    } ] ]
+                        }) ] ]

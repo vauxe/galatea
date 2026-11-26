@@ -26,6 +26,7 @@ let private mountOptions transport =
 
 let private context: ToolContext =
     { session = SessionId "test"
+      turn = MessageId "turn"
       settings =
         { providerProfile = None
           instructions = None
@@ -271,6 +272,7 @@ let private streamableHttp =
             listener.Start()
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
             let authorization = "GALATEA_MCP_TEST_" + Guid.NewGuid().ToString("N")
+            let storage = Directory.CreateTempSubdirectory("mcp-http-")
             Environment.SetEnvironmentVariable(authorization, "fixture-token")
 
             try
@@ -366,7 +368,14 @@ let private streamableHttp =
                 use mount = Result.defaultWith failtest mounted
                 let tool = List.exactlyOne mount.tools
                 validateTool tool
-                let run () = tool.run context arguments stop.Token
+
+                let run () =
+                    tool.run
+                        { context with
+                            sessionDirectory = storage.FullName }
+                        arguments
+                        stop.Token
+
                 let! first = run ()
                 Expect.equal first (Outcome.Returned [ Part.Text "echoed" ]) "SSE tool response"
                 let! expired = run ()
@@ -381,6 +390,7 @@ let private streamableHttp =
                 do! server
             finally
                 Environment.SetEnvironmentVariable(authorization, null)
+                storage.Delete(true)
         }
 
 let tests =

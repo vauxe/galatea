@@ -7,6 +7,7 @@ open Galatea.Protocol
 module internal ClientConversations =
     let fresh workdir =
         { session = None
+          previousPermissionMode = None
           workdir = workdir
           gitBranchCache = None
           gitBranchRequest = None
@@ -30,6 +31,7 @@ module internal ClientConversations =
           shellHistory = []
           shellInputs = Map.empty
           queued = []
+          attachments = []
           capabilities = None }
 
     let change target (transform: Conversation -> Conversation) state =
@@ -83,6 +85,7 @@ module internal ClientConversations =
           parts = []
           availability = None
           partCount = None
+          diff = None
           fullText = Map.empty
           metadata = None }
 

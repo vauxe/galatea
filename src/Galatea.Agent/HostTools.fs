@@ -11,8 +11,6 @@ type internal ToolCatalog(config: HostConfig) =
     let adapterMap tools =
         tools |> List.map (fun adapter -> adapter.spec.name, adapter) |> Map.ofList
 
-    let rootAdapters = adapterMap config.tools
-
     let childAdapters writable tools =
         tools
         |> List.filter (fun tool ->
@@ -22,30 +20,75 @@ type internal ToolCatalog(config: HostConfig) =
             || (writable && tool.kind = ToolKind.Edit))
         |> adapterMap
 
-    let readOnlyAdapters = childAdapters false config.childTools
-    let writableAdapters = childAdapters true config.writableChildTools
+    let derive (snapshot: ToolSnapshot) =
+        let plan =
+            snapshot.planTools
+            |> List.filter (fun tool -> tool.kind <> ToolKind.Edit)
+            |> adapterMap
 
-    let adapters (current: Session) =
-        match current.lineage with
-        | SessionLineage.Root _ -> rootAdapters
-        | SessionLineage.Child(_, _, false) -> readOnlyAdapters
-        | SessionLineage.Child(_, _, true) -> writableAdapters
+        snapshot,
+        (adapterMap snapshot.tools,
+         plan,
+         childAdapters false snapshot.childTools,
+         childAdapters true snapshot.writableChildTools)
 
-    member _.Find(current, name) =
+    let current =
+        match config.toolSnapshot with
+        | None ->
+            let _, maps =
+                derive
+                    { tools = config.tools
+                      planTools = config.planTools
+                      childTools = config.childTools
+                      writableChildTools = config.writableChildTools }
+
+            fun () -> maps
+        | Some read ->
+            let gate = obj ()
+            let mutable cached = derive (read ())
+
+            let refresh () =
+                lock gate (fun () ->
+                    let next = read ()
+                    let previous, maps = cached
+
+                    if obj.ReferenceEquals(next, previous) then
+                        maps
+                    else
+                        let entry = derive next
+                        Volatile.Write(&cached, entry)
+                        snd entry)
+
+            fun () ->
+                let previous, maps = Volatile.Read(&cached)
+
+                if obj.ReferenceEquals(read (), previous) then
+                    maps
+                else
+                    refresh ()
+
+    static member Find(adapters: Map<string, ToolAdapter>, name) =
         match name with
         | BuiltInTool.Agent
         | BuiltInTool.AgentSend -> Some(ToolKind.Agent, None)
         | BuiltInTool.TaskStop
         | BuiltInTool.SessionHistory
         | BuiltInTool.AskUser -> Some(ToolKind.Harness, None)
-        | _ ->
-            (adapters current).TryFind name
-            |> Option.map (fun adapter -> adapter.kind, Some adapter)
+        | _ -> adapters.TryFind name |> Option.map (fun adapter -> adapter.kind, Some adapter)
 
-    member _.Adapters(session) = adapters session
+    member _.Adapters(session: Session) =
+        let root, plan, readOnly, writable = current ()
+
+        match session.settings.mode, session.lineage with
+        | PermissionMode.Plan, SessionLineage.Root _ -> plan
+        | PermissionMode.Plan, SessionLineage.Child _
+        | _, SessionLineage.Child(_, _, false) -> readOnly
+        | _, SessionLineage.Root _ -> root
+        | _, SessionLineage.Child(_, _, true) -> writable
 
     member _.ChildAdapters(writable) =
-        if writable then writableAdapters else readOnlyAdapters
+        let _, _, readOnly, write = current ()
+        if writable then write else readOnly
 
 module internal HostTools =
     let builtins =
@@ -145,6 +188,7 @@ module internal HostTools =
         let mutable saves = 0
 
         { session = current.id
+          turn = task.turn
           settings = current.settings
           directory = current.settings.directory
           sessionDirectory = sessionDirectory
@@ -212,6 +256,8 @@ module internal HostTools =
                 return Decision.Deny "The child agent depth limit has been reached.", None, None
             | Ok { target = Target.NetworkCommand _ } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use network-enabled shell.", None, None
+            | Ok { target = Target.Url _ } when current.parent.IsSome ->
+                return Decision.Deny "Child Sessions cannot fetch URLs.", None, None
             | Ok subject ->
                 let reviewedPath =
                     match subject.target with

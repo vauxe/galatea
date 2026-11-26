@@ -131,7 +131,7 @@ module ClientNavigation =
                         (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName))
                 )
             | _ -> None
-        | PanelKind.Status -> Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status))
+        | (PanelKind.Status | PanelKind.Context) as name -> Some(PanelControlKey.button name (PanelButton.Tab name))
         | PanelKind.ModelPicker -> Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
         | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
         | PanelKind.PromptHistory -> Some(PanelControlKey.entry PanelKind.PromptHistory PanelField.PromptHistoryQuery)
@@ -424,7 +424,9 @@ module ClientNavigation =
                 panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | Some(ClientAction.Detail DetailAction.ConfirmProfileDelete) ->
                 panelFocus (PanelControlKey.button PanelKind.ProfileDetail PanelButton.CancelDelete) result
-            | Some(ClientAction.SwitchPanel(PanelKind.Status | PanelKind.Settings as name)) when newPanel = Some name ->
+            | Some(ClientAction.SwitchPanel(PanelKind.Status | PanelKind.Context | PanelKind.Settings as name)) when
+                newPanel = Some name
+                ->
                 panelFocus (PanelControlKey.button name (PanelButton.Tab name)) result
             | Some(ClientAction.OpenPanel name | ClientAction.SwitchPanel name) when
                 newPanel = Some name && (initialPanelKey result name).IsSome

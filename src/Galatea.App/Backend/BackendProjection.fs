@@ -31,6 +31,7 @@ type internal ProjectionContext =
         profile: SessionId -> string option
         /// What a call acts on, for summaries: a path or command extracted by its tool.
         subject: string -> string -> string option
+        toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: SessionId * string -> string -> string -> string list option
         estimateContext: Session -> Message list -> int64
@@ -67,6 +68,33 @@ module internal BackendProjection =
     let sessionText (SessionId id) = id
     let messageText (MessageId id) = id
     let taskText (TaskId id) = id
+
+    let contextBreakdown (value: ContextBreakdown) : ContextBreakdownSnapshot =
+        { context_window = value.contextWindow
+          reserved_output = value.reservedOutput
+          usable_window = value.usableWindow
+          estimated_input = value.estimatedInput
+          anchored_to_reported = value.anchoredToReported
+          system_instructions_tokens = value.systemInstructionsTokens
+          builtin_tools_tokens = value.builtinToolsTokens
+          mcp_tools_tokens = value.mcpToolsTokens
+          user_tokens = value.userTokens
+          assistant_tokens = value.assistantTokens
+          tool_results_tokens = value.toolResultsTokens
+          summary_and_notices_tokens = value.summaryAndNoticesTokens
+          microcompacted_results = value.microcompactedResults
+          image_parts = value.imageParts
+          spent =
+            { input = value.spent.input
+              output = value.spent.output
+              cache_read = value.spent.cacheRead
+              cache_write = value.spent.cacheWrite }
+          top_consumers =
+            value.topConsumers
+            |> List.map (fun consumer ->
+                { kind = consumer.kind
+                  label = UnicodeText.prefixUtf8Bytes 256L consumer.label
+                  estimated_tokens = consumer.estimatedTokens }) }
 
     let private itemTextBytes = 16_384L
     let private partTextBytes = 4_096L
@@ -120,15 +148,18 @@ module internal BackendProjection =
         |> List.choose (function
             | Part.Text text -> Some text
             | Part.Saved(_, preview) -> Some preview
-            | Part.Image _ -> None)
+            | Part.Image _
+            | Part.Diff _ -> None)
         |> String.concat ""
 
     let private historyPart (fileLength: FileRef -> int64 option) (part: Part) =
         match part with
+        | Part.Diff(text, None)
         | Part.Text text ->
             let text, cut = capped partTextBytes text
 
             HistoryPart.Text text, cut
+        | Part.Diff(preview, Some(FileRef file as reference))
         | Part.Saved(FileRef file as reference, preview) ->
             let preview, cut = capped partTextBytes preview
             HistoryPart.Saved(file, preview, fileLength reference), cut
@@ -142,6 +173,15 @@ module internal BackendProjection =
             |> List.unzip
 
         projected, parts.Length <= maximumParts && not (List.exists id cuts)
+
+    let private outcomeDiff =
+        function
+        | Outcome.Returned parts ->
+            parts
+            |> List.tryPick (function
+                | Part.Diff(preview, saved) -> Some(preview, saved)
+                | _ -> None)
+        | _ -> None
 
     let private outcomeText =
         function
@@ -175,7 +215,14 @@ module internal BackendProjection =
 
         { kind = kind
           text = text
-          complete = not cut }
+          complete = not cut
+          diff =
+            outcomeDiff outcome
+            |> Option.map (fun (preview, saved) ->
+                let text, cut = capped partTextBytes preview
+
+                { text = text
+                  complete = saved.IsNone && not cut }) }
 
     let private inputSource =
         function
@@ -268,7 +315,16 @@ module internal BackendProjection =
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
     let questionId (task: TaskRecord) = callKey task.turn task.callId
 
-    let question context (task: TaskRecord) : QuestionSnapshot option =
+    let suggestedRules context (session: Session) (task: TaskRecord) directory =
+        if
+            session.settings.mode = PermissionMode.Plan
+            && context.toolKind task.name = Some ToolKind.External
+        then
+            None
+        else
+            context.suggest (task.session, directory) task.name task.arguments
+
+    let question context (session: Session) (task: TaskRecord) : QuestionSnapshot option =
         match task.state with
         | TaskState.WaitingForAnswer ->
             Loop.askUser task.arguments
@@ -281,7 +337,7 @@ module internal BackendProjection =
         | TaskState.WaitingForPermission directory ->
             let arguments, _ = capped 24_576L task.arguments
 
-            let rules = context.suggest (task.session, directory) task.name task.arguments
+            let rules = suggestedRules context session task directory
 
             let text =
                 "Authorize "
@@ -336,7 +392,7 @@ module internal BackendProjection =
           head = session.head |> Option.map messageText
           state = runState state
           stepping = stepping
-          question = summary.unfinishedTasks |> List.tryPick (question context)
+          question = summary.unfinishedTasks |> List.tryPick (question context session)
           binding = binding session.settings
           budget_limit = session.budget
           tokens_charged = Usage.spent session.spent
@@ -537,6 +593,11 @@ module internal BackendProjection =
                 match outcome with
                 | Some outcome -> return FieldText.Inline(outcomeText outcome)
                 | None -> return! Error "This call has no result yet."
+            | RecordField.Diff, Some _, MessageBody.Assistant _ ->
+                match outcome |> Option.bind outcomeDiff with
+                | Some(_, Some reference) -> return FieldText.Stored reference
+                | Some(preview, None) -> return FieldText.Inline preview
+                | None -> return! Error "This call has no retained diff."
             | RecordField.Reasoning, None, MessageBody.Assistant turn ->
                 return FieldText.Inline(defaultArg turn.reasoning "")
             | RecordField.Text, None, MessageBody.Assistant turn -> return FieldText.Inline(textOf turn.parts)
@@ -548,6 +609,8 @@ module internal BackendProjection =
                 match messageParts stored.message |> List.tryItem index with
                 | Some(Part.Text text) -> return FieldText.Inline text
                 | Some(Part.Saved(reference, _)) -> return FieldText.Stored reference
+                | Some(Part.Diff(text, None)) -> return FieldText.Inline text
+                | Some(Part.Diff(_, Some reference)) -> return FieldText.Stored reference
                 | Some(Part.Image _) -> return! Error "This field contains non-text media."
                 | None -> return! Error "Part index is invalid."
             | _ -> return! Error "This field has no retained text."

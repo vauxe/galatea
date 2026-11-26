@@ -8,10 +8,11 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Agent
 open Expecto
 
 /// Loopback Responses HTTP SSE endpoint for tests running the real executable.
-type internal MockProviderServer(?shellCommand: string) =
+type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?emitDeltas: bool) =
     let listener = new HttpListener()
     let stop = new CancellationTokenSource()
 
@@ -23,7 +24,17 @@ type internal MockProviderServer(?shellCommand: string) =
 
     let handlers = ResizeArray<Task>()
     let mutable requestCount = 0
-    let mutable shellSent = 0
+    let mutable imageCount = 0
+    let mutable callSent = 0
+
+    let firstCall =
+        toolCall
+        |> Option.orElseWith (fun () ->
+            shellCommand
+            |> Option.map (fun command ->
+                { id = "shell-start"
+                  name = "shell"
+                  arguments = JsonSerializer.Serialize {| command = command |} }))
 
     let endpoint =
         use reservation = new TcpListener(IPAddress.Loopback, 0)
@@ -48,14 +59,30 @@ type internal MockProviderServer(?shellCommand: string) =
             use request = JsonDocument.Parse body
             let input = request.RootElement.GetProperty "input"
 
+            for item in input.EnumerateArray() do
+                match item.TryGetProperty "content" with
+                | true, content when content.ValueKind = JsonValueKind.Array ->
+                    for part in content.EnumerateArray() do
+                        match part.TryGetProperty "type" with
+                        | true, kind when kind.GetString() = "input_image" ->
+                            Expect.stringStarts
+                                (part.GetProperty("image_url").GetString() |> nonNull)
+                                "data:image/"
+                                "native image payload"
+
+                            Interlocked.Increment(&imageCount) |> ignore
+                        | _ -> ()
+                | _ -> ()
+
             let lastUser =
                 input.EnumerateArray()
                 |> Seq.choose (fun item ->
                     match item.TryGetProperty "role", item.TryGetProperty "content" with
-                    | (true, role), (true, content) when
-                        role.GetString() = "user" && content.ValueKind = JsonValueKind.String
-                        ->
-                        content.GetString() |> Option.ofObj
+                    | (true, role), (true, content) when role.GetString() = "user" ->
+                        if content.ValueKind = JsonValueKind.String then
+                            content.GetString() |> Option.ofObj
+                        else
+                            Some "done"
                     | _ -> None)
                 |> Seq.tryLast
                 |> Option.defaultValue "done"
@@ -65,13 +92,13 @@ type internal MockProviderServer(?shellCommand: string) =
                 do! release.Task.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
 
             let output, deltas =
-                match shellCommand with
-                | Some command when Interlocked.CompareExchange(&shellSent, 1, 0) = 0 ->
+                match firstCall with
+                | Some call when Interlocked.CompareExchange(&callSent, 1, 0) = 0 ->
                     [| JsonSerializer.SerializeToElement
                            {| ``type`` = "function_call"
-                              call_id = "shell-start"
-                              name = "shell"
-                              arguments = JsonSerializer.Serialize {| command = command |} |} |],
+                              call_id = call.id
+                              name = call.name
+                              arguments = call.arguments |} |],
                     []
                 | _ ->
                     let reply = "Mock reply: " + lastUser
@@ -82,9 +109,10 @@ type internal MockProviderServer(?shellCommand: string) =
                               content =
                                [| {| ``type`` = "output_text"
                                      text = reply |} |] |} |],
-                    [ JsonSerializer.Serialize
-                          {| ``type`` = "response.output_text.delta"
-                             delta = reply |} ]
+                    [ if defaultArg emitDeltas true then
+                          JsonSerializer.Serialize
+                              {| ``type`` = "response.output_text.delta"
+                                 delta = reply |} ]
 
             let completed =
                 JsonSerializer.Serialize
@@ -125,6 +153,7 @@ type internal MockProviderServer(?shellCommand: string) =
     member _.Endpoint = endpoint
     member _.RequestCount = Volatile.Read(&requestCount)
     member _.Entered = entered.Task
+    member _.ImageCount = Volatile.Read(&imageCount)
     member _.Release() = release.TrySetResult() |> ignore
 
     member _.Providers =

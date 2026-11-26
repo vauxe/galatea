@@ -185,7 +185,7 @@ type private CStringVector(values: string list) =
             strings |> List.iter Marshal.FreeCoTaskMem
             Marshal.FreeHGlobal vector
 
-let private startClient repository agentDirectory (environmentOverrides: Map<string, string>) =
+let private startClientWith arguments repository agentDirectory (environmentOverrides: Map<string, string>) =
     let mutable master = -1
     let mutable slave = -1
     checkedCall "openpty" (Linux.openpty (&master, &slave, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
@@ -237,7 +237,14 @@ let private startClient repository agentDirectory (environmentOverrides: Map<str
                         |> List.map (fun (key, value) -> key + "=" + value)
 
                     use arguments =
-                        new CStringVector([ "dotnet"; typeof<HostConfiguration>.Assembly.Location; "attach" ])
+                        new CStringVector(
+                            [ "python3"
+                              "-c"
+                              "import fcntl, os, sys, termios\nfcntl.ioctl(0, termios.TIOCSCTTY, 0)\nos.execvp(sys.argv[1], sys.argv[1:])"
+                              "dotnet"
+                              typeof<HostConfiguration>.Assembly.Location ]
+                            @ arguments
+                        )
 
                     use variables = new CStringVector(environment)
                     let mutable pid = 0
@@ -271,6 +278,8 @@ let private startClient repository agentDirectory (environmentOverrides: Map<str
             Linux.close master |> ignore
 
         reraise ()
+
+let private startClient = startClientWith [ "attach" ]
 
 let private requireText (item: JsonElement) (key: string) =
     item.GetProperty(key).GetString()
@@ -324,8 +333,8 @@ type private PtyBackend(directory: string) =
             ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes packet
             |> Result.defaultWith failtest
 
-        match Response.key notification with
-        | Some(id, _) ->
+        match Response.requestId notification with
+        | Some id ->
             match pending.TryRemove id with
             | true, reply -> reply.SetResult notification
             | _ -> failtestf "No socket request awaits response: %s" packet
@@ -1363,7 +1372,7 @@ let private runKeyboardWorkflow () =
                     text "kind" request = "control"
                     && text "control" request = "bind"
                     && text "session" request = "child-id"
-                    && text "permission_mode" request = "auto")
+                    && text "permission_mode" request = "plan")
 
             let permissionCycleId = text "id" permissionCycle
 
@@ -1374,15 +1383,13 @@ let private runKeyboardWorkflow () =
                             head = Some "a1"
                             binding =
                                 { child.binding with
-                                    permission_mode = SessionPermissionMode.Auto } }
+                                    permission_mode = SessionPermissionMode.Plan } }
                 )
 
             do! send (Notification.Accepted(permissionCycleId, child.session, "control-" + permissionCycleId, 4L))
 
             untilStable
-                (fun () ->
-                    let rows = screen.Rows
-                    rows[rows.Length - 2].Contains "auto" && screen.Contains "demo.inspect")
+                (fun () -> screen.Contains "Plan · read-only" && screen.Contains "demo.inspect")
                 (TimeSpan.FromMilliseconds 250.)
                 "accepted permission mode and child tool stay visible"
 
@@ -1419,10 +1426,28 @@ let private runKeyboardWorkflow () =
             until (fun () -> screen.Contains "◂Status▸" && screen.Contains "Connection") "status inspector"
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
+
+            let contextReply () =
+                task {
+                    let! query =
+                        expectRequest "context breakdown" (fun request ->
+                            text "kind" request = "history" && text "view" request = "context")
+
+                    do! send (Notification.History(text "id" query, HistoryReply.Context QueryResponseFixtures.context))
+
+                    until
+                        (fun () -> screen.Contains "◂Context▸" && screen.Contains "42%" && screen.Contains "25%")
+                        "context tab displays input usage and cache hit rate"
+                }
+
             write "\u001b[C"
-            until (fun () -> screen.Contains "◂Config▸") "Right switches to Config"
+            do! contextReply ()
+            write "\u001b[1;3C"
+            until (fun () -> screen.Contains "◂Config▸") "Alt+Right switches from Context to Config"
             write "\u001b[D"
-            until (fun () -> screen.Contains "◂Status▸") "Left switches directly back to Status"
+            do! contextReply ()
+            write "\u001b[1;3D"
+            until (fun () -> screen.Contains "◂Status▸") "Alt+Left switches from Context to Status"
 
             let! status =
                 expectRequest "host status after returning to the tab" (fun request ->
@@ -1432,6 +1457,43 @@ let private runKeyboardWorkflow () =
             write "\u001b"
             settle ()
             until (fun () -> not (screen.Contains "◂Status▸")) "Status returns to the conversation"
+
+            write "/context\r"
+            do! contextReply ()
+            clickTextButton 0 "Compact now"
+
+            let! compact =
+                expectRequest "compact from Context" (fun request ->
+                    text "kind" request = "control" && text "control" request = "compact")
+
+            do! send (Notification.Accepted(text "id" compact, "main-session", "compact", 0L))
+            clickTextButton 0 "Manage tools"
+
+            let! capabilities =
+                expectRequest "manage tools from Context" (fun request ->
+                    text "kind" request = "settings" && text "operation" request = "capabilities")
+
+            do! send (Notification.Capabilities(text "id" capabilities, QueryResponseFixtures.capabilities "child-id"))
+
+            write "\u001b"
+
+            let! refreshed =
+                expectRequest "fresh context after closing Manage tools" (fun request ->
+                    text "kind" request = "history" && text "view" request = "context")
+
+            let malformed =
+                { QueryResponseFixtures.context with
+                    estimated_input = -420L
+                    mcp_tools_tokens = 0L }
+
+            do! send (Notification.History(text "id" refreshed, HistoryReply.Context malformed))
+
+            until
+                (fun () -> screen.Contains "◂Context▸" && screen.Contains "[░░░░░░░░░░] 0% · 0 / 1000")
+                "refreshed Context clamps malformed usage without breaking the terminal"
+
+            write "\u001b"
+            until (fun () -> not (screen.Contains "◂Context▸")) "Context returns to the conversation"
             let commandFile = Path.Combine(data, "command.txt")
 
             write (
@@ -1485,6 +1547,17 @@ let private runProviderWorkflow () =
             use provider = new MockProviderServer()
             let data = Path.Combine(root, "data")
             provider.Configure data
+
+            File.WriteAllText(
+                Path.Combine(data, "config.json"),
+                JsonSerializer.Serialize
+                    {| providers = provider.Providers
+                       model = provider.ModelConfig
+                       mcp =
+                        [ {| prefix = "startup_probe"
+                             command = Path.Combine(root, "missing-helper") |} ] |}
+            )
+
             use host = Fixtures.startApp data root [ "host" ]
             host.StandardInput.Close()
             let errors = host.StandardError.ReadToEndAsync()
@@ -1501,76 +1574,296 @@ let private runProviderWorkflow () =
                                 let! detail = errors
                                 failtest detail
 
-                            let pid, master = startClient root data Map.empty
-                            use screen = new PtyScreen()
-                            let buffer = Array.zeroCreate<byte> 65_536
-                            let mutable exited = false
+                            let imagePath = Path.Combine(root, "fixture image.png")
 
-                            let write (text: string) =
-                                let bytes = Encoding.UTF8.GetBytes text
+                            do
+                                use bitmap = new SkiaSharp.SKBitmap(2, 2)
+                                bitmap.Erase(SkiaSharp.SKColors.Coral)
+                                use png = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100)
+                                File.WriteAllBytes(imagePath, png.ToArray())
 
-                                Expect.equal
-                                    (Linux.write (master, bytes, nativeint bytes.Length))
-                                    (nativeint bytes.Length)
-                                    "PTY input"
+                            let clipboard = Path.Combine(root, "wl-paste")
+                            let selection = Path.Combine(root, "clipboard-uri")
+                            File.WriteAllText(selection, Uri(imagePath).AbsoluteUri + "\r\n")
 
-                            let readScreen () =
-                                let mutable descriptor = PollDescriptor(master)
-                                let ready = Linux.poll (&descriptor, 1n, 20)
+                            File.WriteAllText(
+                                clipboard,
+                                """#!/bin/sh
+case "$1" in
+    --list-types) printf 'text/uri-list\n' ;;
+    --no-newline) cat "$GALATEA_TEST_CLIPBOARD_URI" ;;
+    *) exit 1 ;;
+esac
+"""
+                            )
 
-                                if ready > 0 && descriptor.returned &&& 1s <> 0s then
-                                    let count = int (Linux.read (master, buffer, nativeint buffer.Length))
+                            File.SetUnixFileMode(clipboard, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
 
-                                    if count > 0 then
-                                        let raw = Encoding.UTF8.GetString(buffer, 0, count)
+                            let inheritedPath =
+                                Environment.GetEnvironmentVariable "PATH"
+                                |> Option.ofObj
+                                |> Option.defaultValue "/usr/bin:/bin"
 
-                                        if raw.Contains "\u001b[6n" then
-                                            write "\u001b[1;1R"
+                            let editor = Path.Combine(root, "fixture-editor.sh")
 
-                                        if raw.Contains "\u001b]11;?" then
-                                            write "\u001b]11;rgb:0000/0000/0000\u0007"
+                            let editorTemp =
+                                Directory.CreateDirectory(Path.Combine(root, "editor cache 'quoted'"))
 
-                                        screen.Write(buffer, count)
+                            File.WriteAllText(
+                                editor,
+                                """test -t 0
+test -t 1
+test -t 2
+case "$1" in "$TMPDIR"/galatea-editor-*/draft.md) ;; *) exit 7 ;; esac
+test "$(stat -c %a "$1")" = 600
+test "$(stat -c %a "$(dirname "$1")")" = 700
+if [ "$(cat "$1")" = "interrupt PTY draft" ]; then
+    trap ': > "$TMPDIR/interrupt-received"; exit 130' INT
+    : > "$TMPDIR/interrupt-ready"
+    while :; do sleep 1; done
+fi
+test "$(cat "$1")" = "initial PTY draft"
+printf 'edited PTY draft' > "$1"
+"""
+                            )
 
-                            let screenShows text =
-                                readScreen ()
-                                screen.Contains text
+                            let runClient arguments previous editAndAttach =
+                                task {
+                                    let env =
+                                        Map.ofList
+                                            [ "EDITOR", "/bin/sh -e '" + editor + "'"
+                                              "VISUAL", ""
+                                              "TMPDIR", editorTemp.FullName
+                                              "PATH", root + ":" + inheritedPath
+                                              "WSL_DISTRO_NAME", ""
+                                              "WSL_INTEROP", ""
+                                              "WAYLAND_DISPLAY", "fixture"
+                                              "GALATEA_TEST_CLIPBOARD_URI", selection ]
 
-                            try
-                                do!
-                                    Fixtures.eventually 8. "provider client ready" (fun () ->
-                                        screenShows "Message Galatea")
+                                    let pid, master = startClientWith arguments root data env
+                                    use screen = new PtyScreen()
+                                    let buffer = Array.zeroCreate<byte> 65_536
+                                    let mutable exited = false
 
-                                write "PTY provider smoke\r"
+                                    let write (text: string) =
+                                        let bytes = Encoding.UTF8.GetBytes text
 
-                                do!
-                                    Fixtures.eventually 8. "SSE model reply and idle Session" (fun () ->
-                                        screenShows "Mock reply: PTY provider smoke" && screen.Contains "20 tok")
+                                        Expect.equal
+                                            (Linux.write (master, bytes, nativeint bytes.Length))
+                                            (nativeint bytes.Length)
+                                            "PTY input"
 
-                                Expect.equal
-                                    provider.RequestCount
-                                    1
-                                    "one request reaches the local Responses provider"
+                                    let readScreen () =
+                                        let mutable descriptor = PollDescriptor(master)
+                                        let ready = Linux.poll (&descriptor, 1n, 20)
 
-                                write "\u0004"
+                                        if ready > 0 && descriptor.returned &&& 1s <> 0s then
+                                            let count = int (Linux.read (master, buffer, nativeint buffer.Length))
 
-                                do!
-                                    Fixtures.eventually 8. "the attached client exits" (fun () ->
+                                            if count > 0 then
+                                                let raw = Encoding.UTF8.GetString(buffer, 0, count)
+
+                                                if raw.Contains "\u001b[6n" then
+                                                    write "\u001b[1;1R"
+
+                                                if raw.Contains "\u001b]11;?" then
+                                                    write "\u001b]11;rgb:0000/0000/0000\u0007"
+
+                                                screen.Write(buffer, count)
+
+                                    let screenShows text =
                                         readScreen ()
-                                        let mutable status = 0
-                                        exited <- Linux.waitpid (pid, &status, 1) = pid
+                                        screen.Contains text
 
-                                        if exited then
-                                            Expect.equal status 0 "the terminal exits cleanly"
+                                    try
+                                        match previous with
+                                        | None ->
+                                            do!
+                                                Fixtures.eventually 8. "provider client ready" (fun () ->
+                                                    screenShows "Message Galatea")
 
-                                        exited)
-                            finally
-                                if not exited then
-                                    Linux.kill (pid, 9) |> ignore
-                                    let mutable status = 0
-                                    Linux.waitpid (pid, &status, 0) |> ignore
+                                            write "PTY provider smoke\r"
 
-                                Linux.close master |> ignore
+                                            do!
+                                                Fixtures.eventually 8. "SSE model reply and idle Session" (fun () ->
+                                                    screenShows "Mock reply: PTY provider smoke"
+                                                    && screen.Contains "20 tok")
+                                        | Some expected ->
+                                            do!
+                                                Fixtures.eventually 8. "selected Session history" (fun () ->
+                                                    screenShows expected)
+
+                                            write "/warnings\r"
+
+                                            do!
+                                                Fixtures.eventually
+                                                    8.
+                                                    "startup notices survive the selection probe"
+                                                    (fun () ->
+                                                        screenShows "Hide notice" && screen.Contains "startup_probe")
+
+                                            clickStableText screen readScreen write 0 "Hide notice"
+                                            write "\u001b"
+
+                                            do!
+                                                Fixtures.eventually 8. "return to the Session from Alerts" (fun () ->
+                                                    screenShows "Message Galatea"
+                                                    && not (screen.Contains "startup_probe"))
+
+                                        write "interrupt PTY draft"
+
+                                        do!
+                                            Fixtures.eventually 8. "draft ready for editor interruption" (fun () ->
+                                                screenShows "interrupt PTY draft")
+
+                                        write "\u0007"
+
+                                        let interruptReady = Path.Combine(editorTemp.FullName, "interrupt-ready")
+
+                                        let interruptReceived =
+                                            Path.Combine(editorTemp.FullName, "interrupt-received")
+
+                                        do!
+                                            Fixtures.eventually 8. "editor owns the TTY before Ctrl+C" (fun () ->
+                                                File.Exists interruptReady)
+
+                                        write "\u0003"
+
+                                        do!
+                                            Fixtures.eventually
+                                                8.
+                                                "the editor receives SIGINT and its files are removed"
+                                                (fun () ->
+                                                    readScreen ()
+
+                                                    File.Exists interruptReceived
+                                                    && Array.isEmpty (
+                                                        editorTemp.GetFileSystemInfos("galatea-editor-*")
+                                                    ))
+
+                                        write " restored"
+
+                                        try
+                                            do!
+                                                Fixtures.eventually
+                                                    8.
+                                                    "Ctrl+C returns to the surviving client"
+                                                    (fun () -> screenShows "interrupt PTY draft restored")
+                                        with error ->
+                                            let contents = String.concat "\n" screen.Rows
+                                            failtestf "%s\n%s" error.Message contents
+
+                                        File.Delete interruptReady
+                                        File.Delete interruptReceived
+                                        write "\u0003"
+
+                                        do!
+                                            Fixtures.eventually 8. "clear interrupted draft" (fun () ->
+                                                readScreen ()
+                                                not (screen.Contains "interrupt PTY draft"))
+
+                                        if editAndAttach then
+                                            provider.Configure data
+                                            write "/reload\r"
+
+                                            do!
+                                                Fixtures.eventually 8. "reload confirmation" (fun () ->
+                                                    screenShows "Reloaded MCP servers and Skills.")
+
+                                            Expect.equal
+                                                provider.RequestCount
+                                                1
+                                                "attaching and reloading never run a model step"
+
+                                            write "initial PTY draft"
+
+                                            do!
+                                                Fixtures.eventually 8. "draft before editor" (fun () ->
+                                                    screenShows "initial PTY draft")
+
+                                            write "\u0007"
+
+                                            do!
+                                                Fixtures.eventually
+                                                    8.
+                                                    "external editor used the PTY and returned its draft"
+                                                    (fun () -> screenShows "edited PTY draft")
+
+                                            Expect.isEmpty
+                                                (editorTemp.GetFileSystemInfos("galatea-editor-*"))
+                                                "editor temporary file and directory are removed"
+
+                                            write "\u0003"
+
+                                            do!
+                                                Fixtures.eventually 8. "clear edited draft" (fun () ->
+                                                    readScreen ()
+                                                    not (screen.Contains "edited PTY draft"))
+
+                                            write "\u0016"
+
+                                            do!
+                                                Fixtures.eventually 8. "local image pill" (fun () ->
+                                                    screenShows "Image: clip-")
+
+                                            write "\r"
+
+                                            do!
+                                                Fixtures.eventually 8. "reply to the image-only message" (fun () ->
+                                                    screenShows "Mock reply: done")
+
+                                            Expect.equal
+                                                provider.ImageCount
+                                                1
+                                                "Responses received one native input image"
+
+                                            Expect.isTrue
+                                                (File.Exists imagePath)
+                                                "sending the staged image preserves the source"
+
+                                        write "\u0004"
+
+                                        do!
+                                            Fixtures.eventually 8. "the attached client exits" (fun () ->
+                                                readScreen ()
+                                                let mutable status = 0
+                                                exited <- Linux.waitpid (pid, &status, 1) = pid
+
+                                                if exited then
+                                                    Expect.equal status 0 "the terminal exits cleanly"
+
+                                                exited)
+                                    finally
+                                        if not exited then
+                                            Linux.kill (pid, 9) |> ignore
+                                            let mutable status = 0
+                                            Linux.waitpid (pid, &status, 0) |> ignore
+
+                                        Linux.close master |> ignore
+                                }
+
+                            do! runClient [ "attach" ] None false
+                            use store = Galatea.Agent.Store.Open(Config.storeDirectory data)
+                            let session = store.OpenRootSessions() |> List.exactlyOne
+                            let expected = Some "Mock reply: PTY provider smoke"
+                            do! runClient [ "-c" ] expected false
+                            do! runClient [ "-r"; session.selector.Value ] expected true
+                            Expect.equal provider.RequestCount 2 "provider sees only the two submissions"
+
+                            let image =
+                                store.Path session.id
+                                |> List.tryPick (fun message ->
+                                    match message.body with
+                                    | Galatea.Agent.MessageBody.Input(Galatea.Agent.Source.User,
+                                                                      [ Galatea.Agent.Part.Image(Galatea.Agent.FileRef path,
+                                                                                                 "image/png") ]) ->
+                                        Some path
+                                    | _ -> None)
+                                |> Option.defaultWith (fun () -> failtest "image-only input was not persisted")
+
+                            Expect.isTrue
+                                (File.Exists(Path.Combine(store.SessionDirectory session.id, image)))
+                                "native Part.Image points into Session storage"
                         })
                     (fun () ->
                         task {

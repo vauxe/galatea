@@ -122,17 +122,20 @@ type SessionRunState =
 type SessionPermissionMode =
     | Auto
     | Ask
+    | Plan
     | Bypass
 
     member this.key =
         match this with
         | SessionPermissionMode.Ask -> "ask"
+        | SessionPermissionMode.Plan -> "plan"
         | SessionPermissionMode.Auto -> "auto"
         | SessionPermissionMode.Bypass -> "bypass"
 
     static member tryOfKey value =
         match value with
         | "ask" -> Some SessionPermissionMode.Ask
+        | "plan" -> Some SessionPermissionMode.Plan
         | "auto" -> Some SessionPermissionMode.Auto
         | "bypass" -> Some SessionPermissionMode.Bypass
         | _ -> None
@@ -149,6 +152,7 @@ type RecordField =
     | Text
     | Reasoning
     | Arguments
+    | Diff
     | Part of index: int
 
     member this.key =
@@ -156,6 +160,7 @@ type RecordField =
         | RecordField.Text -> "text"
         | RecordField.Reasoning -> "reasoning"
         | RecordField.Arguments -> "arguments"
+        | RecordField.Diff -> "diff"
         | RecordField.Part index when index >= 0 -> "part:" + string<int> index
         | RecordField.Part _ -> invalidOp "Part index is invalid."
 
@@ -164,6 +169,7 @@ type RecordField =
         | "text" -> Ok RecordField.Text
         | "reasoning" -> Ok RecordField.Reasoning
         | "arguments" -> Ok RecordField.Arguments
+        | "diff" -> Ok RecordField.Diff
         | value when value.StartsWith("part:", StringComparison.Ordinal) ->
             match Int32.TryParse(value.Substring(5)) with
             | true, index when index >= 0 -> Ok(RecordField.Part index)

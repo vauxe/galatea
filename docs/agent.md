@@ -69,6 +69,14 @@ Recovery clears `needs_recovery` in the same transaction as its repairs. When a 
 
 The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory or tool selection changes, full compaction, rewind, and Session close invalidate the snapshot. Session instructions are stored in SQLite independently of the message path. Microcompaction preserves the prefix. Full compaction and host recovery rebuild it using the same stored text. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
 
+### Context breakdown
+
+`Host.ContextBreakdown` reads the active path and estimates input with the same estimator used for compaction. It uses the rendered instruction length and offered tool schema lengths. The usable window is the model context window minus reserved output, with a floor of zero.
+
+With no microcompaction cutoff, the latest positive provider input count can anchor the total. The estimator adds the replayed assistant turn and subsequent messages. A pinned cutoff replaces older oversized results with tombstones for the estimate and disables the reported-input anchor. Category totals always approximate the active request, so rounding and anchoring can make their sum differ from the total estimate.
+
+The largest consumers include individual tool results, groups of MCP schemas by mount prefix, and individual image or saved-text parts. Images have a fixed estimate. The breakdown reports cumulative Session input and output tokens, with counts for cache reads and writes. For a root Session, recorded spend covers its descendants.
+
 ### Microcompaction
 
 When estimated input plus reserved output reaches `contextWindow`, the host tries microcompaction first without calling the model:
@@ -100,6 +108,8 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 
 If a call needs user input, the other admissible calls complete their normal batches first. The turn parks with the prompts open. An approved call enters `Approved` and executes after those batches. Approved calls run one at a time and count as active work even while another prompt is waiting for the user. Once all waits settle, the host commits the results together before attaching queued input or making another model request. If tool admission fails after the assistant turn commits, the host cancels uncommitted prompts and pairs every issued call before recording the error notice.
 
+When the tool catalog swaps, the host lets steps, suspended permission turns, and background tasks drain on any adapters they already hold. The drain follows adapters that move from a step to a suspended turn or background task during the swap. Retired mounts close after the last holder finishes. At shutdown, the host releases suspended turns after waiting for active work to stop.
+
 The channel router uses `Host.SendIsolated` to start a turn on an idle Session. An active or suspended turn returns a retryable busy result. If ordinary input is waiting for a step, the host starts that step before accepting a channel turn. The host attaches the isolated input on its own and defers ordinary input while the turn runs or awaits approval. Tool results for calls in the turn still attach normally. A tool can request a turn-scoped yield. Once the paired results are durable and published, the host ends the turn if every call returned successfully. Errors, background handles, and resumed decisions continue to the model. The normal completion event releases the isolated input scope and allows a queued channel wake to retry. The host publishes the completion event before starting the next step. An isolated input that has yet to attach is discarded on interrupt, close, or startup recovery. Ordinary context-only input stays queued until a later wake.
 
 Tool text results exceeding the inline limit (30,000 UTF-16 code units by default) are saved to a Session file. The preview ends at a Unicode character boundary at or below the smaller of 2,000 code units and the inline limit. Each attachment save reserves a distinct name within the invocation, and each task serializes appends to its own output file. When a background task finishes, the host queues `Input(Task id, …)` with the task ID and outcome (the output path was already given in `TaskReply.Started`) and wakes the Session.
@@ -121,11 +131,11 @@ App wraps the root tool adapters with tool hooks. See [Execution](execution.md#l
 
 ## Permissions
 
-Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, or none) from its arguments. File tools resolve symbolic links before extracting targets.
+Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, URL, or none) from its arguments. File tools resolve symbolic links before extracting targets.
 
 | kind | tools |
 |---|---|
-| `Read` | `read` |
+| `Read` | `read`, `web_fetch` |
 | `Edit` | `edit`, `write` |
 | `Shell` | `shell` in the [OS sandbox](execution.md#workspace-write-sandbox), with an offline or network-enabled command target |
 | `Agent` | `agent`, `agent_send` |
@@ -141,29 +151,35 @@ Rules live only in user and host configuration—never in project files—and ta
 - **Allow-rule eligibility**: Every command part must match. Calls are ineligible for allow rules or suggestions if they contain unclosed quotes, trailing escapes, quoted newlines, unescaped `$` expansions, ANSI-C quoting (`$'...'`), backticks, unquoted grouping delimiters, process substitutions (`<(` or `>(`), here-documents, here-strings (`<<<`), file redirections, or shell compound keywords (`!`, `if`, `for`, `while`, etc.). Descriptor duplications (`2>&1`, `>&2`, `<&0`) remain eligible.
 - **Deny and ask matching**: May match any part (including normalized command words and arguments after quote removal, escape processing, and skipping leading assignments or redirections). Dollar syntax outside literal quotes, unrecognized assignment prefixes, groups, here-documents, and substitutions make the call opaque. An opaque call is treated as a possible match for any command-specific deny or ask rule. The rule still follows the mode order below.
 
+URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://` or `https://` prefix. Without a port they match the scheme's standard port. A `*.example.com` pattern matches subdomains of `example.com`. Rule matching canonicalizes IDN hosts and IP addresses and collapses repeated slashes in paths. Always allow proposes a rule for the scheme, host, and port. Auto reviews the URL, including its path and query.
+
 ### Decision order and modes
 
 `Permissions.decide` checks in order:
 
 1. Matching deny rule denies the call in every mode.
-2. `Bypass` allows the call.
-3. Matching ask rule prompts the user, except for `ask_user`.
-4. Matching allow rule allows the call.
-5. The mode default decides:
+2. In `Plan`, edits and network-enabled shell calls are denied. External tools always require approval.
+3. `Bypass` allows the call.
+4. Matching ask rule prompts the user, except for `ask_user`.
+5. Matching allow rule allows the call.
+6. The mode default decides:
 
 | mode | default |
 |---|---|
 | `Auto` (default) | Allow harness and agent calls, offline sandboxed shell, in-scope reads, and workspace edits. Classify other calls. |
 | `Ask` | Allow the same in-scope calls. Prompt directly for other calls. |
+| `Plan` | Allow in-scope reads, offline read-only shell, and agent and harness calls. Prompt for other calls. |
 | `Bypass` | Allow all calls that pass deny rules and the tool's own boundary. |
 
 In-scope reads include the workspace, Session storage, and workspace memory. Workspace edits exclude application data and Git hooks. Network-enabled shell commands and MCP calls are outside the automatic scope.
+
+Plan Sessions offer a read-only tool catalog and refuse writable child delegation. A Session must finish or stop its current turn before switching to Plan. The host refreshes its cached instruction prefix when the mode changes. Already running background work keeps its original permissions. A background delegation checks the current mode again before it starts or sends work to a writable child. External-tool prompts in Plan offer one-time approval.
 
 Asked calls record the reviewed working directory in `WaitingForPermission` and publish `Event.PermissionRequested`. Approval requires that directory to match. The resumed turn receives the settled outcome as the original call's result.
 
 In `Auto` mode, App resolves the configured classifier binding for each review, falling back to the Session model. The classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
 
-For "always allow" answers, `Permissions.suggest` generates an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for ineligible commands or targets containing `*`.
+For "always allow" answers, `Permissions.suggest` generates a URL rule as described above, an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for ineligible commands or targets containing `*`.
 
 ## Delegation
 
@@ -216,6 +232,7 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 |---|---|---|
 | `model` | — | Resolves a `ModelAdapter` for a Session's settings. |
 | `tools` | — | External tool adapters. Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`. |
+| `planTools` | Read adapters from `tools` | Root adapters for Plan. The Host excludes Edit adapters. The App supplies the read-only shell adapter. |
 | `instructions` | empty | Builds the instruction prefix for a Session. |
 | `childTools` | Read adapters | Supplies adapters for a child sharing its parent's directory. |
 | `writableChildTools` | empty | Supplies adapters for a child with its own writable directory. |

@@ -19,7 +19,7 @@
     <Compile Include="Common/AgentDirectory.fs" />
     <Compile Include="Common/HttpBody.fs" />
 
-    <Compile Include="Media/ContentMedia.fs" />
+    <Compile Include="Common/ContentMedia.fs" />
     <Compile Include="Media/ImagePreparation.fs" />
 
     <Compile Include="Protocol/ClientValues.fs" />
@@ -82,6 +82,7 @@
     <Compile Include="Tui/TerminalInput.fs" />
     <Compile Include="Tui/ClientPreferences.fs" />
     <Compile Include="Tui/ClientClipboard.fs" />
+    <Compile Include="Tui/ClientExternalEditor.fs" />
     <Compile Include="Tui/TerminalKeys.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ClientItems.fs" />
@@ -127,7 +128,6 @@
     <Compile Include="Tui/State/ClientNavigation.fs" />
     <Compile Include="Tui/State/CommandAvailability.fs" />
     <Compile Include="Tui/State/ClientComposer.fs" />
-    <Compile Include="Tui/OscilloscopeView.fs" />
     <Compile Include="Tui/ConversationView.fs" />
     <Compile Include="Tui/ClientEffects.fs" />
     <Compile Include="Tui/ClientChrome.fs" />
@@ -135,26 +135,20 @@
     <Compile Include="Tui/ToolPresentation.fs" />
     <Compile Include="Tui/Panels/PanelContracts.fs" />
     <Compile Include="Tui/Panels/PanelControls.fs" />
-    <Compile Include="Tui/Panels/ReferencePanel.fs" />
+    <Compile Include="Tui/Panels/LookupPanels.fs" />
     <Compile Include="Tui/Panels/QuestionPanel.fs" />
     <Compile Include="Tui/Panels/ItemPanel.fs" />
-    <Compile Include="Tui/Panels/NoticePanel.fs" />
+    <Compile Include="Tui/Panels/DialogPanels.fs" />
     <Compile Include="Tui/Panels/StatusPanel.fs" />
-    <Compile Include="Tui/Panels/HelpPanel.fs" />
-    <Compile Include="Tui/Panels/RenamePanel.fs" />
+    <Compile Include="Tui/Panels/ContextPanel.fs" />
     <Compile Include="Tui/Panels/SessionsPanel.fs" />
-    <Compile Include="Tui/Panels/HistorySearchPanel.fs" />
-    <Compile Include="Tui/Panels/PromptHistoryPanel.fs" />
     <Compile Include="Tui/Panels/SettingsPanel.fs" />
     <Compile Include="Tui/Panels/DetailPanels.fs" />
     <Compile Include="Tui/Panels/ChannelPanels.fs" />
     <Compile Include="Tui/Panels/PathPickerPanel.fs" />
     <Compile Include="Tui/Panels/RewindPanel.fs" />
-    <Compile Include="Tui/Panels/ClosePanel.fs" />
-    <Compile Include="Tui/Panels/LeavePanel.fs" />
     <Compile Include="Tui/Panels/CallPanel.fs" />
     <Compile Include="Tui/Panels/ModelPickerPanel.fs" />
-    <Compile Include="Tui/Panels/ToolsPanel.fs" />
     <Compile Include="Tui/Panels/TerminalPanels.fs" />
     <Compile Include="Tui/ClientPresentation.fs" />
     <Compile Include="Tui/State/CommandSuggestions.fs" />
@@ -188,10 +182,13 @@
     <Compile Include="Tools/Skills.fs" />
     <Compile Include="Tools/ToolInput.fs" />
     <Compile Include="Tools/FileTracker.fs" />
+    <Compile Include="Tools/UnifiedDiff.fs" />
     <Compile Include="Tools/FileTools.fs" />
     <Compile Include="Tools/ShellTool.fs" />
     <Compile Include="Tools/McpToolAdapters.fs" />
     <Compile Include="Tools/SkillTool.fs" />
+    <Compile Include="Tools/HtmlToMarkdown.fs" />
+    <Compile Include="Tools/WebFetchTool.fs" />
     <Compile Include="Tools/ToolSet.fs" />
 
     <Compile Include="Transport/BackendDiscovery.fs" />
@@ -201,7 +198,6 @@
 
     <Compile Include="Config.fs" />
     <Compile Include="ClientSettings.fs" />
-    <Compile Include="ScriptClient.fs" />
     <Compile Include="AuthCommands.fs" />
 
     <Compile Include="Backend/Profiles.fs" />
@@ -218,6 +214,8 @@
 
     <Compile Include="Supervisor.fs" />
     <Compile Include="Transport/SocketClientConnection.fs" />
+    <Compile Include="CliArgs.fs" />
+    <Compile Include="PrintClient.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

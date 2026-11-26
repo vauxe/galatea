@@ -4,6 +4,7 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
+open Galatea.App.Common
 open Galatea.App
 open Galatea.App.Media
 open Galatea.App.Providers
@@ -14,10 +15,12 @@ type internal Services =
     {
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
+        planTools: ToolAdapter list
         childTools: ToolAdapter list
         writableChildTools: ToolAdapter list
+        liveTools: ToolSet option
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
-        onSessionCleared: SessionId -> unit
+        fileTracker: FileTracker
         /// Optional components that did not start, reported when clients attach.
         notices: string list
         close: unit -> Task
@@ -109,9 +112,28 @@ module internal Composition =
                             fun passed ->
                                 ExecutionEnvironment.keepEnvironment (secretEnvironment settings.Current) passed
                           fileRead = readFile
+                          webRedirectDecision =
+                            fun binding ->
+                                let scope =
+                                    { directory = binding.directory
+                                      sessionDirectory = ""
+                                      readablePaths = []
+                                      protectedPaths = []
+                                      home = "" }
+
+                                let rules = settings.Current.permissions.rules
+
+                                fun uri ->
+                                    let subject =
+                                        { tool = "web_fetch"
+                                          kind = ToolKind.Read
+                                          target = Target.Url uri.AbsoluteUri }
+
+                                    Permissions.decide binding.mode rules scope subject
                           prepareImage =
                             ImagePreparation.tryPrepareHigh
                             >> Result.map (fun image -> image.mediaType, image.bytes)
+                          hooks = fun () -> settings.Current.hooks
                           mcp = startup.mcp
                           skillDirectories = [ Path.Combine(directory, "skills") ] }
 
@@ -126,23 +148,21 @@ module internal Composition =
                                     ProviderScope(configured, sessionFiles directory, registrations).Adapter settings
                                 | None -> unconfigured settings
 
+                            settings.MarkMcpLoaded startup.mcp
+
                             { model = model
-                              tools =
-                                toolSet.tools
-                                |> List.map (fun adapter ->
-                                    { adapter with
-                                        run =
-                                            fun context arguments cancellation ->
-                                                (HookRunner.decorate settings.Current.hooks adapter).run
-                                                    context
-                                                    arguments
-                                                    cancellation })
+                              tools = toolSet.tools
+                              planTools = toolSet.planTools
                               childTools = toolSet.childTools
                               writableChildTools = toolSet.writableChildTools
+                              liveTools = Some toolSet
                               stop =
                                 fun session text cancellation ->
-                                    HookRunner.stop settings.Current.hooks session text cancellation
-                              onSessionCleared = toolSet.onSessionCleared
+                                    if session.settings.mode = PermissionMode.Plan then
+                                        Task.FromResult(Ok())
+                                    else
+                                        HookRunner.stop settings.Current.hooks session text cancellation
+                              fileTracker = toolSet.fileTracker
                               notices = toolSet.notices
                               close = toolSet.close })
             }

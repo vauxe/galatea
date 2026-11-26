@@ -139,7 +139,57 @@ let private continuation model (turn: AssistantTurn) =
 let private renderingTests =
     testList
         "rendering"
-        [ testCase "Responses renders provenance, summaries, notices, saved output, and background results"
+        [ testCase "All dialects and context accounting omit display-only tool diffs"
+          <| fun () ->
+              let requestWith parts =
+                  request "fixture-model" [ MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned parts)) ]
+
+              let plain = requestWith [ Part.Text "Edit summary" ]
+
+              let preview =
+                  requestWith
+                      [ Part.Text "Edit summary"
+                        Part.Diff("private patch", Some(FileRef "files/diff.patch")) ]
+
+              for kind, render in
+                  [ ProviderKind.OpenAi, ResponsesDialect.render
+                    ProviderKind.Anthropic, MessagesDialect.render
+                    ProviderKind.OpenAi, ChatDialect.render ] do
+                  let model = resolved kind "fixture-model"
+
+                  Expect.equal
+                      ((render model noImages preview).ToJsonString())
+                      ((render model noImages plain).ToJsonString())
+                      "diff adds no request content"
+
+              Expect.equal (Context.estimate preview) (Context.estimate plain) "diff adds no context weight"
+
+          testCase "all dialects render the empty-result text for a diff-only reply"
+          <| fun () ->
+              let requestWith parts =
+                  request "fixture-model" [ MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned parts)) ]
+
+              let diff =
+                  requestWith [ Part.Diff("patch preview", Some(FileRef "files/diff.patch")) ]
+
+              let empty = requestWith [ Part.Text Presentation.emptyResult ]
+
+              for kind, render in
+                  [ ProviderKind.OpenAi, ResponsesDialect.render
+                    ProviderKind.ChatGpt, ResponsesDialect.render
+                    ProviderKind.Anthropic, MessagesDialect.render
+                    ProviderKind.OpenAiCompat, ChatDialect.render ] do
+                  let model = resolved kind "fixture-model"
+                  let rendered = (render model noImages diff).ToJsonString()
+
+                  Expect.equal
+                      rendered
+                      ((render model noImages empty).ToJsonString())
+                      "diff-only matches empty-result text"
+
+                  Expect.stringContains rendered Presentation.emptyResult "the provider receives a non-empty result"
+
+          testCase "Responses renders provenance, summaries, notices, saved output, and background results"
           <| fun () ->
               let model = resolved ProviderKind.OpenAi "fixture-model"
 

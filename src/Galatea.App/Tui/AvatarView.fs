@@ -8,6 +8,34 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 
+[<RequireQualifiedAccess>]
+type ChoreographyState =
+    | Idle
+    | Thinking
+    | Tool
+    | Streaming
+    | Question
+
+module internal AvatarChoreography =
+    let choreographyWithStreaming assistantStreaming (snapshot: ClientSnapshot) =
+        let conversation = ClientState.conversation snapshot
+        let sessionOpt = conversation.session |> Option.bind snapshot.sessions.TryFind
+
+        let hasQuestion = sessionOpt |> Option.bind _.question |> Option.isSome
+
+        let hasRunningTool =
+            conversation.shellRunning.IsSome
+            || (sessionOpt
+                |> Option.exists (fun session -> ClientState.runningCalls session snapshot > 0))
+
+        let isWorking = sessionOpt |> Option.exists (fun s -> s.stepping)
+
+        if hasQuestion then ChoreographyState.Question
+        elif assistantStreaming then ChoreographyState.Streaming
+        elif hasRunningTool then ChoreographyState.Tool
+        elif isWorking then ChoreographyState.Thinking
+        else ChoreographyState.Idle
+
 /// Client-owned presentation. It cannot submit messages or change Runtime state.
 type internal AvatarView
     (
@@ -147,7 +175,7 @@ type internal AvatarView
                 |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming)
 
         let choreographyState =
-            OscilloscopeView.choreographyWithStreaming (Some assistantStreaming) snapshot
+            AvatarChoreography.choreographyWithStreaming assistantStreaming snapshot
 
         let choreographed =
             if lastChoreography <> Some choreographyState then

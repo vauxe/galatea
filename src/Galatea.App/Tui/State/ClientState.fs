@@ -53,7 +53,8 @@ module internal ClientState =
         | ClientAction.CopyItem _
         | ClientAction.CopySelection _
         | ClientAction.Copy _ -> Some ClientOperation.Copy
-        | ClientAction.CyclePermissionMode -> Some ClientOperation.Binding
+        | ClientAction.CyclePermissionMode
+        | ClientAction.TogglePlanMode -> Some ClientOperation.Binding
         | ClientAction.StopAgent
         | ClientAction.CompactContext
         | ClientAction.ForkConversation
@@ -94,6 +95,8 @@ module internal ClientState =
 
     let create workdir selector =
         { active = ActiveSurface.Session selector
+          windowFocused = true
+          liveSessions = Set.empty
           lastSession = selector
           channelReturn = None
           channels = Map.empty
@@ -387,6 +390,19 @@ module internal ClientState =
             && item.record.IsSome
             && (item.metadata |> Option.bind _.starts_turn) = Some true)
 
+    let rewindSelection panel state =
+        let items = rewindCandidates state
+
+        let selected =
+            panel.listSelections.TryFind
+                { panel = PanelKind.Rewind
+                  slot = PanelListSlot.Main }
+
+        items
+        |> List.tryFind (fun item -> (item.record |> Option.map _.value) = selected)
+        |> Option.orElseWith (fun () -> List.tryHead items)
+        |> Option.bind (fun item -> item.record |> Option.map _.value)
+
     let canBacktrack (state: ClientSnapshot) =
         let view = conversation state
 
@@ -397,6 +413,7 @@ module internal ClientState =
         && state.connected
         && view.session.IsSome
         && not view.shellMode
+        && view.attachments.IsEmpty
         && editor |> Option.forall (fun editor -> editor.Length = 0)
         && not (hasPendingCancel state.selected state)
         && selectedSession state
@@ -566,6 +583,29 @@ module internal ClientState =
             sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
         else
             state, []
+
+    let requestContext (state: ClientSnapshot) =
+        match state.panel, (conversation state).session with
+        | Some { state = PanelState.Context _ }, Some session when state.connected && state.activeChannel.IsNone ->
+            let id, next = requestId state
+
+            sendRequest
+                RequestContext.Default
+                (Request.ReadHistory(
+                    id,
+                    { session = session
+                      view = HistoryReadView.Context }
+                ))
+                next
+        | _ -> state, []
+
+    let externalEditorReason (state: ClientSnapshot) =
+        if state.interaction.exiting then
+            Some "Exiting; cannot open external editor."
+        elif state.panel.IsSome then
+            Some "Close the current panel first."
+        else
+            None
 
     let rename title state =
         match (conversation state).session with
@@ -961,7 +1001,7 @@ module internal ClientState =
             channelReturn = None
             feedback =
                 { next.feedback with
-                    transient = None
+                    progress = None
                     actionOwner = None }
             conversations =
                 next.conversations.Add(
@@ -1006,7 +1046,11 @@ module internal ClientState =
                 []
         | None ->
             let id, next = requestId state
-            sendRequest RequestContext.Default (Request.Control(id, control)) next
+            let request = Request.Control(id, control)
+
+            match control with
+            | ControlRequest.Compact _ -> sendAs state.selected None RequestContext.Default request next
+            | _ -> sendRequest RequestContext.Default request next
 
     let sendControl create state =
         let request = controlRequest create state
@@ -1063,7 +1107,7 @@ module internal ClientState =
                         state.channelReturn
                     else
                         None
-                feedback = { next.feedback with transient = None } }
+                feedback = { next.feedback with progress = None } }
             |> ClientPanels.showConversation
 
         let next, historyEffects = history userOwned key None None next
@@ -1110,6 +1154,9 @@ module internal ClientState =
             | _ -> next, []
 
         match next.panel with
+        | Some { state = PanelState.Context _ } ->
+            let refreshed, read = requestContext next
+            refreshed, effects @ read
         | Some({ state = PanelState.Settings(None, _, _)
                  request = None
                  notice = None } as panel) when next.connected ->

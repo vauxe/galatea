@@ -99,7 +99,7 @@ let private requests: (string * Request) list =
           ControlRequest.Bind(
               "s",
               { BindingRequest.empty with
-                  permission_mode = Some SessionPermissionMode.Ask }
+                  permission_mode = Some SessionPermissionMode.Plan }
           )
       )
       "control bind provider",
@@ -184,13 +184,25 @@ let tests =
 
               refuses
                   (Some "h")
-                  "$.view must be one of: input_draft, record_text, conversation"
+                  "$.view must be one of: input_draft, context, record_text, conversation"
                   """{"kind":"history","id":"h","view":"content_bytes","session_id":"s"}"""
 
               refuses
                   (Some "s")
                   "$.expected_version is required"
                   """{"kind":"settings","id":"s","operation":"update","values":{"model":"m"}}"""
+
+          testCase "rewind refuses the retired file controls"
+          <| fun () ->
+              refuses
+                  (Some "c")
+                  "$.mode is not a known field"
+                  """{"kind":"control","id":"c","control":"rewind","session":"s","before_input":"i","mode":"force_files"}"""
+
+              refuses
+                  (Some "h")
+                  "$.view must be one of: input_draft, context, record_text, conversation"
+                  """{"kind":"history","id":"h","view":"rewind_preview","session_id":"s","before_input":"i"}"""
 
           testCase "an unknown member names its path and keeps the request id"
           <| fun () ->

@@ -26,6 +26,7 @@ let private item id kind sequence state text =
       parts = []
       availability = None
       partCount = None
+      diff = None
       fullText = Map.empty
       metadata = None }
 
@@ -34,7 +35,29 @@ let tests =
         "tool presentation"
         [ testList
               "unit"
-              [ testCase "readable parts keep literal text, duplicate parts and attachments"
+              [ testCase "any tool renders a diff fence from preview or fetched text"
+                <| fun () ->
+                    let entry =
+                        { item "custom tool" ItemKind.Tool 1L ItemState.Returned "ok" with
+                            tool = Some "custom"
+                            diff =
+                                Some
+                                    { text = "+```preview"
+                                      complete = false } }
+
+                    let preview = ToolPresentation.detailText entry
+                    contains "````diff\n+```preview\n````" preview "embedded backticks cannot close the fence"
+                    contains "Partial diff" preview "available paging is visible"
+
+                    let exact =
+                        { entry with
+                            fullText = Map.ofList [ RecordField.Diff, "-old\n+new" ] }
+                        |> ToolPresentation.detailText
+
+                    contains "```diff\n-old\n+new\n```" exact "loaded patch replaces the preview"
+                    Expect.isFalse (exact.Contains("Partial diff", StringComparison.Ordinal)) "the full patch is shown"
+
+                testCase "readable parts keep literal text, duplicate parts and attachments"
                 <| fun _ ->
                     let value =
                         { item "parts" ItemKind.User 1L ItemState.Complete "" with

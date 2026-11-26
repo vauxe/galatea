@@ -1,12 +1,11 @@
 namespace Galatea.App
 
-open System
-open System.IO
 open System.Threading
-open Galatea.Protocol
+open System.Threading.Tasks
 open System.Text.Json
+open Expecto
+open Galatea.Protocol
 open Galatea.App.Backend
-open Galatea.App.Common
 open Galatea.App.Transport
 
 [<AutoOpen>]
@@ -31,11 +30,73 @@ module internal RequestFixtures =
         | _ -> None
 
 module internal BackendFixture =
-    let run directory input output cancellation =
-        AgentBackend.standalone
-            Fixtures.services
-            directory
-            (fun _ ->
-                InProcessTransport.create (fun connection finish token ->
-                    ScriptClient.relayAndDrain finish directory connection input output token))
-            cancellation
+    let private relay
+        (requests: Request list)
+        (notifications: ResizeArray<string>)
+        (connection: IClientConnection)
+        (finish: CancellationToken -> Task<Result<unit, string>>)
+        (token: CancellationToken)
+        =
+        task {
+            use stop = CancellationTokenSource.CreateLinkedTokenSource token
+
+            let receiving =
+                task {
+                    let mutable reading = true
+                    let mutable result = Ok()
+
+                    try
+                        while reading do
+                            match! connection.Read stop.Token with
+                            | Some(Ok notification) -> notifications.Add(Protocol.encode notification)
+                            | Some(Error reason) ->
+                                result <- Error reason
+                                reading <- false
+                            | None -> reading <- false
+                    with :? System.OperationCanceledException when stop.IsCancellationRequested ->
+                        ()
+
+                    return result
+                }
+
+            return!
+                Galatea.TestSupport.withAsyncCleanup
+                    (fun () ->
+                        task {
+                            for request in requests do
+                                match! connection.Send(request, stop.Token) with
+                                | Ok() -> ()
+                                | Error problem -> failtest problem.text
+
+                            match! finish stop.Token with
+                            | Ok() -> return! receiving
+                            | Error reason -> return Error reason
+                        })
+                    (fun () ->
+                        task {
+                            do! stop.CancelAsync()
+                            let! _ = receiving
+                            return ()
+                        })
+        }
+
+    let run directory lines cancellation =
+        task {
+            let requests =
+                lines
+                |> List.map (
+                    Protocol.decode ClientLimits.maxObjectUtf8Bytes
+                    >> Result.defaultWith (fun problem -> failtest problem.text)
+                )
+
+            let notifications = ResizeArray<string>()
+
+            let! result =
+                AgentBackend.standalone
+                    Fixtures.services
+                    directory
+                    (fun _ -> InProcessTransport.create (relay requests notifications))
+                    cancellation
+
+            return result |> Result.map (fun () -> List.ofSeq notifications)
+        }

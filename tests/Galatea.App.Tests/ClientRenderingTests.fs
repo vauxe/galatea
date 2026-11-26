@@ -121,7 +121,115 @@ let tests =
         "client rendering"
         [ testList
               "unit"
-              [ testCase "zero-width transcript glyphs display as one column and retain their source"
+              [ testCase "expanded tool previews render highlighted unified diff lines"
+                <| fun () ->
+                    let session = makeSession SessionRunState.Idle 0L None None None 100_000L
+                    let call = HistoryResponseFixtures.call "call" "custom" "{}"
+
+                    let assistant =
+                        HistoryResponseFixtures.assistant session.session "write-turn" None 1L "" [ call ]
+
+                    let outcome =
+                        { HistoryResponseFixtures.outcome OutcomeKind.Returned "Updated" with
+                            diff =
+                                Some
+                                    { text = "--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+                                      complete = true } }
+
+                    let finished =
+                        HistoryResponseFixtures.finished session.session "result" (Some "write-turn") 2L "call" outcome
+
+                    let apply notification state =
+                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+
+                    let next =
+                        ClientState.create session.binding.workdir session.selector
+                        |> apply (Notification.Session session)
+                        |> apply (Notification.Message assistant)
+                        |> apply (Notification.Message finished)
+
+                    let item = $"call:%s{assistant.id}/%s{call.id}"
+
+                    let expanded, _ =
+                        ClientTransition.update (ClientEvent.Act(ClientAction.ToggleDetails item)) next
+
+                    let rows = (expanded.interaction.reader expanded.readerKey).Layout(100, 24).Rows
+
+                    for line, token in [ "-old", TokenKind.Removed; "+new", TokenKind.Added; "@@ -1", TokenKind.Hunk ] do
+                        let row =
+                            rows
+                            |> Array.find (fun row -> row.text.Contains(line, StringComparison.Ordinal))
+
+                        Expect.equal row.style TranscriptStyle.Code "rendered as code"
+                        Expect.equal row.FirstToken (Some token) "diff syntax token determines the color"
+
+                testCase "attention fires only for live transitions outside the focused Session"
+                <| fun () ->
+                    let running = makeSession SessionRunState.Running 0L None None None 100_000L
+
+                    let idle =
+                        { running with
+                            state = SessionRunState.Idle
+                            stepping = false }
+
+                    let notify session state =
+                        ClientTransition.update (ClientEvent.Received(Notification.Session session)) state
+
+                    let attention effects =
+                        effects
+                        |> List.choose (function
+                            | ClientEffect.NotifyAttention message -> Some message
+                            | _ -> None)
+
+                    let blank = ClientState.create running.binding.workdir running.selector
+
+                    let unfocused, _ =
+                        ClientTransition.update (ClientEvent.TerminalFocusChanged false) blank
+
+                    let baseline, initial = notify running unfocused
+                    Expect.isEmpty (attention initial) "first snapshot establishes a baseline"
+                    let _, finish = notify idle baseline
+
+                    Expect.equal
+                        (attention finish)
+                        [ "Galatea: finished (Alpha task)" ]
+                        "blurred active Session finishes"
+
+                    let waiting =
+                        { running with
+                            question =
+                                Some
+                                    { id = "one"
+                                      kind = QuestionKind.Approval
+                                      text = "Approve?"
+                                      options = [] } }
+
+                    let waitingState, asked = notify waiting baseline
+                    Expect.equal (attention asked) [ "Galatea: waiting for input (Alpha task)" ] "new approval"
+                    Expect.isEmpty (attention (notify waiting waitingState |> snd)) "a duplicate snapshot is silent"
+                    Expect.isEmpty (attention (notify waiting unfocused |> snd)) "hydrating an open question is silent"
+
+                    let focused, _ = notify running blank
+                    Expect.isEmpty (attention (notify idle focused |> snd)) "viewing the active Session is silent"
+
+                    let background, _ =
+                        ClientTransition.update (ClientEvent.Act(ClientAction.NewSession "other")) focused
+
+                    Expect.equal background.active (ActiveSurface.Session "other") "another Session is selected"
+                    Expect.equal (attention (notify waiting background |> snd)).Length 1 "another surface is active"
+
+                    let off =
+                        { background with
+                            preferences =
+                                { background.preferences with
+                                    notifications = NotificationMode.Off } }
+
+                    Expect.isEmpty (attention (notify waiting off |> snd)) "Off suppresses attention"
+
+                    let reconnected, _ = ClientTransition.update ClientEvent.Reconnected baseline
+                    Expect.isEmpty (attention (notify idle reconnected |> snd)) "reconnect hydration is silent"
+
+                testCase "zero-width transcript glyphs display as one column and retain their source"
                 <| fun () ->
                     for glyph in [ "\u200b"; "\ufeff"; "\u200d"; "\u0301" ] do
                         let entry =
@@ -286,7 +394,6 @@ let tests =
                                 ignore
                                 None
                                 None
-                                (ChoreographyState.Idle, 0)
                                 rewind
 
                         let buffer = CellBuffer(bounds.Width, bounds.Height)
@@ -471,7 +578,6 @@ let tests =
                                 ignore
                                 None
                                 (Some [ Ui.span "Activity tip" Style.Default ])
-                                (ChoreographyState.Idle, 0)
                                 None
                             |> Ui.fill
 

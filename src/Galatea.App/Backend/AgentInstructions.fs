@@ -176,3 +176,9 @@ module internal AgentInstructions =
               yield "Project memory file (optional persistent notes across sessions): " + memory
               yield! projectMemory directory working memory |> Option.toList ]
             |> String.concat "\n\n"
+
+    let forMode mode instructions =
+        if mode = Galatea.Agent.PermissionMode.Plan then
+            instructions + "\n\n## plan_mode\n\n" + operating.Value["plan_mode"]
+        else
+            instructions

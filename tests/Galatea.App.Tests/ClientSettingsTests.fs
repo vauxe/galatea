@@ -67,7 +67,30 @@ let private temporary action =
 let private integrationTests =
     testList
         "integration"
-        [ testCase "full settings updates are atomic, versioned, and only MCP requires restart"
+        [ testCase "reload notices fit a valid settings snapshot within the wire budget"
+          <| fun () ->
+              temporary (fun root ->
+                  let service = ClientSettings.State(root, Config.parse "{}" |> ok)
+                  let snapshot = SettingsFixtures.defaults
+                  let notices = "First mount failed" :: List.replicate 300 (String('界', 4_000))
+                  let bounded = service.WithReloadNotices(snapshot, notices) |> ok
+                  let bytes = HostJson.serializeToUtf8Bytes bounded
+
+                  Expect.isLessThanOrEqual
+                      bytes.Length
+                      ClientLimits.maxReplyUtf8Bytes
+                      "reply size includes JSON escaping"
+
+                  Expect.equal bounded.version snapshot.version "save result stays usable"
+                  let included = bounded.notices.Value
+                  Expect.equal included.Head notices.Head "first notice is retained"
+
+                  Expect.equal
+                      (List.last included)
+                      (sprintf "(+%d more notices)" (notices.Length - included.Length + 1))
+                      "summary counts omitted notices")
+
+          testCase "full settings updates are atomic, versioned, and track loaded MCP configuration"
           <| fun () ->
               temporary (fun root ->
                   let path = Path.Combine(root, "config.json")
@@ -129,11 +152,15 @@ let private integrationTests =
                           """{"mcp":[{"prefix":"fixture","command":"/bin/true","env":["TASK_SETTING"]}]}"""
                       |> ok
 
-                  Expect.isTrue added.restart_required "stdio mount changes require a restart"
+                  Expect.isTrue added.restart_required "the saved MCP list has not been loaded"
                   Expect.equal added.config.mcp.Value.Head.env (Some [ "TASK_SETTING" ]) "stdio env visible"
                   Expect.equal added.config.hooks configured.config.hooks "omitted sections are retained"
+                  state.MarkMcpLoaded state.Current.mcp
+                  Expect.isFalse (get ()).restart_required "successful activation clears the flag"
                   let removed = update added.version """{"mcp":null,"classifier_model":null}""" |> ok
-                  Expect.isFalse removed.restart_required "reverting to the running mount list clears the flag"
+                  Expect.isTrue removed.restart_required "removal must also be applied"
+                  state.MarkMcpLoaded state.Current.mcp
+                  Expect.isFalse (get ()).restart_required "the running mount list is now empty"
                   Expect.isNone state.Current.classifierModel "null clears classifier"
                   Expect.equal removed.config.model configured.config.model "main binding remains")
 
@@ -481,7 +508,9 @@ let private configurationTab (provider: ProviderKind option) =
 
     let initial =
         { ClientState.create directory "main" with
-            preferences = { avatar = Some(AvatarSettingFields.defaultsForModel path) } }
+            preferences =
+                { ClientPreferences.defaults with
+                    avatar = Some(AvatarSettingFields.defaultsForModel path) } }
 
     let openTab, effects = act (ClientAction.OpenPanel PanelKind.Settings) initial
     let id, get = sent effects
@@ -536,14 +565,16 @@ let private unitTests =
                   (Error "Choose a configured provider.")
                   "the stale model selection is an ordinary refusal"
 
-          testCase "the Inspector has two tabs and commands focus their primary controls"
+          testCase "the Inspector has three tabs and commands focus their primary controls"
           <| fun () ->
               let initial = ClientState.create "/project" "main"
 
               Expect.equal
                   InspectorDeck.tabs
-                  [| PanelKind.Status, "Status"; PanelKind.Settings, "Config" |]
-                  "the Inspector has two tabs"
+                  [| PanelKind.Status, "Status"
+                     PanelKind.Context, "Context"
+                     PanelKind.Settings, "Config" |]
+                  "the Inspector shows Status, Context, and Config in order"
 
               let state, _ = act (ClientAction.OpenPanel PanelKind.Status) initial
 
@@ -686,7 +717,7 @@ let private unitTests =
                                                 (screen.RowText y).Substring(bounds.X, bounds.Width) ])
 
                                   let headings =
-                                      [ for title in [ "Session"; "Global"; "Avatar" ] ->
+                                      [ for title in [ "Session"; "Global"; "Avatar"; "Client preferences" ] ->
                                             rows |> List.findIndex (fun row -> row.Trim() = title) ]
 
                                   let divider = String.replicate bounds.Width "─"
@@ -865,6 +896,33 @@ let private unitTests =
                   (sent settings |> snd)
                   (SettingsFixtures.update SettingsFixtures.unconfigured [ SettingEdit.Provider(Some "anthropic") ])
                   "the first provider choice configures Anthropic"
+
+          testCase "Config saves notification choices live without restarting the avatar"
+          <| fun () ->
+              let problem = "Avatar renderer failed"
+              let state = configurationTab None |> act (ClientAction.DisableAvatar problem) |> fst
+              let changed, effects = activateRow "Notifications" (filter "notifications" state)
+              Expect.isNone changed.panel.Value.settingField "Notifications is a closed choice"
+
+              match effects with
+              | [ ClientEffect.SavePreferences(operation, saved) ] ->
+                  Expect.equal saved.notifications NotificationMode.Bell "Desktop steps to Bell"
+                  Expect.equal saved.avatar state.preferences.avatar "preserves the Avatar settings"
+
+                  let applied, effects =
+                      ClientTransition.update (ClientEvent.PreferencesSaved(operation, Ok())) changed
+
+                  Expect.equal applied.preferences saved "the saved mode applies live"
+                  Expect.isEmpty effects "the avatar does not need to reload"
+
+                  Expect.isTrue
+                      (applied.feedback.conditions
+                       |> Map.exists (fun owner condition ->
+                           match owner with
+                           | FeedbackOwner.Local(_, ClientOperation.Avatar) -> condition.text = problem
+                           | _ -> false))
+                      "the Avatar error survives the notification preference save"
+              | _ -> failtestf "Expected a notification preference save, got %A" effects
 
           testCase "the draft provider row chooses a named provider and sends it on creation"
           <| fun () ->
@@ -1068,6 +1126,7 @@ let private unitTests =
           <| fun () ->
               let requests =
                   [ SettingsRequest.Get(Some "/project")
+                    SettingsRequest.Reload
                     SettingsFixtures.update
                         { SettingsFixtures.defaults with
                             version = "version" }
@@ -1086,7 +1145,12 @@ let private unitTests =
                       (Ok value)
                       "request type survives wire encoding"
 
-              let notification = Notification.Settings("request", SettingsFixtures.defaults)
+              let notification =
+                  Notification.Settings(
+                      "request",
+                      { SettingsFixtures.defaults with
+                          notices = Some [ "Reload notice" ] }
+                  )
 
               Expect.equal
                   (ClientProtocol.decode 65536 (Protocol.encode notification))
@@ -1842,8 +1906,12 @@ let private unitTests =
               Expect.isNone failedRuntime.interaction.avatar "runtime failure disables active stage"
               Expect.equal failedRuntime.preferences displayPrefs "runtime failure keeps saved config editable"
 
-              let _, retryingEffects = pick AvatarSettingField.Model modelA failedRuntime
-              Expect.isNonEmpty retryingEffects "resubmitting same model path retries after runtime failure"
+              let _, reapplied = pick AvatarSettingField.Model modelA failedRuntime ||> applySave
+
+              Expect.equal
+                  reapplied
+                  displayPrefs
+                  "resubmitting the same model retries the renderer after runtime failure"
 
               let clearingSaving, clearingEffects = pick AvatarSettingField.Model "" withDisplay
 
@@ -1876,7 +1944,10 @@ let private unitTests =
               let model = Path.Combine(root, "avatar.pmx")
 
               let options = AvatarSettingFields.defaultsForModel model
-              let preferences: ClientPreferences = { avatar = Some options }
+
+              let preferences: ClientPreferences =
+                  { ClientPreferences.defaults with
+                      avatar = Some options }
 
               let configured, _ =
                   ClientState.create root "main"

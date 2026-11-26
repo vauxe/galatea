@@ -22,8 +22,9 @@ module CommandAvailability =
 
     let surfaceReason (state: ClientSnapshot) action =
         match state.active, action with
+        | _, ClientAction.PasteImage -> ClientDrafts.attachmentReason state
         | ActiveSurface.Channel _,
-          (ClientAction.CompactContext | ClientAction.CyclePermissionMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
+          (ClientAction.CompactContext | ClientAction.CyclePermissionMode | ClientAction.TogglePlanMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
             Some "Available in a private Session."
         | ActiveSurface.Channel _, (ClientAction.OpenPanel panel | ClientAction.SwitchPanel panel) when
             privatePanel panel
@@ -54,19 +55,23 @@ module CommandAvailability =
                 [ ClientAction.StopAgent
                   ClientAction.CompactContext
                   ClientAction.CyclePermissionMode
+                  ClientAction.TogglePlanMode
                   ClientAction.OpenPanel PanelKind.Close ]
 
         let needsSession =
             controlsSession || action = ClientAction.OpenPanel PanelKind.Rewind
 
         match action with
+        | ClientAction.OpenExternalEditor -> ClientState.externalEditorReason state
         | ClientAction.Quit
+        | ClientAction.PasteImage
         | ClientAction.NewSession _
         | ClientAction.OpenPanel PanelKind.Settings
         | ClientAction.OpenAvatarSettings _
         | ClientAction.SetShellMode _
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status
+        | ClientAction.OpenPanel PanelKind.Context
         | ClientAction.OpenPanel PanelKind.Notice -> None
         | ClientAction.ReturnToChannel ->
             if state.channelReturn.IsSome then
@@ -86,7 +91,8 @@ module CommandAvailability =
                 None
             else
                 Some "There is no completed reply to copy."
-        | ClientAction.CyclePermissionMode when view.session.IsNone -> None
+        | ClientAction.CyclePermissionMode
+        | ClientAction.TogglePlanMode when view.session.IsNone -> None
         | ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir) when view.session.IsNone -> None
         | ClientAction.ForkConversation when view.session.IsNone -> Some "Send a message before creating a fork."
         | ClientAction.CopyLatest ->

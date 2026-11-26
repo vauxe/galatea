@@ -21,6 +21,7 @@ Do not put exploits, affected paths, or secrets in a public issue. In the privat
 The host operating-system account and configured adapters define Galatea's authority. [Execution boundaries](docs/execution.md#boundaries) list what each adapter can reach and what enforces its boundary.
 
 - File tools run on the host under the backend account, gated by [permission modes and rules](docs/agent.md#permissions).
+- The root-only [`web_fetch` tool](docs/execution.md#web-fetch) sends GET requests to validated public addresses under URL permission rules. URLs can transmit information in their paths and queries.
 - The agent `shell` tool runs offline by default inside an [OS sandbox](docs/execution.md#workspace-write-sandbox) that hides application data, including `host.sock`. See the [platform limits](docs/status.md#deployment-limits) for other local endpoints.
 - Child sessions use bounded [delegation](docs/agent.md#delegation). A writable child's file tools and shell confine writes to its assigned workspace, with private temporary storage for the shell.
 - User-configured lifecycle hooks and stdio MCP servers run unsandboxed under the backend account, and lifecycle hooks are not gated by permission rules.
@@ -59,6 +60,6 @@ Tool arguments, results, and saved output can contain sensitive data. Protect th
 - Export only the credentials needed by the configured provider.
 - Scope working directories, Skills, MCP mounts, and child tool selections to the task.
 - Review repository Git configuration and hooks before running commands outside the sandbox.
-- Enforce OS limits on CPU, memory, disk, processes, and outbound network access to intended provider and MCP endpoints.
+- Enforce OS limits on CPU, memory, disk, processes, and outbound network access to intended provider, MCP, and web endpoints.
 
 Protocol limits bound decoding and in-memory state; host OS controls provide physical resource isolation.

@@ -1,5 +1,6 @@
 module Galatea.Agent.PermissionsTests
 
+open System
 open Expecto
 open FsCheck
 open FsCheck.FSharp
@@ -145,7 +146,148 @@ let tests =
         "permissions"
         [ testList
               "unit"
-              [ testCase "rules parse as tool or tool with pattern"
+              [ testCase "Plan applies its read-only boundary before allow rules"
+                <| fun () ->
+                    let rules =
+                        { Permissions.empty with
+                            allow =
+                                [ rule "edit(**)"
+                                  rule "shell(*)"
+                                  rule "mcp__x__y"
+                                  rule "web_fetch(example.com)" ] }
+
+                    let decide = Permissions.decide PermissionMode.Plan
+                    let mcp = subject "mcp__x__y" ToolKind.External Target.Nothing
+                    let offline = subject "shell" ToolKind.Shell (Target.Command "ls")
+                    let web = subject "web_fetch" ToolKind.Read (Target.Url "https://example.com/guide")
+
+                    Expect.equal
+                        (decide rules directory (edit "/work/file"))
+                        (Decision.Deny "Plan mode is read-only. Switch out of Plan mode to modify files.")
+                        "allow cannot authorize an edit"
+
+                    Expect.equal
+                        (decide rules directory (shell "ls"))
+                        (Decision.Deny "Plan mode keeps shell commands offline and read-only.")
+                        "allow cannot authorize a network shell"
+
+                    Expect.equal (decide rules directory mcp) Decision.Ask "MCP always needs approval"
+                    Expect.equal (decide Permissions.empty directory offline) Decision.Allow "offline shell"
+                    Expect.equal (decide rules directory (read "/work/file")) Decision.Allow "in-scope read"
+                    Expect.equal (decide rules directory (read "/etc/hosts")) Decision.Ask "out-of-scope read"
+                    Expect.equal (decide rules directory web) Decision.Allow "explicit fetch allow"
+                    Expect.equal (decide Permissions.empty directory web) Decision.Ask "fetch needs approval"
+
+                    Expect.equal
+                        (decide { rules with deny = [ rule "edit" ] } directory (edit "/work/file"))
+                        (Decision.Deny "A deny rule blocks edit.")
+                        "deny wins"
+                testCase "URL rules require the correct scheme, IDN host boundary, port and path"
+                <| fun () ->
+                    let web url =
+                        subject "web_fetch" ToolKind.Read (Target.Url url)
+
+                    let decide pattern url =
+                        let rules =
+                            { Permissions.empty with
+                                allow = [ rule ("web_fetch(" + pattern + ")") ] }
+
+                        Permissions.decide PermissionMode.Ask rules directory (web url)
+
+                    for pattern, url in
+                        [ "example.com", "https://EXAMPLE.com./"
+                          "example.com:8080", "http://example.com:8080/"
+                          "https://*.example.com/docs/*", "https://docs.example.com/docs/api?ver=1"
+                          "example.com/admin/*", "https://example.com//admin/users"
+                          "xn--bcher-kva.example", "https://bücher.example/"
+                          "bücher.example", "https://xn--bcher-kva.example/"
+                          "[2606:4700::1111]:9443", "https://[2606:4700::1111]:9443/"
+                          "*", "http://docs.example.org/" ] do
+                        Expect.equal (decide pattern url) Decision.Allow (pattern + " " + url)
+
+                    for pattern, url in
+                        [ "example.com", "https://example.com:8443/"
+                          "*.example.com", "https://badexample.com/"
+                          "*.example.com", "https://example.com/"
+                          "https://example.com", "http://example.com/"
+                          "example.com/docs/*", "https://example.com/blog/"
+                          "evil.com", "https://good.com@evil.com/"
+                          "evil.com", "https://@evil.com/"
+                          "example.com:", "https://example.com/"
+                          "*", "file:///path" ] do
+                        Expect.equal (decide pattern url) Decision.Ask (pattern + " " + url)
+
+                    let target = web "https://bücher.example:8443/p?q=x"
+
+                    Expect.equal
+                        (Permissions.suggest target)
+                        (Some [ rule "web_fetch(https://xn--bcher-kva.example:8443)" ])
+                        "saved rule includes the scheme, host, and port"
+
+                    let saved =
+                        Permissions.suggest target
+                        |> Option.defaultWith (fun () -> failtest "expected a rule")
+
+                    let rules = { Permissions.empty with allow = saved }
+
+                    Expect.equal
+                        (Permissions.decide PermissionMode.Ask rules directory (web "http://bücher.example:8443/p"))
+                        Decision.Ask
+                        "an HTTPS approval grants no HTTP authority"
+
+                    Expect.equal
+                        (Permissions.decide PermissionMode.Auto Permissions.empty directory target)
+                        Decision.Classify
+                        "Auto reviews network URLs"
+
+                    Expect.equal
+                        (Permissions.decide PermissionMode.Ask Permissions.empty directory target)
+                        Decision.Ask
+                        "Ask requires approval"
+
+                    Expect.equal
+                        (Permissions.decide PermissionMode.Bypass Permissions.empty directory target)
+                        Decision.Allow
+                        "Bypass allows an ordinary URL"
+
+                    let denied =
+                        { Permissions.empty with
+                            deny = [ rule "web_fetch(xn--bcher-kva.example:8443)" ] }
+
+                    match Permissions.decide PermissionMode.Bypass denied directory target with
+                    | Decision.Deny _ -> ()
+                    | decision -> failtestf "Deny must take precedence over bypass: %A" decision
+
+                testCase "URL parsing accepts canonical IP literals and rejects ambiguous authorities"
+                <| fun () ->
+                    for raw in
+                        [ "https://./"
+                          "https://.../"
+                          "https:///@example.com/"
+                          "https:///example.com\\docs"
+                          "http://127.0.0.1./"
+                          "http://8.8.8.8./"
+                          "http://0x08080808./"
+                          "http://0x08080808/"
+                          "http://134744072./"
+                          "http://134744072/"
+                          "http://010.010.010.010./"
+                          "http://010.010.010.010/"
+                          "http://[::ffff:8.8.8.8]/" ] do
+                        Expect.isNone (Permissions.tryHttpUri raw) raw
+                        Expect.isNone (Permissions.suggest (subject "web_fetch" ToolKind.Read (Target.Url raw))) raw
+
+                    for raw, expected in
+                        [ "http://8.8.8.8:80/", "8.8.8.8"
+                          "https://[2001:4860:4860:0:0:0:0:8888]/", "[2001:4860:4860::8888]" ] do
+                        Expect.equal (Permissions.tryHttpUri raw |> Option.map Permissions.urlHost) (Some expected) raw
+
+                    Expect.equal
+                        (Permissions.urlHost (Uri "http://[::ffff:8.8.8.8]/"))
+                        "8.8.8.8"
+                        "canonical host comparison unwraps mapped addresses even outside the URL parser"
+
+                testCase "rules parse as tool or tool with pattern"
                 <| fun () ->
                     Expect.equal (Rule.parse "shell") (Ok { tool = "shell"; pattern = None }) "bare tool"
 

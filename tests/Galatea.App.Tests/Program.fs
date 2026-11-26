@@ -48,7 +48,6 @@ let private run argv =
               ClientGitTests.tests
               TuiTests.tests
               HostProcessTests.tests
-              ScriptClientTests.tests
               BackendDiscoveryTests.tests
               SocketClientConnectionTests.tests
               TerminalPtyTests.tests

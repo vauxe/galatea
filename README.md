@@ -19,7 +19,7 @@ A persistent, local AI agent for your terminal.
 ## Why Galatea
 
 - **Survives closed terminals** — A local background host keeps tasks and subagents running after you close the window. Reattach anytime from one or more terminals with `galatea attach`.
-- **Rewind, fork, and honest recovery** — Every turn and tool output stays local for search, rewind, and branching. Interrupted actions are marked unknown rather than silently replayed.
+- **Rewind, fork, and honest recovery** — Every turn and tool output stays local for search, conversation rewind, and branching. Interrupted actions are marked unknown rather than silently replayed.
 - **Hard local boundaries** — Shell commands stay inside an [offline OS workspace sandbox](docs/execution.md#workspace-write-sandbox) by default, actions outside that scope follow the [permission policy](docs/configuration.md#permissions), and untrusted text can never grant permissions.
 - **Optional 3D avatar** — Load a local PMX model to render an interactive character behind the terminal UI (off by default; see [Terminal avatar](docs/avatar.md)).
 
@@ -36,6 +36,8 @@ dotnet run --project src/Galatea.App --no-build
 1. First launch creates `config.json` in the [application data directory](docs/configuration.md#application-data). Run `/config` to pick a provider (`anthropic`, `openai`, `openai-compat`, or `chatgpt`) and model.
 2. Add credentials and start a new Session. Restart the host if you exported credentials after it launched. See [Model providers](docs/configuration.md#model-providers).
 3. Start chatting. Press `Ctrl+P` for commands, `/exit` to detach or quit, or `galatea attach` to reconnect (see [commands](docs/configuration.md#commands)).
+
+For non-interactive runs, use `galatea -p`. See [Print mode](docs/configuration.md#one-shot-execution) for piped prompts, output formats, and Session selection.
 
 ## Documentation
 

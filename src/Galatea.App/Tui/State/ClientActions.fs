@@ -59,7 +59,7 @@ module internal ClientActions =
                 channelReturn = None
                 conversations = state.conversations.Add(id, draft state state.workdir)
                 presentationUpdates = state.presentationUpdates.Add id
-                feedback = { state.feedback with transient = None } }
+                feedback = { state.feedback with progress = None } }
             |> ClientPanels.showConversation
 
         let configured, effects = queryConfiguration next
@@ -199,7 +199,7 @@ module internal ClientActions =
 
         if panelChanged && (ClientFeedback.actionTransient state.feedback).IsSome then
             { state with
-                feedback = { state.feedback with transient = None } }
+                feedback = { state.feedback with progress = None } }
         else
             state
 
@@ -262,6 +262,7 @@ module internal ClientActions =
             | PanelKind.Status when next.connected ->
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.HostStatus id) next
+            | PanelKind.Context -> requestContext next
             | PanelKind.Channels when next.connected -> ClientChannels.list None next
             | PanelKind.Profiles -> listProfiles next
             | PanelKind.Rewind -> history false next.selected None None next
@@ -319,6 +320,7 @@ module internal ClientActions =
                     field.key
                 ))
             |> actOpenPanel PanelKind.Tools
+        | Some { state = PanelState.Context _ } -> actOpenPanel PanelKind.Tools state
         | _ -> state, []
 
     let actOpenAttention (state: ClientSnapshot) =
@@ -460,7 +462,7 @@ module internal ClientActions =
                 sendAs
                     state.selected
                     (state.panel |> Option.map _.scope)
-                    (RequestContext.PrepareRewind version)
+                    (RequestContext.PrepareRewind(fst version, snd version))
                     (Request.ReadHistory(
                         id,
                         { session = session
@@ -737,6 +739,36 @@ module internal ClientActions =
             | Some query -> searchPaths 120 query next
         | _ -> next, []
 
+    let actOpenExternalEditor (state: ClientSnapshot) =
+        match externalEditorReason state with
+        | Some reason -> actNotice reason state
+        | None ->
+            let key = composerKey state
+            let editor = composerEditor state
+            let extension = if shellMode state then ".sh" else ".md"
+
+            ClientEditors.set key editor state,
+            [ ClientEffect.OpenExternalEditor(key, editor.Version, editor.Text, extension) ]
+
+    let externalEditFinished key version (result: Result<string, string>) (state: ClientSnapshot) =
+        let notice text state =
+            { state with
+                feedback = ClientFeedback.progress text state.feedback }
+
+        match result, state.interaction.editors.TryFind key with
+        | Error reason, _ -> notice reason state, []
+        | Ok text, _ when int64 (System.Text.Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes ->
+            notice "External editor draft exceeds the message byte limit. Draft unchanged." state, []
+        | Ok text, Some editor when editor.Version = version ->
+            let text = text.Replace("\r\n", "\n").Replace('\r', '\n')
+
+            if editor.Text = text then
+                state, []
+            else
+                let next, effects = actSetEditor key (editor.Replace text) state
+                notice "Draft updated from external editor." next, effects
+        | Ok _, _ -> notice "The draft changed while the editor was open. Kept the current draft." state, []
+
     let actSetShellMode enabled (state: ClientSnapshot) =
         change state.selected (fun view -> { view with shellMode = enabled }) state, []
 
@@ -869,7 +901,7 @@ module internal ClientActions =
 
         let text = editor.Text
 
-        if String.IsNullOrWhiteSpace text then
+        if String.IsNullOrWhiteSpace text && (view.shellMode || view.attachments.IsEmpty) then
             state, []
         elif view.shellMode then
             if view.shellRunning.IsSome then
@@ -906,10 +938,27 @@ module internal ClientActions =
         let mode = permissionMode None state
 
         let next =
-            if mode = SessionPermissionMode.Auto then
-                SessionPermissionMode.Ask
-            else
-                SessionPermissionMode.Auto
+            match mode with
+            | SessionPermissionMode.Auto
+            | SessionPermissionMode.Bypass -> SessionPermissionMode.Ask
+            | SessionPermissionMode.Ask -> SessionPermissionMode.Plan
+            | SessionPermissionMode.Plan -> SessionPermissionMode.Auto
+
+        ClientDetails.sessionPermission next state
+
+    let actTogglePlanMode (state: ClientSnapshot) =
+        let next =
+            match permissionMode None state with
+            | SessionPermissionMode.Plan ->
+                (conversation state).previousPermissionMode
+                |> Option.orElseWith (fun () ->
+                    state.conversationDefaults
+                    |> Option.bind _.config.permissions
+                    |> Option.bind _.mode
+                    |> Option.bind SessionPermissionMode.tryOfKey)
+                |> Option.filter (fun mode -> mode = SessionPermissionMode.Auto || mode = SessionPermissionMode.Ask)
+                |> Option.defaultValue SessionPermissionMode.Auto
+            | _ -> SessionPermissionMode.Plan
 
         ClientDetails.sessionPermission next state
 
@@ -1106,9 +1155,16 @@ module internal ClientActions =
             let key = composerKey state
             let active = composerEditor state
 
-            if active.Length > 0 then
+            if
+                active.Length > 0
+                || (state.activeChannel.IsNone
+                    && not (shellMode state)
+                    && not (conversation state).attachments.IsEmpty)
+            then
                 let cleared = active.Replace ""
-                actSetEditor key cleared state
+                let next, released = clearAttachments state
+                let next, changed = actSetEditor key cleared next
+                next, released @ changed
             else
                 actExitEmptyComposer state
 

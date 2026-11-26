@@ -62,15 +62,17 @@ module ToolPresentation =
         + (if padding then " " else "")
         + delimiter
 
-    /// Fence a literal text part, including Markdown-looking or JSON-looking command output.
-    let literal (value: string) =
+    let fenced (language: string) (value: string) =
         let delimiter = marker 3 value
 
         delimiter
-        + "text\n"
+        + language
+        + "\n"
         + value
         + (if value.EndsWith('\n') then "" else "\n")
         + delimiter
+
+    let literal = fenced "text"
 
     /// "exit_code" reads as "Exit code".
     let private label (name: string) =
@@ -160,6 +162,19 @@ module ToolPresentation =
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
+    let diffText (item: ClientItem) =
+        item.diff
+        |> Option.map (fun preview ->
+            let exact = item.fullText.TryFind RecordField.Diff
+
+            let patch =
+                defaultArg exact preview.text |> DisplayText.sanitize true None |> fenced "diff"
+
+            if exact.IsNone && not preview.complete then
+                patch + "\n\nPartial diff · more is available."
+            else
+                patch)
+
     let detailText (item: ClientItem) =
         let arguments =
             item.fullText.TryFind RecordField.Arguments
@@ -178,5 +193,8 @@ module ToolPresentation =
               | ItemState.Refused
               | ItemState.Interrupted
               | ItemState.Unknown -> "## Failure\n\n" + literal output
-              | _ -> "## Result\n\n" + readable output ]
+              | _ -> "## Result\n\n" + readable output
+
+          for patch in Option.toList (diffText item) do
+              "## Diff\n\n" + patch ]
         |> String.concat "\n\n"

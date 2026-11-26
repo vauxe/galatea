@@ -508,7 +508,8 @@ module internal SessionHistory =
                             |> List.choose (function
                                 | Part.Text text
                                 | Part.Saved(_, text) -> Some text
-                                | Part.Image _ -> None)
+                                | Part.Image _
+                                | Part.Diff _ -> None)
                             |> String.concat ""
 
                         if

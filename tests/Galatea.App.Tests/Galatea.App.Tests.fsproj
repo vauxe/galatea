@@ -52,7 +52,6 @@
     <Compile Include="ClientConnectionFixture.fs" />
     <Compile Include="BackendDiscoveryTests.fs" />
     <Compile Include="SocketClientConnectionTests.fs" />
-    <Compile Include="ScriptClientTests.fs" />
     <Compile Include="TerminalInteractionTests.fs" />
     <Compile Include="ClientPathPickerTests.fs" />
     <Compile Include="TerminalPtyTests.fs" />

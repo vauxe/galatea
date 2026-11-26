@@ -18,10 +18,131 @@ module internal ClientDrafts =
     let visibleRecovery (draft: RecoveredDraft) (state: ClientSnapshot) =
         draft.surface = state.active || not (available draft.surface state)
 
-    let retain id surface editor admission (state: ClientSnapshot) =
+    let private setAttachments surface attachments state =
+        match surface with
+        | ActiveSurface.Session target ->
+            change
+                target
+                (fun view ->
+                    if view.attachments = attachments then
+                        view
+                    else
+                        { view with attachments = attachments })
+                state
+        | ActiveSurface.Channel _ -> state
+
+    let private vacant surface (state: ClientSnapshot) =
+        (state.interaction.editor (EditorKey.prompt surface)).Length = 0
+        && (match surface with
+            | ActiveSurface.Session key ->
+                state.conversations.TryFind key
+                |> Option.forall (fun view -> view.attachments.IsEmpty)
+            | ActiveSurface.Channel _ -> true)
+
+    let private attachmentLimit = 8
+
+    let attachmentReason (state: ClientSnapshot) =
+        if state.activeChannel.IsSome || shellMode state then
+            Some "Images can be attached in private Session chat mode."
+        elif state.interaction.exiting then
+            Some "Exit is in progress."
+        elif state.interaction.attachmentRead.IsSome then
+            Some "An image is already being loaded."
+        elif (conversation state).attachments.Length >= attachmentLimit then
+            Some "A message can have up to eight images."
+        else
+            None
+
+    let private attachmentNotice target text (state: ClientSnapshot) =
+        if state.active = ActiveSurface.Session target then
+            { state with
+                feedback = ClientFeedback.progress text state.feedback }
+        else
+            state
+
+    let startAttachment (state: ClientSnapshot) =
+        match attachmentReason state with
+        | Some reason -> attachmentNotice state.selected reason state, []
+        | None ->
+            let id, next = requestId state
+
+            let read =
+                { id = id
+                  target = state.selected
+                  discard = false }
+
+            { next with
+                interaction =
+                    { next.interaction with
+                        attachmentRead = Some read } },
+            [ ClientEffect.ReadAttachment id ]
+
+    let private releaseAttachments (attachments: PendingAttachment list) =
+        [ let paths = attachments |> List.map _.path
+
+          if not paths.IsEmpty then
+              yield ClientEffect.ReleaseAttachments paths ]
+
+    let finishAttachment id result (state: ClientSnapshot) =
+        match state.interaction.attachmentRead with
+        | Some read when read.id = id ->
+            let next =
+                { state with
+                    interaction =
+                        { state.interaction with
+                            attachmentRead = None } }
+
+            match result, next.conversations.TryFind read.target with
+            | Ok(Some image), Some view when not read.discard && view.attachments.Length < attachmentLimit ->
+                change
+                    read.target
+                    (fun view ->
+                        { view with
+                            attachments = view.attachments @ [ image ] })
+                    next,
+                []
+            | Ok(Some image), _ -> next, releaseAttachments [ image ]
+            | _, _ when read.discard -> next, []
+            | Ok None, _ -> attachmentNotice read.target "No image in clipboard." next, []
+            | Error reason, _ -> attachmentNotice read.target reason next, []
+        | _ ->
+            state,
+            (match result with
+             | Ok(Some image) -> releaseAttachments [ image ]
+             | _ -> [])
+
+    let removeAttachments matches (state: ClientSnapshot) =
+        if state.activeChannel.IsSome || shellMode state then
+            state, []
+        else
+            let removed, kept = (conversation state).attachments |> List.partition matches
+            setAttachments state.active kept state, releaseAttachments removed
+
+    let clearAttachments (state: ClientSnapshot) =
+        let attachmentRead =
+            state.interaction.attachmentRead
+            |> Option.map (fun read ->
+                if
+                    read.target = state.selected
+                    && state.activeChannel.IsNone
+                    && not (shellMode state)
+                then
+                    { read with discard = true }
+                else
+                    read)
+
+        removeAttachments
+            (fun _ -> true)
+            { state with
+                interaction =
+                    { state.interaction with
+                        attachmentRead = attachmentRead } }
+
+    let retain id surface editor attachments admission (state: ClientSnapshot) =
         let draft =
             { surface = surface
               editor = editor
+              attachments = attachments
               admission = admission }
 
         { state with
@@ -32,22 +153,27 @@ module internal ClientDrafts =
         | Some(PromptDraft.Submitted(surface, submission)) ->
             let editor, clearedVersion =
                 match submission with
-                | SubmittedPrompt.Text text -> TextEditor text, None
-                | SubmittedPrompt.Editor(editor, version) -> editor, version
+                | SubmittedPrompt.Text(text, _) -> TextEditor text, None
+                | SubmittedPrompt.Editor(editor, version, _) -> editor, version
 
             let key = EditorKey.prompt surface
             let current = state.interaction.editor key
 
             if
                 available surface state
-                && current.Length = 0
+                && vacant surface state
                 && (clearedVersion |> Option.forall ((=) current.Version))
             then
-                { ClientEditors.set key editor state with
+                let next =
+                    state
+                    |> ClientEditors.set key editor
+                    |> setAttachments surface submission.attachments
+
+                { next with
                     drafts = state.drafts.Remove id }
             else
-                retain id surface editor admission state
-        | Some(PromptDraft.Recovered draft) -> retain id draft.surface draft.editor admission state
+                retain id surface editor submission.attachments admission state
+        | Some(PromptDraft.Recovered draft) -> retain id draft.surface draft.editor draft.attachments admission state
         | None -> state
 
     let track id surface submission (state: ClientSnapshot) =
@@ -79,7 +205,7 @@ module internal ClientDrafts =
             { state with
                 feedback = localFeedback ClientOperation.Message reason state },
             []
-        | Some _, None when String.IsNullOrWhiteSpace text -> state, []
+        | Some view, None when String.IsNullOrWhiteSpace text && (contextOnly || view.attachments.IsEmpty) -> state, []
         | Some _, None when
             int64 text.Length > ClientLimits.maxMessageUtf8Bytes
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
@@ -143,10 +269,11 @@ module internal ClientDrafts =
                               raw_prompt = view.setup.rawPrompt
                               tools = view.setup.tools
                               instructions = view.setup.instructions
-                              permission_mode = view.setup.permissionMode }
+                              permission_mode = view.setup.permissionMode
+                              max_budget = None }
                         )
                   text = text
-                  attachments = []
+                  attachments = if contextOnly then [] else List.map _.path view.attachments
                   context_only = contextOnly }
 
             let label =
@@ -198,7 +325,11 @@ module internal ClientDrafts =
                                         && condition.target = Some target
                                     )) }
 
-                track id (ActiveSurface.Session target) (SubmittedPrompt.Text text) { next with feedback = feedback },
+                let surface = ActiveSurface.Session target
+
+                { next with feedback = feedback }
+                |> setAttachments surface []
+                |> track id surface (SubmittedPrompt.Text(text, view.attachments)),
                 effects
 
     let confirmAdmission id (pending: PendingRequest) (state: ClientSnapshot) =
@@ -217,6 +348,41 @@ module internal ClientDrafts =
                         next.feedback
                 else
                     next.feedback }
+
+    let acceptedAttachments paths target (state: ClientSnapshot) =
+        if List.isEmpty paths then
+            state, []
+        else
+            let next =
+                change
+                    target
+                    (fun view ->
+                        { view with
+                            attachments =
+                                view.attachments
+                                |> List.filter (fun image -> not (List.contains image.path paths)) })
+                    state
+
+            next, [ ClientEffect.ReleaseAttachments paths ]
+
+    let holdsAttachment path (state: ClientSnapshot) =
+        let contains = List.exists (fun (image: PendingAttachment) -> image.path = path)
+
+        (state.conversations
+         |> Map.exists (fun _ view ->
+             contains view.attachments
+             || (view.queued
+                 |> List.exists (fun queued -> List.contains path queued.message.attachments))))
+        || (state.drafts
+            |> Map.exists (fun _ draft ->
+                match draft with
+                | PromptDraft.Submitted(_, submitted) -> contains submitted.attachments
+                | PromptDraft.Recovered recovered -> contains recovered.attachments))
+        || (state.pending
+            |> Map.exists (fun _ pending ->
+                match pending.request with
+                | Request.Message message -> List.contains path message.attachments
+                | _ -> false))
 
     let submitDraft id target editorKey text editorVersion (state: ClientSnapshot) =
         let state = resolveLocal ClientOperation.Message state
@@ -237,8 +403,12 @@ module internal ClientDrafts =
                 else
                     next, TextEditor text, None
 
-            track id (ActiveSurface.Session target) (SubmittedPrompt.Editor(submittedEditor, clearedVersion)) next,
-            effects
+            let surface = ActiveSurface.Session target
+
+            let submitted =
+                SubmittedPrompt.Editor(submittedEditor, clearedVersion, state.conversations[target].attachments)
+
+            track id surface submitted next, effects
         else
             next, effects
 
@@ -282,9 +452,16 @@ module internal ClientDrafts =
 
             let key = EditorKey.prompt surface
 
-            if (state.interaction.editor key).Length = 0 then
+            if not draft.attachments.IsEmpty && surface.IsChannel then
+                validationFailed ClientOperation.Recovery "Open a private Session to restore an image draft." state
+            elif vacant surface state then
+                let next =
+                    state
+                    |> ClientEditors.set key draft.editor
+                    |> setAttachments surface draft.attachments
+
                 let restored =
-                    { ClientEditors.set key draft.editor state with
+                    { next with
                         drafts = state.drafts.Remove id }
 
                 let feedback =

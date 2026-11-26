@@ -133,6 +133,106 @@ let tests =
 
                     Expect.equal (Context.estimate request) (100L + 100L + 8L) "approximate estimate"
 
+                testCase "breakdown uses replayed context and the same reported-input estimate as a request"
+                <| fun () ->
+                    let file name = FileRef("files/" + name)
+
+                    let path =
+                        [ message "summary" None (MessageBody.Summary "past")
+                          message
+                              "input"
+                              (Some "summary")
+                              (MessageBody.Input(
+                                  Source.User,
+                                  [ Part.Text "look"; Part.Image(file "in.png", "image/png") ]
+                              ))
+                          message "turn" (Some "input") (assistant 8_000L "tool")
+                          message
+                              "old"
+                              (Some "turn")
+                              (MessageBody.Result(
+                                  "fetch",
+                                  TaskReply.Finished(Outcome.Returned [ Part.Image(file "old.png", "image/png") ])
+                              ))
+                          message "recent" (Some "old") (result "read" (String('a', 2000)))
+                          message "notice" (Some "recent") (MessageBody.Notice "note")
+                          message
+                              "next"
+                              (Some "notice")
+                              (MessageBody.Input(Source.User, [ Part.Saved(file "note.txt", String('n', 400)) ])) ]
+
+                    let tool name count =
+                        { name = name
+                          description = ""
+                          schema = String('s', count - name.Length) }
+
+                    let tools =
+                        [ tool "native" 80
+                          tool "search" 8_000
+                          tool "index" 4_000
+                          tool "other" 4_000 ]
+
+                    let prefix =
+                        function
+                        | "search"
+                        | "index" -> Some "docs"
+                        | "other" -> Some "other"
+                        | _ -> None
+
+                    let spend =
+                        { input = 5_000L
+                          output = 200L
+                          cacheRead = 1_250L
+                          cacheWrite = 500L }
+
+                    let report cutoff =
+                        Context.breakdown 12_000L 2_000L 400 tools prefix cutoff path spend
+
+                    let full = report None
+
+                    Expect.equal full.usableWindow 10_000L "input budget reserves output"
+                    Expect.equal full.estimatedInput (Context.estimateInput true 400 tools path) "one estimator"
+                    Expect.isTrue full.anchoredToReported "reported input is available"
+                    Expect.equal full.systemInstructionsTokens 100L "rendered instructions"
+                    Expect.equal full.builtinToolsTokens 20L "built-ins"
+                    Expect.equal full.mcpToolsTokens 4_000L "all MCP schemas"
+                    Expect.equal full.userTokens (1_509L + 108L) "images, previews and user framing"
+                    Expect.equal full.assistantTokens 9L "assistant framing and text"
+                    Expect.equal full.toolResultsTokens (1_508L + 508L) "both tool results"
+                    Expect.equal full.summaryAndNoticesTokens 18L "summary and notice"
+                    Expect.equal full.imageParts 2 "user and tool images"
+                    Expect.equal full.spent spend "real provider spend including cached input"
+                    Expect.hasLength full.topConsumers 5 "only the five biggest consumers"
+
+                    Expect.equal
+                        full.topConsumers.Head
+                        { kind = "mcp"
+                          label = "docs"
+                          estimatedTokens = 3_000L }
+                        "schemas grouped by prefix"
+
+                    let sizes = full.topConsumers |> List.map _.estimatedTokens
+                    Expect.equal sizes (List.sortDescending sizes) "descending cost"
+
+                    let cutoff = Some(MessageId "old")
+                    let compacted = report cutoff
+                    Expect.isFalse compacted.anchoredToReported "old reported input includes replaced bytes"
+
+                    Expect.equal
+                        compacted.estimatedInput
+                        (Context.applyMicrocompact cutoff path |> Context.estimateInput false 400 tools)
+                        "estimates the active tombstone"
+
+                    Expect.equal compacted.microcompactedResults 1 "one result replaced"
+                    Expect.equal compacted.imageParts 1 "replaced image is no longer replayed"
+
+                    Expect.isFalse
+                        (compacted.topConsumers
+                         |> List.exists (fun entry -> entry.label = "files/old.png"))
+                        "no replaced image"
+
+                    Expect.isTrue (compacted.toolResultsTokens < full.toolResultsTokens) "tombstone saves context"
+
                 testCase "compaction triggers when input and reserved output reach the window"
                 <| fun () ->
                     Expect.isFalse (Context.needsCompaction 1_000L 100L 899L) "below"

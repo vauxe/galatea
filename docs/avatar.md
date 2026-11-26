@@ -54,7 +54,8 @@ For humanoid PMX rigs (using common Japanese bone and expression names), the ren
 
 - **Startup presence**: Starts asleep when the chat and UI are idle; starts awake if there is a draft, an open panel or palette, or active/waiting agent work.
 - **Sleep and wake**: After 30 seconds of inactivity on the animation clock, the character eases into sleep (planted feet, bowed head, closed eyes). Keyboard input, typing, paste, clicks, drags, and scrolling wake it smoothly; passive mouse movement leaves it asleep.
-- **Reactions**: Clicking the character's face wakes it with a 2.5-second nod, smile, and glance toward the click. While streaming or waiting for an answer, the character sustains a gentle smile and blinks naturally. Mouth motion reflects provisional assistant text (not reasoning or tool output) as a visual activity cue, with no audio or lip sync.
+- **Session activity**: Thinking uses a shy expression. Tools shift the character's gaze, and streaming or a waiting question holds a smile.
+- **Reactions**: Clicking the character's face wakes it with a 2.5-second nod, smile, and glance toward the click. Mouth motion reflects provisional assistant text (not reasoning or tool output) as a visual activity cue, with no audio or lip sync.
 
 ## Interaction
 

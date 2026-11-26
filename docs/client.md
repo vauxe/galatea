@@ -7,10 +7,9 @@ This document defines the wire messages exchanged between Galatea's host and its
 | mode | transport |
 |---|---|
 | in-process client | Typed request and notification values passed directly |
-| script stdin/stdout | Plain text lines or JSONL requests in, JSONL notifications out |
 | attached client | UTF-8 NDJSON over the user-private `host.sock` Unix socket |
 
-Plain-text script mode subscribes to its generated root selector before sending the first message; structured JSONL scripts send `subscribe` explicitly for live detail streams. Multiple clients can attach to the same Session at once: the host serializes accepted commits while each client owns its local drafts, selection, and scroll position.
+The terminal client and [print mode](configuration.md#one-shot-execution) connect to the shared host socket. Multiple clients can attach to the same Session at once: the host serializes accepted commits while each client owns its local drafts, selection, and scroll position.
 
 ## Synchronization
 
@@ -39,8 +38,8 @@ Every request JSON object requires `kind` and a nonempty `id`. Unknown, duplicat
 | `control` | Change or control a Session (see [Controls](#controls)) | `accepted` |
 | `sessions` | List Sessions with optional filters and pagination | `sessions` |
 | `rename` | Change a Session's display title | `renamed` |
-| `history` | Read conversation pages, retained text slices, or a user input draft | `history` |
-| `settings` | Read or update backend configuration, or inspect available tools | `settings` or `capabilities` |
+| `history` | Read conversation pages, retained text, a user input draft, or a context breakdown | `history` |
+| `settings` | Read or update backend configuration, reload tools, or inspect available tools | `settings` or `capabilities` |
 | `profile` | List, read, save, or delete root Session templates | `profile` |
 | `channel` | Manage members, post, trigger, read, or subscribe to a channel | `channel` |
 | `quit_agent` | Shut down the host and all its Sessions | `quitting` |
@@ -70,9 +69,14 @@ Pass `session_id` as a canonical Session ID or root selector (which resolves det
 
 ### Messages
 
-A `message` request carries `text`, optional `attachments` (local paths copied into the Session, such as images), optional `context_only` (records local shell output without waking the model), and a target via either `session` (selector) or `session_id` (canonical ID). File references stay inline as `@path` text for the agent's own tools.
+A `message` request carries `text`, optional `attachments` (local paths copied into the Session, such as images), optional `context_only` (records local shell output without waking the model), and a target via either `session` (selector) or `session_id` (canonical ID). The terminal stages clipboard bitmaps and copied image files before sending their temporary paths as attachments. The host stores supported images as native image parts. File references stay inline as `@path` text for the agent's own tools.
+
+An attachment can supply the entire message with `text: ""`. Attachment paths resolve in the Session working directory. The host recognizes supported image signatures, prepares the image for model input, and stores it under the Session's `files/` directory. The committed history includes an image part with its stored reference and media type. Clients must keep the original paths readable until they receive `accepted`. Channel posts accept text only.
+
+One message accepts up to 32 attachment paths and 64 MiB of attachment data in total. An individual image can use up to 20 MiB of that budget.
 
 - Creating a new root Session requires `session` and an absolute existing `workdir`.
+- A new root message may include `max_budget`, a positive integer token limit applied before the first model step.
 - A new selector accepts optional `profile`, `raw_prompt`, `provider`, `model`, `reasoning_effort`, `permission_mode`, `tools`, and `instructions`. Explicit settings override [profile defaults](configuration.md#profiles). Provider names refer to the host's configured definitions. An empty tool list offers no tools. Instructions must be strict UTF-8 and fit in 64 KiB.
 - The Session stores the selected text for its [system prompt prefix](configuration.md#user-and-workspace-instructions). A true `raw_prompt` uses that text as the complete system prompt. With a profile and a false `raw_prompt`, the selected text replaces the default persona and the host includes its tool and workspace guidance.
 - Use only the identifier when targeting an existing Session by `session_id`. An existing selector accepts `workdir` for redelivery compatibility. The other creation fields require a new selector or redelivery of the exact accepted request.
@@ -90,10 +94,12 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 | `cancel` | `session` | Interrupt the active model step; background tasks continue. |
 | `close` | `session` | Close the Session and descendants, stop their work, and refuse new input. |
 | `compact` | `session` | Request a full compaction summary. The host refuses it while a step is running or a turn is suspended. |
-| `rewind` | `session`, `before_input` | Move `head` before the named user input message ID; later turns leave the active path. |
+| `rewind` | `session`, `before_input` | Move `head` to the parent of the named user input on the active path. |
 | `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). |
 | `budget` | `session`, `tokens` | Set token budget (`0` clears it). |
 | `bind` | `session`, optional `provider`, `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. The host refuses `workdir` changes while a turn is suspended. |
+
+A successful rewind returns the standard `accepted` receipt. Rewind applies to the conversation and its tasks. See [Controls and deletion](agent.md#controls-and-deletion) for task and child Session handling.
 
 An open permission prompt or `ask_user` question keeps the turn suspended. Both restrictions apply until the waiting turn finishes.
 
@@ -223,7 +229,7 @@ Problem codes (`problem.code`):
 | `session`, `selector`, `title`, `parent`, `preview` | Canonical ID, client selector, display title, optional parent ID, and first user message excerpt (capped at 256 bytes). |
 | `state` | `idle`, `running`, `waiting` (open prompt), or `closed`. |
 | `stepping` | Whether a model step is currently active (`state` can still be `running` for background tasks alone). |
-| `binding` | Optional provider name, model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, or `bypass`). |
+| `binding` | Optional provider name, model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, `plan`, or `bypass`). |
 | `question` | Oldest open permission prompt or `ask_user` question, if any. |
 | `root`, `budget_limit`, `tokens_charged` | Root Session ID (budget owner), optional limit, and recorded spend (root spend includes descendants). |
 | `profile` | Name of the bound root Session profile, when present. |
@@ -256,10 +262,13 @@ A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pend
 `history` requires `session_id` and a `view`. It returns a tagged `items` object without starting model work. Each `kind` determines the payload field.
 
 - `conversation` carries a `page` with messages along the active path (oldest first) and their referenced tasks. The request supports an exclusive `after` store position for gap repair and a backward `cursor` anchored to the first page's history position. A rewind that modifies the path after that position invalidates the cursor. Text search keeps the issuing turn of any matching result.
-- `record_text` carries a `slice` of a UTF-8 byte range from one field on a message (`record` is the message ID) or tool call (`record` is `<messageId>/<callId>`). `field` defaults to `text` and also accepts `reasoning`, `arguments`, or `part:<index>` for inline or saved text parts. Slices align to UTF-8 character boundaries. The byte length of `text` equals `range_end - range_start`. `complete` is true when `range_end` reaches `total_bytes`.
+- `record_text` carries a `slice` of a UTF-8 byte range from one field on a message (`record` is the message ID) or tool call (`record` is `<messageId>/<callId>`). `field` defaults to `text` and also accepts `reasoning`, `arguments`, `diff`, or `part:<index>` for inline or saved text parts. Slices align to UTF-8 character boundaries. The byte length of `text` equals `range_end - range_start`. `complete` is true when `range_end` reaches `total_bytes`.
 - `input_draft` carries a `draft` with stored user input text. Use it to restore a rewound prompt into the composer.
+- `context` takes only `session_id` and returns `breakdown`. The reply includes `context_window`, `reserved_output`, `usable_window`, `estimated_input`, and `anchored_to_reported`. The token categories are `system_instructions_tokens`, `builtin_tools_tokens`, `mcp_tools_tokens`, `user_tokens`, `assistant_tokens`, `tool_results_tokens`, and `summary_and_notices_tokens`. It also includes `microcompacted_results`, `image_parts`, `spent` with `input`, `output`, `cache_read`, and `cache_write`, and up to five `top_consumers` with `kind`, `label`, and `estimated_tokens`. See [Context breakdown](agent.md#context-breakdown) for accounting.
 
 The protocol has no file-browsing endpoints; local clients complete `@path` directly against the working directory.
+
+A tool outcome can carry an optional `diff` text preview. Read the full patch with the `diff` field of the call's `record_text` request when the preview is incomplete.
 
 ## Settings
 
@@ -273,7 +282,8 @@ Send `{"kind":"settings","id":"read","operation":"get"}` to retrieve a snapshot.
 | `project` | Resolved model and provider defaults for the optional `workdir`. |
 | `provider_models` | Available model suggestions by configured provider name. Clients can also accept a model ID from the user. |
 | `model_choices`, `reasoning_choices` | Available suggestions across the configuration. |
-| `restart_required` | `true` if the saved MCP mounts differ from the startup mounts. |
+| `restart_required` | `true` if the saved MCP configuration differs from the last successfully loaded configuration. |
+| `notices` | Optional messages from the reload, including a failure to activate newly saved MCP settings. The host may summarize omitted notices to fit the reply byte limit. |
 
 An update replaces each supplied top-level section in one transaction from the client's perspective. Omitted sections retain their saved values. A `null` section removes it and restores its default. Send dependent changes together, for example when introducing a provider and selecting it.
 
@@ -281,7 +291,9 @@ An update replaces each supplied top-level section in one transaction from the c
 {"kind":"settings","id":"write","operation":"update","expected_version":"<version>","values":{"providers":{"local":{"kind":"openai-compat","base_url":"http://localhost:8000/v1","key_env":"LOCAL_API_KEY"}},"model":{"provider":"local","model":"main"},"classifier_model":null}}
 ```
 
-The host refuses stale versions and validates the entire candidate with the same rules as a file load. A successful update atomically replaces the file and returns the resulting snapshot. Settings replies are bounded by the client protocol line limit. Providers and model defaults apply to new Sessions and explicit provider binds. Existing Sessions keep their main bindings and modes. Classifier, permission rules, shell environment, and hooks apply to later operations. MCP changes apply after the host restarts.
+The host refuses stale versions and validates the entire candidate with the same rules as a file load. A successful update atomically replaces the file and returns the resulting snapshot. Settings replies are bounded by the client protocol line limit. Providers and model defaults apply to new Sessions and explicit provider binds. Existing Sessions keep their main bindings and modes. Classifier, permission rules, shell environment, and hooks apply to later operations. An update supplying `mcp` attempts to activate the saved mounts and rescan Skills before replying. If activation fails, the reply includes the saved configuration and a notice. The previous tool catalog remains active.
+
+Send `{"kind":"settings","id":"reload-tools","operation":"reload"}` to re-read `config.json` and reload MCP mounts and Skills. The reply carries the updated settings with any notices. A failed reload returns a correlated `problem`. The host publishes updated Session snapshots to attached clients.
 
 Capability queries list selectable tools (`name`, `description` capped at 1,024 UTF-8 bytes, `source`, and `selected`) without invoking tools, models, or credentials.
 

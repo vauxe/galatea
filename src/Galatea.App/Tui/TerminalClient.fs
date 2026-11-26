@@ -15,6 +15,8 @@ module TerminalClient =
         (device: ITerminalDevice)
         (attach: UiApp -> unit)
         (copyText: string -> CancellationToken -> Task<Result<unit, string>>)
+        runExternalEditor
+        readClipboardImage
         preferencesPath
         workdir
         selector
@@ -38,7 +40,9 @@ module TerminalClient =
                     lifetime,
                     reconnect,
                     pendingChanged,
-                    createAvatar
+                    createAvatar,
+                    ?runExternalEditor = runExternalEditor,
+                    ?readClipboardImage = readClipboardImage
                 )
 
             run.Start()
@@ -71,7 +75,19 @@ module TerminalClient =
         =
         let copy text _ = Task.FromResult(copyText text)
 
-        runClient createAvatar device attach copy preferencesPath workdir selector false connection cancellation
+        runClient
+            createAvatar
+            device
+            attach
+            copy
+            None
+            None
+            preferencesPath
+            workdir
+            selector
+            false
+            connection
+            cancellation
 
     let internal runWithPreferences device attach copyText preferencesPath workdir selector connection cancellation =
         runWithAvatar AvatarView.create device attach copyText preferencesPath workdir selector connection cancellation
@@ -79,6 +95,33 @@ module TerminalClient =
     /// Uses the same view and event loop with an injected terminal device.
     let runWith (device: ITerminalDevice) attach copyText workdir selector connection cancellation =
         runWithPreferences device attach copyText None workdir selector connection cancellation
+
+    let internal runWithEffects
+        runExternalEditor
+        readClipboardImage
+        device
+        attach
+        copyText
+        workdir
+        selector
+        connection
+        cancellation
+        =
+        let copy text _ = Task.FromResult(copyText text)
+
+        runClient
+            AvatarView.create
+            device
+            attach
+            copy
+            runExternalEditor
+            readClipboardImage
+            None
+            workdir
+            selector
+            false
+            connection
+            cancellation
 
     let run preferencesPath workdir (session: string option) connection cancellation =
         let selector =
@@ -95,6 +138,8 @@ module TerminalClient =
                         device
                         ignore
                         ClientClipboard.copyText
+                        None
+                        None
                         (Some preferencesPath)
                         workdir
                         selector

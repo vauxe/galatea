@@ -166,12 +166,14 @@ module Skills =
               reason = failure.Message }
 
     let internal discover maximumBytes directory =
-        if not (Directory.Exists directory) then
-            Ok([], [])
-        elif containsLink directory then
-            Error(SkillsFailure.InvalidDirectory "the skills path must not contain links")
-        else
-            try
+        try
+            if containsLink directory then
+                Error(SkillsFailure.InvalidDirectory "the skills path must not contain links")
+            elif File.Exists directory then
+                Error(SkillsFailure.InvalidDirectory "the skills path must be a directory")
+            elif not (Directory.Exists directory) then
+                Ok([], [])
+            else
                 let directories =
                     Directory.EnumerateDirectories directory
                     |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
@@ -220,6 +222,6 @@ module Skills =
                                             tail
 
                 collect [] [] directories
-            with
-            | :? IOException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
-            | :? UnauthorizedAccessException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
+        with
+        | :? IOException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)
+        | :? UnauthorizedAccessException as failure -> Error(SkillsFailure.InvalidDirectory failure.Message)

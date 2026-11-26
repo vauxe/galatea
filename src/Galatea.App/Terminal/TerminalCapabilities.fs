@@ -3,6 +3,7 @@ namespace Galatea.Terminal
 open System
 open System.Collections.Generic
 open System.Diagnostics
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 
@@ -56,9 +57,91 @@ type TerminalCapabilities =
           Name = ""
           Output = OutputOptions.Conservative }
 
+[<RequireQualifiedAccess>]
+type NotificationProtocol =
+    | Osc9
+    | Osc99
+    | Bell
+
 module TerminalCapabilities =
     let private isMultiplexed (value: string -> string) (term: string) =
-        value "TMUX" <> "" || term.StartsWith("screen", StringComparison.Ordinal)
+        value "TMUX" <> ""
+        || term.StartsWith("screen", StringComparison.Ordinal)
+        || term.StartsWith("tmux", StringComparison.Ordinal)
+
+    let notificationProtocol environment (name: string) =
+        let value key =
+            environment key |> Option.defaultValue ""
+
+        let term = value "TERM"
+        let program = value "TERM_PROGRAM"
+
+        let contains (part: string) =
+            name.Contains(part, StringComparison.OrdinalIgnoreCase)
+            || program.Equals(part, StringComparison.OrdinalIgnoreCase)
+            || term.Equals(part, StringComparison.OrdinalIgnoreCase)
+
+        if isMultiplexed value term then
+            NotificationProtocol.Bell
+        elif
+            value "KITTY_WINDOW_ID" <> ""
+            || term = "xterm-kitty"
+            || List.exists contains [ "kitty"; "foot"; "foot-extra" ]
+        then
+            NotificationProtocol.Osc99
+        elif
+            term = "xterm-ghostty"
+            || List.exists contains [ "ghostty"; "iTerm"; "iTerm.app"; "WezTerm" ]
+        then
+            NotificationProtocol.Osc9
+        else
+            NotificationProtocol.Bell
+
+    let formatNotification protocol (message: string) =
+        if protocol = NotificationProtocol.Bell then
+            "\u0007"
+        else
+            let limit = 120
+            let output = StringBuilder(limit)
+            let mutable index = 0
+            let mutable space = false
+            let mutable truncated = false
+
+            while index < message.Length && output.Length < limit && not truncated do
+                let mutable rune = Rune.ReplacementChar
+
+                if Rune.TryGetRuneAt(message, index, &rune) then
+                    let width = rune.Utf16SequenceLength
+
+                    if Rune.IsWhiteSpace rune then
+                        space <- output.Length > 0
+                    elif not (Rune.IsControl rune) then
+                        let separator = if space then 1 else 0
+
+                        if output.Length + separator + width > limit then
+                            truncated <- true
+                        else
+                            if space then
+                                output.Append ' ' |> ignore
+
+                            if rune.Value = int ';' then
+                                output.Append ':' |> ignore
+                            else
+                                output.Append(message, index, width) |> ignore
+
+                            space <- false
+
+                    index <- index + width
+                else
+                    index <- index + 1
+
+            let text = output.ToString()
+
+            match protocol, text with
+            | _, ""
+            | NotificationProtocol.Bell, _ -> "\u0007"
+            | NotificationProtocol.Osc9, _ -> $"\u001b]9;%s{text}\u0007"
+            | NotificationProtocol.Osc99, _ -> $"\u001b]99;i=galatea:d=1;%s{text}\u001b\\"
 
     /// Output features from the environment and the terminal's answers.
     let output (environment: string -> string option) (synchronized: bool) (name: string) =

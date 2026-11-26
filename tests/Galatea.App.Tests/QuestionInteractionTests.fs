@@ -200,7 +200,7 @@ let tests =
                     let other, _ = act (ClientAction.OpenPanel PanelKind.Status) sent
 
                     let acknowledged, _ =
-                        update (ClientEvent.Received(Notification.Accepted(id, "session", "answer-entry", 2L))) other
+                        update (ClientEvent.Received(Notification.Accepted(id, "session", question.id, 2L))) other
 
                     Expect.equal
                         (acknowledged.panel |> Option.map _.name)
@@ -268,7 +268,7 @@ let tests =
                                         let acknowledged, _ =
                                             update
                                                 (ClientEvent.Received(
-                                                    Notification.Accepted(id, "session", "answer-entry", 2L)
+                                                    Notification.Accepted(id, "session", question.id, 2L)
                                                 ))
                                                 (fst (current ()))
 

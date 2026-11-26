@@ -120,6 +120,7 @@ module ConfigurationSection =
 type SettingsOperation =
     | Get
     | Update
+    | Reload
     | Capabilities
 
 module SettingsOperation =
@@ -127,6 +128,7 @@ module SettingsOperation =
         function
         | SettingsOperation.Get -> "get"
         | SettingsOperation.Update -> "update"
+        | SettingsOperation.Reload -> "reload"
         | SettingsOperation.Capabilities -> "capabilities"
 
 type CapabilityQuery =
@@ -139,6 +141,7 @@ type CapabilityQuery =
 type SettingsRequest =
     | Get of workdir: string option
     | Update of expectedVersion: string * sections: ConfigurationSection list
+    | Reload
     | Capabilities of CapabilityQuery
 
 /// Shapes of the `settings` requests. Field names are the JSON member names.
@@ -157,6 +160,11 @@ module SettingsWire =
           expected_version: string
           values: JsonElement }
 
+    type Reload =
+        { kind: string
+          id: string
+          operation: string }
+
     type Capabilities =
         { kind: string
           id: string
@@ -171,6 +179,7 @@ module SettingsRequest =
         function
         | SettingsRequest.Get _ -> SettingsOperation.Get
         | SettingsRequest.Update _ -> SettingsOperation.Update
+        | SettingsRequest.Reload -> SettingsOperation.Reload
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
 
     let private nonBlank (path: string) (value: string) =
@@ -205,10 +214,17 @@ module SettingsRequest =
                       page_size = size }
         }
 
+    let private reload root =
+        StrictJson.decodeElement<SettingsWire.Reload> root
+        |> Result.map (fun _ -> SettingsRequest.Reload)
+
     let decode (root: JsonElement) : Result<SettingsRequest, string> =
         StrictJson.decodeTaggedElement
             "operation"
-            [ "get", get; "update", setDefaults; "capabilities", capabilities ]
+            [ "get", get
+              "update", setDefaults
+              "reload", reload
+              "capabilities", capabilities ]
             root
 
     let encode id request =
@@ -237,6 +253,13 @@ module SettingsRequest =
                   expected_version = version
                   values = HostJson.serializeToElement values }
                 : SettingsWire.Update
+            )
+        | SettingsRequest.Reload ->
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  operation = name }
+                : SettingsWire.Reload
             )
         | SettingsRequest.Capabilities query ->
             HostJson.serialize (
@@ -275,7 +298,8 @@ type SettingsSnapshot =
       project: ProjectSettings option
       model_choices: string list
       reasoning_choices: string list
-      restart_required: bool }
+      restart_required: bool
+      notices: string list option }
 
 module internal SettingsSnapshot =
     let noModelNotice =

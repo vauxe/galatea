@@ -195,21 +195,14 @@ module internal Controls =
         | MessageBody.Input(Source.User, _) -> true
         | _ -> false
 
-    /// The head a rewind before a user input moves to. An active model step must stop first.
-    let rewindHead (view: SessionView) isStepping (before: string) =
-        result {
-            do! check (not isStepping) "Stop the Session before rewinding it."
-
-            let! input =
-                view.chain
-                |> List.tryFind (fun stored ->
-                    not stored.queued
-                    && BackendProjection.messageText stored.message.id = before
-                    && isUserInput stored)
-                |> ofOption "The input is not on the active conversation path."
-
-            return input.message.parent
-        }
+    let rewindTarget (view: SessionView) (before: string) =
+        view.chain
+        |> List.tryFind (fun stored ->
+            not stored.queued
+            && BackendProjection.messageText stored.message.id = before
+            && isUserInput stored)
+        |> Option.map (fun stored -> stored.message.parent)
+        |> ofOption "The input is not on the active conversation path."
 
     /// The messages a fork keeps: the active chain before an input, or all of it.
     let forkMessages (view: SessionView) (before: string option) =
@@ -259,7 +252,7 @@ type internal Approval =
 
 module internal Answers =
     /// The waiting task a question names and how the answer settles it.
-    let decide (context: ProjectionContext) (tasks: TaskRecord list) (question: string) (reply: string) =
+    let decide context session (tasks: TaskRecord list) (question: string) (reply: string) =
         result {
             let! task =
                 tasks
@@ -278,7 +271,7 @@ module internal Answers =
                 return task.id, Approval.Reply reply
             | TaskState.WaitingForPermission directory when equals BackendProjection.alwaysAnswer ->
                 let! rules =
-                    context.suggest (task.session, directory) task.name task.arguments
+                    BackendProjection.suggestedRules context session task directory
                     |> ofOption "This call cannot be saved as a rule; approve it once instead."
 
                 return task.id, Approval.Always rules

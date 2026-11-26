@@ -13,7 +13,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 - Sessions are never deleted automatically; use `galatea delete <session> [--force]` or the `delete_session` request to remove a Session subtree.
 - The background host inherits the environment, including provider credentials, of the process that started it. Run `galatea stop` before relaunching to pick up changes.
-- A Session waiting for user input keeps the background host alive indefinitely.
+- A Session waiting for user input keeps the background host alive indefinitely. The one-shot print client cancels a turn that opens an interactive gate.
 - Budget enforcement is post-hoc: one model step can exceed the configured limit, and usage omitted by a provider is not charged.
 - Compaction quality and cost depend on the model's summary; real-model handoff quality is not yet qualified.
 - Interrupted external effects are reported as `Unknown` rather than inspected or replayed automatically.
@@ -21,6 +21,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 ## Tools and providers
 
 - File tools run on the host under the backend account and permission rules.
+- Tool reload applies to the mounted catalog and open root Sessions. A subprocess keeps the environment it received at launch.
 - Linux sandbox mounts and network isolation are tested with bubblewrap. The offline seccomp filter supports x86-64 and arm64. macOS Seatbelt execution still needs a host run.
 - Background shell commands end when the host exits. Recovery marks them `Unknown`, while their output files remain readable.
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
@@ -33,12 +34,12 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 - The terminal edits profiles and manages peer groups, coordinated groups, and DMs through the client protocol. The terminal channel view supports member streams, scoped questions and approvals, and navigation into private Sessions. See [Channels](terminal-client.md#channels).
 - Committed channel messages and cursors survive restart. Pending channel wakes and reply scopes are held in memory and do not replay after restart. Startup removes any isolated input that was still waiting to attach.
 
-- The TUI edits all seven backend configuration sections through versioned settings requests. Session snapshots include the profile name. They do not carry the raw prompt flag or original instructions, so the Settings drawer marks both fields as set at creation once the Session is live. WebUI and separately packaged clients are not implemented.
+- The TUI edits all seven backend configuration sections through versioned settings requests and can reload MCP mounts and Skills. One-shot print runs and interactive continuation use the same shared host. Session snapshots include the profile name. They do not carry the raw prompt flag or original instructions, so the Settings drawer marks both fields as set at creation once the Session is live. The HTTP transport and Web UI remain unimplemented.
 - Attachments without displayable text appear as references; the terminal loads full retained text incrementally.
 - `@path` completion reads the local working directory, so it assumes the client runs on the same machine as the host.
 - Ordinary terminal key events carry no reliable paste identity; timing-based paste detection is out of scope.
 - Shell output sharing has a 64 KiB message limit below the capture cap; oversized output stays local with a visible refusal.
-- Glyph width, font fallback, contrast, clipboard interoperability, IME composition, and screen-reader accessibility still require real-terminal acceptance.
+- Glyph width, font fallback, contrast, IME composition, and screen-reader accessibility still require real-terminal acceptance. Clipboard helper fixtures cover bitmap, copied image file, and copied pathname selection, validation, and staging. Interoperability with real Wayland, X11, macOS, and Windows clipboards remains unqualified.
 - Loaded-history reflow and large Markdown tables can delay layout. No end-to-end latency budget is qualified yet.
 - A blocked terminal can prevent escape-based mode restoration on exit even when OS terminal settings are restored. Cleanup on terminals without mode reporting or private mode save/restore is not yet qualified.
 - Terminals without color-scheme notifications keep their startup colors until restart.

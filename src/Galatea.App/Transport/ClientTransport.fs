@@ -81,7 +81,7 @@ module internal NotificationLine =
         if Encoding.UTF8.GetByteCount text <= ClientLimits.maxObjectUtf8Bytes then
             text
         else
-            let id = Response.key notification |> Option.map fst
+            let id = Response.requestId notification
 
             Protocol.encode (
                 Notification.Problem

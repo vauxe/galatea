@@ -1746,7 +1746,7 @@ let tests =
                             update (ClientEvent.Received(Notification.Delta("main", None, false, "hello")))
 
                         Expect.equal
-                            (OscilloscopeView.choreography streaming)
+                            (AvatarChoreography.choreographyWithStreaming true streaming)
                             ChoreographyState.Streaming
                             "streaming fixture"
 

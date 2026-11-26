@@ -12,6 +12,7 @@ module internal PermissionModes =
     let private modes =
         [ Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
           Galatea.Agent.PermissionMode.Ask, SessionPermissionMode.Ask
+          Galatea.Agent.PermissionMode.Plan, SessionPermissionMode.Plan
           Galatea.Agent.PermissionMode.Bypass, SessionPermissionMode.Bypass ]
 
     let ofCore mode =
@@ -318,7 +319,7 @@ module Config =
                 | Some key ->
                     match SessionPermissionMode.tryOfKey key |> Option.map PermissionModes.toCore with
                     | Some mode -> Ok mode
-                    | None -> fail "$.permissions.mode" "must be auto, ask, or bypass."
+                    | None -> fail "$.permissions.mode" "must be auto, ask, plan, or bypass."
 
             let! allow = rules "allow" (dto |> Option.bind _.allow)
             let! ask = rules "ask" (dto |> Option.bind _.ask)

@@ -21,13 +21,13 @@ Product features that build on these facts—the terminal client, avatar, shared
 
 ```text
 +-------------------------------------+     +---------------------------------+
-| Interactive Client (TUI, N windows) |     | Headless Script (ScriptClient)  |
-|  MVU: Tui -> Terminal               |     |  stdin/stdout (Text or JSONL)   |
+| Interactive Client (TUI, N windows) |     | One-shot Print Client (-p)      |
+|  MVU: Tui -> Terminal               |     |  Text, JSON, or NDJSON output   |
 |  Local: drafts, scroll, selection   |     +----------------+----------------+
 |  Optional: Avatar -> GPU Worker     |                      |
-|            (wgpu over Unix IPC)     |                      | InProcessTransport
-+------------------+------------------+                      | (standalone host)
-                   | host.sock (UTF-8 NDJSON)                |
+|            (wgpu over Unix IPC)     |                      |
++------------------+------------------+                      |
+                   | host.sock (UTF-8 NDJSON)                | host.sock (UTF-8 NDJSON)
                    v                                         v
 +=============================================================================+
 |  GALATEA HOST  (1 instance per GALATEA_HOME, guarded by OS file lock)       |
@@ -142,13 +142,13 @@ Tools describe the action and its target. A shell command declares whether it ne
 
 The App resolves named providers and snapshots the chosen main binding and permission mode when creating a Session. Existing Sessions keep their bindings until an explicit bind. SQLite stores optional Session instructions with these settings. The instruction prefix incorporates that text independently of the message path, so both compaction and recovery preserve it. Forks and children inherit their source settings.
 
-The App owns the validated configuration snapshot. A settings write replaces one or more complete sections atomically using the file's content version. Later operations resolve the latest classifier, permission rules, shell environment settings, and hooks from that snapshot. The host mounts external services once at startup and reports pending MCP changes to clients.
+The App owns the validated configuration snapshot. A settings write replaces one or more complete sections atomically using the file's content version. Later operations resolve the latest classifier, permission rules, shell environment settings, and hooks from that snapshot. The host mounts external services at startup and can reload the tool catalog while clients remain connected. It validates replacements before swapping them and releases retired connections after admitted work drains.
 
 ## Clients
 
-Clients submit messages and controls and render results. Both the interactive terminal client and headless script mode speak the same [client protocol](docs/client.md).
+Clients submit messages and controls and render results. Both the interactive terminal client and the one-shot print client speak the same [client protocol](docs/client.md).
 
-An interactive launch attaches to the background host for the data directory over a private Unix socket, starting it if needed. That host outlives the terminal, accepts a bounded number of concurrent clients, and exits after an idle period with no clients and no active Sessions. Leaving a client while work is running asks whether to keep it running or stop it. Attached clients share Session state and live notifications while keeping their own drafts, selections, and scroll positions. A script runs a standalone in-process host that drains accepted model steps on EOF before stopping.
+An interactive launch attaches to the background host for the data directory over a private Unix socket, starting it if needed. That host outlives the terminal, accepts a bounded number of concurrent clients, and exits after an idle period with no clients and no active Sessions. Leaving a client while work is running asks whether to keep it running or stop it. Attached clients share Session state and live notifications while keeping their own drafts, selections, and scroll positions. A one-shot print client attaches to that same host and disconnects when its turn settles.
 
 ## Persistence and recovery
 
@@ -169,7 +169,7 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 | Galatea.App  (CLI entry, adapters, transports, protocol, UI)                |
 |                                                                             |
 |  +-----------------------------------------------------------------------+  |
-|  | Program / Supervisor / Config / ScriptClient / Maintenance            |  |
+|  | Program / Supervisor / Config / PrintClient / Maintenance            |  |
 |  +--------------+----------------------------------------+---------------+  |
 |                 |                                        |                  |
 |                 v                                        v                  |
@@ -205,7 +205,7 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 | `src/Galatea.App/Tools` | File tools, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
 | `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and in-process client connections |
 | `src/Galatea.App/Backend` | Profiles, channel persistence and routing, and client projection on the core host |
-| `src/Galatea.App` | Configuration, settings, maintenance, auth commands, script client, host supervision, and CLI entry |
+| `src/Galatea.App` | Configuration, settings, maintenance, auth commands, print client, host supervision, and CLI entry |
 | `src/Galatea.App/Protocol` | Client wire types and JSON codecs |
 | `src/Galatea.App/Terminal` | Input decoding, editing, layout, cell drawing, frame output, and bounded output capture |
 | `src/Galatea.App/Tui` | MVU client state, conversation presentation, and panels |
@@ -217,7 +217,7 @@ App delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC 
 
 ### Startup path
 
-`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches, `attach`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`, while redirected `galatea` runs `AgentBackend.standalone` over `InProcessTransport` with `ScriptClient`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. See `src/Galatea.App/Galatea.App.fsproj` for compile order.
+`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches, `attach`, `-p`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. See `src/Galatea.App/Galatea.App.fsproj` for compile order.
 
 ## Guarantees and limits
 

@@ -19,11 +19,13 @@ module TerminalHelp =
         let esc = key KeyActionId.PanelDismiss
 
         [ "Input"
-          "/ commands · ! run shell command · @ attach file path"
+          "/ commands · ! run shell command · @ reference path"
           "? shortcuts (empty input)"
           key KeyActionId.PromptHistory + " search prompt history"
           key KeyActionId.PanelPreviousControl + " cycle permission mode (no drawer)"
           key KeyActionId.OpenModelPicker + " choose model and effort"
+          key KeyActionId.OpenExternalEditor + " external editor"
+          key KeyActionId.PasteImage + " paste image"
           key KeyActionId.ComposerSend
           + " send · "
           + key KeyActionId.ComposerNewline

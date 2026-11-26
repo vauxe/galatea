@@ -140,7 +140,9 @@ let tests =
 
                     let state =
                         { state with
-                            preferences = { avatar = Some options }
+                            preferences =
+                                { ClientPreferences.defaults with
+                                    avatar = Some options }
                             interaction =
                                 { state.interaction with
                                     avatar = Some avatar } }
@@ -971,6 +973,7 @@ let tests =
                     let draft =
                         { surface = ActiveSurface.Session "draft"
                           editor = TextEditor("refused message")
+                          attachments = []
                           admission = AdmissionState.Refused }
 
                     let state =
@@ -1190,6 +1193,53 @@ let tests =
                                         rows["Budget"].text
                                         "1000 tokens (400 left)"
                                         "the root sets the shared limit"
+                                })
+                    }
+
+                testCaseTask "rewind Enter directly requests the selected prompt"
+                <| fun () ->
+                    task {
+                        let input = "prompt"
+
+                        let state =
+                            initial PanelKind.Rewind
+                            |> ClientConversations.change
+                                "draft"
+                                (ConversationItems.put
+                                    { ClientConversations.item
+                                          "input:prompt"
+                                          ItemKind.User
+                                          "You"
+                                          "Original prompt"
+                                          (ClientItemSource.Record 1L)
+                                          ItemState.Included with
+                                        record = Some(RecordId.create input)
+                                        metadata =
+                                            Some
+                                                { ItemMetadata.empty with
+                                                    starts_turn = Some true } })
+
+                        do!
+                            inspect state (fun terminal token _ _ snapshot ->
+                                task {
+                                    do! shown terminal token "Restore a prior prompt to the composer"
+                                    do! terminal.TabToMetric("rewind:list", token)
+                                    terminal.Push "\r"
+
+                                    let! sent =
+                                        TestWait.Until(
+                                            (fun () ->
+                                                snapshot ()
+                                                |> snd
+                                                |> List.exists (function
+                                                    | ClientEffect.Send(Request.ReadHistory(_,
+                                                                                            { view = HistoryReadView.InputDraft draft })) ->
+                                                        draft.value = input
+                                                    | _ -> false)),
+                                            TimeSpan.FromSeconds 3.
+                                        )
+
+                                    Expect.isTrue sent "Enter immediately requests the selected draft"
                                 })
                     }
 

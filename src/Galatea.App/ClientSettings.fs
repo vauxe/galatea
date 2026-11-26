@@ -25,7 +25,7 @@ module internal ClientSettings =
           max_tokens = model.maxOutputTokens
           reasoning_effort = model.reasoningEffort }
 
-    let private snapshot (startup: HostConfiguration) (saved: HostConfiguration) version project =
+    let private snapshot loadedMcp (saved: HostConfiguration) version project =
         let configured =
             [ yield! Option.toList saved.model
               yield! Option.toList saved.classifierModel
@@ -56,13 +56,57 @@ module internal ClientSettings =
           reasoning_choices =
             [ "low"; "medium"; "high"; yield! List.choose _.reasoningEffort configured ]
             |> List.distinct
-          restart_required = saved.mcp <> startup.mcp }
+          restart_required = saved.mcp <> loadedMcp
+          notices = None }
+
+    let private replyBytes value =
+        (HostJson.serializeToUtf8Bytes value).Length
 
     let private checkReply view =
-        let size = (HostJson.serializeToUtf8Bytes view).Length
-
-        check (size <= ClientLimits.maxReplyUtf8Bytes) "Configuration is too large for a settings reply."
+        check (replyBytes view <= ClientLimits.maxReplyUtf8Bytes) "Configuration is too large for a settings reply."
         |> Result.map (fun () -> view)
+
+    let private withReloadNotices (view: SettingsSnapshot) (notices: string list) =
+        let empty = { view with notices = None }
+
+        if notices.IsEmpty then
+            empty
+        else
+            let available =
+                ClientLimits.maxReplyUtf8Bytes - replyBytes { view with notices = Some [] }
+
+            let rec fit remaining kept =
+                function
+                | (text: string) :: rest when text.Length < remaining ->
+                    let needed = replyBytes text + 1
+
+                    if needed <= remaining then
+                        fit (remaining - needed) ((text, needed) :: kept) rest
+                    else
+                        remaining, kept, text :: rest
+                | rest -> remaining, kept, rest
+
+            let rec summarize remaining omitted kept =
+                let summary = $"(+%d{omitted} more notices)"
+
+                if replyBytes summary + 1 <= remaining then
+                    Some(summary :: List.map fst kept)
+                else
+                    match kept with
+                    | (_, bytes) :: rest -> summarize (remaining + bytes) (omitted + 1) rest
+                    | [] -> None
+
+            let remaining, kept, omitted = fit (available + 1) [] notices
+
+            let included =
+                if omitted.IsEmpty then
+                    List.map fst kept
+                else
+                    summarize remaining omitted.Length kept
+                    |> Option.defaultWith (fun () -> List.map fst kept)
+
+            { view with
+                notices = if included.IsEmpty then None else Some(List.rev included) }
 
     let private apply (config: ConfigDto) section =
         match section with
@@ -80,6 +124,7 @@ module internal ClientSettings =
         let gate = obj ()
         let path = Config.configurationPath directory
         let mutable current = startup
+        let mutable loadedMcp = startup.mcp
 
         let read () =
             Config.read directory
@@ -92,7 +137,7 @@ module internal ClientSettings =
                 let! next = Config.validate edit
                 let bytes = JsonSerializer.SerializeToUtf8Bytes(edit, fileJson)
                 do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
-                let! view = snapshot startup next (Config.version bytes) None |> checkReply
+                let! view = snapshot loadedMcp next (Config.version bytes) None |> checkReply
 
                 let temporary =
                     Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
@@ -142,6 +187,9 @@ module internal ClientSettings =
 
         member _.Current = Volatile.Read(&current)
 
+        member _.MarkMcpLoaded(mounts) =
+            lock gate (fun () -> loadedMcp <- mounts)
+
         member _.Reload() =
             lock gate (fun () -> read () |> Result.map fst)
 
@@ -159,8 +207,11 @@ module internal ClientSettings =
                                 return model |> Option.map (fun configured -> fullPath, configured)
                             })
 
-                    return! snapshot startup saved previous (Option.flatten project) |> checkReply
+                    return! snapshot loadedMcp saved previous (Option.flatten project) |> checkReply
                 })
+
+        member _.WithReloadNotices(view, notices) =
+            withReloadNotices view notices |> checkReply
 
         member _.Update(expectedVersion, sections) =
             write (fun (saved, previous) ->

@@ -23,6 +23,7 @@ type Part =
     | Image of FileRef * mediaType: string
     /// Output too large to inline: a preview for the model and the saved full text.
     | Saved of FileRef * preview: string
+    | Diff of preview: string * saved: FileRef option
 
 /// One tool call as the provider issued it.
 type ToolCall =
@@ -126,6 +127,7 @@ type Message =
 
 [<RequireQualifiedAccess>]
 type PermissionMode =
+    | Plan
     | Auto
     | Ask
     | Bypass

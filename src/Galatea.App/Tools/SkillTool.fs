@@ -58,13 +58,16 @@ module SkillTool =
         | None -> Error $"Unknown Skill '%s{name}'. Call skill without a name to list installed Skills."
         | Some skill ->
             try
-                let bytes =
-                    BoundedIO.readDirectFile maximumInstructionBytes "Skill instructions" skill.instructions
+                if HostFilePath.containsLink skill.instructions then
+                    Error $"%s{skill.instructions}: SKILL.md path must not contain links."
+                else
+                    let bytes =
+                        BoundedIO.readDirectFile maximumInstructionBytes "Skill instructions" skill.instructions
 
-                let body = Utf8.decode bytes
+                    let body = Utf8.decode bytes
 
-                Ok
-                    $"Skill %s{skill.name}\nDirectory: %s{skill.directory}\nRead files it mentions relative to that directory.\n\n%s{body}"
+                    Ok
+                        $"Skill %s{skill.name}\nDirectory: %s{skill.directory}\nRead files it mentions relative to that directory.\n\n%s{body}"
             with
             | :? DecoderFallbackException -> Error $"%s{skill.instructions} is not UTF-8 text."
             | :? FileNotFoundException

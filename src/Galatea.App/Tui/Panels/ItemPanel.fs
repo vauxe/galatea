@@ -18,6 +18,15 @@ module internal ItemPanel =
               for item in Option.toList toolItem do
                   yield (display ReaderSlot.Diagnostics "Diagnostics" (ToolPresentation.detailText item))
 
+                  if
+                      item.diff
+                      |> Option.exists (fun preview ->
+                          not preview.complete && not (item.fullText.ContainsKey RecordField.Diff))
+                  then
+                      yield
+                          (button PanelButton.LoadDiff "View full diff" (fun () ->
+                              dispatch (ClientAction.LoadRecordText(item.id, RecordField.Diff))))
+
                   if item.arguments.IsSome || item.fullText.ContainsKey RecordField.Arguments then
                       yield
                           (buttons

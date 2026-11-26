@@ -13,6 +13,7 @@ open Galatea.Agent
 open Galatea.Tui
 open Galatea.App.Backend
 open Galatea.App.Common
+open Galatea.App.Tools
 open Galatea.App.Transport
 open Galatea.App.Fixtures
 open Galatea.TestSupport
@@ -171,10 +172,12 @@ let tests =
                       let services: Services =
                           { model = fun _ -> failtest "Rename never invokes the model."
                             tools = []
+                            planTools = []
                             childTools = []
                             writableChildTools = []
                             stop = fun _ _ _ -> Task.FromResult(Ok())
-                            onSessionCleared = ignore
+                            liveTools = None
+                            fileTracker = FileTracker()
                             notices = []
                             close = fun () -> Task.CompletedTask }
 

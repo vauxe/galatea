@@ -244,7 +244,16 @@ module ShellTool =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            match start backend request.access keepEnvironment context.directory request.command with
+            let started =
+                result {
+                    if request.access <> ShellAccess.ReadOnly then
+                        do! context.CommitIfActive ignore
+
+                    cancellation.ThrowIfCancellationRequested()
+                    return! start backend request.access keepEnvironment context.directory request.command
+                }
+
+            match started with
             | Error reason -> return Outcome.Failed reason
             | Ok child ->
                 let release =

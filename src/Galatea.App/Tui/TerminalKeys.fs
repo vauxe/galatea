@@ -14,6 +14,8 @@ type KeyActionId =
     | ComposerDeleteAfter
     | ComposerDeleteWord
     | ComposerUndo
+    | OpenExternalEditor
+    | PasteImage
     | PanelAccept
     | PanelDismiss
     | PanelNextControl
@@ -70,6 +72,8 @@ module ClientKeys =
           action KeyActionId.ComposerDeleteAfter KeyScope.Composer "Delete after cursor" [ ctrl "K" ]
           action KeyActionId.ComposerDeleteWord KeyScope.Composer "Delete previous word" [ ctrl "W" ]
           action KeyActionId.ComposerUndo KeyScope.Composer "Undo editor change" [ ctrl "_" ]
+          action KeyActionId.OpenExternalEditor KeyScope.Composer "Edit draft in external editor" [ ctrl "G" ]
+          action KeyActionId.PasteImage KeyScope.Composer "Paste image from clipboard" [ ctrl "V" ]
           action KeyActionId.PanelAccept KeyScope.Panel "Apply focused action" [ KeyPress.Of Key.Enter ]
           action KeyActionId.PanelDismiss KeyScope.Panel "Dismiss panel" [ KeyPress.Of Key.Escape ]
           action KeyActionId.PanelNextControl KeyScope.Panel "Next control" [ KeyPress.Of Key.Tab ]

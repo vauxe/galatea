@@ -22,9 +22,39 @@ type ConversationPage =
 
 type InputDraft = { input: string; text: string }
 
+type ContextConsumerSnapshot =
+    { kind: string
+      label: string
+      estimated_tokens: int64 }
+
+type ContextSpendSnapshot =
+    { input: int64
+      output: int64
+      cache_read: int64
+      cache_write: int64 }
+
+type ContextBreakdownSnapshot =
+    { context_window: int64
+      reserved_output: int64
+      usable_window: int64
+      estimated_input: int64
+      anchored_to_reported: bool
+      system_instructions_tokens: int64
+      builtin_tools_tokens: int64
+      mcp_tools_tokens: int64
+      user_tokens: int64
+      assistant_tokens: int64
+      tool_results_tokens: int64
+      summary_and_notices_tokens: int64
+      microcompacted_results: int
+      image_parts: int
+      spent: ContextSpendSnapshot
+      top_consumers: ContextConsumerSnapshot list }
+
 [<RequireQualifiedAccess>]
 type HistoryReply =
     | InputDraft of draft: InputDraft
+    | Context of breakdown: ContextBreakdownSnapshot
     | Conversation of page: ConversationPage
     | RecordText of slice: RecordTextSlice
 
@@ -32,6 +62,7 @@ module HistoryReply =
     let matches request reply =
         match request, reply with
         | HistoryReadView.InputDraft _, HistoryReply.InputDraft _
+        | HistoryReadView.Context, HistoryReply.Context _
         | HistoryReadView.Conversation _, HistoryReply.Conversation _
         | HistoryReadView.RecordText _, HistoryReply.RecordText _ -> true
         | _ -> false

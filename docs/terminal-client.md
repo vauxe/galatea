@@ -12,6 +12,8 @@ The baseline workflow is compose, send, inspect progress and retained outputs, c
 
 Path completion (`@path`) and retained-output inspection are baseline. The client intentionally has no file browser or diff viewer; use the agent's tools or your own editor instead. Arbitrary selection in every panel, folded paste, timing-based paste detection, custom themes, and OSC 52 are optional.
 
+Use `galatea -c` to open the most recently active open root Session in the current working directory or `galatea -r <selector>` to open a specific Session. See [Commands](configuration.md#commands) for launch options and one-shot execution.
+
 ## Interaction principles
 
 - **Independent inspection**: Browsing panels, reading history, and copying text never submit messages, change permissions, or start model requests. Leaving a view never cancels work.
@@ -42,17 +44,20 @@ Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`
 | `@` (start or after space) | Open local working-directory path completion; choosing inserts literal `@path ` text |
 | `Ctrl+P` | Open the command palette while preserving the draft |
 | `Ctrl+R` | Search previous prompts for the active input mode (chat or shell) |
+| `Ctrl+G` | Edit the focused composer draft in an external editor when panels are closed |
+| `Ctrl+V` | Paste a bitmap or copied image file from the clipboard into private Session chat |
+| `Backspace` (empty chat composer) | Remove the last pending image |
 | `Alt+P` | Open the model and reasoning effort picker |
-| `Shift+Tab` | Switch between `auto` and `ask` from composer/conversation; move to previous control inside panels |
+| `Shift+Tab` | Cycle Auto, Ask, and Plan from the composer or conversation. From Bypass, select Ask. Inside panels, Channels, and local Shell mode, move to the previous control. |
 | `Alt+V` | Hide or show the UI over an active avatar |
 | `Shift+M` | Cycle avatar display modes while the UI is hidden |
 | `Esc` | Dismiss menus, cancel inline edits, clear filters, dismiss `/` completion, interrupt running work, leave idle Shell mode, or (double-press when empty and idle) rewind/edit a prior prompt |
-| `Ctrl+C` | Inside menus, same filter/edit/back behavior as `Esc`. In the composer, interrupt running work, clear draft text (undoable), or exit an empty eligible composer |
+| `Ctrl+C` | Inside menus, same filter/edit/back behavior as `Esc`. In the composer, interrupt running work, clear draft text and pending images, or exit an empty eligible composer. Text clearing is undoable. |
 | `Ctrl+D` | Exit from an empty focused chat composer (asking if work is running); otherwise delete forward |
 | `Tab` | Complete selected `/` command or `@` path, or move to the next control |
 | `Up`, `Down` | Navigate command lists, panel rows, or prompt history from an empty composer |
-| `Left`, `Right` | Switch `Status · Config` tabs on the tab bar, open focused Session on `Right`, cycle Config options, move across action buttons, or move cursor in editors |
-| `Alt+Left`, `Alt+Right` (`Alt+[`, `Alt+]`) | Switch `Status · Config` tabs from any Inspector control; go Back/Forward in the path picker |
+| `Left`, `Right` | Switch `Status · Context · Config` tabs on the tab bar, open focused Session on `Right`, cycle Config options, move across action buttons, or move cursor in editors |
+| `Alt+Left`, `Alt+Right` (`Alt+[`, `Alt+]`) | Switch `Status · Context · Config` tabs from any Inspector control or go Back/Forward in the path picker |
 | `Alt+Left` (panels closed) | Return from a member's private Session to its channel |
 | `Ctrl+Left`, `Ctrl+Right` | Move by word in an editor |
 | `Shift+Arrows` | Extend selection in an editor or reader |
@@ -69,6 +74,18 @@ Additional input details:
 - **Paste and newlines**: Bracketed paste inserts one literal, undoable edit (including `/`, `!`, `@`, `?`, and newlines). A trailing `\` stays literal on `Enter`; use `Shift+Enter` or `Alt+Enter` for newlines.
 - **Guarded exit**: While an interruption is pending, `Ctrl+C` neither clears nor exits. `Ctrl+D` exits only from an empty focused chat composer with no open overlay; neither is a copy shortcut, and there is no double-press exit gesture.
 
+### External editor
+
+Press `Ctrl+G` with the composer focused, or choose `/editor` from the command palette. Close any open panel first. Galatea restores the terminal to normal mode while the editor runs, so `Ctrl+C` goes to the editor. The client resumes with pending updates. A successful save normalizes CRLF and CR line endings to LF and updates the draft as one undoable edit if the same draft revision is still current. A nonzero exit, invalid UTF-8, or text above the message byte limit leaves the draft in place and shows feedback. See [External editor and clipboard helpers](configuration.md#external-editor-and-clipboard-helpers).
+
+### Image attachments
+
+In private Session chat, press `Ctrl+V` or use `/paste` after copying a bitmap, a single image file from your file manager, or its path as plain text. The client stages a private temporary copy. It accepts PNG, JPEG, GIF, and WebP up to 20 MiB each, and checks a copied file's extension against its image signature.
+
+Up to eight images can wait in a draft. Each image has a removable pill above the composer. `Enter` can send an image by itself. Shell drafts and Channel posts accept text.
+
+Refused and unconfirmed messages retain their pending images for recovery alongside the text. The native attachment passes through the host's [message protocol](client.md#messages). Bracketed paste continues to insert literal text.
+
 ### Avatar overlay
 
 When enabled at 20×8 cells or larger, the [avatar](avatar.md#interaction) fills the terminal behind the UI. Drag or scroll on the empty landing screen to move the camera, press `Alt+V` to hide or show the UI (keeping your draft intact), and press `Esc`, `Alt+V`, or `Enter`—or start typing/pasting—to restore it. See [Terminal avatar](avatar.md#interaction) for full camera and display controls.
@@ -78,14 +95,15 @@ When enabled at 20×8 cells or larger, the [avatar](avatar.md#interaction) fills
 - **Top-to-bottom layout**: The transcript starts at row 0 and grows downward. On wide terminals, the Live Rack shows active child Sessions beside the transcript. Colors adapt automatically to the terminal's native background (falling back to ANSI 16 when the background is unreported).
 - **Horizon bar** (above the composer): Shows model, reasoning effort, context percentage, token spend or budget, connection/Session badges, active subagent count, compact title, and clickable `!N` alerts when relevant. Idle zero-state clutter stays hidden.
 - **Supporting footer** (below the composer): Prioritizes required actions and live notices (`✓` confirmation, `!` error), otherwise showing permission mode, working directory, Git branch, and contextual shortcuts (`Enter Send`, `Alt+V Hide UI`, **Answer question**, etc.).
-- **Docked gates**: `Question`, `Rewind`, `Rename`, `Close`, and `Leave` dock below the transcript so the conversation stays visible. Permission approvals require selecting a choice and pressing `Enter`. `Rewind` highlights the selected prompt, dims later turns, and offers **Fork before prompt**.
+- **Docked gates**: `Question`, `Rewind`, `Rename`, `Close`, and `Leave` dock below the transcript so the conversation stays visible. Permission approvals require selecting a choice and pressing `Enter`. `Rewind` highlights the selected prompt and dims later turns. Press `Enter` on a prompt or choose **Rewind conversation** to move the conversation back and restore the prompt in the composer. **Fork before prompt** opens a new Session and **Load older turns** extends the list.
 
 ### Panels and drawers
 
 Inspector, Tools, Model, Profiles, path pickers, and browsers open as full-width bottom drawers replacing the composer, keeping focus and pointer input trapped until dismissed. Covering a panel preserves its filters and focus; reopening a dismissed browser starts fresh.
 
-- **Status** (`Status · Config` deck). Opening Status or selecting its tab refreshes the live host metrics and the list of active Sessions and unfinished tasks. Select a Session or task to jump to it. Session facts include its profile, child workspace access, model, context estimate, and token use. The drawer shows cached Session facts when disconnected.
-- **Config**. **Filter** searches Session, Global, and Avatar rows. Session rows edit the binding or prepare a new Session. Activate **Permission mode** to cycle Auto, Ask, and Bypass. The composer shortcut `Shift+Tab` cycles Auto and Ask. A draft can select a profile, set raw prompt and instructions, and choose default tools or an explicit list. An empty explicit list creates a chat-only Session. Profile, raw prompt, and instructions apply at creation. After creation the rows are read-only and allowed tools are edited through **Tools**.
+- **Status**. Opening Status or selecting its tab refreshes the live host metrics and the list of active Sessions and unfinished tasks. Select a Session or task to jump to it. Session facts include its profile, child workspace access, model, context estimate, and token use. The drawer shows cached Session facts when disconnected.
+- **Context (`/context`)**. The usage bar compares estimated input with the available input window. The panel shows reserved output, estimated usage by category, retained images and microcompacted results, cumulative token spend and cache hit rate, and the five largest consumers. Choose **Compact now** or **Manage tools** from the panel. Context refreshes on Session changes and when you return from Tools. See [Context breakdown](agent.md#context-breakdown).
+- **Config**. **Filter** searches Session, Global, and Avatar rows. Session rows edit the binding or prepare a new Session. Activate **Permission mode** to cycle Auto, Ask, Plan, and Bypass. The horizon shows **Plan · read-only** while Plan is active. A draft can select a profile, set raw prompt and instructions, and choose default tools or an explicit list. An empty explicit list creates a chat-only Session. Profile, raw prompt, and instructions apply at creation. After creation the rows are read-only and allowed tools are edited through **Tools**.
 - **Tools (`/tools`)**: Searchable checklist over the host tool catalog. `Enter`/`Space` toggles a tool for the current Session, `Enter` in **Search tools…** queries the host, and **Load more** pages results.
 - **Select model (`/model`)**. `Up`/`Down` moves across named provider groups. Each group includes **Custom model…**. `Left`/`Right` sets reasoning effort and `Enter` applies the selection to the current Session or draft. A connected client with a versioned snapshot also saves the selection as defaults when no settings write is pending.
 - **Resume chat (`/resume`)**. **Search…** filters loaded chats by title, excerpt, ID, or directory. Press `Enter` in the search field to query the host. **Delete** asks for confirmation before removing the focused Session and its descendants. Open Sessions require **Force delete**. A refusal due to an active descendant offers **Force delete subtree** as a second confirmation.
@@ -99,7 +117,7 @@ Choose **New group** or **New DM**, set the title, and add members. The relay bu
 
 The browser and channel header show the group mode. The member rack and strip mark the coordinator with `[coord]`. The timeline shows committed messages and live worker or peer text. The coordinator replies to you in its private Session and uses the channel for backstage work. On wide terminals the member rack sits beside the timeline. On narrow terminals the member strip sits above it.
 
-Activate a Session member to see its private chat, tool context, and subagents. Press `Alt+Left` with the panels closed to return from the private Session to the same channel scroll position. **Back to #channel** and `/back` also return you there. New messages continue arriving while you view the private Session. Inside panels, `Alt+[` and `Alt+]` serve as aliases for switching `Status · Config` tabs and navigating path-picker history.
+Activate a Session member to see its private chat, tool context, and subagents. Press `Alt+Left` with the panels closed to return from the private Session to the same channel scroll position. **Back to #channel** and `/back` also return you there. New messages continue arriving while you view the private Session. Inside panels, `Alt+[` and `Alt+]` serve as aliases for switching `Status · Context · Config` tabs and navigating path-picker history.
 
 Type `@` to complete a member handle or a workspace path. Groups also offer `@all`. Press **Enter** to post up to 16 KiB of UTF-8 text. If the channel has multiple humans, activate **As @handle** to cycle the sender. Archived channels and DMs missing a member block posting. The composer keeps unsent text. A refused or unconfirmed post goes back into an empty draft or appears in Alerts if newer text already occupies the draft.
 
@@ -109,11 +127,13 @@ See [Channels in the client protocol](client.md#channels) for mention routing, r
 
 ### Configuration and profile forms
 
-Global Config rows open details for providers, the default model, the classifier model, permissions, the shell environment, MCP mounts, and lifecycle hooks. Provider changes update references from both model sections in the same save. The model forms support context and output limits and a **Clear model** action. Edit each permission rule list and the environment whitelist one entry per line. MCP forms show fields for the chosen transport and authentication. The restart banner appears when saved mounts differ from the running host. Hook entries run in the displayed order. Move them up or down in their group. Stop hooks have command and timeout fields.
+Global Config rows open details for providers, the default model, the classifier model, permissions, the shell environment, MCP mounts, and lifecycle hooks. Provider changes update references from both model sections in the same save. The model forms support context and output limits and a **Clear model** action. Edit each permission rule list and the environment whitelist one entry per line. MCP forms show fields for the chosen transport and authentication. Saving MCP mounts triggers live reload. A banner appears when the saved mounts are pending. Use `/reload` to retry and review any failure in the settings view. Hook entries run in the displayed order. Move them up or down in their group. Stop hooks have command and timeout fields.
 
 `/profiles` lists saved [profiles](configuration.md#profiles). Open a profile to view or edit it, choose **New profile** to create one, or confirm **Delete** to remove it. **Start Session** opens a fresh draft in the current working directory using that profile. **Choose directory…** lets you start the draft in another folder.
 
 In multiline fields, `Enter` inserts a line break, `Tab` and `Shift+Tab` move focus between fields and buttons, and `Esc` cancels the drawer. Instructions and profile prompts accept up to 64 KiB of UTF-8. List fields use one entry per line. MCP arguments can use JSON string notation for an empty argument or an argument with embedded line breaks. A rejected save leaves the form open with the entered values and the error.
+
+Config's Notifications preference controls alerts when Sessions finish or open a question. A focused terminal suppresses alerts for the visible Session and for Session members of the visible channel. Desktop uses the terminal's supported notification sequence or falls back to a bell. Bell always uses the terminal bell. Off disables attention notifications. The first Session snapshot after connecting establishes the baseline for reminders.
 
 ### Settings path picker
 
@@ -140,12 +160,17 @@ Type `/` at composer start or press `Ctrl+P` to open the two-column command menu
 | `/resume` (`/sessions`) | Resume a previous chat |
 | `/model` | Switch model and reasoning effort |
 | `/config` (`/settings`) | Edit Session, Global, and Avatar settings |
+| `/reload` | Reload MCP servers and Skills from application data |
 | `/profiles` | Manage role templates and start a draft from one |
 | `/channels` | Browse and manage groups and DMs |
 | `/tools` (`/permissions`, `/access`) | Manage allowed tools for the Session |
 | `/avatar` | Open Avatar settings in Config |
 | `/status` | Inspect Session, connection, model, and usage |
+| `/context` | Inspect the current Session's context window and spend |
+| `/editor` | Open the draft in the external editor |
+| `/paste` | Paste a bitmap or copied image file from the clipboard |
 | `/compact` | Summarize the chat to free context |
+| `/plan` | Toggle read-only Plan mode for the current draft or Session. Toggle again to return to Auto or Ask. If Plan was entered from Bypass, toggle again to use Auto or Ask according to configuration. |
 | `/rewind` | Rewind or fork from an earlier prompt |
 | `/cd` | Open the working-directory picker |
 | `/copy` | Copy the last completed assistant Markdown reply (without reasoning or decoration) |

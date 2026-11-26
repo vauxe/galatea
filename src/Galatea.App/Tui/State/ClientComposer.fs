@@ -52,6 +52,15 @@ module ClientComposer =
             |> Option.map (fun path -> ClientAction.PanelGesture(scope, [ ClientAction.CompleteReference path ]))
         | _ -> None
 
+    let private attachmentColumns columns = max 1 (columns / 22)
+
+    let attachments columns (state: ClientSnapshot) =
+        if state.activeChannel.IsSome || ClientState.shellMode state then
+            []
+        else
+            (ClientState.conversation state).attachments
+            |> List.chunkBySize (attachmentColumns columns)
+
     let layout columns rows state =
         let shell = ClientState.shellMode state
         let current = ClientState.composerEditor state
@@ -64,10 +73,19 @@ module ClientComposer =
             || state.notice.IsSome
             || not state.connected
             || current.Length > 0
+            || not (ClientState.conversation state).attachments.IsEmpty
             || state.panel.IsSome
             || ClientState.hasQuestions state
             || shell
             || ClientState.executionActive state
             || (current.Length > 0 && (CommandAvailability.messageReason state).IsSome)
 
-        TerminalLayout.calculate rows draftRows supporting shell (jumpVisible state)
+        let attachmentRows =
+            min (max 1 (min 4 (rows - 6))) (List.length (attachments columns state))
+
+        let layout =
+            TerminalLayout.calculate (rows - attachmentRows) draftRows supporting shell (jumpVisible state)
+
+        { layout with
+            attachmentRows = attachmentRows
+            minimumRows = layout.minimumRows + attachmentRows }

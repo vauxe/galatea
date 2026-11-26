@@ -485,7 +485,7 @@ let tests =
 
                         let decoded = Protocol.encode value |> ClientProtocol.decode 4096 |> ok
                         Expect.equal decoded value "the transport preserves ownership mode"
-                        Expect.isNone (Response.key decoded) "host metadata cannot acknowledge a request"
+                        Expect.isNone (Response.requestId decoded) "host metadata cannot acknowledge a request"
 
                     for raw in
                         [ """{"kind":"host","host":{"instance":"a"}}"""
@@ -690,22 +690,33 @@ let tests =
                             Expect.equal problem.id (Some "request-id") "invalid payload remains correlated"
                         | reply -> failtestf "malformed %s response accepted: %A" kind reply
 
-                testCase "rename receipts must identify the requested Session"
+                testCase "rename receipts match a root selector by request ID"
                 <| fun () ->
-                    let request =
-                        Request.Rename(
-                            "rename",
-                            { session_id = "wanted"
-                              title = "Title" }
-                        )
+                    let request = Request.Rename("rename", { session_id = "main"; title = "Title" })
 
                     Expect.isFalse
-                        (Response.matches request (Notification.Renamed("rename", "other")))
-                        "another Session cannot acknowledge this rename"
+                        (Response.matches request (Notification.Renamed("other", "session-id")))
+                        "another request cannot acknowledge this rename"
 
                     Expect.isTrue
-                        (Response.matches request (Notification.Renamed("rename", "wanted")))
-                        "matching target acknowledges rename"
+                        (Response.matches request (Notification.Renamed("rename", "session-id")))
+                        "the receipt carries the canonical Session ID"
+
+                testCase "answer receipts match the question when the request uses a root selector"
+                <| fun () ->
+                    let request = Request.Answer("answer", "main", "turn/question", "Yes")
+
+                    Expect.isTrue
+                        (Response.matches request (Notification.Accepted("answer", "session-id", "turn/question", 1L)))
+                        "the receipt carries the canonical Session ID and the answered question"
+
+                    Expect.isFalse
+                        (Response.matches request (Notification.Accepted("answer", "main", "turn/other", 1L)))
+                        "a receipt for another question cannot acknowledge the answer"
+
+                    Expect.isFalse
+                        (Response.matches request (Notification.Accepted("other", "session-id", "turn/question", 1L)))
+                        "another request cannot acknowledge this answer"
 
                 testCase "obsolete initialization messages are rejected"
                 <| fun () ->

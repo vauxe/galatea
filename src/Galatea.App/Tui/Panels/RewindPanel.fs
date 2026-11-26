@@ -13,14 +13,7 @@ module internal RewindPanel =
             let selectedInput =
                 match ClientState.pendingRewind state with
                 | Some(_, draft) -> Some draft.input
-                | None ->
-                    panel.listSelections.TryFind
-                        { panel = PanelKind.Rewind
-                          slot = PanelListSlot.Main }
-                    |> Option.orElseWith (fun () ->
-                        ClientState.rewindCandidates state
-                        |> List.tryHead
-                        |> Option.bind (fun item -> item.record |> Option.map _.value))
+                | None -> ClientState.rewindSelection panel state
 
             match selectedInput with
             | None -> None
@@ -55,61 +48,66 @@ module internal RewindPanel =
                 ClientState.rewindCandidates state
                 |> List.choose (fun item -> item.record |> Option.map (fun record -> record.value, item.text))
 
-        let selected =
-            panel.listSelections.TryFind
-                { panel = PanelKind.Rewind
-                  slot = PanelListSlot.Main }
+        let selected = ClientState.rewindSelection panel state
 
-        let selectedIndex =
+        let selectedCandidate =
+            candidates
+            |> List.tryFind (fun (input, _) -> Some input = selected)
+            |> Option.orElseWith (fun () -> List.tryHead candidates)
+
+        let laterTurns =
             candidates
             |> List.tryFindIndex (fun (input, _) -> Some input = selected)
             |> Option.defaultValue 0
 
-        let selectedCandidate =
-            if selectedIndex >= 0 && selectedIndex < candidates.Length then
-                Some candidates[selectedIndex]
-            else
-                candidates |> List.tryHead
-
-        let laterTurns = max 0 selectedIndex
-
-        let blastHeadline =
+        let headline =
             if pending.IsSome then
                 "Confirm pending rewind"
             else
-                sprintf "Rewind · %d subsequent turn(s) will rewind; workspace files are not reverted" laterTurns
+                sprintf "Rewind · %d subsequent turn(s)" laterTurns
 
-        let blastDetail =
+        let compact = frame.height <= 11
+
+        let description =
             if pending.IsSome then
-                "Enter confirm · Esc keep pending"
+                "Enter confirms the pending request"
+            elif candidates.IsEmpty then
+                "Load earlier prompts to rewind"
             else
-                "Enter rewind & edit · ↓ fork before prompt"
+                "Restore a prior prompt to the composer"
 
-        [ if frame.height <= 11 then
-              yield (text blastHeadline)
+        [ if compact then
+              yield text headline
+              yield text description
           else
-              yield (renderBlastRadiusBanner frame blastHeadline blastDetail)
-
-          yield (renderSectionHeader frame "Select a prompt")
-
-          let forkBeforeSelected () =
-              match selectedCandidate with
-              | Some(input, _) when pending.IsNone ->
-                  renderDispatchMany frame [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ]
-              | _ -> ()
+              yield renderBlastRadiusBanner frame headline description
+              yield renderSectionHeader frame "Select a prompt"
 
           yield
               (list (
                   candidates
-                  |> List.mapi (fun index (input, text) ->
-                      let marker = if index = selectedIndex then "◉ " else "○ "
+                  |> List.map (fun (input, text) ->
+                      let marker =
+                          if (selectedCandidate |> Option.map fst) = Some input then
+                              "◉ "
+                          else
+                              "○ "
 
                       input, marker + text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
               ))
 
           let actionsRow =
-              [ if pending.IsNone && selectedCandidate.IsSome then
-                    yield button PanelButton.ForkBeforePrompt "Fork before prompt" forkBeforeSelected
+              [ if pending.IsNone then
+                    for (input, _) in Option.toList selectedCandidate do
+                        yield
+                            button PanelButton.RewindConversation "Rewind conversation" (fun () ->
+                                dispatch (ClientAction.RewindPrompt input))
+
+                        yield
+                            button PanelButton.ForkBeforePrompt "Fork before prompt" (fun () ->
+                                renderDispatchMany
+                                    frame
+                                    [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ])
                 match view.cursor with
                 | Some cursor when pending.IsNone ->
                     yield

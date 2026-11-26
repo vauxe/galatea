@@ -2,7 +2,6 @@ module Galatea.App.ProjectConfigurationTests
 
 open System
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
@@ -26,17 +25,8 @@ let private fallback = config.model |> Option.get
 
 let private run directory requests =
     task {
-        use input =
-            new MemoryStream(Encoding.UTF8.GetBytes(String.concat "\n" requests + "\n"))
-
-        use output = new StringWriter()
-        let! result = BackendFixture.run directory input output CancellationToken.None
-        ok result
-
-        return
-            output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            |> Array.map parseJson
-            |> Array.toList
+        let! result = BackendFixture.run directory requests CancellationToken.None
+        return result |> ok |> List.map parseJson
     }
 
 let private message id selector workdir (model: string option) =

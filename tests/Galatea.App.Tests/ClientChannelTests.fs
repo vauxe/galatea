@@ -203,13 +203,58 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                 PromptDraft.Recovered
                     { surface = ActiveSurface.Session "private"
                       editor = TextEditor "Private recovered text"
+                      attachments = []
                       admission = AdmissionState.Refused }
             ) }
 
 let private unitTests =
     testList
         "unit"
-        [ testCase "initial list reply moves focus and pagination keeps the current control"
+        [ testCase "a focused channel suppresses attention for its Session members"
+          <| fun () ->
+              let member_ = agent "worker" SessionRunState.Running
+              let human_ = human "reader"
+              let snapshot = room [ human_; member_ ]
+
+              let emit sid =
+                  let idle = session sid
+
+                  let running =
+                      { idle with
+                          state = SessionRunState.Running
+                          stepping = true }
+
+                  let waiting =
+                      { idle with
+                          state = SessionRunState.Waiting
+                          question = Some(approval "permission") }
+
+                  let viewing =
+                      baseState ()
+                      |> note (Notification.Session running)
+                      |> enter snapshot
+                      |> fst
+                      |> subscribe snapshot
+                      |> fst
+
+                  Expect.equal viewing.active (ActiveSurface.Channel snapshot.channel_id) "the channel is on screen"
+
+                  let blurred, _ =
+                      ClientTransition.update (ClientEvent.TerminalFocusChanged false) viewing
+
+                  let attention next state =
+                      receive (Notification.Session next) state
+                      |> snd
+                      |> List.exists (function
+                          | ClientEffect.NotifyAttention _ -> true
+                          | _ -> false)
+
+                  [ attention idle viewing; attention waiting viewing; attention idle blurred ]
+
+              Expect.equal (emit member_.actor_id) [ false; false; true ] "focus controls member notifications"
+              Expect.equal (emit human_.actor_id) [ true; true; true ] "only Session members count"
+
+          testCase "initial list reply moves focus and pagination keeps the current control"
           <| fun () ->
               let snapshot = room [ human "me" ]
               let drawer, effects = act (ClientAction.OpenPanel PanelKind.Channels) (baseState ())
@@ -559,13 +604,25 @@ let private unitTests =
                   (restored.feedback.conditions.ContainsKey(owner second.channel_id))
                   "the other Alert remains"
 
-          testCase "deleting a Session prunes its locally queued draft"
+          testCase "deleting a Session releases staged attachments from pending, queued, and retained drafts"
           <| fun () ->
+              let image name =
+                  { id = name
+                    path = name + ".png"
+                    label = name }
+
+              let withImages images =
+                  ClientConversations.change "private" (fun view -> { view with attachments = images })
+
               let first, _ =
-                  ClientDrafts.beginMessage "private" "first" "first message" MessageOrigin.Composer (baseState ())
+                  baseState ()
+                  |> withImages [ image "pending" ]
+                  |> ClientDrafts.beginMessage "private" "first" "first message" MessageOrigin.Composer
 
               let queued, effects =
-                  ClientDrafts.beginMessage "private" "queued" "queued message" MessageOrigin.Composer first
+                  first
+                  |> withImages [ image "queued" ]
+                  |> ClientDrafts.beginMessage "private" "queued" "queued message" MessageOrigin.Composer
 
               Expect.isEmpty effects "the queued message waits for the first admission"
               Expect.isFalse (queued.pending.ContainsKey "queued") "the queued draft has no pending request"
@@ -573,6 +630,7 @@ let private unitTests =
 
               let bound =
                   queued
+                  |> withImages [ image "current" ]
                   |> note (
                       Notification.Session
                           { session "session-id" with
@@ -582,15 +640,30 @@ let private unitTests =
                       "rejected"
                       (ActiveSurface.Session "private")
                       (TextEditor "private")
+                      [ image "retained" ]
                       AdmissionState.Refused
                   |> ClientDrafts.retain
                       "channel"
                       (ActiveSurface.Channel "room")
                       (TextEditor "channel")
+                      []
                       AdmissionState.Refused
 
-              let removed = note (Notification.Deleted("delete", "session-id", 1)) bound
+              let removed, effects =
+                  receive (Notification.Deleted("delete", "session-id", 1)) bound
+
               Expect.equal (removed.drafts |> Map.keys |> Seq.toList) [ "channel" ] "only the unrelated draft remains"
+
+              let released =
+                  effects
+                  |> List.collect (function
+                      | ClientEffect.ReleaseAttachments paths -> paths
+                      | _ -> [])
+
+              Expect.equal
+                  (Set.ofList released)
+                  (set [ "pending.png"; "queued.png"; "retained.png"; "current.png" ])
+                  "release the evicted clipboard images"
 
           testCase "channel post, answer and cancellation errors outrank an older Session warning"
           <| fun () ->
@@ -844,8 +917,7 @@ let private unitTests =
                   "automatically selects the next unanswered member"
 
               let settled =
-                  afterAnswer
-                  |> note (Notification.Accepted(id, beta.actor_id, "answer-input", 1L))
+                  afterAnswer |> note (Notification.Accepted(id, beta.actor_id, "two", 1L))
 
               let _, handles = act (ClientAction.CancelChannelMember alpha.actor_id) settled
 
@@ -1918,7 +1990,7 @@ let private interactions =
                                               Some id
                                           | _ -> None)
 
-                                  do! first.Notify(Notification.Accepted(id, beta.actor_id, "answer", 1L), token)
+                                  do! first.Notify(Notification.Accepted(id, beta.actor_id, "review", 1L), token)
 
                                   do!
                                       first.Notify(
@@ -2264,6 +2336,69 @@ let private managementJourney =
                                   }))
                   }) ]
 
+let private permissionFocusJourney =
+    testList
+        "integration"
+        [ testCaseTask "Shift+Tab moves focus in a Channel and in local Shell mode"
+          <| fun () ->
+              task {
+                  let initial = baseState ()
+                  let snapshot = room [ human "me" ]
+                  let opened, _ = enter snapshot initial
+
+                  let channelState =
+                      note (live (post snapshot 1L None "me" "Channel timeline")) opened
+
+                  let shellState = apply (ClientAction.SetShellMode true) initial
+
+                  for surface, state in [ "Channel", channelState; "Shell", shellState ] do
+                      use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                      let token = cancellation.Token
+                      let terminal = TestPresentation(100, 30)
+                      let actions = System.Collections.Concurrent.ConcurrentQueue<ClientAction>()
+
+                      let inputs: TerminalClientView.FrameInputs =
+                          { columns = 100
+                            lines = 30
+                            palette = TerminalTheme.createForBackground None
+                            pulse = 0
+                            dispatch = actions.Enqueue
+                            copy = ignore
+                            currentReader = fun key -> state.interaction.reader key
+                            prepareReader = fun _ _ -> ()
+                            renderAvatar = None }
+
+                      let app, running =
+                          startView terminal (fun () -> TerminalClientView.render inputs state) token
+
+                      do!
+                          (withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      do! terminal.TabToMetric("composer:editor", token)
+                                      terminal.Push "\u001b[Z"
+
+                                      let! moved =
+                                          TestWait.Until(
+                                              (fun () ->
+                                                  (terminal.FocusedNode |> Option.map _.MetricName)
+                                                  <> Some "composer:editor"),
+                                              TimeSpan.FromSeconds 3.
+                                          )
+
+                                      Expect.isTrue moved (surface + " moves backward from the composer")
+
+                                      Expect.isFalse
+                                          (actions
+                                           |> Seq.exists (function
+                                               | ClientAction.CyclePermissionMode -> true
+                                               | _ -> false))
+                                          (surface + " leaves permission mode alone")
+                                  })
+
+                              (fun () -> stopView app running))
+              } ]
+
 let private noticeJourney =
     testList
         "integration"
@@ -2340,4 +2475,11 @@ let private noticeJourney =
               } ]
 
 let tests =
-    testList "client channels" [ unitTests; interactions; managementJourney; noticeJourney; exitJourney ]
+    testList
+        "client channels"
+        [ unitTests
+          interactions
+          managementJourney
+          noticeJourney
+          permissionFocusJourney
+          exitJourney ]

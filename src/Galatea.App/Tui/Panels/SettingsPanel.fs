@@ -29,6 +29,7 @@ module internal SettingsPanel =
             "HTTPS address for the provider. Leave blank for its default."
         | Some(PanelField.Avatar AvatarSettingField.Model) -> "Choose a PMX model or clear it to turn off the avatar."
         | Some(PanelField.Avatar AvatarSettingField.Display) -> "Choose how your terminal draws the avatar."
+        | Some PanelField.Notifications -> "Notify when a background session finishes or needs input."
         | Some(PanelField.SettingsRow SettingsRowId.Providers) -> "Manage named model providers and their credentials."
         | Some(PanelField.SettingsRow SettingsRowId.DefaultModel) -> "Set the model and token limits for new chats."
         | Some(PanelField.SettingsRow SettingsRowId.ClassifierModel) ->
@@ -38,7 +39,7 @@ module internal SettingsPanel =
             "Manage tool permission rules in the " + group.key + " group."
         | Some(PanelField.SettingsRow SettingsRowId.ShellPassEnv) ->
             "Choose which environment variables the shell can inherit."
-        | Some(PanelField.SettingsRow SettingsRowId.Mcp) -> "Manage MCP tool servers. Changes apply after host restart."
+        | Some(PanelField.SettingsRow SettingsRowId.Mcp) -> "Manage MCP tool servers. Saving reloads the mounts."
         | Some(PanelField.SettingsRow(SettingsRowId.Hooks group)) ->
             "Manage commands that run at the " + group.key + " event."
         | Some(PanelField.SettingsRow SettingsRowId.SessionPermissionMode) ->
@@ -191,7 +192,7 @@ module internal SettingsPanel =
               yield mutedNote frame "Saving default setting…"
 
           if frame.state.preferencesPending.IsSome then
-              yield mutedNote frame "Saving avatar preferences…"
+              yield mutedNote frame "Saving client preferences…"
 
           let field =
               panel.settingField
@@ -433,7 +434,8 @@ module internal SettingsPanel =
               let next =
                   match mode with
                   | SessionPermissionMode.Auto -> SessionPermissionMode.Ask
-                  | SessionPermissionMode.Ask -> SessionPermissionMode.Bypass
+                  | SessionPermissionMode.Ask -> SessionPermissionMode.Plan
+                  | SessionPermissionMode.Plan -> SessionPermissionMode.Bypass
                   | SessionPermissionMode.Bypass -> SessionPermissionMode.Auto
 
               yield
@@ -533,7 +535,7 @@ module internal SettingsPanel =
 
         [ "Session", sessionRows; "Global", globalRows @ globalDetails frame settings ]
 
-    let private avatarGroup (frame: PanelRenderFrame) =
+    let private clientGroups (frame: PanelRenderFrame) =
         let options = frame.state.preferences.avatar
 
         let fields =
@@ -552,14 +554,19 @@ module internal SettingsPanel =
                           (AvatarSettingFields.displayValue field options)
                           (not (AvatarSettingFields.choices field).IsEmpty) ]
 
-        "Avatar", rows
+        let mode = frame.state.preferences.notifications
+
+        let notifications =
+            settingRow frame PanelField.Notifications "Notifications" mode.key (NotificationSetting.label mode) true
+
+        [ "Avatar", rows; "Client preferences", [ notifications ] ]
 
     let view (frame: PanelRenderFrame) settings =
         let query = (ClientEditors.pageText frame.panel PanelField.SettingsFilter "").Trim()
         let hasSession = (ClientState.conversation frame.state).session.IsSome
 
         let groups =
-            conversationGroups frame settings @ [ avatarGroup frame ]
+            conversationGroups frame settings @ clientGroups frame
             |> List.map (fun (title, rows) ->
                 title,
                 rows
@@ -575,6 +582,6 @@ module internal SettingsPanel =
           yield renderPanelEntry frame "Filter" PanelField.SettingsFilter "" None
 
           if settings |> Option.exists _.restart_required then
-              yield renderBlastRadiusBanner frame "Restart the host to apply MCP changes." ""
+              yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
 
           yield! renderRows frame hasSession groups ]

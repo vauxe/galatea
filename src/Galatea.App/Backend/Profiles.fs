@@ -97,7 +97,7 @@ module internal Profiles =
                     scalar "permission_mode" node
                     |> Result.bind (
                         SessionPermissionMode.tryOfKey
-                        >> ofOption "Profile permission_mode must be auto, ask, or bypass."
+                        >> ofOption "Profile permission_mode must be auto, ask, plan, or bypass."
                     ))
 
             let! raw = optional "raw_prompt" (fun node -> scalar "raw_prompt" node |> Result.bind parseRaw)

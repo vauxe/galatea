@@ -17,7 +17,8 @@ type SessionSetup =
       profile: string option
       raw_prompt: bool option
       tools: string list option
-      permission_mode: SessionPermissionMode option }
+      permission_mode: SessionPermissionMode option
+      max_budget: int64 option }
 
 module SessionSetup =
     let empty =
@@ -29,7 +30,8 @@ module SessionSetup =
           profile = None
           raw_prompt = None
           tools = None
-          permission_mode = None }
+          permission_mode = None
+          max_budget = None }
 
     let internal validateDetails instructions profile tools =
         result {
@@ -39,8 +41,11 @@ module SessionSetup =
         }
 
     let validate setup =
-        RequestChecks.modelOptions setup.provider setup.model setup.reasoning_effort
-        |> Result.bind (fun () -> validateDetails setup.instructions setup.profile setup.tools)
+        result {
+            do! RequestChecks.modelOptions setup.provider setup.model setup.reasoning_effort
+            do! validateDetails setup.instructions setup.profile setup.tools
+            do! check (setup.max_budget |> Option.forall (fun limit -> limit > 0L)) "$.max_budget must be positive."
+        }
 
 /// Where a message goes. A selector names a root Session; a new Session needs a working directory.
 [<RequireQualifiedAccess>]
@@ -94,21 +99,6 @@ type Request =
     | DeleteSession of id: string * session: string * force: bool
     | QuitAgent of id: string
 
-[<RequireQualifiedAccess>]
-type ResponseKind =
-    | Accepted
-    | History
-    | Capabilities
-    | Settings
-    | Sessions
-    | Renamed
-    | Profile
-    | Channel
-    | Subscribed
-    | HostStatus
-    | Deleted
-    | Quitting
-
 module Request =
     let id =
         function
@@ -125,23 +115,6 @@ module Request =
         | Request.HostStatus id
         | Request.DeleteSession(id, _, _)
         | Request.QuitAgent id -> id
-
-    let responseKind =
-        function
-        | Request.Answer _
-        | Request.Control _
-        | Request.Message _ -> ResponseKind.Accepted
-        | Request.ReadHistory _ -> ResponseKind.History
-        | Request.Settings(_, SettingsRequest.Capabilities _) -> ResponseKind.Capabilities
-        | Request.Settings _ -> ResponseKind.Settings
-        | Request.Sessions _ -> ResponseKind.Sessions
-        | Request.Rename _ -> ResponseKind.Renamed
-        | Request.Profile _ -> ResponseKind.Profile
-        | Request.Channel _ -> ResponseKind.Channel
-        | Request.Subscribe _ -> ResponseKind.Subscribed
-        | Request.HostStatus _ -> ResponseKind.HostStatus
-        | Request.DeleteSession _ -> ResponseKind.Deleted
-        | Request.QuitAgent _ -> ResponseKind.Quitting
 
 /// What kind of failure a `problem` reports. Clients branch on the code; `text` is for people.
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
@@ -221,33 +194,35 @@ type Notification =
     | Deleted of id: string * session_id: string * deleted_count: int
 
 module Response =
-    let key =
+    let requestId =
         function
-        | Notification.History(id, _) -> Some(id, Some ResponseKind.History)
-        | Notification.Accepted(id, _, _, _) -> Some(id, Some ResponseKind.Accepted)
-        | Notification.Settings(id, _) -> Some(id, Some ResponseKind.Settings)
-        | Notification.Sessions(id, _) -> Some(id, Some ResponseKind.Sessions)
-        | Notification.Capabilities(id, _) -> Some(id, Some ResponseKind.Capabilities)
-        | Notification.Renamed(id, _) -> Some(id, Some ResponseKind.Renamed)
-        | Notification.Profile(id, _) -> Some(id, Some ResponseKind.Profile)
-        | Notification.Channel(id, _) -> Some(id, Some ResponseKind.Channel)
-        | Notification.Subscribed(id, _) -> Some(id, Some ResponseKind.Subscribed)
-        | Notification.HostStatus(id, _) -> Some(id, Some ResponseKind.HostStatus)
-        | Notification.Deleted(id, _, _) -> Some(id, Some ResponseKind.Deleted)
-        | Notification.Quitting id -> Some(id, Some ResponseKind.Quitting)
-        | Notification.Problem { id = Some id } -> Some(id, None)
+        | Notification.History(id, _) -> Some id
+        | Notification.Accepted(id, _, _, _) -> Some id
+        | Notification.Settings(id, _) -> Some id
+        | Notification.Sessions(id, _) -> Some id
+        | Notification.Capabilities(id, _) -> Some id
+        | Notification.Renamed(id, _) -> Some id
+        | Notification.Profile(id, _) -> Some id
+        | Notification.Channel(id, _) -> Some id
+        | Notification.Subscribed(id, _) -> Some id
+        | Notification.HostStatus(id, _) -> Some id
+        | Notification.Deleted(id, _, _) -> Some id
+        | Notification.Quitting id -> Some id
+        | Notification.Problem { id = Some id } -> Some id
         | _ -> None
 
     let matches request notification =
-        match key notification with
-        | Some(id, _) when id = Request.id request ->
+        match requestId notification with
+        | Some id when id = Request.id request ->
             match request, notification with
             | _, Notification.Problem _ -> true
             | Request.Message _, Notification.Accepted _
             | Request.Control _, Notification.Accepted _
             | Request.Settings(_, SettingsRequest.Capabilities _), Notification.Capabilities _
-            | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _)), Notification.Settings _
+            | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _ | SettingsRequest.Reload)),
+              Notification.Settings _
             | Request.Sessions _, Notification.Sessions _
+            | Request.Rename _, Notification.Renamed _
             | Request.HostStatus _, Notification.HostStatus _
             | Request.DeleteSession _, Notification.Deleted _
             | Request.QuitAgent _, Notification.Quitting _ -> true
@@ -255,8 +230,7 @@ module Response =
             | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
             | Request.Channel(_, req), Notification.Channel(_, reply) -> ChannelRequest.matches req reply
             | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
-            | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
-            | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
+            | Request.Answer(_, _, question, _), Notification.Accepted(_, _, input, _) -> question = input
             | _ -> false
         | _ -> false
 
@@ -307,7 +281,8 @@ module RequestWire =
           profile: string option
           raw_prompt: bool option
           tools: string list option
-          permission_mode: SessionPermissionMode option }
+          permission_mode: SessionPermissionMode option
+          max_budget: int64 option }
 
     type Rename =
         { kind: string
@@ -363,7 +338,8 @@ module Protocol =
                   profile = wire.profile
                   raw_prompt = wire.raw_prompt
                   tools = wire.tools
-                  permission_mode = wire.permission_mode }
+                  permission_mode = wire.permission_mode
+                  max_budget = wire.max_budget }
 
             match selector, sessionId with
             | Some selector, None ->

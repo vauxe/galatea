@@ -73,7 +73,8 @@ module ClientProtocol =
                   profile = setup.profile
                   raw_prompt = setup.raw_prompt
                   tools = setup.tools
-                  permission_mode = setup.permission_mode }
+                  permission_mode = setup.permission_mode
+                  max_budget = setup.max_budget }
                 : RequestWire.Submit
             )
 

@@ -66,6 +66,18 @@ let private generate () =
 
     let collaborationField typeName fieldName : JsonNode option =
         match typeName, fieldName with
+        | "RequestWire.Submit", "max_budget" ->
+            let schema = valueSchema "integer"
+            schema["minimum"] <- JsonValue.Create 1
+            Some schema
+        | "SettingsWire.Reload", "operation" ->
+            let schema = valueSchema "string"
+            schema["const"] <- JsonValue.Create "reload"
+            Some schema
+        | "HistoryWire.Context", "view" ->
+            let schema = valueSchema "string"
+            schema["const"] <- JsonValue.Create "context"
+            Some schema
         | ("Profile" | "ProfileWire.Named"), "name"
         | ("ChannelMemberSpec" | "RequestWire.Submit"), "profile" ->
             let schema = valueSchema "string"
@@ -182,7 +194,13 @@ let private generate () =
             properties[field.Name] <-
                 match collaborationField typeName field.Name with
                 | Some schema -> schema
-                | None -> shape field.PropertyType
+                | None ->
+                    let schema = shape field.PropertyType
+
+                    if typeName = "ContextBreakdownSnapshot" && field.Name = "top_consumers" then
+                        schema["maxItems"] <- JsonValue.Create 5
+
+                    schema
 
             if not (isOption field.PropertyType) && field.PropertyType <> typeof<JsonElement> then
                 required.Add field.Name
@@ -267,6 +285,64 @@ let tests =
                       ""
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
+
+          testCase "rewind schema requires the Session and input and the host replies with a receipt"
+          <| fun () ->
+              use schema = JsonDocument.Parse(generate ())
+              let definitions = schema.RootElement.GetProperty("$defs")
+              let rewind = definitions.GetProperty("ControlWire.Rewind")
+
+              let properties =
+                  rewind.GetProperty("properties").EnumerateObject()
+                  |> Seq.map _.Name
+                  |> Set.ofSeq
+
+              Expect.equal properties (set [ "kind"; "id"; "control"; "session"; "before_input" ]) "rewind fields"
+
+              let required =
+                  rewind.GetProperty("required").EnumerateArray()
+                  |> Seq.map (fun field -> field.GetString() |> nonNull)
+                  |> Set.ofSeq
+
+              Expect.contains required "session" "required Session"
+              Expect.contains required "before_input" "required input"
+
+              let receipt = Notification.Accepted("rewind", "session", "position", 2L)
+
+              Expect.equal
+                  (Protocol.encode receipt |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
+                  (Ok receipt)
+                  "standard control receipt"
+
+          testCase "context history request and response round-trip with the shared schema"
+          <| fun () ->
+              let request =
+                  Request.ReadHistory(
+                      "inspect",
+                      { session = "stored"
+                        view = HistoryReadView.Context }
+                  )
+
+              let encoded = ClientProtocol.encode request
+              Expect.stringContains encoded "\"view\":\"context\"" "dedicated history view"
+              Expect.equal (Protocol.decode ClientLimits.maxObjectUtf8Bytes encoded) (Ok request) "request round-trip"
+
+              let reply =
+                  Notification.History("inspect", HistoryReply.Context QueryResponseFixtures.context)
+
+              let encoded = Protocol.encode reply
+              Expect.stringContains encoded "\"cache_read\":100" "snake_case spend"
+
+              Expect.equal
+                  (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes encoded)
+                  (Ok reply)
+                  "notification round-trip"
+
+              Expect.isTrue (Response.matches request reply) "reply belongs to request"
+              let schema = (JsonNode.Parse(File.ReadAllText schemaPath) |> nonNull).AsObject()
+              let definitions = (nonNull schema["$defs"]).AsObject()
+              Expect.isTrue (definitions.ContainsKey "HistoryWire.Context") "context request schema"
+              Expect.isTrue (definitions.ContainsKey "ContextBreakdownSnapshot") "context reply schema"
 
           testCase "settings schema covers every configuration section and omits visual preferences"
           <| fun () ->

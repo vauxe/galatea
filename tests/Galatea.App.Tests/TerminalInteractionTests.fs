@@ -3,7 +3,9 @@ module Galatea.App.TerminalInteractionTests
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.Diagnostics
 open System.IO
+open System.Net.Sockets
 open System.Reflection
 open System.Text
 open System.Text.Json
@@ -12,6 +14,7 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
+open Galatea.App.Transport
 open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
@@ -486,12 +489,17 @@ let private completionTests =
                     "resume"
                     "model"
                     "config"
+                    "reload"
                     "profiles"
                     "channels"
                     "tools"
                     "avatar"
                     "status"
+                    "context"
+                    "editor"
+                    "paste"
                     "compact"
+                    "plan"
                     "rewind"
                     "cd"
                     "copy"
@@ -512,7 +520,7 @@ let private completionTests =
               for shortcut in
                   [ "/ commands"
                     "! run shell command"
-                    "@ attach file"
+                    "@ reference path"
                     "? shortcuts"
                     "Enter send"
                     "Shift+Enter newline"
@@ -522,6 +530,8 @@ let private completionTests =
                     "Ctrl+R search prompt history"
                     "Shift+Tab cycle permission mode"
                     "Alt+P choose model and effort"
+                    "Ctrl+G external editor"
+                    "Ctrl+V paste image"
                     "Alt+V hide/show UI"
                     "Shift+M display"
                     "Tab / Shift+Tab switch focus"
@@ -530,13 +540,1114 @@ let private completionTests =
 
               Expect.isLessThan (help.Split(' ').Length) 125 "the guide fits a short panel" ]
 
+let private editorSuspendTest =
+    testCaseTask "external editing preserves live updates and the draft when the edit fails"
+    <| fun () ->
+        Fixtures.withDirectory "galatea-external-editor-" (fun root ->
+            task {
+                use peer = new ClientConnectionFixture()
+                use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                let token = lifetime.Token
+                let presentation = TestPresentation()
+
+                let requests =
+                    Channel.CreateUnbounded<(string * string) * TaskCompletionSource<Result<string, string>>>()
+
+                let edit draft (cancellation: CancellationToken) =
+                    let result =
+                        TaskCompletionSource<Result<string, string>>(
+                            TaskCreationOptions.RunContinuationsAsynchronously
+                        )
+
+                    requests.Writer.TryWrite(draft, result) |> ignore
+                    result.Task.WaitAsync cancellation
+
+                let running =
+                    TerminalClient.runWithEffects
+                        (Some edit)
+                        None
+                        presentation.Device
+                        presentation.Attach
+                        (fun _ -> Ok())
+                        root
+                        "main"
+                        peer.Connection
+                        token
+
+                let wait text = presentation.WaitFor(text, token)
+                let notify notification = peer.Notify(notification, token)
+
+                do!
+                    withAsyncCleanup
+                        (fun () ->
+                            task {
+                                do! presentation.WaitForFocusedRegion("composer", token)
+                                let initial = QueryResponseFixtures.snapshot "main"
+
+                                let initial =
+                                    { initial with
+                                        binding = { initial.binding with workdir = root } }
+
+                                do!
+                                    notify (
+                                        Notification.Host
+                                            { instance = initial.instance
+                                              mode = HostMode.Shared }
+                                    )
+
+                                do! notify (Notification.Session initial)
+
+                                let command =
+                                    "!while [ ! -f release ]; do sleep 0.02; done; printf 'completed while editing'; : > finished"
+
+                                presentation.Push command
+                                do! presentation.WaitForEditorCursor(command.Length - 1, token)
+                                presentation.Push "\r"
+                                do! presentation.WaitForEditorCursor(0, token)
+                                presentation.Push "echo initial"
+                                do! presentation.WaitForEditorCursor(12, token)
+                                presentation.Push "\u0007"
+                                let! draft, result = requests.Reader.ReadAsync token
+                                Expect.equal draft ("echo initial", ".sh") "Ctrl+G opens the shell draft"
+
+                                Expect.isFalse
+                                    presentation.App.Value.Running
+                                    "terminal run stopped before launching the editor"
+
+                                File.WriteAllText(Path.Combine(root, "release"), "")
+
+                                do!
+                                    Fixtures.eventually 4. "shell completes while suspended" (fun () ->
+                                        File.Exists(Path.Combine(root, "finished")))
+
+                                do!
+                                    notify (
+                                        Notification.Session
+                                            { initial with
+                                                title = Some "Live update" }
+                                    )
+
+                                do!
+                                    notify (
+                                        Notification.Message(
+                                            HistoryResponseFixtures.user "main" "one" None 1L "first queued event"
+                                        )
+                                    )
+
+                                do!
+                                    notify (
+                                        Notification.Message(
+                                            HistoryResponseFixtures.user
+                                                "main"
+                                                "two"
+                                                (Some "one")
+                                                2L
+                                                "second queued event"
+                                        )
+                                    )
+
+                                Expect.isFalse
+                                    presentation.App.Value.Running
+                                    "notifications do not resume the UI early"
+
+                                result.SetResult(Ok "echo edited")
+                                do! wait "echo edited"
+                                do! wait "first queued event"
+                                do! wait "second queued event"
+                                do! wait "completed while editing"
+                                do! wait "Live update"
+
+                                presentation.Push "\u0007"
+                                let! _, oversized = requests.Reader.ReadAsync token
+                                oversized.SetResult(Ok(String('x', int ClientLimits.maxMessageUtf8Bytes + 1)))
+                                do! wait "exceeds the message byte limit"
+
+                                Expect.equal
+                                    (presentation.FocusedEditor |> Option.map fst)
+                                    (Some "echo edited")
+                                    "oversized text leaves the draft intact"
+
+                                presentation.Push "\u001b"
+                                do! presentation.WaitForAbsent("! Shell", token)
+                                presentation.Push "/editor\r"
+                                let! draft, failed = requests.Reader.ReadAsync token
+                                Expect.equal draft ("", ".md") "/editor opens the chat draft"
+                                failed.SetResult(Error "External editor exited with code 7. Draft unchanged.")
+                                do! wait "exited with code 7"
+
+                                Expect.equal
+                                    (presentation.FocusedEditor |> Option.map fst)
+                                    (Some "")
+                                    "failure preserves the empty draft"
+                            })
+                        (fun () ->
+                            task {
+                                lifetime.Cancel()
+                                do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                            })
+            })
+
+let private editorSocketBurstTest =
+    testCaseTask "the shared socket drains 450 live deltas while the external editor owns the terminal"
+    <| fun () ->
+        Fixtures.withDirectory "galatea-edit-socket-" (fun root ->
+            task {
+                use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                let token = lifetime.Token
+                use _claim = BackendDiscovery.claimSupervisor root |> Fixtures.ok
+                let path = BackendDiscovery.prepareSocket root |> Fixtures.ok
+
+                use listener =
+                    new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                listener.Bind(UnixDomainSocketEndPoint path)
+                File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                listener.Listen 1
+
+                let attaching = SocketClientConnection.Attach(root, path, token)
+                use! socket = listener.AcceptAsync token
+                socket.SendBufferSize <- 8192
+                use stream = new NetworkStream(socket)
+                use reader = new StreamReader(stream, leaveOpen = true)
+                use writer = new StreamWriter(stream, UTF8Encoding(false), leaveOpen = true)
+
+                use host =
+                    new ClientOutput(writer, ClientTransports.outputBytes, socket.Dispose, token)
+
+                let notify = Protocol.encode >> host.Send
+
+                let initial = QueryResponseFixtures.snapshot "main"
+
+                let session =
+                    { initial with
+                        state = SessionRunState.Running
+                        binding = { initial.binding with workdir = root } }
+
+                notify (
+                    Notification.Host
+                        { instance = session.instance
+                          mode = HostMode.Shared }
+                )
+
+                let! attached = attaching
+                notify (Notification.Session session)
+
+                let presentation = TestPresentation()
+                let inner = presentation.Device
+                let mutable inEditor = 0
+                let mutable suspendedIo = 0
+                let mutable activeReads = 0
+
+                let recordIo () =
+                    if Volatile.Read(&inEditor) = 1 then
+                        Interlocked.Increment(&suspendedIo) |> ignore
+
+                let device =
+                    { new ITerminalDevice with
+                        member _.Size = inner.Size
+                        member _.Start() = inner.Start()
+                        member _.Stop() = inner.Stop()
+
+                        member _.Write(text, cancellation) =
+                            recordIo ()
+                            inner.Write(text, cancellation)
+
+                        member _.Read cancellation =
+                            task {
+                                recordIo ()
+                                Interlocked.Increment(&activeReads) |> ignore
+
+                                try
+                                    return! inner.Read cancellation
+                                finally
+                                    Interlocked.Decrement(&activeReads) |> ignore
+                            }
+
+                        [<CLIEvent>]
+                        member _.Resized = inner.Resized
+
+                      interface ITerminalEnvironment with
+                          member _.Variable name =
+                              if name = "TERM" then Some "xterm-ghostty" else None }
+
+                let editing =
+                    TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let result =
+                    TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let edit draft (cancellation: CancellationToken) =
+                    task {
+                        Volatile.Write(&inEditor, 1)
+                        editing.SetResult draft
+
+                        try
+                            return! result.Task.WaitAsync cancellation
+                        finally
+                            Volatile.Write(&inEditor, 0)
+                    }
+
+                let running =
+                    TerminalClient.runWithEffects
+                        (Some edit)
+                        None
+                        device
+                        presentation.Attach
+                        (fun _ -> Ok())
+                        root
+                        "main"
+                        (Fixtures.ok attached)
+                        token
+
+                do!
+                    withAsyncCleanup
+                        (fun () ->
+                            task {
+                                do! presentation.WaitForFocusedRegion("composer", token)
+                                presentation.Push "original draft"
+                                do! presentation.WaitFor("original draft", token)
+                                presentation.Push "\u0007"
+                                let! draft = editing.Task.WaitAsync token
+                                Expect.equal draft ("original draft", ".md") "the editor receives the current draft"
+
+                                let app = presentation.App.Value
+                                Expect.isFalse app.Running "the editor owns the terminal"
+                                Expect.equal (Volatile.Read(&activeReads)) 0 "the old terminal reader has joined"
+                                let output = presentation.Output
+
+                                let chunk = String.replicate 512 "x"
+
+                                for _ in 1..450 do
+                                    notify (Notification.Delta("main", None, false, chunk))
+
+                                notify (Notification.Session { session with head = Some "new-head" })
+
+                                use burst = CancellationTokenSource.CreateLinkedTokenSource token
+                                burst.CancelAfter(TimeSpan.FromSeconds 8.)
+                                let mutable caughtUp = false
+
+                                while not caughtUp do
+                                    let! line = reader.ReadLineAsync burst.Token
+                                    Expect.isNotNull line "the client socket stays open during the burst"
+
+                                    match
+                                        Protocol.decode ClientLimits.maxObjectUtf8Bytes (nonNull line) |> Fixtures.ok
+                                    with
+                                    | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) ->
+                                        caughtUp <- true
+                                    | _ -> ()
+
+                                let attention =
+                                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                app.Post(fun () ->
+                                    app.NotifyAttention("Bell during the edit", true)
+                                    app.NotifyAttention("Live notification during the edit", false)
+                                    attention.SetResult())
+
+                                do! attention.Task.WaitAsync burst.Token
+
+                                Expect.isFalse
+                                    host.Cancellation.IsCancellationRequested
+                                    "the host did not evict the client"
+
+                                Expect.isFalse app.Running "processing the burst does not resume the terminal"
+
+                                Expect.equal presentation.Output output "no terminal bytes leak during suspension"
+
+                                result.SetResult(Ok "edited draft")
+                                do! presentation.WaitFor("edited draft", token)
+
+                                do!
+                                    Fixtures.eventually
+                                        4.
+                                        "the coalesced attention notification appears after resume"
+                                        (fun () ->
+                                            presentation.Output.Contains(
+                                                "\u001b]9;Live notification during the edit\u0007",
+                                                StringComparison.Ordinal
+                                            ))
+
+                                Expect.isTrue app.Running "the same client resumed and redrew the draft"
+
+                                Expect.equal
+                                    (Volatile.Read(&suspendedIo))
+                                    0
+                                    "no terminal I/O occurs while the editor runs"
+
+                                Expect.isFalse
+                                    host.Cancellation.IsCancellationRequested
+                                    "the connection survives resume"
+                            })
+                        (fun () ->
+                            task {
+                                lifetime.Cancel()
+                                do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                            })
+            })
+
+let private clipboardReadTest =
+    testCaseTask "clipboard image helpers check signatures, reject overflow, and stage private files"
+    <| fun () ->
+        task {
+            let bytes (value: string) = Encoding.ASCII.GetBytes value
+
+            let cases =
+                [ ".png", Convert.FromHexString "89504E470D0A1A0A"
+                  ".jpg", Convert.FromHexString "FFD8FF"
+                  ".gif", bytes "GIF89a"
+                  ".gif", bytes "GIF87a"
+                  ".webp", bytes "RIFF0000WEBP" ]
+
+            let read formats payload =
+                ClientClipboard.readImageWith
+                    (fun limit overflow (helper, args) _ ->
+                        Expect.equal helper "wl-paste" "Wayland helper"
+
+                        if args = [ "--list-types" ] then
+                            Expect.equal overflow "Clipboard metadata exceeds limit." "metadata diagnostic"
+                            Task.FromResult(0, bytes formats, "")
+                        else
+                            Expect.equal
+                                args
+                                [ "--no-newline"; "--type"; "image/png" ]
+                                "prefer a supported bitmap target"
+
+                            Expect.equal limit ClientClipboard.maximumImageBytes "bounded binary output"
+                            Expect.equal overflow "Clipboard image exceeds 20 MiB." "image diagnostic"
+                            Task.FromResult(0, payload, ""))
+                    ImageClipboard.Wayland
+                    false
+                    CancellationToken.None
+
+            for extension, input in cases do
+                match! read "text/plain\nimage/png\nimage/gif\n" input with
+                | Ok(Some(path, label)) ->
+                    try
+                        Expect.equal (Path.GetExtension path) extension "content signature chooses extension"
+                        Expect.stringEnds label extension "label uses detected extension"
+
+                        Expect.equal
+                            (File.GetUnixFileMode path)
+                            (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                            "0600"
+
+                        Expect.equal
+                            (File.GetUnixFileMode(Path.GetDirectoryName(path) |> nonNull))
+                            (UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
+                            "0700"
+
+                        Expect.equal (File.ReadAllBytes path) input "the exact staged bytes"
+                    finally
+                        ClientClipboard.deleteStaged path
+
+                    Expect.isFalse
+                        (Directory.Exists(Path.GetDirectoryName path))
+                        "removing the staging file also removes its private directory"
+                | result -> failtestf "expected image attachment, got %A" result
+
+            let! invalid = read "image/png" (bytes "not an image")
+            Expect.isError invalid "non-image refused"
+            let! oversized = read "image/png" (Array.zeroCreate (ClientClipboard.maximumImageBytes + 1))
+            Expect.equal oversized (Error "Clipboard image exceeds 20 MiB.") "oversized data is refused"
+        }
+
+let private readSelection backend target (payload: string) =
+    let executable, listArgs, readArgs =
+        match backend with
+        | ImageClipboard.Wayland -> "wl-paste", [ "--list-types" ], [ "--no-newline"; "--type"; target ]
+        | ImageClipboard.X11 ->
+            let args mime =
+                [ "-selection"; "clipboard"; "-t"; mime; "-o" ]
+
+            "xclip", args "TARGETS", args target
+        | _ -> failtest "Expected a selection clipboard."
+
+    ClientClipboard.readImageWith
+        (fun limit overflow (helper, args) _ ->
+            Expect.equal helper executable "selection helper"
+            Expect.isLessThan limit ClientClipboard.maximumImageBytes "clipboard metadata is bounded"
+
+            let output =
+                if args = listArgs then
+                    "TARGETS\r\n  " + target + "\t\rTIMESTAMP\n"
+                else
+                    Expect.equal args readArgs "request the offered target"
+                    payload
+
+            let bytes = Encoding.UTF8.GetBytes output
+
+            if bytes.Length > limit then
+                Task.FromException<_>(InvalidDataException overflow)
+            else
+                Task.FromResult(0, bytes, ""))
+        backend
+        false
+        CancellationToken.None
+
+let private readMac (output: string) =
+    ClientClipboard.readImageWith
+        (fun _ _ (executable, arguments) _ ->
+            match executable, arguments with
+            | "osascript", [ "-e"; script; _ ] ->
+                Expect.stringContains script "«class furl»" "Finder file URL"
+                Expect.stringContains script "«class utf8»" "plain text fallback"
+                Task.FromResult(0, Encoding.UTF8.GetBytes output, "")
+            | other -> failtestf "Expected osascript, got %A" other)
+        ImageClipboard.MacOS
+        false
+        CancellationToken.None
+
+let private readWindows code bytes diagnostics =
+    ClientClipboard.readImageWith
+        (fun limit _ (executable, arguments) _ ->
+            Expect.equal limit (ClientClipboard.maximumImageBytes + 1) "image limit plus the format byte"
+
+            match executable, arguments with
+            | "powershell.exe", [ "-NoProfile"; "-NonInteractive"; "-STA"; "-Command"; script ] ->
+                Expect.stringContains script "::GetImage()" "bitmap clipboard"
+                Expect.stringContains script "::GetFileDropList()" "Explorer file drop"
+                Expect.stringContains script "::GetText()" "plain text fallback"
+                Task.FromResult(code, bytes, diagnostics)
+            | other -> failtestf "Expected Windows clipboard helper, got %A" other)
+        ImageClipboard.Wsl
+        false
+        CancellationToken.None
+
+let private expectStaged (source: string) expectedExtension expected =
+    function
+    | Ok(Some(path, label)) ->
+        try
+            Expect.notEqual path source "paste uses a different path"
+            Expect.equal (Path.GetExtension path) expectedExtension "signature determines the staging extension"
+            Expect.stringEnds label expectedExtension "label uses the staging extension"
+            Expect.equal (File.ReadAllBytes path) expected "staging preserves all bytes"
+
+            Expect.equal
+                (File.GetUnixFileMode path)
+                (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                "only the owner can access the staged file"
+        finally
+            ClientClipboard.deleteStaged path
+
+        Expect.isFalse (File.Exists path) "the staged copy is deleted"
+        Expect.equal (File.ReadAllBytes source) expected "cleanup preserves the source bytes"
+    | other -> failtestf "Expected a staged image, got %A" other
+
+let private clipboardFileTests =
+    [ testCaseTask "Wayland and X11 paste one local URI or GNOME file-list entry"
+      <| fun () ->
+          Fixtures.withDirectory "galatea-copy-uri-" (fun root ->
+              task {
+                  let source = Path.Combine(root, "画像 with # space.PNG")
+                  let contents = Convert.FromHexString "89504E470D0A1A0A0001"
+                  File.WriteAllBytes(source, contents)
+                  let uri = Uri(source).AbsoluteUri
+
+                  for backend in [ ImageClipboard.Wayland; ImageClipboard.X11 ] do
+                      let! direct = readSelection backend "text/uri-list" ("# copied file\r\n" + uri + "\r\n")
+                      expectStaged source ".png" contents direct
+
+                      let! gnome = readSelection backend "x-special/gnome-copied-files" ("copy\n" + uri)
+                      expectStaged source ".png" contents gnome
+
+                      let! multiple = readSelection backend "text/uri-list" (uri + "\r\n" + uri)
+                      Expect.equal multiple (Ok None) "an entire multi-file selection is declined"
+
+                      let! remote = readSelection backend "text/uri-list" "file://server/path/image.png"
+                      Expect.equal remote (Ok None) "remote file URI is ignored"
+              })
+      testCaseTask "Wayland and X11 ignore file selection metadata above 16 KiB"
+      <| fun () ->
+          task {
+              let files = String.replicate 600 "file:///tmp/clipboard-image.png\r\n"
+              Expect.isGreaterThan (Encoding.UTF8.GetByteCount files) 16384 "fixture exceeds the metadata limit"
+
+              for backend in [ ImageClipboard.Wayland; ImageClipboard.X11 ] do
+                  let! uris = readSelection backend "text/uri-list" files
+                  Expect.equal uris (Ok None) "an oversized URI list is ignored"
+
+                  let! gnome = readSelection backend "x-special/gnome-copied-files" ("copy\n" + files)
+                  Expect.equal gnome (Ok None) "an oversized GNOME file list is ignored"
+          }
+      testCaseTask "WSL stages bitmap, file-drop bytes, and copied text paths"
+      <| fun () ->
+          Fixtures.withDirectory "galatea-copy-windows-" (fun root ->
+              task {
+                  let cases =
+                      [ 1uy, ".png", ".png", Convert.FromHexString "89504E470D0A1A0A"
+                        2uy, ".jpeg", ".jpg", Convert.FromHexString "FFD8FF"
+                        3uy, ".gif", ".gif", Encoding.ASCII.GetBytes "GIF89a"
+                        4uy, ".webp", ".webp", Encoding.ASCII.GetBytes "RIFF0000WEBP" ]
+
+                  for format, extension, stagedExtension, contents in cases do
+                      let source = Path.Combine(root, "copied" + extension)
+                      File.WriteAllBytes(source, contents)
+
+                      let! dropped = readWindows 0 (Array.append [| format |] contents) ""
+                      expectStaged source stagedExtension contents dropped
+
+                      let! text = readWindows 0 (Array.append [| 5uy |] (Encoding.UTF8.GetBytes source)) ""
+                      expectStaged source stagedExtension contents text
+
+                  let contents = File.ReadAllBytes(Path.Combine(root, "copied.png"))
+                  let! bitmap = readWindows 0 (Array.append [| 0uy |] contents) ""
+                  expectStaged (Path.Combine(root, "copied.png")) ".png" contents bitmap
+
+                  let! empty = readWindows 0 [||] ""
+                  Expect.equal empty (Ok None) "no bitmap, dropped file, or path"
+
+                  let! mismatch = readWindows 0 (Array.append [| 2uy |] contents) ""
+
+                  Expect.equal
+                      mismatch
+                      (Error "Clipboard image does not match its file extension.")
+                      "extension is checked"
+
+                  let! oversized = readWindows 1 [||] "Clipboard image exceeds 20 MiB."
+                  Expect.isError oversized "Windows reports oversized file-drop data"
+              })
+      testCaseTask "macOS stages a Finder file URL and a quoted pathname"
+      <| fun () ->
+          Fixtures.withDirectory "galatea-copy-mac-" (fun root ->
+              task {
+                  let source = Path.Combine(root, "Finder image.jpeg")
+                  let contents = Convert.FromHexString "FFD8FF"
+                  File.WriteAllBytes(source, contents)
+
+                  let! finder = readMac ("file\n" + source + "\n")
+                  expectStaged source ".jpg" contents finder
+
+                  let! text = readMac ("text\n  '" + source + "'  \n")
+                  expectStaged source ".jpg" contents text
+
+                  let! ordinary = readMac "text\nordinary text\n"
+                  Expect.equal ordinary (Ok None) "ordinary text is ignored"
+              })
+      testCaseTask "plain-text paste accepts one image path and ignores ordinary text"
+      <| fun () ->
+          Fixtures.withDirectory "galatea-copy-path-" (fun root ->
+              task {
+                  let source = Path.Combine(root, "file with spaces.webp")
+                  let contents = Encoding.ASCII.GetBytes "RIFF0000WEBP"
+                  File.WriteAllBytes(source, contents)
+
+                  for backend in [ ImageClipboard.Wayland; ImageClipboard.X11 ] do
+                      for mime in [ "text/plain;charset=utf-8"; "text/plain; charset=utf-8"; "text/plain" ] do
+                          for path in [ " " + source + " "; "'" + source + "'"; "\"" + source + "\"" ] do
+                              let! staged = readSelection backend mime path
+                              expectStaged source ".webp" contents staged
+
+                          for text in [ "ordinary text"; source + "\n" + source; source + ".missing.webp" ] do
+                              let! ignored = readSelection backend mime text
+                              Expect.equal ignored (Ok None) "text without one existing image path is ignored"
+              })
+      testCaseTask "copied text cannot attach an image relative to the launch directory"
+      <| fun () ->
+          task {
+              let name = Path.GetRandomFileName() + ".png"
+              let cwd = Directory.GetCurrentDirectory()
+              let source = Path.Combine(cwd, name)
+
+              do
+                  use image = new FileStream(source, FileMode.CreateNew)
+                  let signature = Convert.FromHexString "89504E470D0A1A0A"
+                  image.Write(signature, 0, signature.Length)
+
+              let check =
+                  function
+                  | Ok(Some(path, _)) ->
+                      ClientClipboard.deleteStaged path
+                      failtest "A copied path must name an absolute local file."
+                  | result -> Expect.equal result (Ok None) "a non-local or relative path is ignored"
+
+              try
+                  for path in [ name; "../" + Path.GetFileName cwd + "/" + name; "/" + source ] do
+                      for backend in [ ImageClipboard.Wayland; ImageClipboard.X11 ] do
+                          let! result = readSelection backend "text/plain" path
+                          check result
+
+                      let! mac = readMac ("text\n" + path + "\n")
+                      check mac
+              finally
+                  File.Delete source
+          }
+      testCaseTask "local image paste rejects oversize, wrong extensions, and invalid signatures"
+      <| fun () ->
+          Fixtures.withDirectory "galatea-copy-invalid-" (fun root ->
+              task {
+                  let oversized = Path.Combine(root, "large.png")
+
+                  do
+                      use file = File.Create oversized
+                      file.SetLength(int64 ClientClipboard.maximumImageBytes + 1L)
+
+                  let mismatch = Path.Combine(root, "wrong.png")
+                  File.WriteAllText(mismatch, "GIF89a")
+                  let invalid = Path.Combine(root, "invalid.gif")
+                  File.WriteAllText(invalid, "text")
+
+                  for path, expected in
+                      [ oversized, "Clipboard image exceeds 20 MiB."
+                        mismatch, "Clipboard image does not match its file extension."
+                        invalid, "Clipboard data does not have a PNG, JPEG, GIF, or WebP signature." ] do
+                      let! uri = readSelection ImageClipboard.Wayland "text/uri-list" (Uri(path).AbsoluteUri)
+                      Expect.equal uri (Error expected) "file URI validates the selected file"
+                      let! plain = readSelection ImageClipboard.X11 "text/plain" path
+                      Expect.equal plain (Error expected) "copied pathname validates the selected file"
+                      let! finder = readMac ("file\n" + path + "\n")
+                      Expect.equal finder (Error expected) "Finder file URL validates the selected file"
+                      Expect.isTrue (File.Exists path) "rejection preserves the source"
+              }) ]
+
+let private clipboardOverflowTest =
+    testCaseTask "image and metadata overflow stop a helper with open output pipes"
+    <| fun () ->
+        task {
+            for metadata in [ false; true ] do
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 4.)
+                let elapsed = Stopwatch.StartNew()
+
+                let! result =
+                    ClientClipboard.readImageWith
+                        (fun limit message (_, arguments) token ->
+                            if not metadata && arguments = [ "--list-types" ] then
+                                Task.FromResult(0, Encoding.UTF8.GetBytes "image/png", "")
+                            else
+                                let command = $"head -c %d{limit + 1} /dev/zero; exec sleep 30"
+                                ClientClipboard.runImageHelper limit message ("/bin/sh", [ "-c"; command ]) token)
+                        ImageClipboard.Wayland
+                        false
+                        deadline.Token
+
+                let expected =
+                    if metadata then
+                        "Clipboard metadata exceeds limit."
+                    else
+                        "Clipboard image exceeds 20 MiB."
+
+                Expect.equal result (Error expected) "the overflow diagnostic describes the failing stream"
+
+                Expect.isLessThan
+                    elapsed.Elapsed
+                    (TimeSpan.FromSeconds 4.)
+                    "does not wait for stderr or the helper deadline"
+        }
+
+let private clipboardEnvironmentTest =
+    testCaseTask "Wayland start failure falls back to X11 and staging handles doubled temp separators"
+    <| fun () ->
+        Fixtures.withDirectory "galatea-clipboard-env-" (fun root ->
+            task {
+                let helper = Path.Combine(root, "xclip")
+
+                File.WriteAllText(
+                    helper,
+                    "#!/bin/sh\ncase \"$4\" in TARGETS) printf 'image/gif\\n';; image/gif) printf 'GIF89a';; *) exit 1;; esac\n"
+                )
+
+                File.SetUnixFileMode(helper, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+                let environment =
+                    [ "PATH", root
+                      "TMPDIR", root + "//"
+                      "WAYLAND_DISPLAY", "fixture"
+                      "DISPLAY", ":42"
+                      "WSL_DISTRO_NAME", ""
+                      "WSL_INTEROP", "" ]
+
+                let before =
+                    environment
+                    |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+                try
+                    for name, value in environment do
+                        Environment.SetEnvironmentVariable(name, value)
+
+                    let read () =
+                        if OperatingSystem.IsMacOS() then
+                            ClientClipboard.readImageWith
+                                ClientClipboard.runImageHelper
+                                ImageClipboard.Wayland
+                                true
+                                CancellationToken.None
+                        else
+                            ClientClipboard.readImage CancellationToken.None
+
+                    for externallyRemoved in [ false; true ] do
+                        match! read () with
+                        | Ok(Some(path, _)) ->
+                            let parent = Path.GetDirectoryName path |> nonNull
+                            Expect.equal (File.ReadAllText path) "GIF89a" "X11 supplied the image"
+
+                            if externallyRemoved then
+                                Directory.Delete(parent, true)
+
+                            ClientClipboard.deleteStaged path
+                            Expect.isFalse (Directory.Exists parent) "the staging directory is gone"
+                        | other -> failtestf "Expected an X11 clipboard image, got %A" other
+                finally
+                    for name, value in before do
+                        Environment.SetEnvironmentVariable(name, value)
+            })
+
+let private editorDispatchTest =
+    testCaseTask "UiApp dispatches callbacks in order during terminal suspension"
+    <| fun () ->
+        task {
+            use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+            let token = lifetime.Token
+            let device = TestTerminalDevice(24, 3)
+            let app = UiApp(device, fun () -> Ui.text "READY")
+
+            let editing =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let resume =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let finished =
+                TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let mutable called = 0
+            let running = app.RunAsync token
+
+            do!
+                withAsyncCleanup
+                    (fun () ->
+                        task {
+                            app.Post(fun () ->
+                                app.Suspend(fun cancellation ->
+                                    task {
+                                        editing.SetResult()
+                                        do! resume.Task.WaitAsync cancellation
+                                        return fun () -> finished.SetResult called
+                                    }))
+
+                            do! editing.Task.WaitAsync token
+                            Expect.isFalse app.Running "loop is suspended"
+
+                            let drained =
+                                TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            for index in 1..450 do
+                                let! admitted =
+                                    app.PostAsync(
+                                        (fun () ->
+                                            Expect.equal index (called + 1) "callbacks run in posting order"
+                                            called <- index),
+                                        token
+                                    )
+
+                                Expect.isTrue admitted "the callback was admitted"
+
+                            do! app.PostAsync((fun () -> drained.SetResult called), token) :> Task
+                            let! suspendedCount = drained.Task.WaitAsync token
+                            Expect.equal suspendedCount 450 "callback capacity is released while the editor runs"
+                            resume.SetResult()
+                            let! replayed = finished.Task.WaitAsync token
+                            Expect.equal replayed 450 "the editor result sees all preceding callbacks"
+                        })
+                    (fun () ->
+                        task {
+                            app.Stop()
+                            do! running
+                        })
+        }
+
+let private pendingImagesTest =
+    testCaseTask "clipboard pills support keyboard removal, refused image-only send, acceptance, and exit cleanup"
+    <| fun () ->
+        Fixtures.withDirectory "galatea-clipboard-draft-" (fun root ->
+            task {
+                use peer = new ClientConnectionFixture()
+                use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                let token = lifetime.Token
+                let presentation = TestPresentation()
+                let mutable index = 0
+
+                let path n =
+                    Path.Combine(root, sprintf "clip-%d.png" n)
+
+                let read _ =
+                    let n = Interlocked.Increment(&index)
+                    File.WriteAllBytes(path n, Convert.FromHexString "89504E470D0A1A0A")
+                    Task.FromResult(Ok(Some(path n, Path.GetFileName(path n) |> nonNull)))
+
+                let running =
+                    TerminalClient.runWithEffects
+                        None
+                        (Some read)
+                        presentation.Device
+                        presentation.Attach
+                        (fun _ -> Ok())
+                        root
+                        "main"
+                        peer.Connection
+                        token
+
+                let nextMessage () =
+                    task {
+                        let! request =
+                            expectRequest peer peer presentation token "image-only message" (function
+                                | Request.Message _ -> true
+                                | _ -> false)
+
+                        match request with
+                        | Request.Message message -> return message
+                        | _ -> return failtest "expected a message"
+                    }
+
+                do!
+                    withAsyncCleanup
+                        (fun () ->
+                            task {
+                                do! presentation.WaitForFocusedRegion("composer", token)
+                                presentation.Push "\u0016"
+                                do! presentation.WaitFor("Image: clip-1.png", token)
+                                presentation.Push "\u007f"
+                                do! presentation.WaitForAbsent("Image: clip-1.png", token)
+                                Expect.isFalse (File.Exists(path 1)) "removing the pill deletes the staged file"
+                                presentation.Push "/paste\r"
+                                do! presentation.WaitFor("Image: clip-2.png", token)
+                                presentation.Push "\r"
+                                let! message = nextMessage ()
+                                Expect.equal message.text "" "empty text is valid with an image"
+                                Expect.equal message.attachments [ path 2 ] "protocol carries the staged image path"
+                                Expect.isTrue (File.Exists(path 2)) "still present while admission waits"
+
+                                do!
+                                    peer.Notify(
+                                        Notification.Problem
+                                            { id = Some message.id
+                                              session = None
+                                              code = ProblemCode.Refused
+                                              text = "Please retry" },
+                                        token
+                                    )
+
+                                do! presentation.WaitFor("Image: clip-2.png", token)
+                                Expect.isTrue (File.Exists(path 2)) "refused admission restores the attachment"
+                                presentation.Push "\r"
+                                let! retry = nextMessage ()
+
+                                Expect.equal
+                                    retry.attachments
+                                    message.attachments
+                                    "retry references the original staged file"
+
+                                do! peer.Notify(Notification.Accepted(retry.id, "attached", "image-input", 1L), token)
+
+                                do!
+                                    Fixtures.eventually 4. "admitted staging file is gone" (fun () ->
+                                        not (File.Exists(path 2)))
+
+                                presentation.Push "\u0016"
+                                do! presentation.WaitFor("Image: clip-3.png", token)
+                                Expect.isTrue (File.Exists(path 3)) "draft owns the remaining image"
+                                do! peer.Notify(Notification.Deleted("delete", "attached", 1), token)
+                                do! presentation.WaitForAbsent("Image: clip-3.png", token)
+
+                                Expect.isFalse
+                                    (File.Exists(path 3))
+                                    "deletion releases the file while the client is open"
+
+                                presentation.Push "\u0016"
+                                do! presentation.WaitFor("Image: clip-4.png", token)
+                            })
+                        (fun () ->
+                            task {
+                                lifetime.Cancel()
+                                do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                            })
+
+                Expect.isFalse (File.Exists(path 4)) "client exit deletes unused staging files"
+            })
+
 let tests =
     testList
         "terminal interaction"
         [ completionTests
+          testList "clipboard image/unit" ([ clipboardReadTest; editorDispatchTest ] @ clipboardFileTests)
+          testList
+              "editor and images/integration"
+              [ editorSuspendTest
+                editorSocketBurstTest
+                pendingImagesTest
+                clipboardOverflowTest
+                testSequenced clipboardEnvironmentTest ]
           testList
               "integration"
-              [ testCaseTask "control bounds wait for layout after screen text becomes visible"
+              [ testCase "attention protocol selection and escaping"
+                <| fun () ->
+                    let select overrides name =
+                        TerminalCapabilities.notificationProtocol ((Map.ofList overrides).TryFind) name
+
+                    for overrides, name, expected in
+                        [ [ "TMUX", "1"; "TERM_PROGRAM", "ghostty" ], "", NotificationProtocol.Bell
+                          [ "TERM", "screen-256color"; "KITTY_WINDOW_ID", "2" ], "", NotificationProtocol.Bell
+                          [ "TERM", "tmux-256color" ], "kitty", NotificationProtocol.Bell
+                          [ "TERM", "xterm-kitty" ], "", NotificationProtocol.Osc99
+                          [], "kitty 0.40", NotificationProtocol.Osc99
+                          [ "TERM_PROGRAM", "ghostty" ], "", NotificationProtocol.Osc9
+                          [ "TERM_PROGRAM", "iTerm.app" ], "", NotificationProtocol.Osc9
+                          [ "TERM_PROGRAM", "WezTerm" ], "", NotificationProtocol.Osc9
+                          [ "TERM", "foot" ], "", NotificationProtocol.Osc99
+                          [ "TERM", "foot-extra" ], "", NotificationProtocol.Osc99
+                          [ "WT_SESSION", "1" ], "", NotificationProtocol.Bell
+                          [], "unknown", NotificationProtocol.Bell ] do
+                        Expect.equal (select overrides name) expected (sprintf "%A %s" overrides name)
+
+                    let unsafeText = "  test  \u001b\u0007\u009c\u007f  text " + String('a', 150)
+
+                    let control =
+                        TerminalCapabilities.formatNotification NotificationProtocol.Osc9 unsafeText
+
+                    Expect.stringStarts control "\u001b]9;test text " "controls are stripped and spaces collapse"
+                    Expect.equal control.Length 125 "payload contains at most 120 UTF-16 code units"
+
+                    Expect.equal
+                        (TerminalCapabilities.formatNotification NotificationProtocol.Osc99 "plain")
+                        "\u001b]99;i=galatea:d=1;plain\u001b\\"
+                        "Kitty displays the completed notification"
+
+                    let format = TerminalCapabilities.formatNotification NotificationProtocol.Osc9
+                    let frame value = "\u001b]9;" + value + "\u0007"
+                    let prefix = String('a', 119)
+
+                    for input, expected in
+                        [ "4;1;50", frame "4:1:50"
+                          "Build\nfinished\tnow\rready", frame "Build finished now ready"
+                          prefix + " b", frame prefix
+                          prefix + "😀", frame prefix
+                          "a" + String([| char 0xD800; 'b'; char 0xDC00 |]) + "😀", frame "ab😀"
+                          "", "\u0007"
+                          "\u001b\u0007\n\t", "\u0007" ] do
+                        Expect.equal (format input) expected "frame contains a bounded and sanitized message"
+
+                testCaseTask "terminal focus input and coalesced attention use the single writer"
+                <| fun () ->
+                    task {
+                        let terminal = TestTerminalDevice(70, 20)
+
+                        let ui =
+                            UiApp(
+                                terminal,
+                                (fun () -> Ui.button "Ready" ignore),
+                                environment = (fun name -> if name = "TERM_PROGRAM" then Some "ghostty" else None)
+                            )
+
+                        let lost =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let gained =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        ui.FocusChanged <- fun focused -> (if focused then gained else lost).TrySetResult() |> ignore
+                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let running = ui.RunAsync deadline.Token
+
+                        let sent text =
+                            terminal.Output.Contains("\u001b]9;" + text + "\u0007", StringComparison.Ordinal)
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do!
+                                            waitUntil
+                                                (TimeSpan.FromSeconds 2.)
+                                                (fun () -> Task.FromResult ui.Running)
+                                                "terminal started"
+
+                                        terminal.Push "\u001b[O"
+                                        do! lost.Task.WaitAsync deadline.Token
+                                        Expect.isFalse ui.WindowFocused "focus-out reaches the UI"
+                                        ui.NotifyAttention("first", false)
+
+                                        do!
+                                            waitUntil
+                                                (TimeSpan.FromSeconds 2.)
+                                                (fun () -> Task.FromResult(sent "first"))
+                                                "first attention emitted"
+
+                                        ui.NotifyAttention("older", false)
+                                        ui.NotifyAttention("newer", false)
+                                        Expect.isFalse (sent "newer") "second attention cannot go out immediately"
+
+                                        terminal.Push "\u001b[I"
+                                        do! gained.Task.WaitAsync deadline.Token
+
+                                        Expect.isTrue
+                                            ui.WindowFocused
+                                            "input wakes the UI during the attention cooldown"
+
+                                        do!
+                                            waitUntil
+                                                (TimeSpan.FromSeconds 4.)
+                                                (fun () -> Task.FromResult(sent "newer"))
+                                                "the idle loop wakes at the attention deadline"
+
+                                        Expect.isFalse (sent "older") "the queued attention was coalesced"
+
+                                    })
+                                (fun () ->
+                                    task {
+                                        ui.Stop()
+                                        do! running
+                                    })
+                    }
+
+                testCaseTask "reopening the terminal resets window focus and attention cooldown"
+                <| fun () ->
+                    task {
+                        let terminal = TestTerminalDevice(70, 20)
+                        let ui = UiApp(terminal, fun () -> Ui.button "Ready" ignore)
+                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+
+                        let lost = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let gained =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        ui.FocusChanged <- fun focused -> (if focused then gained else lost).TrySetResult() |> ignore
+
+                        let run action =
+                            let running = ui.RunAsync deadline.Token
+
+                            withAsyncCleanup action (fun () ->
+                                task {
+                                    ui.Stop()
+                                    do! running
+                                })
+
+                        let sent count =
+                            terminal.Output
+                            |> Seq.filter ((=) '\u0007')
+                            |> Seq.length
+                            |> (=) count
+                            |> Task.FromResult
+
+                        do!
+                            run (fun () ->
+                                task {
+                                    terminal.Push "\u001b[O"
+                                    do! lost.Task.WaitAsync deadline.Token
+                                    ui.NotifyAttention("before", true)
+                                    do! waitUntil (TimeSpan.FromSeconds 2.) (fun () -> sent 1) "first bell"
+                                })
+
+                        do!
+                            run (fun () ->
+                                task {
+                                    do! gained.Task.WaitAsync deadline.Token
+                                    Expect.isTrue ui.WindowFocused "a fresh run starts focused"
+                                    ui.NotifyAttention("after", true)
+                                    do! waitUntil (TimeSpan.FromSeconds 1.) (fun () -> sent 2) "bell in the new run"
+                                })
+                    }
+
+                testCaseTask "control bounds wait for layout after screen text becomes visible"
                 <| fun () ->
                     task {
                         let presentation = TestPresentation()
@@ -775,14 +1886,20 @@ let tests =
                                             presentation.Push "\u001b[27u"
                                             do! wait "Esc Esc rewind"
                                             presentation.Push "\u001b[27u"
-                                            do! wait "Select a prompt"
+                                            do! wait "Restore a prior prompt to the composer"
                                             presentation.Push "\u001b"
 
-                                            do! presentation.WaitForAbsent("Select a prompt", cancellation.Token)
+                                            do!
+                                                presentation.WaitForAbsent(
+                                                    "Restore a prior prompt to the composer",
+                                                    cancellation.Token
+                                                )
 
                                             presentation.Push "\u001b[27u\u001b[27u"
-                                            do! wait "Select a prompt"
-                                            presentation.Push "\u001b[D\r"
+                                            do! wait "Restore a prior prompt to the composer"
+                                            presentation.Push "\u001b[D"
+
+                                            presentation.Push "\r"
 
                                             let! read =
                                                 expectRequest

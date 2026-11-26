@@ -260,6 +260,7 @@ module ConversationQuery =
 [<RequireQualifiedAccess>]
 type HistoryReadView =
     | InputDraft of RecordId
+    | Context
     | RecordText of record: RecordId * field: RecordField * range: HistoryRange
     | Conversation of ConversationQuery
 
@@ -269,6 +270,12 @@ type HistoryRead =
 
 /// Shapes of the `history` requests, one per view. Field names are the JSON member names.
 module HistoryWire =
+    type Context =
+        { kind: string
+          id: string
+          view: string
+          session_id: string }
+
     type InputDraft =
         { kind: string
           id: string
@@ -325,6 +332,16 @@ module HistoryRead =
                   view = HistoryReadView.InputDraft record }
         }
 
+    let private context root =
+        result {
+            let! wire = StrictJson.decodeElement<HistoryWire.Context> root
+            let! session = session wire.session_id
+
+            return
+                { session = session
+                  view = HistoryReadView.Context }
+        }
+
     let private recordText root =
         result {
             let! wire = StrictJson.decodeElement<HistoryWire.RecordText> root
@@ -360,6 +377,7 @@ module HistoryRead =
         StrictJson.decodeTaggedElement
             "view"
             [ "input_draft", inputDraft
+              "context", context
               "record_text", recordText
               "conversation", conversation ]
             root
@@ -369,6 +387,14 @@ module HistoryRead =
         let session = request.session
 
         match request.view with
+        | HistoryReadView.Context ->
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  view = "context"
+                  session_id = session }
+                : HistoryWire.Context
+            )
         | HistoryReadView.InputDraft record ->
             HostJson.serialize (
                 { kind = kind

@@ -11,6 +11,7 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `read` | `Read` | 30 s | `path` (absolute, workspace-relative, or Session file like `tasks/<id>.out`), optional `offset` and `limit`. Strict UTF-8 text up to 20 MiB (default 2,000 numbered lines, 2,000 chars/line), or PNG/JPEG/GIF/WebP images up to 20 MiB prepared and saved as Session files. |
 | `edit` | `Edit` | 30 s | `path`, `old_string`, `new_string`, optional `replace_all`. Strict UTF-8 up to 20 MiB; `old_string` must match once unless `replace_all` is true. |
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or atomically replaces a file. |
+| `web_fetch` | `Read` | 30 s | Root-only HTTP or HTTPS GET with `url` and optional `max_chars` (1,000–100,000, default 30,000). See [Web fetch](#web-fetch). |
 | `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, and root-only `network`. See [Shell](#shell). |
 | `skill` | `Harness` | 30 s | Optional `name`. Lists installed Skills or loads one Skill's instructions (omitted if no valid Skills exist). |
 | `mcp__<prefix>__<server_tool>` | `External` | 30 s | Mounted MCP server tool. See [MCP](#mcp). |
@@ -40,6 +41,16 @@ File tools run on the host under the backend account and resolve paths relative 
 - **Atomic writes and serialization**: Writes to the same resolved path are serialized within a host, flushed to a temporary file in the target directory, and atomically renamed while preserving Unix mode bits (saved outputs in `results/` use the same pattern). External processes can still race between the digest check and rename.
 - **Image reads**: Read from one open file handle up to 20 MiB before sRGB decoding and preparation.
 
+Successful text writes include a unified diff preview for clients. Patches over 4,096 UTF-8 bytes are retained as Session files. Model requests receive the tool's text summary.
+
+## Web fetch
+
+`web_fetch` sends GET requests to public IP addresses. It accepts dotted-decimal IPv4 and bracketed IPv6 literals and rejects IPv4-mapped IPv6 and scoped literals. It validates every DNS answer, connects directly to a validated address, and disables proxies and cookies.
+
+It follows up to five redirects and applies URL permission rules to each destination. A change of host or port requires an allow decision, with an exception for same-host upgrades from standard HTTP to standard HTTPS. HTTPS downgrades are blocked. A redirect that matches an ask rule or leaves an explicit allow rule requires approval. In Auto mode, an approved URL can also follow a same-path redirect that keeps its query and may add or remove a trailing slash.
+
+Responses have a 30-second total timeout and a 5 MiB decoded body limit. The tool converts HTML to Markdown and accepts text, JSON, and XML. It refuses binary media and responses with NUL bytes.
+
 ## Shell
 
 `shell` runs one command with stdout and stderr combined and stdin closed. It inherits a fixed set of development variables such as `PATH`, locale, and toolchain paths. Galatea removes configured credential variable names from that set. An explicit [`shell.pass_env`](configuration.md#shell-environment) entry passes the current host value inside the OS sandbox. Galatea sets `TMPDIR`, `TMP`, and `TEMP` for the command. Other missing host variables stay absent.
@@ -48,7 +59,7 @@ File tools run on the host under the backend account and resolve paths relative 
 - **Output and timeouts**: Every byte streams to `tasks/<task>.out`; the settled task outcome retains up to 1,000,000 characters plus exit code. Without `timeout_ms`, commands run until completion, `task_stop`, Session close, or host exit. With `timeout_ms`, the process tree is terminated and the result reports the timeout.
 - **Interruption and cancellation**: Interrupting the Session stops its active step or suspended turn. Background shell tasks continue. Stopping an already running task via `task_stop`, Session close, or host shutdown terminates its process tree and settles the task as `Unknown` (tasks stopped before starting settle as `Cancelled`).
 
-Root commands run offline by default. A root call can set `network: true` and retains the workspace write sandbox. This is an explicit permission boundary. Child Sessions use the offline sandbox with read-only or workspace-write access according to their [delegated binding](agent.md#delegation). On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly. A descendant holding stdout open past the capture deadline produces a note.
+Root commands run offline by default. A root call can set `network: true` and retains the workspace write sandbox. This is an explicit permission boundary. Plan Sessions use the read-only offline shell and its schema omits the network option. Child Sessions use the offline sandbox with read-only or workspace-write access according to their [delegated binding](agent.md#delegation). On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly. A descendant holding stdout open past the capture deadline produces a note.
 
 ## Workspace write sandbox
 
@@ -67,15 +78,17 @@ The writable directories are the Session's working directory and a private tempo
 
 - **Discovery**: Publishes tools under the mount prefix with unique names and JSON object schemas. Exceeding 256 pages or 4,096 tools closes the client and fails the mount (producing a startup notice if optional, or failing startup if `required: true`).
 - **Authority**: Stdio commands run with the host account. They start with the filtered development environment and receive the host variables explicitly named in their mount's `env`. HTTP mounts send bearer tokens only to the configured origin. The server enforces its own resource access independently of the Session working directory.
-- **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the startup catalog. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
+- **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the mounted catalog. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
+
+- **Reload**. The host mounts additions and replacements before publishing the new catalog. It reuses structurally unchanged mounts. Failed required mounts, invalid Skills directories, and conflicting tool names preserve the active catalog. Shutdown closes any retired mounts still draining after five seconds. See [Loop](agent.md#loop) for the lifetime of adapters from retired mounts.
 
 ## Skills
 
-Skills stay in `<GALATEA_HOME>/skills/`. Loading a Skill returns its instructions only and grants no filesystem or execution permission. Any scripts referenced by a Skill run through `shell` under the normal sandbox and permission rules.
+Skills stay in `<GALATEA_HOME>/skills/`. The host rescans them when it reloads the tool catalog. Open root Sessions drop removed tools. Sessions that selected the entire prior root tool set also receive new tools. The host refreshes their instructions after any active model step. Loading a Skill returns its instructions only and grants no filesystem or execution permission. Any scripts referenced by a Skill run through `shell` under the normal sandbox and permission rules.
 
 ## Lifecycle hooks
 
-Hooks configured in `config.json` run for root Sessions via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use` from the configuration snapshot at the start of the call. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
+Hooks configured in `config.json` run for root Sessions outside Plan mode via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use` from the configuration snapshot at the start of the call. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
 
 Each hook receives one UTF-8 JSON object on stdin followed by EOF:
 
@@ -100,7 +113,7 @@ See [Agent core](agent.md#lifecycle-hooks) for how the loop applies hook feedbac
 
 ## Local clients
 
-All local clients act as the same user (`user` source). Headless scripts call the host in-process; interactive terminals connect over the private Unix socket. Bounded client queues prevent slow or disconnected clients from blocking the host.
+All local clients act as the same user (`user` source). Interactive terminals and print runs connect over the private Unix socket. Bounded client queues prevent slow or disconnected clients from blocking the host.
 
 Terminal `!` commands are user-initiated actions running locally in the conversation directory under the user's account, with immediate EOF on stdin and separate stdout/stderr pipes. Stopping a running `!` command uses the process-group or process-tree strategy described in [Subprocess lifetime](#subprocess-lifetime).
 
@@ -114,6 +127,7 @@ The optional avatar runs in a helper process under the client account, owning PM
 |---|---|
 | `read`, `edit`, `write` | Backend account permissions, gated by permission mode and rules |
 | `shell` | OS workspace-write or read-only sandbox. Roots may request network access. |
+| `web_fetch` | Root-only GET to validated public IP addresses with URL permission rules |
 | lifecycle hooks | User-configured commands under the backend account (unsandboxed) |
 | stdio MCP | Configured server command under the backend account (unsandboxed) |
 | HTTP MCP | Configured endpoint, TLS, and host egress policy |

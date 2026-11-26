@@ -2797,11 +2797,93 @@ let private yieldTests =
               } ]
 
 
+let private retirementTests =
+    testCaseTask "retired adapters drain while suspended, approved, and running in the background"
+    <| fun () ->
+        task {
+            for waiting in [ true; false ] do
+                let entered =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let release =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let adapter =
+                    { tool "run" ToolKind.External TimeSpan.Zero (fun _ cancellation ->
+                          task {
+                              entered.SetResult()
+                              do! release.Task.WaitAsync cancellation
+                              return Outcome.Returned [ Part.Text "retired adapter finished" ]
+                          }) with
+                        source = ToolAdapter.mcpSource "fixture" }
+
+                let mutable catalog =
+                    { tools = [ adapter ]
+                      planTools = []
+                      childTools = []
+                      writableChildTools = [] }
+
+                use f =
+                    fixture (fun config ->
+                        { config with
+                            toolSnapshot = Some(fun () -> catalog) })
+
+                let mode =
+                    if waiting then
+                        PermissionMode.Ask
+                    else
+                        PermissionMode.Bypass
+
+                let session = createdIn f (settings mode)
+                f.model.Reply(fun _ -> turn "" [ call "retire" adapter.spec.name "{}" ])
+                f.model.Reply(fun _ -> turn "after tool" [])
+                f.model.Reply(fun _ -> turn "after completion" [])
+                send f session.id "start tool"
+
+                if waiting then
+                    do! settle f
+                    Expect.isFalse entered.Task.IsCompleted "the tool requires approval"
+                else
+                    do!
+                        eventually
+                            (fun () ->
+                                f.Bodies session.id
+                                |> List.exists (function
+                                    | MessageBody.Result("retire", TaskReply.Started _) -> true
+                                    | _ -> false))
+                            "the in-flight call moved to the background"
+
+                    let! idle = f.host.WhenStepsIdle within
+                    Expect.isTrue idle "the tool no longer has an active model step"
+
+                let drained =
+                    f.host.ReplaceToolSnapshot([ adapter.spec ], fun () -> catalog <- { catalog with tools = [] })
+
+                Expect.isFalse drained.IsCompleted "the retired mount stays live"
+
+                if waiting then
+                    let prompt = f.store.Tasks session.id |> List.exactlyOne
+                    f.host.Answer(prompt.id, true) |> Result.defaultWith failtest
+
+                do! entered.Task.WaitAsync within
+                Expect.isFalse drained.IsCompleted "the running call still owns the mount"
+                release.SetResult()
+                do! drained.WaitAsync within
+                do! settle f
+                let finished = f.store.Tasks session.id |> List.exactlyOne
+
+                Expect.equal
+                    finished.state
+                    (TaskState.Done(Outcome.Returned [ Part.Text "retired adapter finished" ]))
+                    "tool finished on its original adapter"
+        }
+
 let tests =
     testList
         "host"
         [ testList "cache and hooks/unit" (compactionTests @ hookTests)
           testList "lifecycle/e2e" (inlineDeadlineTest :: lifecycleRegressions)
+          testList "tool retirement/integration" [ retirementTests ]
           testList "compaction/e2e" compactionFallbackTests
           testList "session history/e2e" historyTests
           testList "session history/integration" searchStoreTests
@@ -2811,12 +2893,16 @@ let tests =
               [ testCaseTask "a background shell returns a handle before later batches and notifies on completion"
                 <| fun () ->
                     task {
+                        let entered =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
                         let release =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         let shell =
                             { tool "shell" ToolKind.Shell within (fun _ cancellation ->
                                   task {
+                                      entered.SetResult()
                                       do! release.Task.WaitAsync cancellation
                                       return Outcome.Returned [ Part.Text "shell finished" ]
                                   }) with
@@ -2850,6 +2936,7 @@ let tests =
 
                         let! idle = f.host.WhenStepsIdle within
                         Expect.isTrue idle "both batches answer while the shell is still blocked"
+                        do! entered.Task.WaitAsync within
 
                         let record =
                             f.store.Tasks session.id |> List.find (fun task -> task.callId = "first")
@@ -3822,6 +3909,98 @@ let tests =
 
                         Expect.isSome (f.store.Session unrelated.id) "unrelated Session remains open"
                     }
+
+                testCase "default Plan adapters are read-only and custom Edit adapters stay hidden"
+                <| fun () ->
+                    use f = fixture id
+
+                    let expected =
+                        f.config.tools
+                        |> List.filter (fun tool -> tool.kind = ToolKind.Read)
+                        |> List.map _.spec.name
+
+                    Expect.equal (f.config.planTools |> List.map _.spec.name) expected "defaults select only Read tools"
+
+                    let catalog =
+                        ToolCatalog(
+                            { f.config with
+                                planTools = f.config.tools }
+                        )
+
+                    let root = createdIn f (settings PermissionMode.Plan)
+                    let names = catalog.Adapters root |> Map.keys |> Seq.toList
+                    Expect.isFalse (List.contains "fixture_edit" names) "Plan filters explicit Edit adapters"
+                    Expect.contains names "run" "hosts can expose approval-gated tools explicitly"
+
+                testCaseTask "background delegation rechecks Plan mode after resolving the workdir"
+                <| fun () ->
+                    task {
+                        let preparing =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let release =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use f =
+                            fixture (fun config ->
+                                { config with
+                                    childDirectory =
+                                        fun _ _ ->
+                                            preparing.SetResult()
+                                            release.Task.WaitAsync(within).GetAwaiter().GetResult()
+                                            Ok "/work/child" })
+
+                        let root = createdIn f (settings PermissionMode.Ask)
+
+                        f.model.Reply(fun _ ->
+                            turn "delegating" [ call "spawn" "agent" """{"prompt":"work","workdir":"child"}""" ])
+
+                        f.model.Reply(fun _ -> turn "delegate in the background" [])
+                        f.model.Reply(fun _ -> turn "delegation refused" [])
+                        send f root.id "delegate"
+
+                        try
+                            do! preparing.Task.WaitAsync within
+                            let! stepsIdle = f.host.WhenStepsIdle within
+                            Expect.isTrue stepsIdle "the parent model steps are idle while delegation resolves the path"
+
+                            Expect.isOk
+                                (f.host.Bind(
+                                    root.id,
+                                    fun value ->
+                                        Ok
+                                            { value with
+                                                mode = PermissionMode.Plan }
+                                ))
+                                "concurrent Plan bind succeeds"
+                        finally
+                            release.TrySetResult() |> ignore
+
+                        do! settle f
+                        Expect.isEmpty (f.store.Descendants root.id) "the stale writable delegation creates no child"
+                        let attempt = f.store.Tasks root.id |> List.exactlyOne
+
+                        Expect.equal
+                            attempt.state
+                            (TaskState.Done(
+                                Outcome.Failed "Plan mode is read-only and cannot spawn writable child Sessions."
+                            ))
+                            "reports the latest Plan restriction"
+                    }
+
+                testCase "rewind refuses an outdated active head"
+                <| fun () ->
+                    use f = fixture id
+                    let root = createdIn f (settings PermissionMode.Ask)
+
+                    let newer =
+                        f.store.Append(root.id, MessageBody.Notice "newer", DateTimeOffset.UtcNow)
+
+                    Expect.isError
+                        (f.host.Rewind(root.id, None, expectedHead = root.head))
+                        "a stale decision cannot detach a newer head"
+
+                    Expect.equal (f.store.Session root.id).Value.head (Some newer.message.id) "the newer head remains"
 
                 testCaseTask "delegation refuses to create a child after its parent is marked closed"
                 <| fun () ->

@@ -104,13 +104,14 @@ module internal ClientNotifications =
             && previousQuestion <> (question |> Option.map _.id)
             && next.panel.IsNone
             && not view.shellMode
+            && view.attachments.IsEmpty
             && (editor |> Option.forall (fun value -> value.Length = 0))
         then
             ClientPanels.openPanel (PanelState.Question question) next
         else
             next
 
-    let private applySession (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let private applySession live (snapshot: SessionSnapshot) (state: ClientSnapshot) =
         let previousOpt = state.sessions.TryFind snapshot.session
 
         let pathChanged = headRewound snapshot state
@@ -132,26 +133,36 @@ module internal ClientNotifications =
             match previousOpt with
             | Some previous when state.active = ActiveSurface.Session key ->
                 if previous.binding.model <> snapshot.binding.model then
-                    Some(sprintf "Session model: %s." snapshot.binding.model)
+                    Some(ClientFeedback.progress (sprintf "Session model: %s." snapshot.binding.model))
                 elif previous.binding.reasoning_effort <> snapshot.binding.reasoning_effort then
-                    Some(sprintf "Reasoning effort: %s." (defaultArg snapshot.binding.reasoning_effort "default"))
+                    Some(
+                        ClientFeedback.progress (
+                            sprintf "Reasoning effort: %s." (defaultArg snapshot.binding.reasoning_effort "default")
+                        )
+                    )
                 elif previous.binding.workdir <> snapshot.binding.workdir then
-                    Some(sprintf "Working directory: %s." snapshot.binding.workdir)
+                    Some(ClientFeedback.progress (sprintf "Working directory: %s." snapshot.binding.workdir))
+                elif previous.binding.permission_mode <> snapshot.binding.permission_mode then
+                    Some(ClientFeedback.permissionMode snapshot.binding.permission_mode)
                 elif previous.binding.tools <> snapshot.binding.tools then
                     Some(
-                        if snapshot.binding.tools.IsEmpty then
-                            "Allowed tools cleared."
-                        else
-                            sprintf "Allowed tools: %s." (String.concat ", " snapshot.binding.tools)
+                        ClientFeedback.progress (
+                            if snapshot.binding.tools.IsEmpty then
+                                "Allowed tools cleared."
+                            else
+                                sprintf "Allowed tools: %s." (String.concat ", " snapshot.binding.tools)
+                        )
                     )
                 elif previous.budget_limit <> snapshot.budget_limit then
                     Some(
-                        match snapshot.budget_limit with
-                        | Some lim -> sprintf "Token budget: %d." lim
-                        | None -> "Token budget cleared."
+                        ClientFeedback.progress (
+                            match snapshot.budget_limit with
+                            | Some lim -> sprintf "Token budget: %d." lim
+                            | None -> "Token budget cleared."
+                        )
                     )
                 elif previous.state <> snapshot.state && snapshot.state = SessionRunState.Closed then
-                    Some "Session closed."
+                    Some(ClientFeedback.progress ("Session closed."))
                 else
                     None
             | _ -> None
@@ -160,9 +171,9 @@ module internal ClientNotifications =
 
         let next =
             match stateChangeFeedback with
-            | Some msg ->
+            | Some feedback ->
                 { next with
-                    feedback = ClientFeedback.progress msg next.feedback }
+                    feedback = feedback next.feedback }
             | None -> next
 
         let next =
@@ -231,13 +242,60 @@ module internal ClientNotifications =
                 else
                     current, []
 
-        showNewQuestion key snapshot state next, effects
+        let visible =
+            match state.active with
+            | ActiveSurface.Session selected -> selected = key
+            | ActiveSurface.Channel _ ->
+                state.activeChannel
+                |> Option.exists (fun channel ->
+                    channel.snapshot.members
+                    |> List.exists (fun member_ ->
+                        member_.actor_kind = ChannelActorKind.Session
+                        && member_.actor_id = snapshot.session))
 
-    let private receivedSession (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        let notice =
+            if
+                live
+                && state.connected
+                && state.liveSessions.Contains snapshot.session
+                && state.preferences.notifications <> NotificationMode.Off
+                && (not state.windowFocused || not visible)
+            then
+                previousOpt
+                |> Option.bind (fun previous ->
+                    let title = defaultArg snapshot.title snapshot.selector
+                    let question = snapshot.question |> Option.map _.id
+                    let before = previous.question |> Option.map _.id
+
+                    if question.IsSome && question <> before then
+                        Some(ClientEffect.NotifyAttention $"Galatea: waiting for input (%s{title})")
+                    elif
+                        previous.state = SessionRunState.Running
+                        && snapshot.state = SessionRunState.Idle
+                        && question.IsNone
+                    then
+                        Some(ClientEffect.NotifyAttention $"Galatea: finished (%s{title})")
+                    else
+                        None)
+            else
+                None
+
+        let next = showNewQuestion key snapshot state next
+
+        let next =
+            if live then
+                { next with
+                    liveSessions = next.liveSessions.Add snapshot.session }
+            else
+                next
+
+        next, effects @ Option.toList notice
+
+    let private receivedSession live (snapshot: SessionSnapshot) (state: ClientSnapshot) =
         if state.sessionInstance |> Option.exists ((<>) snapshot.instance) then
             state, []
         else
-            applySession snapshot state
+            applySession live snapshot state
 
     let private acceptedMessage
         id
@@ -280,7 +338,9 @@ module internal ClientNotifications =
 
                     { ConversationItems.rename ("pending:" + id) confirmedId v with
                         session = Some session
-                        setup = DraftSetup.empty })
+                        setup =
+                            { DraftSetup.empty with
+                                permissionMode = v.setup.permissionMode } })
                 next
 
         let next =
@@ -381,10 +441,7 @@ module internal ClientNotifications =
         let next, effects = requestSessionMetadata false pending.target session next
 
         { next with
-            feedback =
-                ClientFeedback.progress
-                    "Conversation rewound. Files and external resources were not reverted."
-                    next.feedback },
+            feedback = ClientFeedback.progress "Conversation rewound." next.feedback },
         effects
 
     let private acceptedAnswer session question (pending: PendingRequest) (next: ClientSnapshot) =
@@ -422,7 +479,10 @@ module internal ClientNotifications =
             let next = confirmAdmission id pending state
 
             match pending.request with
-            | Request.Message message -> acceptedMessage id session input sequence pending message next
+            | Request.Message message ->
+                let next, cleanup = acceptedAttachments message.attachments pending.target next
+                let next, effects = acceptedMessage id session input sequence pending message next
+                next, cleanup @ effects
             | Request.Control(_, ControlRequest.Fork _) when
                 next.active = ActiveSurface.Session pending.target && pending.current
                 ->
@@ -458,7 +518,9 @@ module internal ClientNotifications =
                     pending
                     id
                     (fun panel ->
-                        { ClientManagementReplies.deleteRefusal problem pending panel with
+                        let panel = ClientManagementReplies.deleteRefusal problem pending panel
+
+                        { panel with
                             request = None
                             notice = Some problem.text })
                     state
@@ -494,10 +556,9 @@ module internal ClientNotifications =
         match pending, problem.id with
         | Some request, Some problemId ->
             let applies =
-                if request.context = RequestContext.Configuration then
-                    currentDefaults request initialState
-                else
-                    true
+                match request.context with
+                | RequestContext.Configuration -> currentDefaults request initialState
+                | _ -> true
 
             let next =
                 if request.current && applies then
@@ -662,10 +723,17 @@ module internal ClientNotifications =
                     []
             elif
                 (match pending.request with
-                 | Request.Settings(_, SettingsRequest.Update _) -> true
+                 | Request.Settings(_, (SettingsRequest.Update _ | SettingsRequest.Reload)) -> true
                  | _ -> false)
             then
-                // The write confirms application-wide saved settings, independently of any view's read.
+                let reload = pending.request = Request.Settings(id, SettingsRequest.Reload)
+
+                let notice =
+                    match settings.notices with
+                    | Some notices when not notices.IsEmpty -> String.concat " " notices
+                    | _ when reload -> "Reloaded MCP servers and Skills."
+                    | _ -> ClientFeedback.defaultsSavedNotice
+
                 let retired, remaining =
                     next.pending
                     |> Map.partition (fun _ pending ->
@@ -674,7 +742,7 @@ module internal ClientNotifications =
                         | _ -> false)
 
                 let feedback =
-                    (next.feedback, next.conversations)
+                    (ClientFeedback.resolve (requestOwner pending) next.feedback, next.conversations)
                     ||> Map.fold (fun feedback target _ ->
                         (feedback, [ PanelKind.Settings; PanelKind.ModelPicker ])
                         ||> List.fold (fun feedback panel ->
@@ -694,7 +762,7 @@ module internal ClientNotifications =
                                     panel.request
                                     |> Option.filter (fun request ->
                                         request <> id && not (retired.ContainsKey request))
-                                notice = Some ClientFeedback.defaultsSavedNotice })
+                                notice = Some notice })
                         next
 
                 let configured =
@@ -718,7 +786,11 @@ module internal ClientNotifications =
                     { configured with
                         conversations = conversations
                         pending = remaining
-                        feedback = feedback }
+                        feedback =
+                            if reload || settings.notices.IsSome then
+                                ClientFeedback.progress notice feedback
+                            else
+                                feedback }
 
                 match pending.context with
                 | RequestContext.DetailSettingsSave SettingsSaveDestination.Parent when
@@ -841,19 +913,29 @@ module internal ClientNotifications =
                     pending = state.pending.Remove id }
 
             match reply with
+            | HistoryReply.Context breakdown ->
+                ClientPanels.reply
+                    pending
+                    id
+                    (fun panel ->
+                        { panel with
+                            request = None
+                            notice = None
+                            state = PanelState.Context(Some breakdown) })
+                    next,
+                []
             | HistoryReply.InputDraft draft ->
                 let version =
                     next.interaction.editors.TryFind(EditorKey.composer pending.target false)
                     |> Option.map (fun editor -> editor.Version, editor.Text)
                     |> Option.defaultValue (0L, "")
 
-                let unchanged = pending.context = RequestContext.PrepareRewind version
-
-                match pending.request with
-                | Request.ReadHistory(_,
+                match pending.context, pending.request with
+                | RequestContext.PrepareRewind(editorVersion, text),
+                  Request.ReadHistory(_,
                                       { session = session
                                         view = HistoryReadView.InputDraft input }) when
-                    unchanged
+                    (editorVersion, text) = version
                     && pending.current
                     && pending.target = next.selected
                     && (next.panel |> Option.exists (ClientPanels.matchesRequest pending id))
@@ -1010,7 +1092,7 @@ module internal ClientNotifications =
                             { next with
                                 feedback = requestFeedback pending id reason next },
                             []
-                        | Some snapshot -> receivedSession snapshot next
+                        | Some snapshot -> receivedSession false snapshot next
             else
                 match pending.request with
                 | Request.Sessions(_, query) when pending.current ->
@@ -1232,7 +1314,7 @@ module internal ClientNotifications =
                 sessionInstance = Some host.instance },
             []
         | Notification.Session snapshot ->
-            let next, effects = receivedSession snapshot state
+            let next, effects = receivedSession true snapshot state
 
             // An idle or closed Session can retire live work even when a settling notification was missed.
             let next =
@@ -1241,11 +1323,25 @@ module internal ClientNotifications =
                     updateRecords snapshot.session (fun records -> { records with liveTasks = Set.empty }) next
                 | _ -> next
 
+            let next, refresh =
+                if
+                    (conversation next).session = Some snapshot.session
+                    && (state.sessions.TryFind snapshot.session
+                        |> Option.forall (fun prior ->
+                            prior.head <> snapshot.head
+                            || prior.context <> snapshot.context
+                            || prior.tokens_charged <> snapshot.tokens_charged
+                            || prior.binding <> snapshot.binding))
+                then
+                    requestContext next
+                else
+                    next, []
+
             // A step that stops without a stored turn, such as an interrupted request, ends here.
             if snapshot.stepping then
-                next, effects
+                next, effects @ refresh
             else
-                settleStep snapshot.session (Some "Stopped.") next, effects
+                settleStep snapshot.session (Some "Stopped.") next, effects @ refresh
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
         | Notification.Problem problem -> receivedProblem problem state
         | Notification.StartupNotice(instance, index, text) ->

@@ -20,6 +20,7 @@ type ClientOperation =
     | ChannelAnswer
     | DeleteSession
     | History
+    | Context
     | Configuration
     | SessionMetadata
     | Search
@@ -48,6 +49,7 @@ type ClientOperation =
     static member ofHistory(request: HistoryRead) =
         match request.view with
         | HistoryReadView.InputDraft _ -> ClientOperation.Control
+        | HistoryReadView.Context -> ClientOperation.Context
         | HistoryReadView.RecordText _ -> ClientOperation.RecordText
         | HistoryReadView.Conversation query when query.query.IsSome -> ClientOperation.Search
         | HistoryReadView.Conversation _ -> ClientOperation.History
@@ -96,12 +98,16 @@ type ClientCondition =
       dismissed: bool
       order: int64 }
 
+type ClientProgress = { text: string; details: bool }
+
 type ClientFeedback =
     { conditions: Map<FeedbackOwner, ClientCondition>
       actionOwner: FeedbackOwner option
       current: FeedbackOwner option
-      transient: string option
+      progress: ClientProgress option
       sequence: int64 }
+
+    member this.transient = this.progress |> Option.map _.text
 
     member this.notice =
         this.current
@@ -124,7 +130,7 @@ module ClientFeedback =
         { conditions = Map.empty
           actionOwner = None
           current = None
-          transient = None
+          progress = None
           sequence = 0L }
 
     let report owner occurrence target text feedback =
@@ -144,13 +150,22 @@ module ClientFeedback =
         { feedback with
             conditions = feedback.conditions.Add(owner, condition)
             sequence = sequence
-            transient = None }
+            progress = None }
 
     let resolve owner feedback =
         { feedback with
             conditions = feedback.conditions.Remove owner }
 
-    let progress text feedback = { feedback with transient = Some text }
+    let progress text feedback =
+        { feedback with
+            progress = Some { text = text; details = true } }
+
+    let permissionMode (mode: SessionPermissionMode) feedback =
+        { feedback with
+            progress =
+                Some
+                    { text = sprintf "Permission mode: %s." mode.key
+                      details = false } }
 
     let dismiss feedback =
         match feedback.current with
@@ -159,8 +174,8 @@ module ClientFeedback =
                 conditions =
                     feedback.conditions
                     |> Map.change owner (Option.map (fun c -> { c with dismissed = true }))
-                transient = None }
-        | None -> { feedback with transient = None }
+                progress = None }
+        | None -> { feedback with progress = None }
 
     let selectWhere visible target feedback =
         let priority owner condition =

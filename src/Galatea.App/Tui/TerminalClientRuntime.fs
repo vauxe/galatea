@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
@@ -48,7 +49,9 @@ module internal TerminalClientRuntime =
             reconnect: SemaphoreSlim,
             pendingChanged: SemaphoreSlim,
             createAvatar: AvatarOptions -> (unit -> unit) -> AvatarView,
-            ?readPathPicker: PathPickerRead -> CancellationToken -> Result<PathPickerReadResult, string>
+            ?readPathPicker: PathPickerRead -> CancellationToken -> Result<PathPickerReadResult, string>,
+            ?runExternalEditor: (string * string) -> CancellationToken -> Task<Result<string, string>>,
+            ?readClipboardImage: CancellationToken -> Task<Result<(string * string) option, string>>
         ) =
         // Workers may finish after the caller disposes the cancellation source.
         let cancellation = lifetime.Token
@@ -67,20 +70,22 @@ module internal TerminalClientRuntime =
         let ready =
             TaskCompletionSource<UiApp>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        let enqueue (cancellation: CancellationToken) action =
+        let runExternalEditor = defaultArg runExternalEditor ClientExternalEditor.run
+
+        let enqueue (token: CancellationToken) action =
             task {
                 try
-                    let! ui = ready.Task.WaitAsync cancellation
+                    let! ui = ready.Task.WaitAsync token
 
                     let! _ =
                         ui.PostAsync(
                             (fun () ->
                                 if not stopped then
                                     action ()),
-                            cancellation
+                            token
                         )
 
-                    return ()
+                    ()
                 with :? OperationCanceledException when lifetime.IsCancellationRequested ->
                     ()
             }
@@ -113,12 +118,43 @@ module internal TerminalClientRuntime =
         let shells = Dictionary<string, UserShell>()
         let shellTasks = ResizeArray<Task>()
         let backgroundTasks = ResizeArray<Task>()
+        let ownedAttachments = ConcurrentDictionary<string, unit>()
+        let readClipboardImage = defaultArg readClipboardImage ClientClipboard.readImage
 
         let trackBackground (work: Task) =
             backgroundTasks.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
             |> ignore
 
             backgroundTasks.Add work
+
+        let deleteAttachment path =
+            try
+                ClientClipboard.deleteStaged path
+                ownedAttachments.TryRemove path |> ignore
+                Ok()
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException as error -> Error error
+
+        let readAttachment id =
+            Task.Run(
+                Func<Task>(fun () ->
+                    task {
+                        let! selected = readClipboardImage cancellation
+
+                        let result =
+                            selected
+                            |> Result.map (
+                                Option.map (fun (path, label) ->
+                                    ownedAttachments.TryAdd(path, ()) |> ignore
+
+                                    { id = id; path = path; label = label })
+                            )
+
+                        do! postAsync (ClientEvent.AttachmentRead(id, result))
+                    })
+            )
+            |> trackBackground
 
         let pathPickerWork =
             Channel.CreateBounded<string * PathPickerRead>(
@@ -677,10 +713,32 @@ module internal TerminalClientRuntime =
                 | true, shell -> shell.Interrupt()
                 | _ -> ()
             | ClientEffect.OpenLink target -> openLink target
+            | ClientEffect.ReadAttachment id -> readAttachment id
+            | ClientEffect.ReleaseAttachments paths ->
+                for path in paths do
+                    if
+                        ownedAttachments.ContainsKey path
+                        && not (ClientDrafts.holdsAttachment path state)
+                    then
+                        match deleteAttachment path with
+                        | Ok() -> ()
+                        | Error error -> act (ClientAction.Notice("Could not remove staged image. " + error.Message))
+            | ClientEffect.OpenExternalEditor(key, version, text, extension) ->
+                app
+                |> Option.iter (fun ui ->
+                    ui.Suspend(fun token ->
+                        task {
+                            let! result = runExternalEditor (text, extension) token
+                            return fun () -> post (ClientEvent.ExternalEditFinished(key, version, result))
+                        }))
             | ClientEffect.Reconnect ->
                 if reconnect.CurrentCount = 0 then
                     reconnect.Release() |> ignore
             | ClientEffect.FocusNext -> app |> Option.iter _.FocusNext()
+            | ClientEffect.NotifyAttention message ->
+                app
+                |> Option.iter (fun ui ->
+                    ui.NotifyAttention(message, forceBell = (state.preferences.notifications = NotificationMode.Bell)))
             | ClientEffect.PanAvatar(width, height, dx, dy) ->
                 match avatar, state.interaction.avatar with
                 | Some(view, _), Some interaction ->
@@ -950,6 +1008,8 @@ module internal TerminalClientRuntime =
                     reconcileSize ()
                     publishAvatar ()
 
+            ui.FocusChanged <- ClientEvent.TerminalFocusChanged >> post
+
             ui.UserActivity <- fun () -> avatar |> Option.iter (fun (view, _) -> view.NotifyUserActivity())
 
             ui.FrameDrawn <-
@@ -1057,9 +1117,10 @@ module internal TerminalClientRuntime =
                     let uiRun = ui.RunAsync cancellation
                     ready.TrySetResult ui |> ignore
                     do! uiRun
+                with
+                | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
                 // boundary: Client runtime captures UI failure so owned background tasks cancel and join before rethrowing.
-                with error ->
-                    failure <- Some error
+                | error -> failure <- Some error
 
                 stopped <- true
                 sender |> Option.iter _.Close()
@@ -1089,6 +1150,11 @@ module internal TerminalClientRuntime =
 
                 referenceSearches.Clear()
                 pulseWake.Dispose()
+
+                for path in ownedAttachments.Keys do
+                    match deleteAttachment path with
+                    | Error error when failure.IsNone -> failure <- Some error
+                    | _ -> ()
 
                 if not (obj.ReferenceEquals(connection, initialConnection)) then
                     do! connection.Close()

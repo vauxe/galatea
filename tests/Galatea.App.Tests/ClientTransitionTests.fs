@@ -380,6 +380,242 @@ let tests =
                             (LocalPaths.find path "" System.Threading.CancellationToken.None)
                             "path lookup does not enumerate an invalid directory"
 
+                testCase "external editor completion preserves a newer revision"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let key = EditorKey.Message "main"
+                    let original = TextEditor "original"
+                    let initial = withEditor key original initial
+                    let editing, effects = apply ClientAction.OpenExternalEditor initial
+
+                    Expect.contains
+                        effects
+                        (ClientEffect.OpenExternalEditor(key, original.Version, "original", ".md"))
+                        "the editor captures a draft revision"
+
+                    let newer = original.Replace "newer"
+                    let editing, _ = apply (ClientAction.SetEditor(key, newer)) editing
+
+                    let updated, _ =
+                        ClientTransition.update
+                            (ClientEvent.ExternalEditFinished(key, original.Version, Ok "edited"))
+                            editing
+
+                    Expect.equal (ClientState.composerEditor updated).Text "newer" "a late edit keeps newer typing"
+
+                    Expect.stringContains
+                        (defaultArg updated.notice "")
+                        "Kept the current draft"
+                        "a stale edit has feedback"
+
+                testCase "external editor is disabled by a panel or exit drain"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let covered, _ = apply (ClientAction.OpenPanel PanelKind.Help) initial
+                    let exiting, _ = apply (ClientAction.SetExiting true) initial
+
+                    for state, reason in
+                        [ covered, "Close the current panel first."
+                          exiting, "Exiting; cannot open external editor." ] do
+                        Expect.equal
+                            (CommandAvailability.reason state ClientAction.OpenExternalEditor)
+                            (Some reason)
+                            "command palette reports the restriction"
+
+                        let refused, effects = apply ClientAction.OpenExternalEditor state
+                        Expect.isEmpty effects "direct dispatch launches no editor"
+                        Expect.equal refused.notice (Some reason) "keyboard action reports the same reason"
+
+                testCase "external editor applies CRLF and CR as one LF edit"
+                <| fun () ->
+                    let key = EditorKey.Message "main"
+                    let original = TextEditor "original"
+
+                    let editing, _ =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor key original
+                        |> apply ClientAction.OpenExternalEditor
+
+                    let updated, _ =
+                        ClientTransition.update
+                            (ClientEvent.ExternalEditFinished(key, original.Version, Ok "first\r\nsecond\rthird\n"))
+                            editing
+
+                    let editor = ClientState.composerEditor updated
+                    Expect.equal editor.Text "first\nsecond\nthird\n" "the composer receives LF"
+                    Expect.equal (editor.Undo()).Text original.Text "one undo restores the previous draft"
+
+                testCase "Context refreshes after Manage tools and keeps its latest read through compaction"
+                <| fun () ->
+                    let receive notification state =
+                        ClientTransition.update (ClientEvent.Received notification) state
+
+                    let readId effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.Context })) -> Some id
+                            | _ -> None)
+
+                    let attached =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> receive (Notification.Session session)
+                        |> fst
+
+                    let opened, effects = apply (ClientAction.OpenPanel PanelKind.Context) attached
+                    let initial = readId effects
+                    let tools, _ = apply ClientAction.BrowseTools opened
+
+                    Expect.equal
+                        (tools.panel |> Option.map _.name)
+                        (Some PanelKind.Tools)
+                        "the Tools panel covers Context"
+
+                    let returned, effects = apply ClientAction.ClosePanel tools
+                    let refreshed = readId effects
+                    Expect.notEqual refreshed initial "returning from Tools requests a fresh breakdown"
+
+                    let prior, latest, id =
+                        ([ { session with head = Some "new-head" }
+                           { session with
+                               head = Some "new-head"
+                               binding =
+                                   { session.binding with
+                                       tools = [ "read" ] } }
+                           { session with
+                               head = Some "new-head"
+                               binding =
+                                   { session.binding with
+                                       tools = [ "read" ] }
+                               tokens_charged = 10L } ]
+                         |> List.fold
+                             (fun (previous, state, id) snapshot ->
+                                 let next, effects = receive (Notification.Session snapshot) state
+                                 let newer = readId effects
+                                 Expect.notEqual newer id "Session changes supersede the outstanding read"
+                                 id :: previous, next, newer)
+                             ([ initial ], returned, refreshed))
+
+                    let compacting, effects = apply ClientAction.CompactContext latest
+
+                    let compact =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(id, ControlRequest.Compact "s")) -> Some id
+                            | _ -> None)
+
+                    Expect.equal
+                        (compacting.panel |> Option.bind _.request)
+                        (Some id)
+                        "Compact preserves the active read"
+
+                    let context read value =
+                        receive (Notification.History(read, HistoryReply.Context value)) >> fst
+
+                    let newest =
+                        { QueryResponseFixtures.context with
+                            mcp_tools_tokens = 0L }
+
+                    let resolved = context id newest compacting
+
+                    let resolved, _ =
+                        receive (Notification.Accepted(compact, "s", "compact", 0L)) resolved
+
+                    let final =
+                        (resolved, prior)
+                        ||> List.fold (fun state old -> context old QueryResponseFixtures.context state)
+
+                    match final.panel with
+                    | Some { state = PanelState.Context actual
+                             request = None } ->
+                        Expect.equal actual (Some newest) "stale reads cannot replace the breakdown"
+                    | other -> failtestf "Expected the Context panel, got %A" other
+
+                testCase "reload dispatches a settings request and displays the result"
+                <| fun () ->
+                    let initial =
+                        { ClientState.create (absolutePath "/project") "main" with
+                            connected = true }
+
+                    let reload =
+                        ClientCommands.root |> List.find (fun command -> command.name = "reload")
+
+                    let pending, effects = apply reload.action initial
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Reload)) -> Some id
+                            | _ -> None)
+
+                    let next, _ =
+                        ClientTransition.update
+                            (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
+                            pending
+
+                    Expect.equal
+                        next.feedback.transient
+                        (Some "Reloaded MCP servers and Skills.")
+                        "reload confirms success"
+
+                testCase "draft Plan survives message acceptance until the Session binding arrives"
+                <| fun () ->
+                    let editor = TextEditor("draft kept while changing mode")
+
+                    let initial =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor (EditorKey.Message "main") editor
+
+                    let draft, _ = apply ClientAction.TogglePlanMode initial
+
+                    Expect.equal
+                        draft.feedback.transient
+                        (Some "Permission mode: plan.")
+                        "draft mode change has feedback"
+
+                    Expect.equal
+                        (ClientState.composerEditor draft).Text
+                        editor.Text
+                        "switching mode preserves typed text"
+
+                    let pending, effects =
+                        ClientDrafts.submitDraft
+                            "send"
+                            "main"
+                            (EditorKey.Message "main")
+                            editor.Text
+                            editor.Version
+                            draft
+
+                    match (message effects).target with
+                    | MessageTarget.Selector(_, setup) ->
+                        Expect.equal
+                            setup.permission_mode
+                            (Some SessionPermissionMode.Plan)
+                            "Plan goes with the first message"
+                    | _ -> failtest "expected the draft target"
+
+                    let accepted, _ =
+                        ClientTransition.update
+                            (ClientEvent.Received(Notification.Accepted("send", session.session, "input", 1L)))
+                            pending
+
+                    Expect.equal
+                        (ClientState.permissionMode None accepted)
+                        SessionPermissionMode.Plan
+                        "accepted draft still displays Plan"
+
+                    let observed, _ =
+                        ClientTransition.update (ClientEvent.Received(Notification.Session session)) accepted
+
+                    Expect.equal
+                        (ClientState.permissionMode None observed)
+                        session.binding.permission_mode
+                        "the actual binding takes over"
+
+                    Expect.isNone
+                        (ClientState.conversation observed).setup.permissionMode
+                        "the draft binding is retired"
+
                 testCase "rewind preparation restores complete input only after acceptance and keeps newer drafts"
                 <| fun () ->
                     let step event state = ClientTransition.update event state

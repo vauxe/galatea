@@ -24,6 +24,7 @@ let private toolItem id kind sequence state text =
       parts = []
       availability = None
       partCount = None
+      diff = None
       fullText = Map.empty
       metadata = None }
 
@@ -728,6 +729,7 @@ let tests =
                     let recovered =
                         { surface = ActiveSurface.Session "main"
                           editor = Galatea.Terminal.TextEditor("same text")
+                          attachments = []
                           admission = AdmissionState.Unknown }
 
                     current <-

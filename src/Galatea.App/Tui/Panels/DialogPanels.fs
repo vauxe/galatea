@@ -2,8 +2,8 @@ namespace Galatea.Tui
 
 open System
 open System.Collections.Generic
-open Galatea.Terminal
 open Galatea.Protocol
+open Galatea.Terminal
 
 open PanelControls
 
@@ -64,3 +64,54 @@ module internal NoticePanel =
                   | _ -> ()
 
           yield (renderMenuHint frame "Esc back") ]
+
+module internal HelpPanel =
+    let view (frame: PanelRenderFrame) =
+        let display = renderDisplay frame
+
+        [ yield (display ReaderSlot.Help "" TerminalHelp.content)
+          yield (renderMenuHint frame "↑↓ scroll · Esc close") ]
+
+module internal RenamePanel =
+    let view (frame: PanelRenderFrame) =
+        let state = frame.state
+        let dispatch = renderDispatch frame
+        let draft = renderDraftFor frame PanelField.SessionTitle
+        let button = renderButton frame
+
+        let renameSession () =
+            dispatch (ClientAction.SubmitSessionTitle)
+
+        [ yield
+              (text (
+                  "Current Session: "
+                  + (ClientState.selectedSession state
+                     |> Option.map SessionDisplay.snapshot
+                     |> Option.defaultValue "New session")
+              ))
+
+          yield (renderEntryAccept frame "Title" PanelField.SessionTitle draft renameSession)
+          yield (button PanelButton.Rename "Rename" renameSession) ]
+
+module internal ClosePanel =
+    let view (frame: PanelRenderFrame) =
+        let state = frame.state
+        let button = renderButton frame
+        let dispatch = renderDispatch frame
+
+        [ yield (renderKvGrid frame [ "Session", emphasized (ClientChrome.identity 48 state) ])
+          yield (renderMenuHint frame "Stops active work and child Sessions; conversation history stays saved.")
+          yield (button PanelButton.CloseSession "Close Session" (fun () -> dispatch ClientAction.ConfirmCloseSession))
+          yield (renderMenuHint frame "Enter confirm · Esc cancel") ]
+
+module internal LeavePanel =
+    let view (frame: PanelRenderFrame) =
+        let button = renderButton frame
+        let dispatch = renderDispatch frame
+
+        [ Ui.wrapped "Background tasks are still running. You can reattach later with galatea attach."
+          Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
+          buttons
+              [ button PanelButton.KeepWork "Leave running" (fun () -> dispatch (ClientAction.Leave false))
+                button PanelButton.StopWork "Stop tasks & exit" (fun () -> dispatch (ClientAction.Leave true)) ]
+          renderMenuHint frame "Enter confirm · Esc cancel" ]

@@ -12,6 +12,7 @@ open Galatea.Agent
 open Galatea.App.Backend
 open Galatea.App.Common
 open Galatea.App.Fixtures
+open Galatea.App.Tools
 open Galatea.App.Transport
 open Galatea.Protocol
 open Galatea.TestSupport
@@ -43,7 +44,10 @@ let private profileTests =
         [ testCase "YAML CRUD preserves exact Markdown and hot-reads external edits"
           <| fun () ->
               withDirectorySync "roles-" (fun root ->
-                  let first = profile "editor" " \r\n# 编辑\n\n---\n"
+                  let first =
+                      { profile "editor" " \r\n# 编辑\n\n---\n" with
+                          permission_mode = Some SessionPermissionMode.Plan }
+
                   Expect.equal (Profiles.list root |> ok) [] "initially empty"
                   Expect.equal (Profiles.save root first |> ok) first "saved"
                   Expect.equal (Profiles.get root first.name |> ok) first "Unicode metadata and body round-trip"
@@ -1182,6 +1186,7 @@ let private channelStoreTests =
 let private channelToolTests =
     let context root session : ToolContext =
         { session = SessionId session
+          turn = MessageId "turn"
           settings =
             { providerProfile = None
               instructions = None
@@ -1455,10 +1460,12 @@ let private factory tools responder : ServiceFactory =
             Ok
                 { model = fun _ -> { stream = responder }
                   tools = tools
+                  planTools = []
                   childTools = []
                   writableChildTools = []
                   stop = fun _ _ _ -> Task.FromResult(Ok())
-                  onSessionCleared = ignore
+                  liveTools = None
+                  fileTracker = FileTracker()
                   notices = []
                   close = fun () -> Task.CompletedTask }
         )

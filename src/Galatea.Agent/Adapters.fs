@@ -41,6 +41,7 @@ type ToolScope =
 type ToolContext =
     {
         session: SessionId
+        turn: MessageId
         settings: Settings
         /// The Session working directory; relative paths resolve against it.
         directory: string
@@ -58,6 +59,18 @@ type ToolContext =
         save: string -> byte array -> FileRef
     }
 
+    member context.CommitIfActive(commit: unit -> unit) =
+        let mutable committed = false
+
+        context.commitObservation (fun () ->
+            commit ()
+            committed <- true)
+
+        if committed then
+            Ok()
+        else
+            Error "The calling turn is no longer active."
+
 type ToolAdapter =
     {
         spec: ToolSpec
@@ -69,6 +82,19 @@ type ToolAdapter =
         target: ToolScope -> string -> Result<Target, string>
         run: ToolContext -> string -> CancellationToken -> Task<Outcome>
     }
+
+module ToolAdapter =
+    let private mcpMarker = "MCP ("
+
+    let mcpSource prefix = mcpMarker + prefix + ")"
+
+    let internal mcpPrefix (adapter: ToolAdapter) =
+        let source = adapter.source
+
+        if source.StartsWith(mcpMarker, StringComparison.Ordinal) && source.EndsWith(')') then
+            Some(source.Substring(mcpMarker.Length, source.Length - mcpMarker.Length - 1))
+        else
+            None
 
 [<RequireQualifiedAccess>]
 type Verdict =
@@ -93,12 +119,20 @@ type Event =
     | Retry of SessionId * attempt: int * delay: TimeSpan * reason: string
     | SessionChanged of SessionId
 
+type ToolSnapshot =
+    { tools: ToolAdapter list
+      planTools: ToolAdapter list
+      childTools: ToolAdapter list
+      writableChildTools: ToolAdapter list }
+
 type HostConfig =
     {
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
+        planTools: ToolAdapter list
         childTools: ToolAdapter list
         writableChildTools: ToolAdapter list
+        toolSnapshot: (unit -> ToolSnapshot) option
         childDirectory: string -> string -> Result<string, string>
         instructions: Session -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
@@ -126,8 +160,10 @@ module HostConfig =
     let defaults model tools =
         { model = model
           tools = tools
+          planTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
           childTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
           writableChildTools = []
+          toolSnapshot = None
           childDirectory = fun _ _ -> Error "Writable child Sessions are unavailable."
           instructions = fun _ -> ""
           stop = fun _ _ _ -> Task.FromResult(Ok())

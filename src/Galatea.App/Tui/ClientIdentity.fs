@@ -62,6 +62,7 @@ type PanelKind =
     | Search
     | PromptHistory
     | Status
+    | Context
     | Question
     | Tools
     | Call
@@ -89,6 +90,7 @@ type PanelKind =
         | PanelKind.Search -> "search"
         | PanelKind.PromptHistory -> "prompt-history"
         | PanelKind.Status -> "status"
+        | PanelKind.Context -> "context"
         | PanelKind.Question -> "question"
         | PanelKind.Tools -> "tools"
         | PanelKind.Call -> "call"
@@ -102,7 +104,10 @@ type PanelKind =
         | PanelKind.Rewind -> "rewind"
 
 module internal InspectorDeck =
-    let tabs = [| PanelKind.Status, "Status"; PanelKind.Settings, "Config" |]
+    let tabs =
+        [| PanelKind.Status, "Status"
+           PanelKind.Context, "Context"
+           PanelKind.Settings, "Config" |]
 
 [<RequireQualifiedAccess>]
 type PanelListSlot =
@@ -402,6 +407,7 @@ type PanelField =
     | Default of SettingField
     | Session of SettingField
     | Avatar of AvatarSettingField
+    | Notifications
     | CapabilityQuery
     | CustomModel
     | SessionTitle
@@ -422,6 +428,7 @@ type PanelField =
         | PanelField.Default field -> "default:" + field.key
         | PanelField.Session field -> "session:" + field.key
         | PanelField.Avatar field -> "avatar:" + field.key
+        | PanelField.Notifications -> "notifications"
         | PanelField.CapabilityQuery -> "capability-query"
         | PanelField.CustomModel -> "custom-model"
         | PanelField.SessionTitle -> "title"
@@ -439,7 +446,8 @@ type PanelField =
         match this with
         | PanelField.Session SettingField.Provider
         | PanelField.Default SettingField.Provider
-        | PanelField.Avatar AvatarSettingField.Display -> true
+        | PanelField.Avatar AvatarSettingField.Display
+        | PanelField.Notifications -> true
         | _ -> false
 
     member this.searchLike =
@@ -611,6 +619,7 @@ type PanelButton =
     | CloseSession
     | MoreResults
     | LoadArguments
+    | LoadDiff
     | CopyArguments
     | CopyOutput
     | CopyMarkdown
@@ -621,6 +630,7 @@ type PanelButton =
     | Reconnect
     | NextQuestion
     | Rename
+    | RewindConversation
     | ForkBeforePrompt
     | LoadOlderTurns
     | OpenAttentionReason
@@ -638,6 +648,8 @@ type PanelButton =
     | PathSelectFolder
     | PathClear
     | Tab of PanelKind
+    | CompactContext
+    | ManageTools
     | LoadPartText of string * int
     | CopyPartText of string * int
     | RestoreRecovered of string
@@ -694,6 +706,7 @@ type PanelButton =
         | PanelButton.CloseSession -> "close-session"
         | PanelButton.MoreResults -> "more-results"
         | PanelButton.LoadArguments -> "load-arguments"
+        | PanelButton.LoadDiff -> "load-diff"
         | PanelButton.CopyArguments -> "copy-arguments"
         | PanelButton.CopyOutput -> "copy-output"
         | PanelButton.CopyMarkdown -> "copy-markdown"
@@ -704,12 +717,15 @@ type PanelButton =
         | PanelButton.Reconnect -> "reconnect"
         | PanelButton.NextQuestion -> "next-question"
         | PanelButton.Rename -> "rename"
+        | PanelButton.RewindConversation -> "rewind-conversation"
         | PanelButton.ForkBeforePrompt -> "fork-before-prompt"
         | PanelButton.LoadOlderTurns -> "load-older-turns"
         | PanelButton.OpenAttentionReason -> "open-attention-reason"
         | PanelButton.FollowUpParent -> "follow-up-parent"
         | PanelButton.MoreSessions -> "more-sessions"
         | PanelButton.OpenParent -> "open-parent"
+        | PanelButton.CompactContext -> "compact-context"
+        | PanelButton.ManageTools -> "manage-tools"
         | PanelButton.MoreCapabilities -> "more-capabilities"
         | PanelButton.RefreshCapabilities -> "refresh-capabilities"
         | PanelButton.KeepWork -> "keep-work"

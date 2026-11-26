@@ -10,6 +10,7 @@ type TerminalLayout =
     { headerRows: int
       composerRows: int
       composerGapRows: int
+      attachmentRows: int
       supportingRows: int
       bottomPaddingRows: int
       minimumRows: int
@@ -39,6 +40,7 @@ module TerminalLayout =
         | PanelKind.Search
         | PanelKind.PromptHistory
         | PanelKind.Status
+        | PanelKind.Context
         | PanelKind.Tools
         | PanelKind.Help
         | PanelKind.Notice -> PanelSurface.BottomSheet
@@ -80,6 +82,7 @@ module TerminalLayout =
         { headerRows = 0
           composerRows = composerRows
           composerGapRows = composerGapRows
+          attachmentRows = 0
           supportingRows = supportingRows
           bottomPaddingRows = bottomPaddingRows
           minimumRows = max 6 (essentialRows + 2)

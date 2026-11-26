@@ -56,11 +56,14 @@ type CallRecord =
       arguments_complete: bool
       subject: string option }
 
+type TextPreview = { text: string; complete: bool }
+
 /// The capped preview of a finished tool call.
 type OutcomeRecord =
     { kind: OutcomeKind
       text: string
-      complete: bool }
+      complete: bool
+      diff: TextPreview option }
 
 [<RequireQualifiedAccess>]
 type ToolReply =
@@ -71,8 +74,6 @@ type PartsPreview =
     { parts: HistoryPart list
       part_count: int
       complete: bool }
-
-type TextPreview = { text: string; complete: bool }
 
 [<RequireQualifiedAccess>]
 type MessageContent =

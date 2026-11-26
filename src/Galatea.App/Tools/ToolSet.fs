@@ -15,7 +15,9 @@ type internal ToolSetOptions =
         mcpEnvironment: Set<string> -> string -> bool
         /// The `read` adapter with the host's image support.
         fileRead: FileTracker -> ToolAdapter
+        webRedirectDecision: Settings -> Uri -> Decision
         prepareImage: byte array -> Result<string * byte array, string>
+        hooks: unit -> HooksConfiguration
         mcp: McpMountOptions list
         /// Directories whose subdirectories hold `SKILL.md` files.
         skillDirectories: string list
@@ -23,106 +25,258 @@ type internal ToolSetOptions =
 
 /// The host's tool adapters and the owner of their live resources (MCP connections).
 type internal ToolSet =
-    {
-        tools: ToolAdapter list
-        childTools: ToolAdapter list
-        writableChildTools: ToolAdapter list
-        /// Optional MCP servers that did not start, and skipped Skills.
-        notices: string list
-        onSessionCleared: SessionId -> unit
-        close: unit -> Task
-    }
+    { snapshot: unit -> ToolSnapshot
+      getNotices: unit -> string list
+      fileTracker: FileTracker
+      reload:
+          McpMountOptions list
+              -> (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task)
+              -> CancellationToken
+              -> Task<Result<string list, string>>
+      close: unit -> Task }
+
+    member this.tools = (this.snapshot ()).tools
+    member this.planTools = (this.snapshot ()).planTools
+    member this.childTools = (this.snapshot ()).childTools
+    member this.writableChildTools = (this.snapshot ()).writableChildTools
+    member this.notices = this.getNotices ()
 
     interface IAsyncDisposable with
         member this.DisposeAsync() = ValueTask(this.close ())
 
 module internal ToolSet =
-    let private closeAll (mounts: McpToolAdapters.Mount list) =
-        fun () ->
-            task {
-                let! failures =
-                    mounts
-                    |> List.mapi (fun index mount -> $"MCP mount %d{index}", mount.close)
-                    |> ResourceCleanup.close ResourceCleanup.timeout
+    type private Active =
+        { snapshot: ToolSnapshot
+          mounts: Map<McpMountOptions, McpToolAdapters.Mount>
+          notices: string list }
 
-                if not failures.IsEmpty then
-                    raise (IOException(String.concat "\n" failures))
-            }
-            :> Task
+    let private closeAll mounts =
+        mounts
+        |> List.map (fun (options: McpMountOptions, mount: McpToolAdapters.Mount) ->
+            "MCP " + options.prefix, mount.close)
+        |> ResourceCleanup.close ResourceCleanup.timeout
 
-    let private mountAll environment prepareImage (options: McpMountOptions list) (cancellation: CancellationToken) =
-        let rec collect mounted notices remaining =
-            task {
-                match remaining with
-                | [] -> return Ok(List.rev mounted, List.rev notices)
-                | (mount: McpMountOptions) :: rest ->
-                    let! result =
+    let private close mounts =
+        task {
+            let! failures = closeAll mounts
+
+            if not failures.IsEmpty then
+                raise (IOException(String.concat "\n" failures))
+        }
+        :> Task
+
+    let create (options: ToolSetOptions) (cancellation: CancellationToken) =
+        let tracker = FileTracker()
+
+        let readers = [ options.fileRead tracker ]
+
+        let files = readers @ [ FileTools.edit tracker; FileTools.write tracker ]
+
+        let web = WebFetchTool.create options.webRedirectDecision
+
+        let shell =
+            ShellTool.create options.shell options.shellEnvironment (ShellAccess.Workspace NetworkAccess.Offline)
+
+        let offline =
+            ShellTool.create options.shell options.shellEnvironment ShellAccess.ReadOnly
+
+        let writable =
+            ShellTool.create options.shell options.shellEnvironment ShellAccess.ChildWorkspace
+
+        let build skill external =
+            let skills = Option.toList skill
+            let tools = files @ [ web; shell ] @ skills @ external
+
+            match
+                (tools |> List.map _.spec) @ Host.BuiltInTools
+                |> List.countBy _.name
+                |> List.tryFind (fun (_, count) -> count > 1)
+            with
+            | Some(name, _) -> Error $"Two tools are named %s{name}."
+            | None ->
+                let decorate adapter =
+                    { adapter with
+                        run =
+                            fun context arguments cancellation ->
+                                (HookRunner.decorate (options.hooks ()) adapter).run context arguments cancellation }
+
+                Ok
+                    { tools = List.map decorate tools
+                      planTools = readers @ [ web; offline ] @ skills @ external
+                      childTools = readers @ [ offline ] @ skills
+                      writableChildTools = files @ [ writable ] @ skills }
+
+        let mutable active =
+            { snapshot =
+                { tools = []
+                  planTools = []
+                  childTools = []
+                  writableChildTools = [] }
+              mounts = Map.empty
+              notices = [] }
+
+        let read () = Volatile.Read(&active)
+        let reloadGate = AsyncResourceGate(CancellationToken.None)
+
+        let forceRetirement =
+            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let retiring = ResizeArray<Task<string list>>()
+
+        let completedRetirements () =
+            [ for index in retiring.Count - 1 .. -1 .. 0 do
+                  let retirement = retiring[index]
+
+                  if retirement.IsCompleted then
+                      retiring.RemoveAt index
+                      yield! retirement.GetAwaiter().GetResult() ]
+
+        let reload next (publish: ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) cancellation =
+            reloadGate.Run(
+                cancellation,
+                fun token ->
+                    let previous = read ()
+                    let opened = ResizeArray<McpMountOptions * McpToolAdapters.Mount>()
+
+                    let rec mount mounts notices =
+                        function
+                        | [] -> Task.FromResult(Ok(mounts, List.rev notices))
+                        | (optionsForMount: McpMountOptions) :: rest ->
+                            task {
+                                token.ThrowIfCancellationRequested()
+
+                                match previous.mounts.TryFind optionsForMount with
+                                | Some existing -> return! mount ((optionsForMount, existing) :: mounts) notices rest
+                                | None ->
+                                    match!
+                                        McpToolAdapters.mount
+                                            options.mcpEnvironment
+                                            options.prepareImage
+                                            optionsForMount
+                                            token
+                                    with
+                                    | Ok mounted ->
+                                        opened.Add(optionsForMount, mounted)
+                                        return! mount ((optionsForMount, mounted) :: mounts) notices rest
+                                    | Error reason when optionsForMount.required ->
+                                        return Error $"Required MCP %s{optionsForMount.prefix}: %s{reason}"
+                                    | Error reason ->
+                                        return!
+                                            mount mounts ($"MCP %s{optionsForMount.prefix}: %s{reason}" :: notices) rest
+                            }
+
+                    task {
+                        let mutable committed = false
+
+                        let prepare () =
+                            task {
+                                match! mount [] [] next with
+                                | Error reason -> return Error reason
+                                | Ok(mounts, mcpNotices) ->
+                                    return
+                                        SkillTool.create options.skillDirectories
+                                        |> Result.bind (fun (skill, skillNotices) ->
+                                            build skill (mounts |> List.rev |> List.collect (snd >> _.tools))
+                                            |> Result.map (fun snapshot ->
+                                                { snapshot = snapshot
+                                                  mounts = Map.ofList mounts
+                                                  notices = skillNotices @ mcpNotices }))
+                            }
+
+                        let! outcome =
+                            task {
+                                try
+                                    match! prepare () with
+                                    | Error reason -> return Error reason
+                                    | Ok next ->
+                                        token.ThrowIfCancellationRequested()
+
+                                        let retired =
+                                            previous.mounts
+                                            |> Map.filter (fun options _ -> not (next.mounts.ContainsKey options))
+                                            |> Map.toList
+
+                                        let specs =
+                                            retired |> List.collect (fun (_, mount) -> mount.tools |> List.map _.spec)
+
+                                        let drained =
+                                            publish specs next.snapshot (fun () ->
+                                                Volatile.Write(&active, next)
+                                                committed <- true)
+
+                                        if not retired.IsEmpty then
+                                            retiring.Add(
+                                                task {
+                                                    let! ready = Task.WhenAny(drained, forceRetirement.Task)
+                                                    do! ready
+                                                    return! closeAll retired
+                                                }
+                                            )
+
+                                        return Ok(next.notices @ completedRetirements ())
+                                // boundary: A failed attempt owns the new mounts until it publishes the snapshot.
+                                with failure ->
+                                    if not committed then
+                                        do! close (List.ofSeq opened)
+
+                                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+                                    return raise failure
+                            }
+
+                        if Result.isError outcome then
+                            let! failures = closeAll (List.ofSeq opened)
+
+                            return
+                                outcome
+                                |> Result.mapError (fun reason -> String.concat "\n" (reason :: failures))
+                        else
+                            return outcome
+                    }
+            )
+
+        let closing =
+            lazy
+                (task {
+                    do! reloadGate.Close()
+                    let current = closeAll (Map.toList (read ()).mounts)
+
+                    let! retired =
                         task {
+                            let joined = Task.WhenAll retiring
+
                             try
-                                return! McpToolAdapters.mount environment prepareImage mount cancellation
-                            with :? OperationCanceledException as failure ->
-                                // Release the servers already mounted, then stop.
-                                do! closeAll mounted ()
-                                return raise failure
+                                return! joined.WaitAsync ResourceCleanup.timeout
+                            with :? TimeoutException ->
+                                forceRetirement.TrySetResult() |> ignore
+                                return! joined
                         }
 
-                    match result with
-                    | Ok value -> return! collect (value :: mounted) notices rest
-                    | Error reason when mount.required ->
-                        do! closeAll mounted ()
-                        return Error $"Required MCP %s{mount.prefix}: %s{reason}"
-                    | Error reason -> return! collect mounted ($"MCP %s{mount.prefix}: %s{reason}" :: notices) rest
-            }
+                    let! current = current
+                    let failures = current @ (retired |> Array.toList |> List.concat)
 
-        collect [] [] options
+                    if not failures.IsEmpty then
+                        raise (IOException(String.concat "\n" failures))
+                }
+                :> Task)
 
-    /// Builds the file and shell tools, plus available Skills and MCP tools.
-    /// A required MCP server that fails, or an invalid Skills directory, is an `Error`.
-    let create (options: ToolSetOptions) (cancellation: CancellationToken) : Task<Result<ToolSet, string>> =
         task {
-            match SkillTool.create options.skillDirectories with
-            | Error reason -> return Error reason
-            | Ok(skill, skillNotices) ->
-                let! mounted = mountAll options.mcpEnvironment options.prepareImage options.mcp cancellation
-
-                match mounted with
-                | Error reason -> return Error reason
-                | Ok(mounts, mcpNotices) ->
-                    let tracker = FileTracker()
-
-                    let read = options.fileRead tracker
-                    let files = [ read; FileTools.edit tracker; FileTools.write tracker ]
-                    let skills = Option.toList skill
-
-                    let tools =
-                        files
-                        @ [ ShellTool.create
-                                options.shell
-                                options.shellEnvironment
-                                (ShellAccess.Workspace NetworkAccess.Offline) ]
-                        @ skills
-                        @ (mounts |> List.collect _.tools)
-
-                    match tools |> List.countBy _.spec.name |> List.tryFind (fun (_, count) -> count > 1) with
-                    | Some(name, _) ->
-                        do! closeAll mounts ()
-                        return Error $"Two tools are named %s{name}."
-                    | None ->
-                        return
-                            Ok
-                                { tools = tools
-                                  childTools =
-                                    [ read
-                                      ShellTool.create options.shell options.shellEnvironment ShellAccess.ReadOnly ]
-                                    @ skills
-                                  writableChildTools =
-                                    files
-                                    @ [ ShellTool.create
-                                            options.shell
-                                            options.shellEnvironment
-                                            ShellAccess.ChildWorkspace ]
-                                    @ skills
-                                  notices = skillNotices @ mcpNotices
-                                  onSessionCleared = tracker.ClearSession
-                                  close = closeAll mounts }
+            match!
+                reload
+                    options.mcp
+                    (fun _ _ publish ->
+                        publish ()
+                        Task.CompletedTask)
+                    cancellation
+            with
+            | Error reason ->
+                do! closing.Value
+                return Error reason
+            | Ok _ ->
+                return
+                    Ok
+                        { snapshot = fun () -> (read ()).snapshot
+                          getNotices = fun () -> (read ()).notices
+                          fileTracker = tracker
+                          reload = reload
+                          close = fun () -> closing.Value }
         }

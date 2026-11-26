@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open Galatea.Protocol
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
@@ -54,7 +55,12 @@ module ClientBottomPane =
 
         let questionPending = ClientState.hasQuestions state && not gateDocked
         let defaultAction = if questionPending then Some FooterAction.Question else None
-        let hasDraft = editor.Length > 0
+
+        let hasDraft =
+            editor.Length > 0
+            || (state.activeChannel.IsNone
+                && not conversation.shellMode
+                && not conversation.attachments.IsEmpty)
 
         let modeHint =
             if
@@ -145,6 +151,9 @@ module ClientBottomPane =
             && ClientState.composerFocused state
             ->
             fit (Some FooterAction.Details) (Some notice :: idleHints ())
+        | Some notice, None, _ when state.feedback.progress |> Option.exists (fun progress -> not progress.details) ->
+            { text = singleLine notice
+              action = defaultAction }
         | Some notice, _, _ ->
             { text = singleLine notice
               action = Some FooterAction.Details }
@@ -269,6 +278,17 @@ module ClientBottomPane =
                         pulseFrame
                         (not mainActivityVisible)
                         snapshot
+                    |> fun spans ->
+                        if ClientState.permissionMode None snapshot = SessionPermissionMode.Plan then
+                            let style =
+                                TerminalTheme.foreground palette.Attention
+                                |> Style.withAttributes TextAttributes.Bold
+
+                            Ui.span "Plan · read-only" style
+                            :: TerminalTheme.secondary palette " · "
+                            :: spans
+                        else
+                            spans
 
             Ui.horizontal
                 [ yield Ui.spans Clip [ spans ] |> Ui.fillWidth
@@ -289,7 +309,25 @@ module ClientBottomPane =
             |> Ui.fixedHeight layout.composerGapRows
 
         let composerContent =
-            Ui.vertical [ horizon; editorWidget |> Ui.fixedHeight layout.composerRows ]
+            Ui.vertical
+                [ horizon
+                  if layout.attachmentRows > 0 then
+                      ClientComposer.attachments columns snapshot
+                      |> List.map (fun images ->
+                          let labelWidth = max 1 (columns / images.Length - 11)
+
+                          [ for image in images do
+                                let label = ClientChrome.abbreviate labelWidth (singleLine image.label)
+
+                                yield
+                                    button ("composer:attachment:" + image.id) ("Image: " + label + " ×") (fun () ->
+                                        actions.dispatch (ClientAction.RemoveAttachment image.id)) ]
+                          |> Ui.horizontal)
+                      |> Ui.vertical
+                      |> Ui.scroll
+                      |> Ui.key "composer:attachments"
+                      |> Ui.fixedHeight layout.attachmentRows
+                  editorWidget |> Ui.fixedHeight layout.composerRows ]
 
         let rows =
             if drawerOpen then
@@ -350,7 +388,7 @@ module ClientBottomPane =
                       |> Ui.fixedHeight 1
                       |> chrome
                   composerContent
-                  |> Ui.fixedHeight (layout.composerRows + layout.composerGapRows)
+                  |> Ui.fixedHeight (layout.composerRows + layout.composerGapRows + layout.attachmentRows)
                   |> composerSurface
                   |> Ui.inRegion FocusRegion.Composer
                   if layout.supportingRows > 0 then

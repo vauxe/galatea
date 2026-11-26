@@ -34,7 +34,46 @@ let tests =
         "client admission"
         [ testList
               "unit"
-              [ testCase "queued shell origins survive creation and rejected queues become local"
+              [ testCase "queued messages retain their attachment files"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let creating, _ =
+                        ClientDrafts.beginMessage "main" "first" "create" MessageOrigin.Composer initial
+
+                    let view = creating.conversations["main"]
+
+                    let attachment =
+                        { id = "image"
+                          path = "/tmp/image.png"
+                          label = "image.png" }
+
+                    let withAttachment =
+                        { creating with
+                            conversations =
+                                creating.conversations.Add(
+                                    "main",
+                                    { view with
+                                        attachments = [ attachment ] }
+                                ) }
+
+                    let queued, effects =
+                        ClientDrafts.beginMessage "main" "second" "image" MessageOrigin.Composer withAttachment
+
+                    let queuedView = queued.conversations["main"]
+
+                    let queuedOnly =
+                        { queued with
+                            conversations = queued.conversations.Add("main", { queuedView with attachments = [] }) }
+
+                    Expect.isEmpty effects "the second message waits for Session creation"
+                    Expect.isTrue (ClientDrafts.holdsAttachment attachment.path queuedOnly) "the queue holds the file"
+
+                    Expect.isFalse
+                        (ClientDrafts.holdsAttachment "/tmp/other.png" queuedOnly)
+                        "unreferenced files can be released"
+
+                testCase "queued shell origins survive creation and rejected queues become local"
                 <| fun () ->
                     let result =
                         { command = "printf 'a · b'"

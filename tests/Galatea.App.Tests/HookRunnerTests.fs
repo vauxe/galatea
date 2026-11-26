@@ -137,6 +137,7 @@ let tests =
 
                         let context: ToolContext =
                             { session = session
+                              turn = MessageId "turn"
                               settings =
                                 { providerProfile = None
                                   instructions = None

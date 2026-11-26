@@ -13,22 +13,8 @@ open Galatea.App.Common
 open Galatea.App.Providers
 open Galatea.App.Transport
 
-let private runClient directory selector connection finishInput cancellation =
-    task {
-        let workdir = Directory.GetCurrentDirectory()
-
-        if Console.IsInputRedirected || Console.IsOutputRedirected then
-            use input = Console.OpenStandardInput()
-
-            match finishInput with
-            | Some finish -> return! ScriptClient.relayAndDrain finish workdir connection input Console.Out cancellation
-            | None -> return! ScriptClient.relay workdir connection input Console.Out cancellation
-        else
-            return! TerminalClient.run (Path.Combine(directory, "tui.json")) workdir selector connection cancellation
-    }
-
 /// Runs `work` with an attached connection to the background host, starting the host when `start` is set.
-let private withHost start cancellation (work: IClientConnection -> Task<Result<unit, string>>) =
+let private withHost start cancellation (work: IClientConnection -> Task<Result<'value, string>>) =
     task {
         let directory = AgentDirectory.defaultPath ()
 
@@ -57,44 +43,12 @@ let private withHost start cancellation (work: IClientConnection -> Task<Result<
                 return outcome
     }
 
-let private attach selector =
+let private launchAttached selector =
+    let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
+    let workdir = Directory.GetCurrentDirectory()
+
     withHost true CancellationToken.None (fun connection ->
-        runClient (AgentDirectory.defaultPath ()) selector connection None CancellationToken.None)
-
-/// Sends one request and waits for its correlated reply.
-let private request (connection: IClientConnection) cancellation (request: Request) =
-    task {
-        use stop =
-            CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
-
-        let receiving =
-            task {
-                try
-                    let mutable reply = None
-
-                    while reply.IsNone do
-                        match! connection.Read stop.Token with
-                        | None -> reply <- Some(Error "The host closed the connection.")
-                        | Some(Error detail) -> reply <- Some(Error detail)
-                        | Some(Ok(Notification.Problem problem)) when problem.id = Some(Request.id request) ->
-                            reply <- Some(Error problem.text)
-                        | Some(Ok notification) when Response.matches request notification ->
-                            reply <- Some(Ok notification)
-                        | Some(Ok _) -> ()
-
-                    return reply.Value
-                with :? OperationCanceledException when stop.IsCancellationRequested ->
-                    return Error "The request was cancelled."
-            }
-
-        // Read while sending so initial snapshots cannot block the connection.
-        try
-            match! connection.Send(request, stop.Token) with
-            | Error problem -> return Error problem.text
-            | Ok() -> return! receiving
-        finally
-            stop.Cancel()
-    }
+        TerminalClient.run preferences workdir selector connection CancellationToken.None)
 
 let private listSessions () =
     withHost true CancellationToken.None (fun connection ->
@@ -111,7 +65,7 @@ let private listSessions () =
                             cursor = cursor }
                     )
 
-                match! request connection CancellationToken.None query with
+                match! CliRequest.send connection CancellationToken.None query with
                 | Error detail -> outcome <- Some(Error detail)
                 | Ok(Notification.Sessions(_, page)) ->
                     for entry in page.entries do
@@ -138,7 +92,9 @@ let private stop selector =
         task {
             match selector with
             | None ->
-                match! request connection CancellationToken.None (Request.QuitAgent(Guid.NewGuid().ToString("N"))) with
+                match!
+                    CliRequest.send connection CancellationToken.None (Request.QuitAgent(Guid.NewGuid().ToString("N")))
+                with
                 | Error detail -> return Error detail
                 | Ok _ ->
                     printfn "The background host is stopping; its running work is cancelled."
@@ -147,7 +103,7 @@ let private stop selector =
                 let control =
                     Request.Control(Guid.NewGuid().ToString("N"), ControlRequest.Cancel selector)
 
-                match! request connection CancellationToken.None control with
+                match! CliRequest.send connection CancellationToken.None control with
                 | Error detail -> return Error detail
                 | Ok _ ->
                     printfn "Stopped the work of %s." selector
@@ -155,7 +111,7 @@ let private stop selector =
         })
 
 /// Runs `work` with a token that Ctrl+C, SIGTERM, and SIGHUP cancel, so shutdown is orderly.
-let private withShutdown (work: CancellationToken -> int) =
+let private withShutdown (work: CancellationToken -> 'value) =
     use shutdown = new CancellationTokenSource()
 
     let cancel =
@@ -187,6 +143,56 @@ let private finish (execution: Task<Result<unit, string>>) =
     | Error detail ->
         eprintfn "galatea: %s" detail
         2
+
+let private attachSelected selection =
+    let selected =
+        withShutdown (fun cancellation ->
+            (withHost true cancellation (fun connection -> PrintClient.resolve connection cancellation selection))
+                .GetAwaiter()
+                .GetResult())
+
+    match selected with
+    | Error reason -> finish (Task.FromResult(Error reason))
+    | Ok session ->
+        let workdir =
+            match selection with
+            | SessionSelection.ContinueWorkdir path -> path
+            | _ -> Directory.GetCurrentDirectory()
+
+        let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
+
+        withHost true CancellationToken.None (fun connection ->
+            TerminalClient.run preferences workdir (session |> Option.map _.session) connection CancellationToken.None)
+        |> finish
+
+let private print options =
+    withShutdown (fun cancellation ->
+        let output = PrintClient.RunOutput(options.format, Console.Out)
+
+        let execution =
+            task {
+                try
+                    use input =
+                        if Console.IsInputRedirected then
+                            Console.OpenStandardInput()
+                        else
+                            Stream.Null
+
+                    let redirected = if Console.IsInputRedirected then Some input else None
+
+                    match! PrintClient.readPrompt redirected options.prompt cancellation with
+                    | Error reason -> return Error reason
+                    | Ok text ->
+                        return!
+                            withHost true cancellation (fun connection ->
+                                PrintClient.run options text output connection cancellation)
+                with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                    return Error "The headless turn was interrupted."
+            }
+
+        let outcome = execution.GetAwaiter().GetResult()
+        output.Finish outcome
+        Task.FromResult outcome |> finish)
 
 let private printHostStatus (status: HostStatusSnapshot) =
     let uptime = TimeSpan.FromMilliseconds(float status.uptime_ms).ToString("c")
@@ -268,7 +274,7 @@ let private status watch json =
                         while running && not cancellation.IsCancellationRequested do
                             let query = Request.HostStatus(Guid.NewGuid().ToString("N"))
 
-                            match! request connection cancellation query with
+                            match! CliRequest.send connection cancellation query with
                             | Ok(Notification.HostStatus(_, snapshot)) ->
                                 if json then
                                     printfn "%s" (Protocol.encodeStatus snapshot)
@@ -307,7 +313,7 @@ let private deleteSession selector force =
         task {
             let command = Request.DeleteSession(Guid.NewGuid().ToString("N"), selector, force)
 
-            match! request connection CancellationToken.None command with
+            match! CliRequest.send connection CancellationToken.None command with
             | Ok(Notification.Deleted(_, _, count)) ->
                 printfn "Deleted %s (%d Session(s) removed)." selector count
                 return Ok()
@@ -332,25 +338,6 @@ let private host background =
         let idleExit = if background then Some Supervisor.idleExit else None
         finish (AgentBackend.start Composition.services directory idleExit beforeStart ready shutdown))
 
-/// Redirected streams run a headless host in this process; exiting waits for accepted work.
-let private headless () =
-    let directory = AgentDirectory.defaultPath ()
-
-    withShutdown (fun shutdown ->
-        AgentBackend.standalone
-            Composition.services
-            directory
-            (fun config ->
-                if config.model.IsNone then
-                    eprintfn
-                        "No model is configured. Choose a provider and model in %s."
-                        (Path.Combine(directory, "config.json"))
-
-                InProcessTransport.create (fun connection finish token ->
-                    runClient directory None connection (Some finish) token))
-            shutdown
-        |> finish)
-
 let private usage (output: TextWriter) =
     output.WriteLine
         "Usage: galatea [attach [session] | list | status [--watch] [--json] | delete <session> [--force] | stop [session] | host | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
@@ -362,6 +349,17 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "  galatea attach [session]  Open the terminal client on an existing Session (a selector from list)."
 
+    output.WriteLine "  galatea -c, --continue   Attach to the most recent open root Session in the working directory."
+    output.WriteLine "  galatea -r, --resume <selector>  Attach to a specific Session."
+    output.WriteLine "  galatea -p, --print [prompt]  Run one turn on the shared host. Reads redirected UTF-8 input."
+
+    output.WriteLine
+        "    --output-format text|json|stream-json  Print text (default), one result, or wire notifications."
+
+    output.WriteLine "    --continue or --resume <selector>       Use an existing Session for this turn."
+    output.WriteLine "    --workdir <dir>  Override the working directory or the directory searched by --continue."
+    output.WriteLine "    --provider <name>  --model <id>  --effort <level>"
+    output.WriteLine "    --permission-mode auto|ask|plan|bypass  --max-budget <tokens>"
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
     output.WriteLine "  galatea status [--watch] [--json]  Inspect the running host and its open Sessions."
 
@@ -393,10 +391,9 @@ let private usage (output: TextWriter) =
     output.WriteLine
         "Set API-key environment variables before starting the backend; .env files are not loaded automatically."
 
-    output.WriteLine "After changing backend configuration or credentials, restart the backend."
+    output.WriteLine "Restart the host after changing its environment variables. Use /reload for MCP and Skills."
     output.WriteLine "Type / in the terminal UI for commands and Help."
-    output.WriteLine "Redirected input/output runs a headless host for the script interface; diagnostics go to stderr."
-    output.WriteLine "galatea attach with redirected input/output relays the script interface to the background host."
+    output.WriteLine "Use galatea -p for non-interactive runs."
 
 let private run arguments =
     let complete =
@@ -406,18 +403,26 @@ let private run arguments =
             eprintfn "galatea: %s" detail
             2
 
+    let interactive launch =
+        if Console.IsInputRedirected || Console.IsOutputRedirected then
+            complete (Error "Use galatea -p for non-interactive runs.")
+        else
+            launch ()
+
+    let attach selector =
+        interactive (fun () -> (launchAttached selector).GetAwaiter().GetResult() |> complete)
+
     match arguments with
     | [| "--help" |]
     | [| "-h" |]
     | [| "help" |]
     | [| "auth" |]
-    | [| "auth"; "--help" |]
-    | [| "auth"; "-h" |] ->
+    | [| ("auth" | "attach" | "stop" | "backup" | "restore"); ("--help" | "-h") |] ->
         usage Console.Out
         0
     | [| "auth"; action |] -> AuthCommands.run action None |> complete
     | [| "auth"; action; path |] -> AuthCommands.run action (Some path) |> complete
-    | [| "backup"; destination |] ->
+    | [| "backup"; destination |] when not (destination.StartsWith("-", StringComparison.Ordinal)) ->
         match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
         | Error detail -> complete (Error detail)
         | Ok() ->
@@ -428,7 +433,7 @@ let private run arguments =
                 "Workspace files, configuration, credentials, packages, and user AGENTS.md require separate backups."
 
             0
-    | [| "restore"; source |] ->
+    | [| "restore"; source |] when not (source.StartsWith("-", StringComparison.Ordinal)) ->
         let directory = AgentDirectory.defaultPath ()
 
         match Maintenance.restore directory source with
@@ -441,10 +446,12 @@ let private run arguments =
             printfn "Configure providers and tools in %s before resuming work." (Path.Combine(directory, "config.json"))
             printfn "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
             0
-    | [||] when Console.IsInputRedirected || Console.IsOutputRedirected -> headless ()
-    | [||] -> attach None |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | [| "attach" |] -> attach None |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | [| "attach"; selector |] -> attach (Some selector) |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | [||]
+    | [| "attach" |] -> attach None
+    | [| "attach"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) -> attach (Some selector)
+    | args when args[0] = "attach" -> complete (Error "Usage: galatea attach [session]")
+    | args when args[0] = "backup" -> complete (Error "Usage: galatea backup <destination>")
+    | args when args[0] = "restore" -> complete (Error "Usage: galatea restore <source>")
     | [| "status" |] -> status false false
     | [| "status"; "--watch" |] -> status true false
     | [| "status"; "--json" |] -> status false true
@@ -459,9 +466,16 @@ let private run arguments =
     | args when args[0] = "delete" -> complete (Error "Usage: galatea delete <session> [--force]")
     | [| "list" |] -> listSessions () |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "stop" |] -> stop None |> fun work -> work.GetAwaiter().GetResult() |> complete
-    | [| "stop"; selector |] -> stop (Some selector) |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | [| "stop"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) ->
+        stop (Some selector) |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | args when args[0] = "stop" -> complete (Error "Usage: galatea stop [session]")
     | [| "host" |] -> host false
     | [| "host"; "--background" |] -> host true
+    | args when args |> Array.exists (fun arg -> arg.StartsWith("-", StringComparison.Ordinal)) ->
+        match CliArgs.parse (Directory.GetCurrentDirectory()) args with
+        | Error reason -> complete (Error reason)
+        | Ok(CliInvocation.Attach selection) -> interactive (fun () -> attachSelected selection)
+        | Ok(CliInvocation.Print options) -> print options
     | _ ->
         usage Console.Error
         1

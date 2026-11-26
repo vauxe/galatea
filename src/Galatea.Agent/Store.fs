@@ -582,7 +582,7 @@ type Store
         else
             appendAfter transaction current.id current.head messages
 
-    let createSession transaction settings parent title now chosenId selector workspaceWrite =
+    let createSession transaction settings parent title now chosenId selector workspaceWrite budget =
         let root =
             match parent with
             | None -> Ok None
@@ -615,7 +615,7 @@ type Store
 
             execute
                 transaction
-                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, created_at, last_activity_at, workspace_write) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @at, @at, @workspaceWrite);"
+                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, budget, created_at, last_activity_at, workspace_write) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @budget, @at, @at, @workspaceWrite);"
                 [ "@id", box id
                   "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
                   "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
@@ -623,6 +623,7 @@ type Store
                   "@selector", optional selector
                   "@settings", box (Json.write settings)
                   "@spent", box (Json.write Usage.zero)
+                  "@budget", optional budget
                   "@workspaceWrite", box (if workspaceWrite then 1L else 0L)
                   "@at", box (toUnix now) ]
             |> ignore
@@ -773,13 +774,14 @@ type Store
             title: string option,
             now: DateTimeOffset,
             ?id: SessionId,
-            ?selector: string
+            ?selector: string,
+            ?budget: int64
         ) =
-        write (fun transaction -> createSession transaction settings parent title now id selector false)
+        write (fun transaction -> createSession transaction settings parent title now id selector false budget)
 
     member internal _.CreateAgentSession(settings, parent, origin, prompt, now, workspaceWrite) =
         write (fun transaction ->
-            createSession transaction settings (Some parent) None now None None workspaceWrite
+            createSession transaction settings (Some parent) None now None None workspaceWrite None
             |> Result.map (fun child ->
                 queueFromAgent transaction child.id origin parent prompt now |> ignore
                 child))
@@ -1315,12 +1317,14 @@ type Store
                 readMessage
             |> List.tryHead)
 
-    /// The active path of a Session from its latest Summary to its head.
-    member _.Path(session) =
+    member internal _.ActivePath(session) =
         read (fun transaction ->
-            match sessionIn transaction session with
-            | Some current -> pathIn transaction session current.head false false
-            | None -> [])
+            sessionIn transaction session
+            |> Option.map (fun current -> current, pathIn transaction session current.head false false))
+
+    /// The active path of a Session from its latest Summary to its head.
+    member this.Path(session) =
+        this.ActivePath(session) |> Option.map snd |> Option.defaultValue []
 
     member internal _.CreateTask(session, call, state, turn: MessageId) =
         write (fun transaction -> createTask transaction session turn call state)

@@ -9,12 +9,36 @@ open Galatea.Avatar
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
-type ClientPreferences = { avatar: AvatarOptions option }
+[<RequireQualifiedAccess>]
+type NotificationMode =
+    | Desktop
+    | Bell
+    | Off
+
+    member this.key =
+        match this with
+        | NotificationMode.Desktop -> "desktop"
+        | NotificationMode.Bell -> "bell"
+        | NotificationMode.Off -> "off"
+
+module NotificationMode =
+    let parse =
+        function
+        | "desktop" -> Ok NotificationMode.Desktop
+        | "bell" -> Ok NotificationMode.Bell
+        | "off" -> Ok NotificationMode.Off
+        | _ -> Error "$.notifications must be desktop, bell, or off."
+
+type ClientPreferences =
+    { avatar: AvatarOptions option
+      notifications: NotificationMode }
 
 /// Local presentation preferences, read at startup and saved atomically on edit.
 /// Callers choose the exact path; this module never discovers application data on its own.
 module ClientPreferences =
-    let defaults: ClientPreferences = { avatar = None }
+    let defaults: ClientPreferences =
+        { avatar = None
+          notifications = NotificationMode.Desktop }
 
     let private gate = obj ()
 
@@ -24,7 +48,9 @@ module ClientPreferences =
         value.MakeReadOnly true
         value
 
-    type File = { avatar: JsonElement option }
+    type File =
+        { avatar: JsonElement option
+          notifications: string option }
 
     let private requireAbsolute path =
         check
@@ -80,7 +106,14 @@ module ClientPreferences =
                         else
                             "$.avatar." + reason)
 
-            return { avatar = avatar }
+            let! mode =
+                file.notifications
+                |> Option.defaultValue defaults.notifications.key
+                |> NotificationMode.parse
+
+            return
+                { avatar = avatar
+                  notifications = mode }
         }
 
     let load path =
@@ -104,11 +137,15 @@ module ClientPreferences =
                 | Some options -> AvatarOptions.tryValidate options |> Result.map Some
 
             let serialized =
-                match validatedAvatar with
-                | None -> "{}\n"
-                | Some options ->
-                    let file: File = { avatar = Some(AvatarOptions.toJson (Some options)) }
-                    JsonSerializer.Serialize(file, writeOptions) + "\n"
+                let file: File =
+                    { avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
+                      notifications =
+                        if preferences.notifications = defaults.notifications then
+                            None
+                        else
+                            Some preferences.notifications.key }
+
+                JsonSerializer.Serialize(file, writeOptions) + "\n"
 
             let encoded = Utf8.encode serialized
             do! check (encoded.Length <= 65_536) "Preferences exceed 64 KiB."

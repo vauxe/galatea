@@ -202,7 +202,7 @@ module internal ClientReads =
                         pendingCopy = if copying then None else next.pendingCopy
                         feedback =
                             if copying && pending.target = next.selected then
-                                { next.feedback with transient = None }
+                                { next.feedback with progress = None }
                             else
                                 next.feedback
                         recordProgress = next.recordProgress.Remove key }

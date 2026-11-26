@@ -128,13 +128,7 @@ module ConversationView =
             Attributes = attributes
             Link = link }
 
-    let private drawSigil
-        (palette: TerminalPalette)
-        (choreography: ChoreographyState)
-        (pulseFrame: int)
-        (workspace: string)
-        (painter: Painter)
-        =
+    let private drawSigil (palette: TerminalPalette) (workspace: string) (painter: Painter) =
         let mark = "◇  G A L A T E A"
 
         let folder =
@@ -148,15 +142,7 @@ module ConversationView =
                 | "" -> trimmed
                 | name -> name
 
-        let hints = "/ commands · @ attach · ! shell"
-
-        let waveRows =
-            if painter.Height >= 14 && painter.Width >= 34 then
-                let waveWidth = min 44 (max 24 (painter.Width * 2 / 5))
-                let waveHeight = if painter.Height >= 18 then 5 else 3
-                OscilloscopeView.renderRows palette choreography pulseFrame waveWidth waveHeight
-            else
-                [||]
+        let hints = "/ commands · @ reference · ! shell"
 
         let textLines =
             [ yield mark, Style.foreground palette.Accent |> Style.withAttributes TextAttributes.Bold
@@ -168,27 +154,11 @@ module ConversationView =
               if painter.Width >= 48 then
                   yield hints, Style.foreground palette.Muted ]
 
-        let gapRows = if waveRows.Length > 0 then 1 else 0
-        let totalRows = waveRows.Length + gapRows + textLines.Length
-        let startY = max 0 ((painter.Height - totalRows) / 2)
-
-        for wIndex = 0 to waveRows.Length - 1 do
-            let y = startY + wIndex
-
-            if y >= 0 && y < painter.Height then
-                let spans = waveRows[wIndex]
-                let rowWidth = spans |> List.sumBy (fun s -> TextWidth.measure s.Text)
-                let mutable x = max 0 ((painter.Width - rowWidth) / 2)
-
-                for span in spans do
-                    if x < painter.Width then
-                        x <- painter.Write(x, y, span.Text, span.Style)
-
-        let textStartY = startY + waveRows.Length + gapRows
+        let startY = max 0 ((painter.Height - textLines.Length) / 2)
 
         for index = 0 to textLines.Length - 1 do
             let text, style = textLines[index]
-            let y = textStartY + index
+            let y = startY + index
 
             if y >= 0 && y < painter.Height then
                 let measured = TextWidth.measure text
@@ -205,7 +175,6 @@ module ConversationView =
         (palette: TerminalPalette)
         (emptySigil: string option)
         (spineTip: Span list option)
-        (oscilloscope: ChoreographyState * int)
         (rewindScrub: (string * Set<string>) option)
         (state: TranscriptState)
         (painter: Painter)
@@ -217,8 +186,7 @@ module ConversationView =
 
         match emptySigil with
         | Some sigil when state.Entries.IsEmpty && painter.Height >= 4 && painter.Width >= 20 ->
-            let choreo, pulse = oscilloscope
-            drawSigil palette choreo pulse sigil painter
+            drawSigil palette sigil painter
         | _ -> ()
 
         let cursorPosition = state.Cursor
@@ -735,7 +703,6 @@ module ConversationView =
         (configureKeys: Bindings -> unit)
         (emptySigil: string option)
         (spineTip: Span list option)
-        (oscilloscope: ChoreographyState * int)
         (rewindScrub: (string * Set<string>) option)
         : Element =
         let expand id =
@@ -780,14 +747,14 @@ module ConversationView =
             { Draw =
                 fun painter ->
                     let reader = layout snapshot painter.Width painter.Height
-                    draw palette emptySigil spineTip oscilloscope rewindScrub reader painter
+                    draw palette emptySigil spineTip rewindScrub reader painter
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
         |> Ui.bind configure
         |> Ui.prepareCanvas (fun bounds ->
             let displayed = live bounds.Width bounds.Height
-            (draw palette emptySigil spineTip oscilloscope rewindScrub displayed), pointer displayed)
+            (draw palette emptySigil spineTip rewindScrub displayed), pointer displayed)
 
     let elementWithChrome = readingElement
 
@@ -820,7 +787,6 @@ module ConversationView =
             configureKeys
             None
             None
-            (ChoreographyState.Idle, 0)
             None
 
 

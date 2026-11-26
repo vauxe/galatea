@@ -39,6 +39,7 @@ module internal TerminalPanels =
             | PanelState.Diagnostics _ -> ItemPanel.view frame
             | PanelState.Notice -> NoticePanel.view frame
             | PanelState.Status -> StatusPanel.view frame
+            | PanelState.Context breakdown -> ContextPanel.view frame breakdown
             | PanelState.Help -> HelpPanel.view frame
             | PanelState.Rename -> RenamePanel.view frame
             | PanelState.Sessions browser -> SessionsPanel.view frame header browser

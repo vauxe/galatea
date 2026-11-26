@@ -233,6 +233,7 @@ type PanelState =
     | Question of QuestionSnapshot option
     | Sessions of SessionBrowserState
     | Status
+    | Context of ContextBreakdownSnapshot option
     | Tools
     | Call of string
     | Item of ItemInspectionState
@@ -260,6 +261,7 @@ type PanelState =
         | PanelState.Question _ -> PanelKind.Question
         | PanelState.Sessions _ -> PanelKind.Sessions
         | PanelState.Status -> PanelKind.Status
+        | PanelState.Context _ -> PanelKind.Context
         | PanelState.Tools -> PanelKind.Tools
         | PanelState.Call _ -> PanelKind.Call
         | PanelState.Item _ -> PanelKind.Item
@@ -284,10 +286,11 @@ module PanelState =
         | PanelKind.Reference -> Some(PanelState.Reference None)
         | PanelKind.Search -> Some(PanelState.Search None)
         | PanelKind.PromptHistory -> Some(PanelState.PromptHistory)
-        | PanelKind.Rewind -> Some(PanelState.Rewind)
+        | PanelKind.Rewind -> Some PanelState.Rewind
         | PanelKind.Question -> Some(PanelState.Question None)
         | PanelKind.Sessions -> Some(PanelState.Sessions SessionBrowserState.Empty)
         | PanelKind.Status -> Some(PanelState.Status)
+        | PanelKind.Context -> Some(PanelState.Context None)
         | PanelKind.Tools -> Some(PanelState.Tools)
         | PanelKind.Call -> Some(PanelState.Call "")
         | PanelKind.Item -> Some(PanelState.Item ItemInspectionState.empty)
@@ -544,15 +547,31 @@ type PendingRequest =
                   offset = range.offset }
         | _ -> None
 
+type PendingAttachment =
+    { id: string
+      path: string
+      label: string }
+
+type AttachmentRead =
+    { id: string
+      target: string
+      discard: bool }
+
 type RecoveredDraft =
     { surface: ActiveSurface
       editor: TextEditor
+      attachments: PendingAttachment list
       admission: AdmissionState }
 
 [<RequireQualifiedAccess>]
 type SubmittedPrompt =
-    | Text of string
-    | Editor of editor: TextEditor * clearedVersion: int64 option
+    | Text of text: string * attachments: PendingAttachment list
+    | Editor of editor: TextEditor * clearedVersion: int64 option * attachments: PendingAttachment list
+
+    member this.attachments =
+        match this with
+        | SubmittedPrompt.Text(_, attachments)
+        | SubmittedPrompt.Editor(_, _, attachments) -> attachments
 
 [<RequireQualifiedAccess>]
 type PromptDraft =
@@ -585,6 +604,7 @@ module DraftSetup =
 /// Focus and reading state are client values, independent of rendered controls.
 type Conversation =
     { session: string option
+      previousPermissionMode: SessionPermissionMode option
       workdir: string
       gitBranchCache: (string * string option * string option) option
       gitBranchRequest: (string * string * string option) option
@@ -608,6 +628,7 @@ type Conversation =
       shellHistory: string list
       shellInputs: Map<string, string>
       queued: QueuedMessage list
+      attachments: PendingAttachment list
       capabilities: CapabilityView option }
 
     member this.provider = this.providerChoice.value
@@ -798,6 +819,7 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
+    | ReloadSettings
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
     | Detail of DetailAction
@@ -839,6 +861,9 @@ type ClientAction =
     | ComposerTab
     | ComposerDismiss
     | ComposerBackspace
+    | OpenExternalEditor
+    | PasteImage
+    | RemoveAttachment of id: string
     | ComposerDelete
     | ComposerVertical of delta: int * textColumns: int
     | CopyComposerSelection
@@ -875,8 +900,8 @@ type ClientAction =
     | SetShellSharing of bool
     | StopAgent
     | CompactContext
-    /// Toggle Auto and Ask. Cycling from Bypass selects Auto.
     | CyclePermissionMode
+    | TogglePlanMode
     /// Replaces the `@query` being typed with `@path `.
     | CompleteReference of path: string
     | CopyLatest
@@ -911,6 +936,7 @@ module internal EmptyEditor =
 type TerminalInteractionState =
     { backtrackPrimed: bool
       clipboardPending: ClipboardPending option
+      attachmentRead: AttachmentRead option
       terminal: UiInteractionState
       editors: Map<EditorKey, TextEditor>
       exiting: bool
@@ -935,6 +961,7 @@ module TerminalInteractionState =
     let empty =
         { backtrackPrimed = false
           clipboardPending = None
+          attachmentRead = None
           terminal = UiInteractionState.Empty
           editors = Map.empty
           exiting = false
@@ -950,6 +977,8 @@ module TerminalInteractionState =
 type ClientSnapshot =
     {
         active: ActiveSurface
+        windowFocused: bool
+        liveSessions: Set<string>
         lastSession: string
         channelReturn: ChannelReturn option
         channels: Map<string, ChannelView>
@@ -1023,6 +1052,7 @@ type ClientEvent =
     | LoadConfiguration
     | LoadInitialSession
     | Received of Notification
+    | TerminalFocusChanged of bool
     | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
@@ -1032,6 +1062,8 @@ type ClientEvent =
     | ClipboardBusy of target: string
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<unit, string>
+    | ExternalEditFinished of EditorKey * baseVersion: int64 * Result<string, string>
+    | AttachmentRead of id: string * Result<PendingAttachment option, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
     | GitBranchRead of target: string * id: string * directory: string * branch: string option
@@ -1046,12 +1078,16 @@ type ClientEffect =
     | Send of Request
     | Copy of target: string * text: string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
+    | OpenExternalEditor of EditorKey * baseVersion: int64 * initialText: string * extension: string
+    | ReadAttachment of id: string
+    | ReleaseAttachments of paths: string list
     | RunShell of target: string * id: string * directory: string * command: string * share: bool
     | InterruptShell of string
     | ReadGitBranch of target: string * id: string * directory: string
     | Reconnect
     | OpenLink of string
     | FocusNext
+    | NotifyAttention of message: string
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
     | SavePreferences of operation: string * preferences: ClientPreferences
     | ApplyAvatar of AvatarOptions option

@@ -2,6 +2,8 @@ namespace Galatea.Agent
 
 open System
 open System.IO
+open System.Net
+open System.Net.Sockets
 open System.Text.RegularExpressions
 
 /// What a tool does, as permission modes see it.
@@ -22,6 +24,7 @@ type Target =
     | Path of string
     | Command of string
     | NetworkCommand of string
+    | Url of string
     | Nothing
 
 type Subject =
@@ -113,6 +116,129 @@ module Permissions =
                     reachable[0] <- false
 
             reachable[text.Length]
+
+    let private parseIp (host: string) =
+        match IPAddress.TryParse(host.Trim('[', ']').TrimEnd('.')) with
+        | true, NonNull ip -> Some ip
+        | _ -> None
+
+    let urlHost (uri: Uri) =
+        match parseIp uri.IdnHost with
+        | Some ip when ip.IsIPv4MappedToIPv6 -> ip.MapToIPv4().ToString()
+        | Some ip when ip.AddressFamily = AddressFamily.InterNetworkV6 -> $"[%O{ip}]"
+        | Some ip -> ip.ToString()
+        | None -> uri.IdnHost.ToLowerInvariant().TrimEnd('.')
+
+    let private validHostSpelling (authority: string) (uri: Uri) =
+        let rawHost =
+            if authority.StartsWith '[' then
+                authority.Substring(0, authority.IndexOf(']') + 1)
+            else
+                let port = authority.IndexOf ':'
+                if port < 0 then authority else authority.Substring(0, port)
+
+        match parseIp rawHost, parseIp uri.IdnHost with
+        | None, None ->
+            uri.HostNameType <> UriHostNameType.IPv4
+            && uri.HostNameType <> UriHostNameType.IPv6
+        | Some ip, Some parsed when ip.Equals parsed && ip.AddressFamily = AddressFamily.InterNetworkV6 ->
+            rawHost.StartsWith '['
+            && not ip.IsIPv4MappedToIPv6
+            && not (rawHost.Contains '%')
+        | Some ip, Some parsed when ip.Equals parsed -> rawHost = ip.ToString()
+        | _ -> false
+
+    let tryHttpUri (value: string) =
+        match Uri.TryCreate(value, UriKind.Absolute) with
+        | true, NonNull uri when
+            (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+            && value.StartsWith(uri.Scheme + "://", StringComparison.OrdinalIgnoreCase)
+            && not (String.IsNullOrEmpty uri.IdnHost)
+            && uri.UserInfo = ""
+            ->
+            // Uri normalizes empty user information away. Check the original authority too.
+            let start = uri.Scheme.Length + 3
+            let ending = value.IndexOfAny([| '/'; '?'; '#' |], start)
+
+            let authority =
+                if ending < 0 then
+                    value.Substring start
+                else
+                    value.Substring(start, ending - start)
+
+            if
+                authority <> ""
+                && not (
+                    authority.Contains '@'
+                    || authority.Contains '\\'
+                    || Seq.exists Char.IsWhiteSpace authority
+                )
+                && urlHost uri <> ""
+                && validHostSpelling authority uri
+            then
+                Some uri
+            else
+                None
+        | _ -> None
+
+    let private repeatedSlashes = Regex("/{2,}", RegexOptions.NonBacktracking)
+
+    let private urlPath (uri: Uri) =
+        repeatedSlashes.Replace(uri.AbsolutePath, "/")
+
+    let private urlMatches (pattern: string) (url: string) =
+        let scheme, rest =
+            if pattern.StartsWith("https://", StringComparison.OrdinalIgnoreCase) then
+                "https", pattern.Substring 8
+            elif pattern.StartsWith("http://", StringComparison.OrdinalIgnoreCase) then
+                "http", pattern.Substring 7
+            else
+                "", pattern
+
+        let slash = rest.IndexOf '/'
+        let authority = if slash < 0 then rest else rest.Substring(0, slash)
+
+        let hasWildcard =
+            authority = "*" || authority.StartsWith("*:", StringComparison.Ordinal)
+
+        let subdomain = authority.StartsWith("*.", StringComparison.Ordinal)
+
+        let authorityPattern =
+            if hasWildcard then
+                "example.invalid" + authority.Substring 1
+            elif subdomain then
+                authority.Substring 2
+            else
+                authority
+
+        match tryHttpUri url with
+        | Some uri when
+            (scheme = "" || scheme = uri.Scheme)
+            && authorityPattern <> ""
+            && not (
+                authorityPattern.Contains '*'
+                || authorityPattern.IndexOfAny([| '?'; '#'; '%' |]) >= 0
+            )
+            && not (authorityPattern.EndsWith ':')
+            ->
+            match tryHttpUri (uri.Scheme + "://" + authorityPattern) with
+            | Some parsed ->
+                let host = urlHost uri
+                let expected = urlHost parsed
+
+                let hostMatches =
+                    hasWildcard
+                    || (if subdomain then
+                            host.EndsWith("." + expected, StringComparison.Ordinal)
+                        else
+                            host = expected)
+
+                hostMatches
+                && uri.Port = parsed.Port
+                && (slash < 0
+                    || glob false (repeatedSlashes.Replace(rest.Substring slash, "/")) (urlPath uri))
+            | None -> false
+        | _ -> false
 
     let private normalize (path: string) = path.TrimEnd('/')
 
@@ -371,6 +497,7 @@ module Permissions =
            // An unresolved command could contain a match, even in Bypass or Auto.
            | Some pattern, (Target.Command _ | Target.NetworkCommand _) ->
                opaque || List.exists (glob false pattern) parts
+           | Some pattern, Target.Url url -> urlMatches pattern url
            | Some _, Target.Nothing -> false
 
     let private modeDefault (mode: PermissionMode) (scope: Scope) (subject: Subject) =
@@ -379,6 +506,7 @@ module Permissions =
             | Target.Path path -> within directory path
             | Target.Command _
             | Target.NetworkCommand _
+            | Target.Url _
             | Target.Nothing -> false
 
         let readable =
@@ -404,7 +532,7 @@ module Permissions =
         | _ -> Decision.Ask
 
     /// Allow rules that cover exactly this call, for an "always allow" answer: the absolute path, each part of a
-    /// compound command, or the whole tool when the call names no target. None when a target contains `*`, which a
+    /// compound command, the URL scheme and authority, or the whole tool when the call names no target. None when a target contains `*`, which a
     /// pattern would read as a wildcard, or when a path has no `//` form on this platform.
     let suggest (subject: Subject) =
         let rule pattern =
@@ -413,6 +541,12 @@ module Permissions =
 
         match subject.target with
         | Target.Nothing -> Some [ rule None ]
+        | Target.Url url ->
+            tryHttpUri url
+            |> Option.map (fun uri ->
+                let host = urlHost uri
+                let hostPort = if uri.IsDefaultPort then host else $"%s{host}:%d{uri.Port}"
+                [ rule (Some $"%s{uri.Scheme}://%s{hostPort}") ])
         | Target.Path path ->
             let full = normalize (Path.GetFullPath path)
 
@@ -454,15 +588,17 @@ module Permissions =
                            toolMatches rule subject
                            && Option.forall (fun p -> glob false p part) rule.pattern))
             | Target.Path _
+            | Target.Url _
             | Target.Nothing -> any list
 
-        if any rules.deny then
-            Decision.Deny $"A deny rule blocks %s{subject.tool}."
-        elif mode = PermissionMode.Bypass then
-            Decision.Allow
-        elif subject.tool <> BuiltInTool.AskUser && any rules.ask then
-            Decision.Ask
-        elif allowed rules.allow then
-            Decision.Allow
-        else
-            modeDefault mode scope subject
+        match mode, subject.kind, subject.target with
+        | _ when any rules.deny -> Decision.Deny $"A deny rule blocks %s{subject.tool}."
+        | PermissionMode.Plan, ToolKind.Edit, _ ->
+            Decision.Deny "Plan mode is read-only. Switch out of Plan mode to modify files."
+        | PermissionMode.Plan, _, Target.NetworkCommand _ ->
+            Decision.Deny "Plan mode keeps shell commands offline and read-only."
+        | PermissionMode.Plan, ToolKind.External, _ -> Decision.Ask
+        | PermissionMode.Bypass, _, _ -> Decision.Allow
+        | _ when subject.tool <> BuiltInTool.AskUser && any rules.ask -> Decision.Ask
+        | _ when allowed rules.allow -> Decision.Allow
+        | _ -> modeDefault mode scope subject

@@ -205,6 +205,16 @@ module internal SettingFields =
         | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
         | _ -> Error "This setting only applies to the current chat."
 
+module internal NotificationSetting =
+    let choices =
+        [ NotificationMode.Desktop; NotificationMode.Bell; NotificationMode.Off ]
+
+    let label (mode: NotificationMode) =
+        match mode with
+        | NotificationMode.Desktop -> "Desktop"
+        | NotificationMode.Bell -> "Bell"
+        | NotificationMode.Off -> "Off"
+
 module internal AvatarSettingFields =
     let defaultsForModel model : AvatarOptions =
         { Model = model
@@ -232,13 +242,15 @@ module internal AvatarSettingFields =
     let apply field (draft: string) (preferences: ClientPreferences) =
         let validate options =
             AvatarOptions.tryValidate options
-            |> Result.map (fun valid -> { avatar = Some valid })
+            |> Result.map (fun valid -> { preferences with avatar = Some valid })
 
         match field, preferences.avatar with
-        | AvatarSettingField.Model, _ when draft = "" -> Ok { avatar = None }
+        | AvatarSettingField.Model, _ when draft = "" -> Ok { preferences with avatar = None }
         | AvatarSettingField.Model, None -> validate (defaultsForModel draft)
         | AvatarSettingField.Model, Some options -> validate { options with Model = draft }
         | AvatarSettingField.Display, None -> Error "Choose a PMX file in the Avatar Model row first."
         | AvatarSettingField.Display, Some options ->
             AvatarOptions.parseDisplay draft
-            |> Result.map (fun display -> { avatar = Some { options with Display = display } })
+            |> Result.map (fun display ->
+                { preferences with
+                    avatar = Some { options with Display = display } })

@@ -246,8 +246,9 @@ module McpToolAdapters =
         }
 
     type private MountConnection(environment, options: McpMountOptions, first: Connection) =
-        let shutdown = new CancellationTokenSource()
-        let gate = AsyncResourceGate(shutdown.Token)
+        let stopped = new CancellationTokenSource()
+        let calls = AsyncResourceGate(stopped.Token)
+        let connections = AsyncResourceGate(stopped.Token)
         let mutable current = Some first
 
         let disconnect () =
@@ -261,18 +262,16 @@ module McpToolAdapters =
         let close =
             lazy
                 (task {
-                    shutdown.Cancel()
-
-                    try
-                        do! gate.Close()
-                        do! disconnect ()
-                    finally
-                        shutdown.Dispose()
+                    use _stopped = stopped
+                    stopped.Cancel()
+                    do! calls.Close()
+                    do! connections.Close()
+                    do! disconnect ()
                 }
                 :> Task)
 
-        member _.Get(cancellation: CancellationToken) =
-            gate.Run(
+        member private _.Get(cancellation: CancellationToken) =
+            connections.Run(
                 cancellation,
                 fun stopped ->
                     task {
@@ -285,6 +284,16 @@ module McpToolAdapters =
                             let! next = connect environment options deadline.Token
                             current <- Some next
                             return next
+                    }
+            )
+
+        member this.Call(cancellation, action: Connection -> CancellationToken -> Task<'T>) =
+            calls.Use(
+                cancellation,
+                fun token ->
+                    task {
+                        let! connection = this.Get token
+                        return! action connection token
                     }
             )
 
@@ -397,7 +406,7 @@ module McpToolAdapters =
         (spec: ToolSpec)
         : ToolAdapter =
         { spec = spec
-          source = "MCP (" + options.prefix + ")"
+          source = ToolAdapter.mcpSource options.prefix
           kind = ToolKind.External
           inlineWait = fun _ -> TimeSpan.FromSeconds 30.
           target = fun _ _ -> Ok Target.Nothing
@@ -420,17 +429,27 @@ module McpToolAdapters =
                         let! result =
                             task {
                                 try
-                                    let! connected = connection.Get deadline.Token
-                                    active <- Some connected
+                                    return!
+                                        connection.Call(
+                                            deadline.Token,
+                                            fun connected token ->
+                                                task {
+                                                    active <- Some connected
+                                                    token.ThrowIfCancellationRequested()
 
-                                    let! response =
-                                        connected.Client.CallToolAsync(
-                                            name,
-                                            parameters,
-                                            cancellationToken = deadline.Token
+                                                    match context.CommitIfActive ignore with
+                                                    | Error reason -> return Error reason
+                                                    | Ok() ->
+                                                        let! response =
+                                                            connected.Client.CallToolAsync(
+                                                                name,
+                                                                parameters,
+                                                                cancellationToken = token
+                                                            )
+
+                                                        return Ok response
+                                                }
                                         )
-
-                                    return Ok response
                                 // boundary: MCP invocation maps external SDK and transport failures to a tool outcome.
                                 with failure ->
                                     cancellation.ThrowIfCancellationRequested()

@@ -9,8 +9,8 @@ module internal ClientRequests =
     let accepts event (state: ClientSnapshot) =
         match event with
         | ClientEvent.Received notification ->
-            match Response.key notification with
-            | Some(id, _) ->
+            match Response.requestId notification with
+            | Some id ->
                 state.pending.TryFind id
                 |> Option.forall (fun pending -> Response.matches pending.request notification)
             | None -> true

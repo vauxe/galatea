@@ -5,6 +5,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Net
+open System.Net.Http
 open System.Net.Sockets
 open System.Runtime.InteropServices
 open System.Text
@@ -37,6 +38,7 @@ let private harness (root: string) =
 
     let context: ToolContext =
         { session = SessionId "session"
+          turn = MessageId "turn"
           settings =
             { providerProfile = None
               instructions = None
@@ -1053,8 +1055,10 @@ let private mountPolicyTests =
               let options =
                   { shell = sandbox
                     shellEnvironment = fun _ -> Set.empty, Set.empty
+                    hooks = fun () -> HooksConfiguration.empty
                     mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
                     fileRead = Composition.readFile
+                    webRedirectDecision = fun _ _ -> Decision.Ask
                     prepareImage = fun _ -> failtest "The mount has no tools."
                     mcp = [ invalid ]
                     skillDirectories = [] }
@@ -1064,7 +1068,7 @@ let private mountPolicyTests =
 
               Expect.equal
                   (available.tools |> List.map _.spec.name)
-                  [ "read"; "edit"; "write"; "shell" ]
+                  [ "read"; "edit"; "write"; "web_fetch"; "shell" ]
                   "local tools remain available"
 
               Expect.stringStarts (List.exactlyOne available.notices) "MCP fixture:" "optional startup notice"
@@ -1144,8 +1148,10 @@ let private optionalToolTests =
               let options =
                   { shell = sandbox
                     shellEnvironment = fun _ -> Set.empty, Set.empty
+                    hooks = fun () -> HooksConfiguration.empty
                     mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
                     fileRead = Composition.readFile
+                    webRedirectDecision = fun _ _ -> Decision.Ask
                     prepareImage = fun _ -> failwith "No MCP tools were mounted."
                     mcp = []
                     skillDirectories = [ Path.Combine(h.directory, "skills") ] }
@@ -1160,13 +1166,23 @@ let private optionalToolTests =
 
                   Expect.equal
                       (tools.tools |> List.map _.spec.name)
-                      [ "read"; "edit"; "write"; "shell" ]
+                      [ "read"; "edit"; "write"; "web_fetch"; "shell" ]
                       "required tools"
 
                   Expect.equal
                       (tools.tools |> List.map _.kind)
-                      [ ToolKind.Read; ToolKind.Edit; ToolKind.Edit; ToolKind.Shell ]
+                      [ ToolKind.Read; ToolKind.Edit; ToolKind.Edit; ToolKind.Read; ToolKind.Shell ]
                       "required tool kinds"
+
+                  Expect.equal
+                      (tools.childTools |> List.map _.spec.name)
+                      [ "read"; "shell" ]
+                      "read-only child tools stay offline"
+
+                  Expect.equal
+                      (tools.writableChildTools |> List.map _.spec.name)
+                      [ "read"; "edit"; "write"; "shell" ]
+                      "writable child tools stay offline"
           } ]
 
 let private shellRun (h: Harness) (value: obj) cancellation =
@@ -1351,6 +1367,30 @@ let private shellBoundary =
 
 let private shellTests =
     [ shellPassEnvironment
+      fileCase "writable shell refuses an abandoned turn before starting a process"
+      <| fun h ->
+          task {
+              let marker = Path.Combine(h.directory, "ran")
+              let command = {| command = "printf ran > ran" |}
+
+              let stale =
+                  { h with
+                      context =
+                          { h.context with
+                              commitObservation = ignore } }
+
+              let! refused = shellRun stale command CancellationToken.None
+
+              match refused with
+              | Outcome.Failed reason -> Expect.stringContains reason "no longer active" "stale turn is refused"
+              | other -> failtestf "Expected refusal, got %A" other
+
+              Expect.isFalse (File.Exists marker) "stale invocation never spawned a subprocess"
+              let! executed = shellRun h command CancellationToken.None
+              returnedText executed |> ignore
+              Expect.isTrue (File.Exists marker) "active turn started the subprocess"
+
+          }
       fileCase "shell streams output to the task output as it arrives"
       <| fun h ->
           task {
@@ -1823,6 +1863,487 @@ let private propertyTests =
           | Ok request -> Expect.equal (request.offset, request.limit) (1, 2000) "read defaults"
           | Error reason -> failtest reason ]
 
+let private patchOf =
+    function
+    | Outcome.Returned [ Part.Text _; Part.Diff(preview, file) ] -> preview, file
+    | result -> failtestf "Expected a diff after a text summary, got %A" result
+
+let private diffTests =
+    [ testCase "Myers emits separate three-context hunks and bounds high edit distances"
+      <| fun () ->
+          let baseLines = Array.init 40 (fun index -> $"line %d{index + 1}\n")
+          let edited = Array.copy baseLines
+          edited[4] <- "first change\n"
+          edited[36] <- "second change\n"
+
+          let diff =
+              UnifiedDiff.create "src/a.fs" (String.concat "" baseLines) (String.concat "" edited)
+
+          Expect.stringContains diff "--- a/src/a.fs\n+++ b/src/a.fs\n@@ -2,7 +2,7 @@\n" "first hunk"
+          Expect.stringContains diff "@@ -34,7 +34,7 @@\n" "second hunk"
+          Expect.isFalse (diff.Contains("line 20", StringComparison.Ordinal)) "unrelated text is omitted"
+
+          let replaced =
+              UnifiedDiff.create "a" (String.replicate 50_000 "old\n") (String.replicate 50_000 "new\n")
+
+          Expect.stringContains replaced "@@ -1,50000 +1,50000 @@\n-old\n" "one bounded fallback hunk"
+          Expect.stringEnds replaced "+new\n" "full patch through EOF"
+
+          let highDistance =
+              UnifiedDiff.create "a" (String.replicate 1_001 "old\n") (String.replicate 1_001 "new\n")
+
+          Expect.stringContains highDistance "@@ -1,1001 +1,1001 @@" "the edit-distance cap also uses the fallback"
+
+      fileCase "write and edit return diff parts and save complete oversized previews"
+      <| fun h ->
+          task {
+              let file = Path.Combine(h.directory, "new.txt")
+
+              let! created =
+                  run
+                      (FileTools.write h.tracker)
+                      h
+                      {| path = "new.txt"
+                         content = "plain\n" |}
+
+              let patch, saved = patchOf created
+              Expect.equal saved None "small patch is inline"
+              Expect.stringContains patch "@@ -0,0 +1,1 @@\n+plain\n" "new file has only added lines"
+
+              let! overwritten =
+                  run
+                      (FileTools.write h.tracker)
+                      h
+                      {| path = "new.txt"
+                         content = "second\n" |}
+
+              Expect.stringContains (fst (patchOf overwritten)) "-plain\n+second\n" "overwrite includes old text"
+
+              let lines = String.replicate 900 "😀 some new content\n"
+
+              let! edited =
+                  run
+                      (FileTools.edit h.tracker)
+                      h
+                      {| path = "new.txt"
+                         old_string = "second\n"
+                         new_string = lines |}
+
+              let preview, saved = patchOf edited
+
+              let (FileRef reference) =
+                  saved |> Option.defaultWith (fun () -> failtest "expected a saved patch")
+
+              let full = File.ReadAllText(Path.Combine(h.sessionDirectory, reference))
+              Expect.isLessThanOrEqual (Encoding.UTF8.GetByteCount preview) 4_096 "preview byte bound"
+              Expect.stringEnds preview "\n" "preview ends at a line boundary"
+              Expect.stringStarts full preview "the stored patch continues the preview"
+              Expect.stringEnds full "+😀 some new content\n" "full text is saved"
+              Expect.equal (File.ReadAllText file) lines "the edit reaches the workspace"
+
+              let binary = Path.Combine(h.directory, "binary.txt")
+              File.WriteAllBytes(binary, [| 0uy; 45uy |])
+              let! replaced = run (FileTools.write h.tracker) h {| path = binary; content = "text" |}
+
+              match replaced with
+              | Outcome.Returned [ Part.Text _ ] -> ()
+              | result -> failtestf "Binary predecessor must not be shown in a diff: %A" result
+          }
+
+      fileCase "cancelled or failed writes and edits leave no saved patch"
+      <| fun h ->
+          task {
+              let parent = Directory.CreateDirectory(Path.Combine(h.directory, "nested")).FullName
+              let path = Path.Combine(parent, "target.txt")
+              let before = "before\n"
+              let after = String.replicate 1_000 "replacement\n"
+              File.WriteAllText(path, before)
+
+              let operations =
+                  [ FileTools.edit h.tracker,
+                    args
+                        {| path = path
+                           old_string = before
+                           new_string = after |}
+                    FileTools.write h.tracker, args {| path = path; content = after |} ]
+
+              let saved () =
+                  Directory.GetFiles(h.sessionDirectory, "*diff.patch", SearchOption.AllDirectories)
+
+              use cancelled = new CancellationTokenSource()
+              cancelled.Cancel()
+
+              for adapter, arguments in operations do
+                  do!
+                      Galatea.TestSupport.throwsTask<OperationCanceledException>
+                          (fun () ->
+                              task {
+                                  let! _ = adapter.run h.context arguments cancelled.Token
+                                  return ()
+                              })
+                          "cancellation reaches the caller"
+
+                  Expect.isEmpty (saved ()) "cancellation leaves no patch"
+                  Expect.equal (File.ReadAllText path) before "cancelled operation leaves the file intact"
+
+              let mode = File.GetUnixFileMode parent
+              File.SetUnixFileMode(parent, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+              try
+                  for adapter, arguments in operations do
+                      do!
+                          Galatea.TestSupport.throwsTask<UnauthorizedAccessException>
+                              (fun () ->
+                                  task {
+                                      let! _ = adapter.run h.context arguments CancellationToken.None
+                                      return ()
+                                  })
+                              "the atomic write fails in a read-only directory"
+
+                      Expect.isEmpty (saved ()) "a failed write leaves no patch"
+                      Expect.equal (File.ReadAllText path) before "failed operation leaves the file intact"
+              finally
+                  File.SetUnixFileMode(parent, mode)
+          } ]
+
+type private NoLengthStream(bytes: byte array) =
+    inherit MemoryStream(bytes)
+    override _.CanSeek = false
+
+let private fakeHttp respond =
+    { new HttpMessageHandler() with
+        override _.SendAsync(request, _) = Task.FromResult(respond request) }
+
+let private webTests =
+    [ testCaseTask "public DNS validation rejects any non-public answer and avoids local DNS names"
+      <| fun () ->
+          task {
+              for ip in
+                  [ "0.1.2.3"
+                    "10.0.0.1"
+                    "100.64.1.2"
+                    "127.0.0.1"
+                    "169.254.169.254"
+                    "172.16.0.1"
+                    "192.0.0.8"
+                    "192.0.2.1"
+                    "192.168.1.2"
+                    "198.18.0.1"
+                    "198.51.100.1"
+                    "203.0.113.1"
+                    "224.0.0.1"
+                    "240.1.2.3"
+                    "::"
+                    "::1"
+                    "fc01::1"
+                    "fe80::1"
+                    "fec0::1"
+                    "ff01::1"
+                    "2001:db8::1"
+                    "2001:0:1234::1"
+                    "2002:808:808::1"
+                    "::ffff:127.0.0.1"
+                    "64:ff9b::a00:1" ] do
+                  Expect.isFalse (WebFetchTool.isPublicAddress (IPAddress.Parse ip)) ip
+
+              for ip in
+                  [ "8.8.8.8"
+                    "100.63.255.255"
+                    "172.32.0.1"
+                    "192.0.78.24"
+                    "192.2.0.1"
+                    "2606:4700::1111"
+                    "::ffff:8.8.8.8" ] do
+                  Expect.isTrue (WebFetchTool.isPublicAddress (IPAddress.Parse ip)) ip
+
+              let resolver _ _ =
+                  Task.FromResult [| IPAddress.Parse "8.8.8.8"; IPAddress.Loopback |]
+
+              let! mixed = WebFetchTool.resolvePublic resolver "example.com" CancellationToken.None
+              Expect.isError mixed "one non-public result rejects the entire address list"
+
+              for host in [ ""; "localhost"; "sub.localhost."; "host.local"; "host.internal" ] do
+                  let! local =
+                      WebFetchTool.resolvePublic (fun _ _ -> failtest "must not query DNS") host CancellationToken.None
+
+                  Expect.isError local host
+          }
+
+      fileCase "web_fetch admits only well-formed public URL literals before HTTP"
+      <| fun h ->
+          task {
+              let adapter =
+                  WebFetchTool.createWith (fun () -> failtest "invalid URL must never reach HTTP") (fun _ _ ->
+                      Decision.Allow)
+
+              for url in
+                  [ "https://./"
+                    "https:///@example.com/"
+                    "http://[::ffff:8.8.8.8]/"
+                    "http://0x08080808./"
+                    "http://127.0.0.1./"
+                    "http://192.0.2.1/" ] do
+                  Expect.isError (adapter.target (scope h) (args {| url = url |})) url
+                  let! outcome = run adapter h {| url = url |}
+                  Expect.isNotEmpty (failedText outcome) url
+
+              Expect.equal
+                  (adapter.target (scope h) (args {| url = "https://192.0.78.24/" |}))
+                  (Ok(Target.Url "https://192.0.78.24/"))
+                  "the public address is admitted"
+          }
+
+      fileCase "web_fetch checks redirects before I/O and follows at most five"
+      <| fun h ->
+          task {
+              let fetch decide location answer =
+                  let seen = ResizeArray<Uri>()
+
+                  let handler () =
+                      fakeHttp (fun request ->
+                          Expect.equal request.Method HttpMethod.Get "only GET"
+                          let uri = request.RequestUri |> nonNull
+                          seen.Add uri
+
+                          match location seen.Count with
+                          | Some target ->
+                              let response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
+                              response.Headers.Location <- Uri(target, UriKind.RelativeOrAbsolute)
+                              response
+                          | None -> answer ())
+
+                  let adapter = WebFetchTool.createWith handler decide
+
+                  task {
+                      let! outcome = run adapter h {| url = "https://example.com/start" |}
+                      return outcome, List.ofSeq seen
+                  }
+
+              let ok () =
+                  new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent("hello"))
+
+              let! refused, seen = fetch (fun _ _ -> Decision.Ask) (fun _ -> Some "//other.example/path") ok
+              Expect.stringContains (failedText refused) "allow decision" "cross-host redirect needs authorization"
+              Expect.hasLength seen 1 "never contacted the destination"
+
+              let! denied, seen = fetch (fun _ _ -> Decision.Deny "denied by rule") (fun _ -> Some "/blocked") ok
+              Expect.equal (failedText denied) "denied by rule" "same-host deny applies to the new path"
+              Expect.hasLength seen 1 "never requested the denied URL"
+
+              let! downgrade, _ = fetch (fun _ _ -> Decision.Allow) (fun _ -> Some "http://example.com/") ok
+              Expect.stringContains (failedText downgrade) "HTTPS to HTTP" "HTTPS downgrade is refused"
+
+              let! loop, seen = fetch (fun _ _ -> Decision.Allow) (fun _ -> Some "/again") ok
+              Expect.stringContains (failedText loop) "redirect limit" "refuses the sixth redirect"
+              Expect.hasLength seen 6 "initial request plus five redirects"
+
+              let! allowed, seen =
+                  fetch
+                      (fun _ _ -> Decision.Allow)
+                      (fun n -> if n = 1 then Some "https://other.example/page" else None)
+                      ok
+
+              Expect.stringContains
+                  (returnedText allowed)
+                  "URL: https://other.example/page\nStatus: 200"
+                  "final URL and status"
+
+              Expect.hasLength seen 2 "one authorized cross-host request"
+          }
+
+      fileCase "same-authority redirects respect rule and classifier approval scope"
+      <| fun h ->
+          task {
+              let savedRule value =
+                  Rule.parse value |> Result.defaultWith failtest
+
+              let scope: Scope =
+                  { directory = h.directory
+                    sessionDirectory = h.sessionDirectory
+                    readablePaths = []
+                    protectedPaths = []
+                    home = h.directory }
+
+              let fetch mode rules start location =
+                  task {
+                      let seen = ResizeArray<string>()
+
+                      let handler () =
+                          fakeHttp (fun request ->
+                              seen.Add((request.RequestUri |> nonNull).AbsoluteUri)
+
+                              if seen.Count = 1 then
+                                  let response = new HttpResponseMessage(HttpStatusCode.Redirect)
+                                  response.Headers.Location <- Uri(location, UriKind.RelativeOrAbsolute)
+                                  response
+                              else
+                                  new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent("ok")))
+
+                      let decide (settings: Settings) (uri: Uri) =
+                          Permissions.decide
+                              settings.mode
+                              rules
+                              scope
+                              { tool = "web_fetch"
+                                kind = ToolKind.Read
+                                target = Target.Url uri.AbsoluteUri }
+
+                      let adapter = WebFetchTool.createWith handler decide
+
+                      let context =
+                          { h.context with
+                              settings = { h.context.settings with mode = mode } }
+
+                      let! outcome = adapter.run context (args {| url = start |}) CancellationToken.None
+                      return outcome, List.ofSeq seen
+                  }
+
+              let ask =
+                  { Permissions.empty with
+                      ask = [ savedRule "web_fetch(example.com/admin/*)" ] }
+
+              let allow =
+                  { Permissions.empty with
+                      allow = [ savedRule "web_fetch(example.com/docs/*)" ] }
+
+              let start = "https://example.com/docs/start"
+
+              for mode, rules, location in
+                  [ PermissionMode.Ask, ask, "//example.com//admin/users"
+                    PermissionMode.Auto, ask, "/admin/users"
+                    PermissionMode.Ask, allow, "/other"
+                    PermissionMode.Auto, allow, "/other"
+                    PermissionMode.Auto, Permissions.empty, "/other"
+                    PermissionMode.Auto, Permissions.empty, "?section=2" ] do
+                  let! outcome, seen = fetch mode rules start location
+                  Expect.stringContains (failedText outcome) "requires permission approval" location
+                  Expect.equal seen [ start ] "the unapproved URL is never requested"
+
+              for mode, rules, initial, location in
+                  [ PermissionMode.Ask, Permissions.empty, start, "/docs/start/"
+                    PermissionMode.Auto, Permissions.empty, start, "/docs/start/"
+                    PermissionMode.Auto, Permissions.empty, "http://example.com/docs/start", start
+                    PermissionMode.Auto, allow, start, "/docs/other" ] do
+                  let! outcome, seen = fetch mode rules initial location
+                  Expect.stringEnds (returnedText outcome) "ok" location
+                  Expect.hasLength seen 2 "the eligible redirect is followed once"
+          }
+
+      fileCase "web_fetch enforces decoded body and media bounds without a network"
+      <| fun h ->
+          task {
+              let fetch (content: HttpContent) =
+                  let handler () =
+                      fakeHttp (fun _ -> new HttpResponseMessage(HttpStatusCode.OK, Content = content))
+
+                  run
+                      (WebFetchTool.createWith handler (fun _ _ -> Decision.Ask))
+                      h
+                      {| url = "https://example.com/"
+                         max_chars = 1_000 |}
+
+              let oversized =
+                  new StreamContent(new NoLengthStream(Array.create (5 * 1024 * 1024 + 1) 65uy))
+
+              let! tooLarge = fetch oversized
+              Expect.stringContains (failedText tooLarge) "5 MiB" "stream limit without Content-Length"
+
+              let pdf = new ByteArrayContent([| 65uy |])
+              pdf.Headers.ContentType <- Headers.MediaTypeHeaderValue "application/pdf"
+              let! pdfResult = fetch pdf
+              Expect.stringContains (failedText pdfResult) "Unsupported content type" "known binary type"
+
+              let! binary = fetch (new ByteArrayContent([| 65uy; 0uy |]))
+              Expect.stringContains (failedText binary) "binary data" "NUL-body detection"
+
+              let html = new ByteArrayContent(Encoding.UTF8.GetBytes "<p>café</p>")
+              html.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse """text/html; charset="" """
+              let! decoded = fetch html
+              Expect.stringEnds (returnedText decoded) "café" "quoted empty charset uses UTF-8"
+
+              let! text = fetch (new StringContent(String('a', 1_501)))
+              let body = (returnedText text).Split("\n\n", 2)[1]
+              Expect.equal body.Length 1_000 "requested character bound"
+              Expect.stringEnds body "[Content truncated.]" "explicit truncation note"
+          }
+
+      testCase "HTML converter prefers substantive main content and renders safe Markdown"
+      <| fun () ->
+          let html =
+              "<!doctype html><!-- hidden --><html><head><title>title</title></head><body><nav>menu</nav><p>outside</p><main>"
+              + "<h1>Heading</h1><p>"
+              + String.replicate 30 "content "
+              + """<a href="../page?q=1">link</a> <a href="jav&#97;script:evil()">safe label</a> &amp; <b>bold</b>
+                   <pre><code>&lt;code&gt;</code></pre><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>
+                   <script>if (a < b) contentHidden()</script><footer>footer</footer></main></body></html>"""
+
+          let markdown = HtmlToMarkdown.convert (Uri "https://example.com/docs/index") html
+
+          for part in
+              [ "# Heading"
+                "[link](<https://example.com/page?q=1>)"
+                "safe label"
+                "**bold**"
+                "```\n<code>\n```"
+                "| A | B |\n| --- | --- |\n| 1 | 2 |" ] do
+              Expect.stringContains markdown part "rendered Markdown"
+
+          for hidden in [ "title"; "menu"; "outside"; "javascript"; "contentHidden"; "footer" ] do
+              Expect.isFalse (markdown.Contains(hidden, StringComparison.Ordinal)) hidden
+
+          let fallback =
+              HtmlToMarkdown.convert (Uri "https://example.com/") "<body><p>also shown</p><main>brief</main></body>"
+
+          Expect.stringContains fallback "also shown" "short main falls back to body"
+
+      testCase "HTML formatting recovers after discarded and self-closing containers"
+      <| fun () ->
+          let convert = HtmlToMarkdown.convert (Uri "https://example.com/")
+
+          for html in
+              [ "<head><noscript><link></head><body>ok</body>"
+                "<script>ignored</script/>ok"
+                "<script>ignored</script ' >ok"
+                "<script/>ok" ] do
+              Expect.equal (convert html) "ok" html
+
+          for name in
+              [ "pre"
+                "code"
+                "a href='/docs'"
+                "main"
+                "article"
+                "strong"
+                "b"
+                "em"
+                "i"
+                "blockquote"
+                "ul"
+                "ol"
+                "table"
+                "td"
+                "th"
+                "h1"
+                "h2"
+                "h3"
+                "h4"
+                "h5"
+                "h6"
+                "li"
+                "tr" ] do
+              Expect.equal (convert ("<" + name + "/>ok")) "ok" name
+
+          let prose = String.replicate 45 "inside "
+          let preferred = convert ("<main/>outside<article>" + prose + "</article>")
+          Expect.equal preferred (prose.Trim()) "self-closing main leaves the article eligible"
+
+          Expect.stringContains
+              (convert """<a href="/docs?tail=\">link</a>""")
+              "[link](<https://example.com/docs?tail=%5C>)"
+              "trailing backslash is escaped inside the link"
+
+          Expect.stringContains (convert "one<br/>two<hr/>three") "one\ntwo" "void elements retain their formatting" ]
+
 let tests =
     testList
         "tool adapters"
@@ -1837,4 +2358,6 @@ let tests =
                @ pathPermissionTests
                @ skillTests
                @ optionalToolTests)
-          testList "integration" (fifoTests @ [ shellBoundary; socketDiscovery ] @ shellTests @ mountPolicyTests) ]
+          testList "integration" (fifoTests @ [ shellBoundary; socketDiscovery ] @ shellTests @ mountPolicyTests)
+          testList "diff/unit" diffTests
+          testList "fetch/unit" webTests ]

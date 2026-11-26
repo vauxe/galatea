@@ -482,6 +482,7 @@
           "enum": [
             "auto",
             "ask",
+            "plan",
             "bypass"
           ]
         }
@@ -605,6 +606,31 @@
       ],
       "additionalProperties": false
     },
+    "HistoryWire.Context": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "view": {
+          "type": "string",
+          "const": "context"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "view",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
     "HistoryWire.Conversation": {
       "type": "object",
       "properties": {
@@ -697,7 +723,8 @@
               "enum": [
                 "text",
                 "reasoning",
-                "arguments"
+                "arguments",
+                "diff"
               ]
             },
             {
@@ -809,6 +836,7 @@
           "enum": [
             "auto",
             "ask",
+            "plan",
             "bypass"
           ]
         },
@@ -1032,8 +1060,13 @@
           "enum": [
             "auto",
             "ask",
+            "plan",
             "bypass"
           ]
+        },
+        "max_budget": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -1147,6 +1180,27 @@
         },
         "workdir": {
           "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "SettingsWire.Reload": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "reload"
         }
       },
       "required": [
@@ -1960,6 +2014,23 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "context"
+            },
+            "breakdown": {
+              "$ref": "#/$defs/ContextBreakdownSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "breakdown"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "conversation"
             },
             "page": {
@@ -2004,6 +2075,126 @@
       "required": [
         "input",
         "text"
+      ],
+      "additionalProperties": false
+    },
+    "ContextBreakdownSnapshot": {
+      "type": "object",
+      "properties": {
+        "context_window": {
+          "type": "integer"
+        },
+        "reserved_output": {
+          "type": "integer"
+        },
+        "usable_window": {
+          "type": "integer"
+        },
+        "estimated_input": {
+          "type": "integer"
+        },
+        "anchored_to_reported": {
+          "type": "boolean"
+        },
+        "system_instructions_tokens": {
+          "type": "integer"
+        },
+        "builtin_tools_tokens": {
+          "type": "integer"
+        },
+        "mcp_tools_tokens": {
+          "type": "integer"
+        },
+        "user_tokens": {
+          "type": "integer"
+        },
+        "assistant_tokens": {
+          "type": "integer"
+        },
+        "tool_results_tokens": {
+          "type": "integer"
+        },
+        "summary_and_notices_tokens": {
+          "type": "integer"
+        },
+        "microcompacted_results": {
+          "type": "integer"
+        },
+        "image_parts": {
+          "type": "integer"
+        },
+        "spent": {
+          "$ref": "#/$defs/ContextSpendSnapshot"
+        },
+        "top_consumers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContextConsumerSnapshot"
+          },
+          "maxItems": 5
+        }
+      },
+      "required": [
+        "context_window",
+        "reserved_output",
+        "usable_window",
+        "estimated_input",
+        "anchored_to_reported",
+        "system_instructions_tokens",
+        "builtin_tools_tokens",
+        "mcp_tools_tokens",
+        "user_tokens",
+        "assistant_tokens",
+        "tool_results_tokens",
+        "summary_and_notices_tokens",
+        "microcompacted_results",
+        "image_parts",
+        "spent",
+        "top_consumers"
+      ],
+      "additionalProperties": false
+    },
+    "ContextSpendSnapshot": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "integer"
+        },
+        "output": {
+          "type": "integer"
+        },
+        "cache_read": {
+          "type": "integer"
+        },
+        "cache_write": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "cache_read",
+        "cache_write"
+      ],
+      "additionalProperties": false
+    },
+    "ContextConsumerSnapshot": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "estimated_tokens": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "estimated_tokens"
       ],
       "additionalProperties": false
     },
@@ -2416,6 +2607,9 @@
         },
         "complete": {
           "type": "boolean"
+        },
+        "diff": {
+          "$ref": "#/$defs/TextPreview"
         }
       },
       "required": [
@@ -2571,7 +2765,8 @@
               "enum": [
                 "text",
                 "reasoning",
-                "arguments"
+                "arguments",
+                "diff"
               ]
             },
             {
@@ -2645,6 +2840,12 @@
         },
         "restart_required": {
           "type": "boolean"
+        },
+        "notices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -2939,6 +3140,7 @@
           "enum": [
             "auto",
             "ask",
+            "plan",
             "bypass"
           ]
         }

@@ -79,8 +79,11 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 | command | behavior |
 |---|---|
-| `galatea` | In an interactive terminal, opens the TUI on a new chat in the background host (starting it if needed). With redirected stdin or stdout, runs a standalone in-process host for the script interface. |
-| `galatea attach [session]` | Attaches the TUI to an existing Session (by selector from `galatea list`), starting the background host if needed. With redirected stdin or stdout, relays the script interface to the background host (ignoring `[session]`). |
+| `galatea` | In an interactive terminal, opens the TUI on a new chat in the background host (starting it if needed). |
+| `galatea attach [session]` | Attaches the TUI to an existing Session (by selector from `galatea list`), starting the background host if needed. |
+| `galatea -p [prompt]` | Runs one turn on the shared host, starting it if needed. |
+| `galatea -c` or `galatea --continue` | Opens the most recently active open root Session in the current working directory. Use `--workdir` to search another directory. |
+| `galatea -r <selector>` or `galatea --resume <selector>` | Opens the selected Session. |
 | `galatea list` | Prints each Session's selector, state, title, and working directory, starting the background host if needed. |
 | `galatea status [--watch] [--json]` | Prints live facts and the open Session tree from an already running host. |
 | `galatea delete <session> [--force]` | Deletes a Session and its descendants by ID or root selector (starting the host if needed). `--force` closes and stops an open or active subtree first. |
@@ -94,17 +97,41 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 `galatea delete` commits removal of stored messages and tasks before removing attachments and task outputs while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions.
 
+### One-shot execution
+
+Interactive launches require a terminal for both stdin and stdout. Use print mode for redirected input or output.
+
+Use `galatea --print [prompt]` or `galatea -p [prompt]` to submit one turn. Redirected stdin must be UTF-8. It precedes the positional prompt when both are supplied. Combined input must fit 64 KiB and contain non-whitespace text. Use `--` before a positional prompt that begins with a dash.
+
+By default, a print run starts a new root Session. Add `--continue` to select the most recently active open root in the canonical working directory. If no match exists, the command exits with code 2. Add `--resume <selector>` to select a specific open Session. The two selection flags are mutually exclusive.
+
+Interactive continuation resolves the Session on a short connection and attaches on a fresh one. The terminal receives the host greeting, open Session snapshots, and startup notices.
+
+In print mode, `--workdir` selects an existing directory. `--provider`, `--model`, `--effort`, and `--permission-mode auto|ask|plan|bypass` override Session settings. `--max-budget` sets a positive token budget for the Session. On a resumed Session, overrides are saved as binding or budget changes.
+
+| `--output-format` | stdout |
+|---|---|
+| `text` (default) | Assistant text as it streams, with committed text as a fallback. |
+| `json` | One result with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, and `error`. |
+| `stream-json` | One compact [protocol notification](client.md#synchronization) per line for the submitted turn. |
+
+Diagnostics go to stderr. A selected Session already waiting for an answer or running a turn is refused with exit code 2 before any overrides or input submission. A question or approval opened by the print turn cancels that turn and exits with code 2. Ctrl+C and SIGTERM request cancellation for submitted work while the connection remains available. Print mode leaves the shared host running.
+
+### External editor and clipboard helpers
+
+The terminal client inherits its editor configuration from the launch environment. It tries `VISUAL`, then `EDITOR`, then `vi`. An executable name runs directly. A command with arguments runs through `/bin/sh` with the draft path as a positional argument. The editor receives the live terminal and a private temporary UTF-8 file with a `.md` extension, or `.sh` in Shell mode.
+
+Image paste uses `powershell.exe` on WSL2, `osascript` on macOS, `wl-paste` in a Wayland session, and `xclip` in an X11 session. If `wl-paste` cannot start and `DISPLAY` is set, the client tries `xclip`. The read has a five-second deadline. The terminal stages validated clipboard images in a private temporary directory with owner-only file access. See [Image attachments](terminal-client.md#image-attachments) for the composer workflow.
+
 ### Background host
 
 One host serves each application data directory. Background, foreground, and standalone hosts all acquire `supervisor.lock` before opening the store and run [startup recovery](agent.md#host-startup-and-recovery) on flagged Sessions.
 
-When no shared host is running, interactive commands launch `galatea host --background`, which detaches from the terminal session, logs to `supervisor.log`, and keeps running after the terminal closes. It exits after 5 minutes with no attached clients and no running or waiting Sessions, or immediately on `galatea stop`.
+When no shared host is running, interactive launches, `-p`, `list`, and `delete` start `galatea host --background`. The host detaches from the terminal session, logs to `supervisor.log`, and keeps running after the terminal closes. It exits after 5 minutes with no attached clients and no running or waiting Sessions, or immediately on `galatea stop`.
 
-The background host inherits its environment at launch. Run `galatea stop` before relaunching to pick up changes to host variables or MCP mounts. Other backend configuration can apply live.
+The background host inherits its environment at launch. Run `galatea stop` before relaunching to pick up changes to host environment variables.
 
 When leaving an interactive client with running work, `/exit` offers **Leave running** (disconnect and keep work alive) or **Stop tasks & exit** (shut down the host and all its Sessions). Running `/stop-host` also shuts down the host.
-
-A standalone script launch fails if a host is already running for that directory; use `galatea attach` to relay script requests to the shared host instead. On script EOF, a standalone host drains accepted model steps before exiting (stopping background tasks with the process), while an attached script waits for pending replies and disconnects. Signals, broken stdout, or `quit_agent` trigger immediate shutdown.
 
 ### Shared host connections
 
@@ -163,7 +190,7 @@ Each model section requires a configured `provider` name and a nonblank `model` 
 
 `/config` lets you select a named provider for the Session or for Global defaults. Its provider details edit named definitions, and its model and classifier details set context and output limits. These forms use the [settings protocol](client.md#settings).
 
-The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. MCP mounts and installed Skills initialize at startup.
+The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. Saving the MCP section in Config also reloads mounts and installed Skills. Use `/reload` to apply manual configuration edits to mounts or to rescan Skills. If a required mount fails, the new settings stay saved and the previous tool catalog stays active.
 
 ### Permissions
 
@@ -178,7 +205,7 @@ The host publishes provider, model, classifier, permission, shell, and hook chan
 }
 ```
 
-`mode` accepts `auto` (the default), `ask`, or `bypass`. New Sessions inherit the latest saved mode. `Shift+Tab` switches between Auto and Ask. An explicit `bind` control or user configuration selects Bypass. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode defaults.
+`mode` accepts `auto` (the default), `ask`, `plan`, or `bypass`. New Sessions inherit the latest saved mode unless creation settings or the selected profile specify a mode. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode defaults.
 
 Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` (refusing if `config.json` changed concurrently) and applies them immediately without restarting the host.
 
@@ -188,7 +215,7 @@ Choosing **Always allow** on a permission prompt atomically appends suggested ru
 
 ### Skills
 
-At startup, Galatea scans `<GALATEA_HOME>/skills/` for directories containing UTF-8 `SKILL.md` files with YAML `name` and `description` frontmatter. The `skill` tool lists installed Skills and loads one by name (if no valid Skills exist, `skill` is omitted from the tool list). Invalid individual Skills emit startup notices; an invalid `skills/` symlink fails startup. For duplicate names, the first discovered wins. See [Execution](execution.md#skills).
+At startup and on reload, Galatea scans `<GALATEA_HOME>/skills/` for directories containing UTF-8 `SKILL.md` files with YAML `name` and `description` frontmatter. The `skill` tool lists installed Skills and loads one by name (if no valid Skills exist, `skill` is omitted from the tool list). Invalid individual Skills produce notices. A symbolic link at `skills/` refuses startup or reload. For duplicate names, the first discovered wins. See [Execution](execution.md#skills).
 
 ### MCP mounts
 
@@ -205,7 +232,7 @@ Each mount specifies either `command` (with optional `args` and `env`) or `url` 
 
 - **Stdio mounts** use MCP revision `2025-11-25`. The optional `env` list follows the same variable-name rules as `shell.pass_env` and applies only to that mount. Use `env` for any credentials the subprocess requires.
 - **HTTP mounts**: Negotiate Streamable HTTP with legacy SSE fallback and accept optional `auth` as `{"env": NAME}` or `{"file": "/absolute/path"}` (re-read per request, trimmed to 1–16,384 visible ASCII chars).
-- **Timeouts and bounds**: Startup discovery allows 30 seconds (optional failures emit a startup notice; `required: true` aborts startup). Calls allow 120 seconds, and each stdio message or HTTP response body is capped at 4 MiB.
+- **Timeouts and bounds**: Discovery allows 30 seconds. Optional failures produce notices. A failed required mount refuses startup or reload. Calls allow 120 seconds, and each stdio message or HTTP response body is capped at 4 MiB.
 
 See [Execution](execution.md#mcp) for discovery limits, reconnection, and media handling.
 
@@ -237,7 +264,7 @@ Project configuration has only these three fields. The host gets endpoint and cr
 
 ## Terminal client preferences
 
-`tui.json` stores client-local preferences—currently only the optional `avatar` object (`model` and optional `display`). It holds no credentials or backend settings. See [Terminal avatar](avatar.md) for avatar fields and live editing, and [Terminal client](terminal-client.md#panels-and-drawers) for Config scopes and the path picker.
+`tui.json` stores client-local presentation preferences. The optional `avatar` object contains `model` and optional `display`. The optional `notifications` field accepts `desktop` (default), `bell`, or `off`. Edit these under Client preferences and Avatar in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
 
 ## ChatGPT plan
 

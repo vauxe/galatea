@@ -49,6 +49,28 @@ let tests =
               Expect.isFalse
                   (ClientKeys.actions |> List.collect _.keys |> List.exists isFunctionKey)
                   "no binding uses F1 through F12"
+          testCase "notification preferences round-trip and default to Desktop for older files"
+          <| fun () ->
+              temporary (fun root ->
+                  let path = Path.Combine(root, "tui.json")
+                  File.WriteAllText(path, "{}")
+
+                  Expect.equal
+                      (ClientPreferences.load path |> ok).notifications
+                      NotificationMode.Desktop
+                      "optional field"
+
+                  for mode in [ NotificationMode.Bell; NotificationMode.Off; NotificationMode.Desktop ] do
+                      let expected =
+                          { ClientPreferences.defaults with
+                              notifications = mode }
+
+                      ClientPreferences.save path expected |> ok
+                      Expect.equal (ClientPreferences.load path |> ok) expected mode.key
+
+                  File.WriteAllText(path, """{"notifications":"invalid"}""")
+                  Expect.isError (ClientPreferences.load path) "reject invalid modes")
+
           testCase "preferences reads enforce the byte limit and UTF-8"
           <| fun () ->
               temporary (fun root ->
@@ -152,7 +174,10 @@ let tests =
                       { Model = Path.Combine(root, "character.pmx")
                         Display = AvatarDisplay.Kitty }
 
-                  let prefs: ClientPreferences = { avatar = Some configured }
+                  let prefs: ClientPreferences =
+                      { ClientPreferences.defaults with
+                          avatar = Some configured }
+
                   ClientPreferences.save nested prefs |> ok
                   Expect.equal (ClientPreferences.load nested |> ok) prefs "saved avatar options round-trip"
 
@@ -169,7 +194,12 @@ let tests =
                       { configured with
                           Display = AvatarDisplay.Auto }
 
-                  ClientPreferences.save nested { avatar = Some defaults } |> ok
+                  ClientPreferences.save
+                      nested
+                      { ClientPreferences.defaults with
+                          avatar = Some defaults }
+                  |> ok
+
                   Expect.equal (fields ()) (set [ "model" ]) "the default display is omitted"
 
                   Expect.equal
@@ -188,7 +218,10 @@ let tests =
                           Model = "relative.pmx" }
 
                   Expect.isError
-                      (ClientPreferences.save nested { avatar = Some invalid })
+                      (ClientPreferences.save
+                          nested
+                          { ClientPreferences.defaults with
+                              avatar = Some invalid })
                       "invalid avatar options are rejected before writing"
 
                   Expect.equal
@@ -218,7 +251,10 @@ let tests =
                           Model = Path.Combine(root, String.replicate 70_000 "a" + ".pmx") }
 
                   Expect.equal
-                      (ClientPreferences.save nested { avatar = Some oversized })
+                      (ClientPreferences.save
+                          nested
+                          { ClientPreferences.defaults with
+                              avatar = Some oversized })
                       (Error "Preferences exceed 64 KiB.")
                       "oversized preferences refused"
 

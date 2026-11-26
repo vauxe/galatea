@@ -3,6 +3,7 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text
+open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
@@ -173,7 +174,21 @@ module FileTools =
         | Ok parts -> Outcome.Returned parts
         | Error reason -> Outcome.Failed reason
 
-    let private text value = Ok [ Part.Text value ]
+    let private diff (context: ToolContext) path before after =
+        let displayPath =
+            Path.GetRelativePath(context.directory, path).Replace(Path.DirectorySeparatorChar, '/')
+
+        let patch = UnifiedDiff.create displayPath before after
+        let bytes = Encoding.UTF8.GetBytes patch
+
+        if bytes.Length <= 4_096 then
+            Part.Diff(patch, None)
+        else
+            let saved = context.save "diff.patch" bytes
+            let prefix = UnicodeText.prefixUtf8Bytes 4_096L patch
+            let last = prefix.LastIndexOf '\n'
+            let preview = if last < 0 then prefix else prefix.Substring(0, last + 1)
+            Part.Diff(preview, Some saved)
 
     let private adapter name description schema kind target run : ToolAdapter =
         { spec =
@@ -326,33 +341,53 @@ module FileTools =
                         Occurrences.Unique }
         }
 
+    let private requireUnlinked path =
+        if HostFilePath.containsLink path then
+            raise (IOException("Write path contains a symbolic link: " + path))
+
     let private writeAtomic (path: string) (bytes: byte array) =
+        requireUnlinked path
+
+        let mode =
+            if File.Exists path then
+                Some(File.GetUnixFileMode path)
+            else
+                None
+
         let directory = Path.GetDirectoryName path |> nonNull
 
         let temporary =
             Path.Combine(directory, Guid.NewGuid().ToString("N") + ".galatea.tmp")
 
-        let stream =
-            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+        let options =
+            FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write)
 
-        let mutable moved = false
+        mode |> Option.iter (fun bits -> options.UnixCreateMode <- Nullable bits)
+        let stream = new FileStream(temporary, options)
 
         try
             do
                 use stream = stream
                 stream.Write bytes
+
+                mode
+                |> Option.iter (fun bits -> File.SetUnixFileMode(stream.SafeFileHandle, bits))
+
                 stream.Flush(flushToDisk = true)
 
-            if File.Exists path then
-                File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
-
+            requireUnlinked path
+            requireUnlinked temporary
             File.Move(temporary, path, overwrite = true)
-            moved <- true
         finally
-            if not moved then
+            if not (HostFilePath.containsLink temporary) then
                 File.Delete temporary
 
-    let private runEdit (tracker: FileTracker) (context: ToolContext) arguments cancellation =
+    let private commitWrite (context: ToolContext) (tracker: FileTracker) path bytes write =
+        context.CommitIfActive(fun () ->
+            write ()
+            tracker.Record(context.session, path, bytes))
+
+    let private runEdit (tracker: FileTracker) (context: ToolContext) arguments (cancellation: CancellationToken) =
         let command =
             result {
                 let! request = parseEdit arguments
@@ -376,10 +411,15 @@ module FileTools =
                             |> Result.mapError FileText.refusalMessage
 
                         let bytes = FileText.encode { current with text = edited }
-                        writeAtomic path bytes
-                        tracker.Record(context.session, path, bytes, context.commitObservation)
+
+                        do!
+                            commitWrite context tracker path bytes (fun () ->
+                                cancellation.ThrowIfCancellationRequested()
+                                writeAtomic path bytes)
+
+                        let patch = diff context path current.text edited
                         let noun = if count = 1 then "occurrence" else "occurrences"
-                        return! text $"Edited %s{path}: replaced %d{count} %s{noun}."
+                        return [ Part.Text $"Edited %s{path}: replaced %d{count} %s{noun}."; patch ]
                     }
 
                 return path, edit
@@ -414,7 +454,20 @@ module FileTools =
             return { path = path; content = content }
         }
 
-    let private runWrite (tracker: FileTracker) (context: ToolContext) arguments cancellation =
+    let private previousText path verified =
+        let bytes =
+            match verified with
+            | Some bytes -> Some bytes
+            | None ->
+                readInput path (fun input -> Ok(BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input))
+                |> Result.toOption
+
+        bytes
+        |> Option.filter (fun value -> not (value.AsSpan().Contains 0uy))
+        |> Option.bind FileText.decode
+        |> Option.map _.text
+
+    let private runWrite (tracker: FileTracker) (context: ToolContext) arguments (cancellation: CancellationToken) =
         let command =
             result {
                 let! request = parseWrite arguments
@@ -426,15 +479,25 @@ module FileTools =
                 let write () =
                     result {
                         do! check (not (Directory.Exists path)) $"%s{path} is a directory."
-                        let! _ = tracker.VerifyUnchanged(context.session, path)
+                        let! verified = tracker.VerifyUnchanged(context.session, path)
                         let existed = File.Exists path
-                        Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+                        let before = if existed then previousText path verified else Some ""
 
                         let bytes = FileText.encode { bom = false; text = request.content }
-                        writeAtomic path bytes
-                        tracker.Record(context.session, path, bytes, context.commitObservation)
+
+                        do!
+                            commitWrite context tracker path bytes (fun () ->
+                                cancellation.ThrowIfCancellationRequested()
+                                requireUnlinked path
+                                Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+                                cancellation.ThrowIfCancellationRequested()
+                                writeAtomic path bytes)
+
+                        let patch =
+                            before |> Option.map (fun text -> diff context path text request.content)
+
                         let verb = if existed then "Overwrote" else "Created"
-                        return! text $"%s{verb} %s{path} (%d{bytes.Length} bytes)."
+                        return Part.Text $"%s{verb} %s{path} (%d{bytes.Length} bytes)." :: Option.toList patch
                     }
 
                 return path, write

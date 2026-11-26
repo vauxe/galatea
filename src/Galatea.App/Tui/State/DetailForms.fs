@@ -58,6 +58,7 @@ module internal DetailForms =
     let modes =
         [ SessionPermissionMode.Auto
           SessionPermissionMode.Ask
+          SessionPermissionMode.Plan
           SessionPermissionMode.Bypass ]
 
     let modeChoices = modes |> List.map (fun mode -> mode.key, mode.key)

@@ -14,6 +14,29 @@ type ModelRequest =
       tools: ToolSpec list
       messages: Message list }
 
+type ContextConsumer =
+    { kind: string
+      label: string
+      estimatedTokens: int64 }
+
+type ContextBreakdown =
+    { contextWindow: int64
+      reservedOutput: int64
+      usableWindow: int64
+      estimatedInput: int64
+      anchoredToReported: bool
+      systemInstructionsTokens: int64
+      builtinToolsTokens: int64
+      mcpToolsTokens: int64
+      userTokens: int64
+      assistantTokens: int64
+      toolResultsTokens: int64
+      summaryAndNoticesTokens: int64
+      microcompactedResults: int
+      imageParts: int
+      spent: Usage
+      topConsumers: ContextConsumer list }
+
 module Context =
     let microcompactKeepRecent = 6
     let microcompactThresholdChars = 1_000
@@ -41,6 +64,7 @@ module Context =
     let private partChars =
         function
         | Part.Text text -> int64 text.Length
+        | Part.Diff _ -> 0L
         | Part.Saved(_, preview) -> int64 preview.Length
         // Providers bill images by dimensions; a fixed allowance keeps the estimate conservative.
         | Part.Image _ -> 6_000L
@@ -128,19 +152,19 @@ module Context =
 
     let private charsToTokens chars = (chars + 3L) / 4L
 
+    let private toolChars (tool: ToolSpec) =
+        int64 tool.name.Length
+        + int64 tool.description.Length
+        + int64 tool.schema.Length
+
+    let private messageTokens (message: Message) =
+        charsToTokens (bodyChars message.body) + messageOverhead
+
     /// Estimated input tokens. The latest assistant turn's reported input, when present,
     /// anchors the estimate, with the replayed turn and subsequent messages approximated.
-    let internal estimateInput useReportedInput instructionLength tools messages =
+    let private estimateWithAnchor useReportedInput instructionLength tools messages =
         let fixedTokens =
-            charsToTokens (
-                int64 instructionLength
-                + (tools
-                   |> List.sumBy (fun tool -> int64 (tool.name.Length + tool.description.Length + tool.schema.Length)))
-            )
-
-        let approximate messages =
-            messages
-            |> List.sumBy (fun message -> charsToTokens (bodyChars message.body) + messageOverhead)
+            charsToTokens (int64 instructionLength + List.sumBy toolChars tools)
 
         let anchored =
             if useReportedInput then
@@ -155,11 +179,113 @@ module Context =
 
         match anchored with
         | Some(index, { body = MessageBody.Assistant turn }) ->
-            max turn.usage.input fixedTokens + approximate (List.skip index messages)
-        | _ -> fixedTokens + approximate messages
+            max turn.usage.input fixedTokens
+            + (messages |> List.skip index |> List.sumBy messageTokens),
+            true
+        | _ -> fixedTokens + List.sumBy messageTokens messages, false
+
+    let internal estimateInput useReportedInput instructionLength tools messages =
+        estimateWithAnchor useReportedInput instructionLength tools messages |> fst
 
     let estimate (request: ModelRequest) =
         estimateInput true request.instructions.Length request.tools request.messages
+
+    let breakdown window reserved instructionLength tools mcpPrefix cutoff path spent =
+        let messages = applyMicrocompact cutoff path
+
+        let estimated, anchored =
+            estimateWithAnchor (Option.isNone cutoff) instructionLength tools messages
+
+        let mutable builtinChars = 0L
+        let mutable mcpChars = Map.empty
+        let mutable user = 0L
+        let mutable assistant = 0L
+        let mutable results = 0L
+        let mutable other = 0L
+        let mutable images = 0
+        let mutable top = []
+
+        let includeConsumer kind label estimatedTokens =
+            top <-
+                { kind = kind
+                  label = label
+                  estimatedTokens = estimatedTokens }
+                :: top
+                |> List.sortByDescending _.estimatedTokens
+                |> List.truncate 5
+
+        for tool in tools do
+            let size = toolChars tool
+
+            match mcpPrefix tool.name with
+            | None -> builtinChars <- builtinChars + size
+            | Some prefix -> mcpChars <- mcpChars |> Map.change prefix (fun prior -> Some(defaultArg prior 0L + size))
+
+        for KeyValue(prefix, size) in mcpChars do
+            includeConsumer "mcp" prefix (charsToTokens size)
+
+        for message in messages do
+            let tokens = messageTokens message
+
+            let parts =
+                match message.body with
+                | MessageBody.Input(Source.User, parts) ->
+                    user <- user + tokens
+                    parts
+                | MessageBody.Assistant turn ->
+                    assistant <- assistant + tokens
+                    turn.parts
+                | MessageBody.Result(call, reply) ->
+                    results <- results + tokens
+                    let (MessageId id) = message.id
+                    includeConsumer "tool_result" (call + " · " + id) tokens
+
+                    match reply with
+                    | TaskReply.Finished(Outcome.Returned parts) -> parts
+                    | _ -> []
+                | MessageBody.Input(_, parts) ->
+                    other <- other + tokens
+                    parts
+                | MessageBody.Summary _
+                | MessageBody.Notice _ ->
+                    other <- other + tokens
+                    []
+
+            for part in parts do
+                match part with
+                | Part.Image(FileRef file, _) ->
+                    images <- images + 1
+                    includeConsumer "image" file (charsToTokens (partChars part))
+                | Part.Saved(FileRef file, _) -> includeConsumer "attachment" file (charsToTokens (partChars part))
+                | _ -> ()
+
+        let compacted =
+            List.fold2
+                (fun count original active ->
+                    if obj.ReferenceEquals(original, active) then
+                        count
+                    else
+                        count + 1)
+                0
+                path
+                messages
+
+        { contextWindow = window
+          reservedOutput = reserved
+          usableWindow = max 0L (window - reserved)
+          estimatedInput = estimated
+          anchoredToReported = anchored
+          systemInstructionsTokens = charsToTokens (int64 instructionLength)
+          builtinToolsTokens = charsToTokens builtinChars
+          mcpToolsTokens = mcpChars |> Map.values |> Seq.sum |> charsToTokens
+          userTokens = user
+          assistantTokens = assistant
+          toolResultsTokens = results
+          summaryAndNoticesTokens = other
+          microcompactedResults = compacted
+          imageParts = images
+          spent = spent
+          topConsumers = top }
 
     /// Compact when the request plus the reserved output would reach the context window.
     let needsCompaction (window: int64) (reservedOutput: int64) (estimatedInput: int64) =
