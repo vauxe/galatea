@@ -25,7 +25,7 @@
 
 ## 快速开始
 
-需要 Linux、WSL2 或 macOS，[global.json](../../global.json) 指定的 .NET SDK，以及 Linux/WSL2 下的 `bubblewrap`（macOS 使用自带的 `/usr/bin/sandbox-exec`）。
+需要 Linux、WSL2 或 macOS，[global.json](../../global.json) 所选的稳定版 .NET 10.0 SDK（10.0.300 或更高版本），以及 Linux/WSL2 下的 `bubblewrap`（macOS 使用自带的 `/usr/bin/sandbox-exec`）。
 
 ```sh
 dotnet restore galatea.slnx --locked-mode

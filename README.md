@@ -25,7 +25,7 @@ A persistent, local AI agent for your terminal.
 
 ## Quick start
 
-Requires Linux, WSL2, or macOS, the .NET SDK pinned in [global.json](global.json), and `bubblewrap` on Linux/WSL2 (macOS uses `/usr/bin/sandbox-exec`).
+Requires Linux, WSL2, or macOS, a stable .NET 10.0 SDK (10.0.300 or later) selected by [global.json](global.json), and `bubblewrap` on Linux/WSL2 (macOS uses `/usr/bin/sandbox-exec`).
 
 ```sh
 dotnet restore galatea.slnx --locked-mode

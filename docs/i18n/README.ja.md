@@ -25,7 +25,7 @@
 
 ## クイックスタート
 
-Linux・WSL2・macOS、[global.json](../../global.json) で固定された .NET SDK、および Linux/WSL2 では `bubblewrap` が必要です（macOS は `/usr/bin/sandbox-exec` を使用します）。
+Linux・WSL2・macOS、[global.json](../../global.json) に適合する安定版 .NET 10.0 SDK（10.0.300 以降）、および Linux/WSL2 では `bubblewrap` が必要です（macOS は `/usr/bin/sandbox-exec` を使用します）。
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
