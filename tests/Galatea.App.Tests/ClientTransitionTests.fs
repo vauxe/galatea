@@ -484,7 +484,12 @@ let tests =
 
                     Expect.contains
                         effects
-                        (ClientEffect.OpenExternalEditor(key, original.Version, "original", ".md"))
+                        (ClientEffect.OpenExternalEditor(
+                            ExternalEditTarget.Composer key,
+                            original.Version,
+                            "original",
+                            ".md"
+                        ))
                         "the editor captures a draft revision"
 
                     let newer = original.Replace "newer"
@@ -492,7 +497,11 @@ let tests =
 
                     let updated, _ =
                         ClientTransition.update
-                            (ClientEvent.ExternalEditFinished(key, original.Version, Ok "edited"))
+                            (ClientEvent.ExternalEditFinished(
+                                ExternalEditTarget.Composer key,
+                                original.Version,
+                                Ok "edited"
+                            ))
                             editing
 
                     Expect.equal (ClientState.composerEditor updated).Text "newer" "a late edit keeps newer typing"
@@ -532,7 +541,11 @@ let tests =
 
                     let updated, _ =
                         ClientTransition.update
-                            (ClientEvent.ExternalEditFinished(key, original.Version, Ok "first\r\nsecond\rthird\n"))
+                            (ClientEvent.ExternalEditFinished(
+                                ExternalEditTarget.Composer key,
+                                original.Version,
+                                Ok "first\r\nsecond\rthird\n"
+                            ))
                             editing
 
                     let editor = ClientState.composerEditor updated
@@ -2435,7 +2448,7 @@ let tests =
                     Expect.isEmpty restored.coveredPanels "all return frames were consumed"
 
 
-                testCase "opening Config and fallback prefer the Filter editor"
+                testCase "opening Config and fallback prefer the settings list"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel PanelKind.Settings) initial
@@ -2459,13 +2472,13 @@ let tests =
 
                     Expect.equal
                         focused.interaction.terminal.FocusedKey
-                        "settings:entry:settings-filter"
-                        "Config opens on Filter"
+                        "settings:list:settings-fields"
+                        "Config opens on its list"
 
                     Expect.equal
                         (ClientNavigation.fallback focused "panel" targets |> Option.map _.Key)
-                        (Some "settings:entry:settings-filter")
-                        "fallback prefers Filter"
+                        (Some "settings:list:settings-fields")
+                        "fallback prefers the list"
 
                 testCase "Git branch refresh coalesces and rejects a stale directory result"
                 <| fun _ ->

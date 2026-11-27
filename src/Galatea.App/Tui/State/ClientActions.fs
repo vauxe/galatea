@@ -285,7 +285,25 @@ module internal ClientActions =
 
             openPanel ClientPanels.openPanel page state
 
-    let actOpenModelSettings = actOpenPanel PanelKind.ModelPicker
+    let actOpenModelPicker destination state =
+        let settings =
+            state.panel
+            |> Option.bind _.settings
+            |> Option.orElse state.conversationDefaults
+
+        let state =
+            ClientPanels.update
+                (fun panel ->
+                    match panel.state with
+                    | PanelState.ModelPicker(_, settings, effort, customProvider) ->
+                        { panel with
+                            state = PanelState.ModelPicker(destination, settings, effort, customProvider) }
+                    | _ -> panel)
+                state
+
+        openPanel ClientPanels.openPanel (PanelState.ModelPicker(destination, settings, None, None)) state
+
+    let actOpenModelSettings = actOpenModelPicker ModelPickerDestination.Interactive
 
     let actOpenAvatarSettings field state =
         let next, effects = actOpenPanel PanelKind.Settings state
@@ -742,26 +760,96 @@ module internal ClientActions =
             let extension = if shellMode state then ".sh" else ".md"
 
             ClientEditors.set key editor { state with pendingCopy = None },
-            [ ClientEffect.OpenExternalEditor(key, editor.Version, editor.Text, extension) ]
+            [ ClientEffect.OpenExternalEditor(ExternalEditTarget.Composer key, editor.Version, editor.Text, extension) ]
 
-    let externalEditFinished key version (result: Result<string, string>) (state: ClientSnapshot) =
+    let actOpenPanelExternalEditor field (state: ClientSnapshot) =
+        match state.panel with
+        | Some panel when panel.request.IsSome ->
+            actNotice "Wait for the current request to finish before opening $EDITOR." state
+        | Some panel when
+            (panelMultilineFields panel |> List.contains field)
+            && not state.interaction.exiting
+            ->
+            let editor = ClientEditors.pageEditor panel field ""
+
+            let extension =
+                match field with
+                | PanelField.Detail(DetailFieldId.Instructions | DetailFieldId.Profile ProfileField.SystemPrompt) ->
+                    ".md"
+                | _ -> ".txt"
+
+            ClientPanelUpdate.update
+                PanelOwner.Active
+                (PanelAction.SetField(field, editor))
+                { state with pendingCopy = None },
+            [ ClientEffect.OpenExternalEditor(
+                  ExternalEditTarget.Panel(panel.scope, field),
+                  editor.Version,
+                  editor.Text,
+                  extension
+              ) ]
+        | _ -> state, []
+
+    let externalEditFinished target version (result: Result<string, string>) (state: ClientSnapshot) =
         let notice text state =
             { state with
                 feedback = ClientFeedback.progress text state.feedback }
 
-        match result, state.interaction.editors.TryFind key with
-        | Error reason, _ -> notice reason state, []
-        | Ok text, _ when int64 (System.Text.Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes ->
-            notice "External editor draft exceeds the message byte limit. Draft unchanged." state, []
-        | Ok text, Some editor when editor.Version = version ->
-            let text = text.Replace("\r\n", "\n").Replace('\r', '\n')
+        let panelNotice text state =
+            { state with
+                feedback = localFeedback ClientOperation.Notice text state }
 
-            if editor.Text = text then
-                state, []
-            else
-                let next, effects = actSetEditor key (editor.Replace text) state
-                notice "Draft updated from external editor." next, effects
-        | Ok _, _ -> notice "The draft changed while the editor was open. Kept the current draft." state, []
+        match target with
+        | ExternalEditTarget.Panel(scope, field) ->
+            match result with
+            | Error reason -> panelNotice reason state, []
+            | Ok text ->
+                match state.panel with
+                | Some panel when
+                    panel.scope = scope
+                    && panel.request.IsNone
+                    && (panel.editors.TryFind field
+                        |> Option.exists (fun editor -> editor.Version = version))
+                    ->
+                    let next =
+                        ClientPanels.update
+                            (fun panel ->
+                                { panel with
+                                    editors = panel.editors.Add(field, TextEditor text) })
+                            state
+
+                    let terminal =
+                        { next.interaction.terminal with
+                            FocusedKey = PanelControlKey.entry panel.name field
+                            FocusedRegion = FocusRegion.Panel.key }
+
+                    let next =
+                        { next with
+                            interaction =
+                                { next.interaction with
+                                    terminal = terminal } }
+
+                    notice "Form updated from external editor." next, []
+                | _ ->
+                    let id, next = requestId state
+
+                    ClientDrafts.retain id state.active (TextEditor text) [] AdmissionState.NotSent next
+                    |> panelNotice "Panel changed while editing; edited text saved to Alerts",
+                    []
+        | ExternalEditTarget.Composer key ->
+            match result, state.interaction.editors.TryFind key with
+            | Error reason, _ -> notice reason state, []
+            | Ok text, _ when int64 (System.Text.Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes ->
+                notice "External editor draft exceeds the message byte limit. Draft unchanged." state, []
+            | Ok text, Some editor when editor.Version = version ->
+                let text = text.Replace("\r\n", "\n").Replace('\r', '\n')
+
+                if editor.Text = text then
+                    state, []
+                else
+                    let next, effects = actSetEditor key (editor.Replace text) state
+                    notice "Draft updated from external editor." next, effects
+            | Ok _, _ -> notice "The draft changed while the editor was open. Kept the current draft." state, []
 
     let actSetShellMode enabled (state: ClientSnapshot) =
         change state.selected (fun view -> { view with shellMode = enabled }) state, []
@@ -946,7 +1034,7 @@ module internal ClientActions =
             | SessionPermissionMode.Ask -> SessionPermissionMode.Plan
             | SessionPermissionMode.Plan -> SessionPermissionMode.Auto
 
-        ClientDetails.sessionPermission next state
+        ClientSettingsActions.setSessionPermission next state
 
     let actTogglePlanMode (state: ClientSnapshot) =
         let next =
@@ -962,7 +1050,7 @@ module internal ClientActions =
                 |> Option.defaultValue SessionPermissionMode.Auto
             | _ -> SessionPermissionMode.Plan
 
-        ClientDetails.sessionPermission next state
+        ClientSettingsActions.setSessionPermission next state
 
     let actStopAgent (state: ClientSnapshot) =
         if state.activeChannel.IsSome then
@@ -1025,7 +1113,9 @@ module internal ClientActions =
             let focusedFilter =
                 filter
                 |> List.tryFind (fun field ->
-                    ClientEditors.pageText currentPanel field "" <> ""
+                    (ClientEditors.pageText currentPanel field "" <> ""
+                     || (field = PanelField.SettingsFilter
+                         && state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)))
                     && (state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)
                         || field = PanelField.SettingsFilter
                         || field = PanelField.CapabilityQuery

@@ -120,7 +120,7 @@ module internal ConfigForms =
               text (modelField ModelField.ReasoningEffort) "Reasoning effort"
               text (modelField ModelField.ContextWindow) "Context window"
               text (modelField ModelField.MaxTokens) "Max output tokens" ]
-        | SettingsDetail.PermissionsMode -> [ choice DetailFieldId.PermissionsMode "Permission mode" modeChoices ]
+        | SettingsDetail.TokenBudget -> [ text DetailFieldId.TokenBudget "Total token limit" ]
         | SettingsDetail.Rules _ -> [ multiline DetailFieldId.Rules "Rules · one per line" ]
         | SettingsDetail.Shell -> [ multiline DetailFieldId.ShellPassEnv "Environment names · one per line" ]
         | SettingsDetail.Mount _ ->
@@ -207,11 +207,6 @@ module internal ConfigForms =
               modelField ModelField.ReasoningEffort, (value |> Option.bind _.reasoning_effort |> raw)
               modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
               modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number) ]
-        | SettingsDetail.PermissionsMode, Some config ->
-            [ DetailFieldId.PermissionsMode,
-              (config.permissions
-               |> Option.bind _.mode
-               |> Option.defaultValue SessionPermissionMode.Auto.key) ]
         | SettingsDetail.Rules group, Some config ->
             [ DetailFieldId.Rules, (config.permissions |> Option.bind (rules group) |> listText) ]
         | SettingsDetail.Shell, Some config ->
@@ -392,11 +387,6 @@ module internal ConfigForms =
         | SettingsDetail.Model classifier ->
             model config read
             |> Result.map (fun dto -> [ modelSection classifier (Some dto) ])
-        | SettingsDetail.PermissionsMode ->
-            single
-                ConfigurationSection.Permissions
-                { defaultArg config.permissions emptyPermissions with
-                    mode = Some(read DetailFieldId.PermissionsMode) }
         | SettingsDetail.Rules group ->
             single
                 ConfigurationSection.Permissions

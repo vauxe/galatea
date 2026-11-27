@@ -53,7 +53,9 @@ module internal TerminalPanels =
             if panel.name = PanelKind.Reference then
                 []
             else
-                renderHeading chrome
+                match panel.state with
+                | PanelState.Settings settings -> [ SettingsPanel.heading chrome settings ]
+                | _ -> renderHeading chrome
 
         let body =
             match panel.state with
@@ -81,7 +83,7 @@ module internal TerminalPanels =
             | PanelState.Sessions browser -> SessionsPanel.view frame browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
             | PanelState.PromptHistory -> PromptHistoryPanel.view frame
-            | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
+            | PanelState.Settings settings -> SettingsPanel.view frame settings
             | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
             | PanelState.Channels browser -> ChannelPanels.browser frame browser
             | PanelState.ChannelDetail detail -> ChannelPanels.detail frame detail
@@ -92,7 +94,8 @@ module internal TerminalPanels =
             | PanelState.Close -> ClosePanel.view frame
             | PanelState.Leave -> LeavePanel.view frame
             | PanelState.Call id -> CallPanel.view frame id
-            | PanelState.ModelPicker(_, effort, customProvider) -> ModelPickerPanel.view frame effort customProvider
+            | PanelState.ModelPicker(destination, _, _, customProvider) ->
+                ModelPickerPanel.view frame destination customProvider
             | PanelState.Tools -> ToolsPanel.view frame
 
         let reference = body
@@ -106,12 +109,26 @@ module internal TerminalPanels =
                 body,
                 (match panel.name with
                  | PanelKind.Context -> "c compact now · t manage tools · Esc close"
-                 | PanelKind.QuickSetup -> "↑↓ field · ←→ dialect · Enter save · Esc cancel"
+                 | PanelKind.QuickSetup -> "↑↓ field · ←→ dialect · Enter/Ctrl+S save · Esc cancel"
                  | PanelKind.Btw -> "Esc close"
                  | PanelKind.Question -> "↑↓ select · Enter answer · Esc cancel"
                  | PanelKind.Rewind -> "↑↓ prompt · Enter rewind · Esc cancel"
                  | PanelKind.Rename -> "Enter rename · Esc cancel"
                  | _ -> "↑↓ select · Enter open · Esc close")
+
+        let body, actions =
+            match List.tryLast body with
+            | Some bar when bar.Key = panel.name.key + ":actions" -> List.take (body.Length - 1) body, [ bar ]
+            | _ -> body, []
+
+        let inset content =
+            content
+            |> Ui.fixedWidth bodyWidth
+            |> fun content -> Ui.horizontal [ content; Ui.empty |> Ui.fillWidth ]
+            |> Ui.pad 2 2 0 0
+
+        let actions = actions |> List.map inset
+        let actionHeight = actions |> List.sumBy (fun bar -> UiMeasure.height bar width)
 
         let body =
             Ui.vertical
@@ -120,20 +137,18 @@ module internal TerminalPanels =
                       for notice in Option.toList panel.notice do
                           yield mutedNote frame notice
                   yield! body ]
-            |> Ui.fixedWidth bodyWidth
-            |> fun content -> Ui.horizontal [ content; Ui.empty |> Ui.fillWidth ]
-            |> Ui.pad 2 2 0 0
+            |> inset
 
         let total = UiMeasure.height body width
         let key = PanelControlKey.scroll panel.name PanelScroll.Content
 
         let height =
             if TerminalLayout.isDockedGate panel.name then
-                min height (total + 2)
+                min height (total + actionHeight + 2)
             else
                 height
 
-        let bodyHeight = max 1 (height - 2)
+        let bodyHeight = max 1 (height - actionHeight - 2)
 
         let content =
             body
@@ -179,6 +194,7 @@ module internal TerminalPanels =
             Ui.vertical
                 [ yield! header
                   yield content
+                  yield! actions
                   if panel.name <> PanelKind.Reference then
                       yield renderRule chrome hint range |> Ui.key (panel.name.key + ":keybar") ]
             |> Ui.fixedHeight height
@@ -189,6 +205,16 @@ module internal TerminalPanels =
 
                 TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
                     renderDispatch frame ClientAction.Escape)
+
+                match panel.state with
+                | PanelState.QuickSetup _ ->
+                    TerminalKeys.bind bindings "Ctrl+S" (fun () -> renderDispatch frame ClientAction.SaveQuickSetup)
+                | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) -> ()
+                | PanelState.SettingsDetail _
+                | PanelState.ProfileDetail(ProfileDetail.New | ProfileDetail.Edit _) ->
+                    TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                        renderDispatch frame (ClientAction.Detail DetailAction.Save))
+                | _ -> ()
 
                 if panel.name = PanelKind.Question && (ClientChannels.questions state).Length > 1 then
                     for key, delta in [ Key.Left, -1; Key.Right, 1 ] do

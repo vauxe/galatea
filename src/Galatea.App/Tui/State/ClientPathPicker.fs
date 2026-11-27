@@ -52,7 +52,7 @@ module internal ClientPathPicker =
           Some target,
           PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") "" state
         | None, Some target, PanelField.Session SettingField.Workdir -> openPicker target workdir "" state
-        | Some { state = PanelState.Settings(settings, _, _) }, Some _, PanelField.Default _ when
+        | Some { state = PanelState.Settings settings }, Some _, PanelField.Default _ when
             settings |> Option.forall (fun settings -> settings.version = "")
             ->
             ClientPanels.update

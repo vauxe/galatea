@@ -1574,6 +1574,67 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! respond "settings" (text "id" settingsQuery) settings
             settle ()
             until (fun () -> screen.Contains "◇ Config") "independent Config sheet"
+
+            let configTop () =
+                screen.Rows |> Array.findIndex (fun row -> row.Contains "◇ Config")
+
+            let top = configTop ()
+            write "/model"
+            until (fun () -> screen.Contains "Esc clear") "inline Config filter"
+            Expect.equal (configTop ()) top "filter preserves sheet geometry"
+            write "\u001b"
+            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "Escape restores list"
+            write "\r"
+            until (fun () -> screen.Contains "Enter apply to chat") "SessionOnly model picker"
+
+            let! pickerQuery =
+                expectRequest "session picker settings" (fun request ->
+                    text "kind" request = "settings" && text "operation" request = "get")
+
+            do! respond "settings" (text "id" pickerQuery) settings
+            write "\u001b"
+
+            until
+                (fun () -> screen.Contains "◇ Config" && screen.Rows[configTop ()].Contains "/ filter")
+                "model picker returns to Config"
+
+            write "/Token budget"
+            until (fun () -> screen.Rows[configTop ()].Contains "⌕ Token budget") "budget filter"
+            write "\u001b[B\r"
+
+            let! rootQuery =
+                expectRequest "root Config settings" (fun request ->
+                    text "kind" request = "settings" && text "operation" request = "get")
+
+            do! respond "settings" (text "id" rootQuery) settings
+
+            until
+                (fun () -> (backend.Subscriptions.ToArray() |> Array.tryLast) = Some(Some "workflow-session"))
+                "child budget visits root Config"
+
+            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "root Config list"
+            write "/Token budget"
+            until (fun () -> screen.Rows[configTop ()].Contains "⌕ Token budget") "root budget filter"
+            write "\u001b[B\r"
+            until (fun () -> screen.Contains "Total token limit" && screen.Contains "[Save]") "compact budget editor"
+            write "\u001b"
+
+            until
+                (fun () -> screen.Contains "◇ Config" && not (screen.Contains "Total token limit"))
+                "budget returns to Config"
+
+            write "\u001b"
+            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "clear retained filter"
+            write "\u001b"
+
+            until
+                (fun () ->
+                    (backend.Subscriptions.ToArray() |> Array.tryLast) = Some(Some "child-id")
+                    && screen.Rows[configTop ()].Contains "⌕ Token budget")
+                "root Config restores the child's filter"
+
+            write "\u001b"
+            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "clear child filter"
             write "\u001b"
             until (fun () -> not (screen.Contains "◇ Config")) "Config closes"
             write "/status\r"

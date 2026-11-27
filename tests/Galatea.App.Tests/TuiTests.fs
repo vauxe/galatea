@@ -804,14 +804,15 @@ let tests =
                     let editing =
                         bound
                         |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
-                        |> ClientPanelUpdate.update
-                            PanelOwner.Active
-                            (PanelAction.EditSetting(PanelField.Session SettingField.ReasoningEffort, ""))
+
 
                     for start, action, model, effort in
                         [ bound, ClientAction.SetBinding(None, Some "next", None), Some "next", None
                           bound, ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
-                          editing, ClientAction.SubmitInlineSetting, None, Some None ] do
+                          editing,
+                          ClientAction.StepSetting(PanelField.Session SettingField.ReasoningEffort, 1),
+                          None,
+                          Some None ] do
                         let _, effects = act action start
 
                         let request =
@@ -1025,10 +1026,7 @@ let tests =
                     let cleared, effects =
                         explicit
                         |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
-                        |> ClientPanelUpdate.update
-                            PanelOwner.Active
-                            (PanelAction.EditSetting(PanelField.Session SettingField.ReasoningEffort, ""))
-                        |> act ClientAction.SubmitInlineSetting
+                        |> act (ClientAction.StepSetting(PanelField.Session SettingField.ReasoningEffort, 1))
 
                     let id, _ = sentSettings effects
 

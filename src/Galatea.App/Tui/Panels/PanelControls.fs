@@ -169,25 +169,19 @@ module internal PanelControls =
                 configurePanelEditor editor onChange bindings
 
                 onAccept
-                |> Option.iter (fun accept -> TerminalKeys.configureEditorAccept accept bindings))
+                |> Option.iter (fun accept -> TerminalKeys.configureEditorAccept accept bindings)
 
-        if frame.height >= 7 && width >= 18 then
-            Ui.border
-                { Style = TerminalTheme.foreground palette.Muted
-                  FocusedStyle =
-                    Some(
-                        TerminalTheme.foreground palette.Accent
-                        |> Style.withAttributes TextAttributes.Bold
-                    )
-                  Title = cleanLabel }
-                (Ui.pad 0 1 0 0 editorElement |> Ui.fixedHeight 1)
-            |> Ui.fixedHeight 3
-        else
-            let compact = cleanLabel + ":"
-            let cellWidth = min (TextWidth.measure compact) (max 1 (width / 3))
+                bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
+                bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
 
-            Ui.horizontal [ (text compact).FixedWidth(cellWidth); editorElement ]
-            |> Ui.fixedHeight 1
+        let labelWidth =
+            if width < 40 then
+                max 1 (width / 3)
+            else
+                min 28 (max 24 (width / 3))
+
+        Ui.horizontal [ text cleanLabel |> Ui.fixedWidth labelWidth; editorElement |> Ui.fillWidth ]
+        |> Ui.fixedHeight 1
 
     let private renderField (frame: PanelRenderFrame) onAccept label field value =
         let editor = ClientEditors.panelEditor frame.panel.owner field value frame.state
@@ -214,6 +208,7 @@ module internal PanelControls =
 
     let renderMultilineEditor (frame: PanelRenderFrame) label field value =
         let editor = ClientEditors.pageEditor frame.panel field value
+        let rows = max 1 (min 8 (frame.height - 4))
 
         let change next =
             renderChangePage frame (PanelAction.SetField(field, next))
@@ -227,12 +222,15 @@ module internal PanelControls =
                   Placeholder = ""
                   Wrap = true
                   Multiline = true
-                  MinimumRows = 5
-                  MaximumRows = max 2 (min 8 (frame.height - 6)) }
+                  MinimumRows = min 5 rows
+                  MaximumRows = rows }
             |> Ui.key (PanelControlKey.entry frame.panel.name field)
             |> Ui.bind (fun bindings ->
                 renderConfigurePanelEditor frame editor change bindings
-                TerminalKeys.bindPress bindings (KeyPress.Of Key.Enter) (fun () -> change (editor.Insert "\n")))
+                TerminalKeys.bindPress bindings (KeyPress.Of Key.Enter) (fun () -> change (editor.Insert "\n"))
+
+                TerminalKeys.bindAction bindings KeyActionId.OpenExternalEditor (fun () ->
+                    renderDispatch frame (ClientAction.OpenPanelExternalEditor field)))
 
         Ui.border
             { Style = TerminalTheme.foreground frame.palette.Muted
@@ -250,10 +248,7 @@ module internal PanelControls =
             | PanelKind.Sessions -> max 1 (height - 9)
             | PanelKind.Search -> max 1 (height - 6)
             | PanelKind.PathPicker -> max 2 (height - 8)
-            | PanelKind.Settings ->
-                let inlineOpen = panel.settingField.IsSome
-                let reserve = if inlineOpen then 6 else 2
-                max 3 (height - reserve)
+            | PanelKind.Settings -> max 1 height
             | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 4 else 1)))
             | PanelKind.Tools -> max 1 (min 10 (height - 8))
             | _ -> max 1 (min 10 (height - 6))
@@ -557,7 +552,7 @@ module internal PanelControls =
                           | SettingsDetail.Mount _ -> "MCP mount"
                           | SettingsDetail.Model false -> "Default model"
                           | SettingsDetail.Model true -> "Classifier model"
-                          | SettingsDetail.PermissionsMode -> "Default permission mode"
+                          | SettingsDetail.TokenBudget -> "Token budget"
                           | SettingsDetail.Rules group -> group.key + " rules"
                           | SettingsDetail.Shell -> "Shell pass_env"
                           | SettingsDetail.SessionProfile _ -> "Choose a profile"
@@ -589,15 +584,17 @@ module internal PanelControls =
                       | Some count -> sprintf "Allowed tools · %d selected" count
                       | None -> "Allowed tools"
                   | PanelKind.ModelPicker ->
-                      let model, _ = ClientState.modelPickerBinding panel state
+                      let view = ClientState.conversation state
+                      let scope = if view.session.IsSome then "Session" else "Draft"
+                      let chat = scope + " · " + defaultArg view.model "Default"
 
-                      let scope =
-                          if (ClientState.conversation state).session.IsSome then
-                              "Session"
-                          else
-                              "Draft"
-
-                      "Select model · " + scope + " · " + defaultArg model "Default"
+                      match panel.state with
+                      | PanelState.ModelPicker(ModelPickerDestination.DefaultOnly, _, _, _) ->
+                          let model, _ = ClientState.modelPickerBinding panel state
+                          "Config · Default model · " + defaultArg model "Unset"
+                      | PanelState.ModelPicker(ModelPickerDestination.SessionOnly, _, _, _) ->
+                          "Config · Session model · " + chat
+                      | _ -> "Select model · " + chat
                   | PanelKind.PathPicker ->
                       match panel.state with
                       | PanelState.PathPicker picker -> "Choose " + picker.target.label
@@ -634,7 +631,8 @@ module internal PanelControls =
 
               let title =
                   match state.coveredPanels |> List.tryHead with
-                  | Some(parent, _) when parent.name = PanelKind.Settings -> "Config · " + title
+                  | Some(parent, _) when parent.name = PanelKind.Settings && panel.name <> PanelKind.ModelPicker ->
+                      "Config · " + title
                   | _ -> title
 
               let loading =
@@ -667,77 +665,36 @@ module internal PanelControls =
                           | None -> "—"
 
                       "cache " + rate
-                  | PanelState.Settings _ -> "/ filter"
                   | PanelState.ModelPicker _ ->
-                      let _, effort = ClientState.modelPickerBinding panel state
-                      "effort: " + defaultArg effort "default" + " (←/→)"
+                      let _, current = ClientState.modelPickerBinding panel state
+
+                      let effort =
+                          match panel.state with
+                          | PanelState.ModelPicker(_, _, selected, _) -> selected |> Option.orElse current
+                          | _ -> current
+
+                      "effort: "
+                      + (effort |> Option.filter ((<>) "") |> Option.defaultValue "default")
+                      + " (←/→)"
                   | _ -> ""
 
-              let title =
-                  if panel.name = PanelKind.Settings then
-                      let query = ClientEditors.pageText panel PanelField.SettingsFilter ""
-                      if query = "" then title else title + " · ⌕ " + query
-                  else
-                      title
+              let frame =
+                  match panel.state with
+                  | PanelState.Question question ->
+                      let accent =
+                          if questionIsApproval question state then
+                              palette.SecondaryAccent
+                          else
+                              palette.Attention
 
-              if panel.name = PanelKind.Settings then
-                  let field = PanelField.SettingsFilter
-                  let editor = ClientEditors.pageEditor panel field ""
+                      { frame with
+                          palette = { palette with Accent = accent } }
+                  | _ -> frame
 
-                  let change next =
-                      renderChangePage frame (PanelAction.SetField(field, next))
+              yield
+                  renderRule frame ("◇ " + title + status) right
+                  |> Ui.key (panel.name.key + ":heading") ]
 
-                  let prefix = "── ◇ Config · "
-
-                  yield
-                      Ui.horizontal
-                          [ text prefix |> Ui.fixedWidth (TextWidth.measure prefix)
-                            Ui.editor
-                                { Editor = editor
-                                  OnChange = change
-                                  Prompt = "⌕ "
-                                  PromptStyle = TerminalTheme.foreground palette.Accent
-                                  Placeholder = "Filter…"
-                                  Wrap = false
-                                  Multiline = false
-                                  MinimumRows = 1
-                                  MaximumRows = 1 }
-                            |> Ui.key (PanelControlKey.entry panel.name field)
-                            |> Ui.bind (fun bindings -> renderConfigurePanelEditor frame editor change bindings)
-                            |> Ui.fillWidth
-                            let hint =
-                                if status <> "" then status.TrimStart(' ', '·')
-                                elif editor.Length > 0 then "Esc clear"
-                                else "/ filter"
-
-                            let limit =
-                                if frame.width < 60 then
-                                    frame.width / 3
-                                else
-                                    frame.width - 20
-
-                            let rightWidth = min (max 4 limit) (max 10 (TextWidth.measure hint + 3))
-
-                            text (ClientChrome.abbreviate (rightWidth - 3) hint + " ──")
-                            |> Ui.fixedWidth rightWidth ]
-                      |> Ui.fixedHeight 1
-              else
-                  let frame =
-                      match panel.state with
-                      | PanelState.Question question ->
-                          let accent =
-                              if questionIsApproval question state then
-                                  palette.SecondaryAccent
-                              else
-                                  palette.Attention
-
-                          { frame with
-                              palette = { palette with Accent = accent } }
-                      | _ -> frame
-
-                  yield
-                      renderRule frame ("◇ " + title + status) right
-                      |> Ui.key (panel.name.key + ":heading") ]
 
     let renderSectionHeader (frame: PanelRenderFrame) (title: string) =
         let palette = frame.palette

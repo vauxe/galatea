@@ -68,23 +68,6 @@ module ClientPanelUpdate =
 
             let update (panel: ClientPanel) =
                 match action with
-                | PanelAction.EditSetting(PanelField.Session SettingField.Tools, _) -> panel
-                | PanelAction.EditSetting(field, value) ->
-                    match panel.state with
-                    | PanelState.Settings(settings, editing, _) when
-                        not field.isClosedChoice && panel.settingField <> Some field
-                        ->
-                        let editors =
-                            editing
-                            |> Option.map (fst >> panel.editors.Remove)
-                            |> Option.defaultValue panel.editors
-
-                        let version = settings |> Option.map _.version |> Option.defaultValue ""
-
-                        { panel with
-                            state = PanelState.Settings(settings, Some(field, version), false)
-                            editors = editors.Add(field, TextEditor value) }
-                    | _ -> panel
                 | PanelAction.ClearSelectedField -> ClientPanel.clearSettingEdit panel
                 | PanelAction.SetField(PanelField.Detail _, _)
                 | PanelAction.SetFieldText(PanelField.Detail _, _) when panel.request.IsSome -> panel

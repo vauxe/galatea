@@ -670,7 +670,7 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! presentation.WaitFor("╭─ Title ─", cancellation.Token)
+                                        do! presentation.WaitFor("Title", cancellation.Token)
 
                                         let isEditor () =
                                             presentation.FocusedNode

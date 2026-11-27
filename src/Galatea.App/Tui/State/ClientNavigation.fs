@@ -76,7 +76,7 @@ module ClientNavigation =
                     PanelKind.QuickSetup
                     (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind))
             )
-        | PanelKind.Settings -> Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter)
+        | PanelKind.Settings -> Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
         | PanelKind.SettingsDetail ->
             state.panel
             |> Option.bind (fun panel ->
@@ -87,8 +87,6 @@ module ClientNavigation =
                 | PanelState.SettingsDetail(SettingsDetail.Instructions, _) -> Some(entry DetailFieldId.Instructions)
                 | PanelState.SettingsDetail(SettingsDetail.Rules _, _) -> Some(entry DetailFieldId.Rules)
                 | PanelState.SettingsDetail(SettingsDetail.Shell, _) -> Some(entry DetailFieldId.ShellPassEnv)
-                | PanelState.SettingsDetail(SettingsDetail.PermissionsMode, _) ->
-                    Some(PanelControlKey.button panel.name (PanelButton.CycleChoice(DetailFieldId.PermissionsMode)))
                 | PanelState.SettingsDetail(SettingsDetail.SessionTools, _) ->
                     Some(
                         PanelControlKey.button
@@ -246,7 +244,7 @@ module ClientNavigation =
                 next |> clearOrigin |> region FocusRegion.Conversation
             else
                 match returning, before.panel, newPanel with
-                | Some _, Some { state = PanelState.PathPicker _ | PanelState.Tools }, Some PanelKind.Settings ->
+                | Some _, _, Some PanelKind.Settings ->
                     setFocus
                         true
                         { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
@@ -482,6 +480,10 @@ module ClientNavigation =
                     { key = Some PathPicker.listKey.terminalKey
                       region = FocusRegion.Panel }
                     result
+            | Some ClientAction.FocusSettingsFilter ->
+                panelFocus (PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter) result
+            | Some ClientAction.Escape when oldPanel = Some PanelKind.Settings && newPanel = oldPanel ->
+                panelFocus (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields) result
             | Some ClientAction.JumpToLatest -> result |> clearOrigin |> region FocusRegion.Conversation
             | Some(ClientAction.AppendToComposer _) -> region FocusRegion.Composer result
             | Some ClientAction.Escape when

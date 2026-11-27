@@ -179,8 +179,8 @@ let tests =
 
                   use client = new ClientOwner((fun _ -> Ok()), readPathPicker = read)
                   let terminal = client.Terminal
-                  let button = PanelControlKey.button PanelKind.PathPicker
                   let field = PanelField.Avatar AvatarSettingField.Model
+                  let button = PanelControlKey.button PanelKind.PathPicker
 
                   let act action =
                       client.Invoke(fun run -> run.Act action)
@@ -265,7 +265,7 @@ let tests =
                   do! lastRead.Task.WaitAsync deadline.Token
                   do! act ClientAction.ClosePanel
                   do! lastCanceled.Task.WaitAsync deadline.Token
-                  do! shown "Choose a PMX model"
+                  do! shown "Avatar model"
               }
 
           testCaseTask "unexpected preference save failures release the pending edit and allow retry"
@@ -273,7 +273,6 @@ let tests =
               task {
                   let path = Path.Combine(Path.GetTempPath(), "tui\u0000.json")
                   use client = new ClientOwner((fun _ -> Ok()), preferencesPath = path)
-                  let field = PanelField.Avatar AvatarSettingField.Model
                   let model = Path.Combine(Path.GetTempPath(), "avatar.pmx")
 
                   let preferences: ClientPreferences =
@@ -293,15 +292,12 @@ let tests =
                       error
                       "startup failure is attributed to preferences"
 
-                  do!
-                      client.Invoke(fun run ->
-                          run.Act(ClientAction.OpenAvatarSettings AvatarSettingField.Model)
-                          run.Act(ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.EditSetting(field, model))))
+                  do! client.Invoke(fun run -> run.Act(ClientAction.OpenAvatarSettings AvatarSettingField.Model))
 
                   for _ in 1..2 do
                       let! id =
                           client.Invoke(fun run ->
-                              run.Act ClientAction.SubmitInlineSetting
+                              run.Act(ClientAction.StepSetting(PanelField.Notifications, 1))
                               run.State.preferencesPending.Value.operation)
 
                       do!
@@ -316,7 +312,7 @@ let tests =
 
                       let! state = client.Snapshot()
                       Expect.equal state.preferences ClientPreferences.defaults "failed save preserves preferences"
-                      Expect.equal state.panel.Value.settingField (Some field) "failed save keeps the editor open"
+                      Expect.equal state.panel.Value.name PanelKind.Settings "failed save keeps Config open"
                       Expect.stringContains state.notice.Value error "worker exception is visible"
               }
           testCaseTask "Escape and Ctrl+C clear the focused panel filter before closing it"
@@ -348,6 +344,10 @@ let tests =
                         PanelKind.Sessions, PanelField.SessionQuery ] do
                       for key in [ "\u001b"; "\u0003" ] do
                           do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel kind))
+
+                          if kind = PanelKind.Settings then
+                              do! client.Invoke(fun run -> run.Act ClientAction.FocusSettingsFilter)
+
                           do! client.Focus(PanelControlKey.entry kind field)
                           client.Push "test filter"
 

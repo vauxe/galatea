@@ -102,13 +102,16 @@ module internal DetailPanels =
         let value = DetailForms.read frame.panel field.id
 
         match field.input with
-        | DetailInput.Text -> renderPanelEntry frame field.label key value None
+        | DetailInput.Text ->
+            renderPanelEntry frame field.label key value (Some(fun () -> action frame DetailAction.Save))
         | DetailInput.Multiline -> renderMultilineEditor frame field.label key value
         | DetailInput.Path ->
-            Ui.vertical
-                [ renderPanelEntry frame field.label key value None
-                  renderButton frame (PanelButton.BrowseDetail field.id) ("Browse " + field.label) (fun () ->
-                      browse key) ]
+            Ui.horizontal
+                [ renderPanelEntry frame field.label key value (Some(fun () -> action frame DetailAction.Save))
+                  |> Ui.fillWidth
+                  renderButton frame (PanelButton.BrowseDetail field.id) "Browse" (fun () -> browse key)
+                  |> Ui.fixedWidth 10 ]
+            |> Ui.fixedHeight 1
         | DetailInput.Choices [] -> mutedNote frame field.label
         | DetailInput.Choices choices ->
             let selected =
@@ -116,20 +119,71 @@ module internal DetailPanels =
 
             let _, label = choices[selected]
 
-            renderButton frame (PanelButton.CycleChoice field.id) (field.label + " · " + label) (fun () ->
-                let next, _ = choices[(selected + 1) % choices.Length]
-                renderChangePage frame (PanelAction.SetFieldText(key, next)))
+            let step delta () =
+                let next, _ = choices[(selected + delta + choices.Length) % choices.Length]
+                renderChangePage frame (PanelAction.SetFieldText(key, next))
 
-    let private form frame visible (fields: DetailFieldSpec list) actions =
+            Ui.horizontal
+                [ text field.label |> Ui.fixedWidth (min 28 (max 14 (frame.width / 3)))
+                  Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground frame.palette.SecondaryAccent) ] ]
+                  |> Ui.fixedWidth (max 5 (TextWidth.measure label))
+                  |> Ui.focusable
+                  |> Ui.key (PanelControlKey.button frame.panel.name (PanelButton.CycleChoice field.id))
+                  |> Ui.bind (fun bindings ->
+                      TerminalKeys.configureNavigation bindings
+                      bindings.Click <- Some(fun _ -> step 1 ())
+                      bindings.Bind(KeyPress.Of Key.Left, step -1)
+
+                      for press in [ Key.Right; Key.Space; Key.Enter ] do
+                          bindings.Bind(KeyPress.Of press, step 1)
+
+                      bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
+                      bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
+                  text "  ←/→ switch" |> Ui.fillWidth ]
+            |> Ui.fixedHeight 1
+
+    let private form (frame: PanelRenderFrame) visible (fields: DetailFieldSpec list) actions =
+        let fields = fields |> List.filter (fun field -> visible field.id)
+
+        let multiline =
+            fields |> List.filter (fun field -> field.input = DetailInput.Multiline)
+
+        let reserved = fields.Length - multiline.Length + 2 + multiline.Length * 2
+        let wellHeight = max 1 ((frame.height - reserved) / max 1 multiline.Length)
+        let fieldFrame = { frame with height = wellHeight + 4 }
+
         [ yield!
               fields
-              |> List.filter (fun field -> visible field.id)
-              |> List.map (fieldView frame (ClientAction.BrowseSetting >> renderDispatch frame))
+              |> List.map (fieldView fieldFrame (ClientAction.BrowseSetting >> renderDispatch frame))
           yield
               buttons (
-                  [ command frame PanelButton.Save "Save" DetailAction.Save; cancel frame ]
+                  [ command frame PanelButton.Save "Save" DetailAction.Save
+                    for field in multiline do
+                        let key, label =
+                            if multiline.Length = 1 then
+                                PanelButton.EditExternal, "Edit in $EDITOR"
+                            else
+                                let label =
+                                    match field.id with
+                                    | DetailFieldId.Mount MountField.Arguments -> "Args"
+                                    | DetailFieldId.Mount MountField.Environment -> "Env"
+                                    | _ -> field.label
+
+                                PanelButton.EditExternalField field.id, "Edit " + label + " in $EDITOR"
+
+                        renderButton frame key label (fun () ->
+                            renderDispatch frame (ClientAction.OpenPanelExternalEditor(PanelField.Detail field.id)))
+                    cancel frame ]
                   @ actions
-              ) ]
+              )
+              |> Ui.key (frame.panel.name.key + ":actions")
+          yield
+              renderMenuHint
+                  frame
+                  (if multiline.IsEmpty then
+                       "↑↓ field · Enter/Ctrl+S save · Esc back"
+                   else
+                       "Enter newline · Ctrl+S save · Ctrl+G $EDITOR · Esc back") ]
 
     let private listKey frame =
         { panel = frame.panel.name
@@ -186,7 +240,8 @@ module internal DetailPanels =
                   if kind = SettingsCollection.Mcp && snapshot.restart_required then
                       yield renderBlastRadiusBanner frame "Restart the host to apply MCP changes." ""
 
-                  yield! collection frame kind snapshot.config ]
+                  yield! collection frame kind snapshot.config
+              yield renderMenuHint frame "↑↓ select · Enter open · Esc back" ]
         | SettingsDetail.SessionProfile names ->
             [ let select name =
                   fun () -> action frame (DetailAction.SetSessionProfile name)
@@ -201,10 +256,19 @@ module internal DetailPanels =
                                  name + " · ✓"
                              else
                                  name),
-                            select (Some name) ] ]
+                            select (Some name) ]
+
+              yield renderMenuHint frame "↑↓ select · Enter open · Esc back" ]
         | _ ->
             let actions =
                 match detail with
+                | SettingsDetail.TokenBudget ->
+                    [ renderButton frame PanelButton.ClearBudget "Clear limit" (fun () ->
+                          renderChangePage
+                              frame
+                              (PanelAction.SetFieldText(PanelField.Detail DetailFieldId.TokenBudget, "0"))
+
+                          action frame DetailAction.Save) ]
                 | SettingsDetail.Model _ ->
                     [ command frame PanelButton.ClearModel "Clear model" DetailAction.ClearModel ]
                 | _ -> []

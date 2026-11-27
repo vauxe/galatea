@@ -130,6 +130,8 @@ Global Config rows open forms for providers, default model, classifier model, pe
 
 `/profiles` lists saved [profiles](configuration.md#profiles) for editing, creation (**New profile**), or confirmed deletion (**Delete**). Choose **Start Session** to open a fresh draft in the current working directory, or **Choose directory…** to launch in another folder.
 
+Press `Ctrl+S` from any control in an editable Config, profile, or Quick Setup form to save. In single-line text and path fields, `Enter` also saves.
+
 In multiline fields, `Enter` inserts a line break, `Tab` and `Shift+Tab` move focus between controls, and `Esc` cancels the drawer. Instructions and profile prompts allow up to 64 KiB of UTF-8, list fields use one entry per line, and MCP arguments accept JSON string notation for empty values or embedded line breaks. Rejected saves keep the form open with your values and the error message.
 
 The **Notifications** preference in Config controls attention alerts when Sessions finish or open a prompt. A focused terminal suppresses alerts for the visible Session and for members of the visible channel. `desktop` emits the terminal's supported notification sequence (falling back to a bell), `bell` always rings the terminal bell, and `off` disables notifications. The initial Session snapshot on connect sets the baseline so pre-existing prompts do not re-alert.

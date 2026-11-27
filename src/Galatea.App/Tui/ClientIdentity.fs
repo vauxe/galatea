@@ -305,10 +305,10 @@ type DetailFieldId =
     | SessionTools of ToolSelectionField
     | Channel of ChannelField
     | ChannelMember of ChannelMemberField
-    | PermissionsMode
     | Rules
     | ShellPassEnv
     | Instructions
+    | TokenBudget
 
     member this.key =
         match this with
@@ -363,9 +363,9 @@ type DetailFieldId =
             match field with
             | ToolSelectionField.Mode -> form + "tools-mode"
             | ToolSelectionField.Names -> form + "tools"
-        | DetailFieldId.PermissionsMode -> "permissions-mode"
         | DetailFieldId.Rules -> "rules"
         | DetailFieldId.ShellPassEnv -> "shell-pass-env"
+        | DetailFieldId.TokenBudget -> "token-budget"
         | DetailFieldId.Instructions -> "instructions"
 
 [<RequireQualifiedAccess>]
@@ -588,6 +588,9 @@ type ChannelMemberOperation =
 [<RequireQualifiedAccess>]
 type PanelButton =
     | Save
+    | EditExternal
+    | EditExternalField of DetailFieldId
+    | ClearBudget
     | SaveMember
     | Cancel
     | Add
@@ -655,6 +658,9 @@ type PanelButton =
     member this.key =
         match this with
         | PanelButton.Save -> "detail:save"
+        | PanelButton.EditExternal -> "detail:external-editor"
+        | PanelButton.EditExternalField field -> "detail:external-editor:" + field.key
+        | PanelButton.ClearBudget -> "detail:clear-budget"
         | PanelButton.SaveMember -> "detail:save-member"
         | PanelButton.Cancel -> "detail:cancel"
         | PanelButton.Add -> "detail:add"

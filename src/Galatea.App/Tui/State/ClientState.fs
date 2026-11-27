@@ -259,25 +259,36 @@ module internal ClientState =
     let modelPickerSettings (panel: ClientPanel) (state: ClientSnapshot) =
         panel.settings |> Option.orElse state.conversationDefaults
 
+    let private defaultModelPicker (panel: ClientPanel) =
+        match panel.state with
+        | PanelState.ModelPicker(ModelPickerDestination.DefaultOnly, _, _, _) -> true
+        | _ -> false
+
     let modelPickerProvider panel state =
-        (conversation state).provider
-        |> Option.orElseWith (fun () -> modelPickerSettings panel state |> Option.bind _.saved |> Option.map _.provider)
+        let saved =
+            modelPickerSettings panel state |> Option.bind _.saved |> Option.map _.provider
+
+        if defaultModelPicker panel then
+            saved
+        else
+            (conversation state).provider |> Option.orElse saved
 
     let modelPickerBinding (panel: ClientPanel) (state: ClientSnapshot) =
         let view = conversation state
-        let settings = modelPickerSettings panel state
+        let saved = modelPickerSettings panel state |> Option.bind _.saved
 
-        let model =
-            view.model
-            |> Option.orElseWith (fun () -> settings |> Option.bind _.saved |> Option.map _.model)
+        if defaultModelPicker panel then
+            saved |> Option.map _.model, saved |> Option.bind _.reasoning_effort
+        else
+            let model = view.model |> Option.orElseWith (fun () -> saved |> Option.map _.model)
 
-        let effort =
-            if view.session.IsSome || view.model.IsSome then
-                view.effort
-            else
-                settings |> Option.bind _.saved |> Option.bind _.reasoning_effort
+            let effort =
+                if view.session.IsSome || view.model.IsSome then
+                    view.effort
+                else
+                    saved |> Option.bind _.reasoning_effort
 
-        model, effort
+            model, effort
 
     let activeCalls session (state: ClientSnapshot) =
         match state.records.TryFind session with
@@ -614,10 +625,27 @@ module internal ClientState =
                 next
         | _ -> state, []
 
+    let panelMultilineFields (panel: ClientPanel) =
+        let fields =
+            match panel.state with
+            | PanelState.SettingsDetail(detail, _) ->
+                ConfigForms.fieldsFor detail
+                |> List.filter (fun field -> ConfigForms.visible detail (DetailForms.read panel) field.id)
+            | PanelState.ProfileDetail ProfileDetail.New -> DetailForms.profileFields true
+            | PanelState.ProfileDetail(ProfileDetail.Edit _) -> DetailForms.profileFields false
+            | _ -> []
+
+        fields
+        |> List.choose (fun field ->
+            if field.input = DetailInput.Multiline then
+                Some(PanelField.Detail field.id)
+            else
+                None)
+
     let externalEditorReason (state: ClientSnapshot) =
         if state.interaction.exiting then
             Some "Exiting; cannot open external editor."
-        elif state.panel.IsSome then
+        elif state.panel |> Option.exists (panelMultilineFields >> List.isEmpty) then
             Some "Close the current panel first."
         else
             None
@@ -985,6 +1013,56 @@ module internal ClientState =
 
         sendRequest context (Request.Settings(id, request)) next
 
+    let modelDefaultWarningOwner =
+        FeedbackOwner.Global(ClientOperation.Settings SettingsOperation.Update)
+
+    let modelDefaultWarning target text (state: ClientSnapshot) =
+        let text =
+            if target = state.selected then
+                text
+            else
+                text + " (chat " + target + ")"
+
+        { state with
+            feedback =
+                ClientFeedback.report
+                    modelDefaultWarningOwner
+                    (string<int64> (state.feedback.sequence + 1L))
+                    None
+                    text
+                    state.feedback }
+
+    let modelDefaultFailure target reason state =
+        modelDefaultWarning target ("Applied to this chat; saving global default failed: " + reason) state
+
+    let savePickedDefault target chatApplied version model (state: ClientSnapshot) =
+        let failure reason =
+            if chatApplied then
+                modelDefaultFailure target reason state, []
+            else
+                validationFailed (ClientOperation.Settings SettingsOperation.Update) reason state
+
+        if not state.connected then
+            failure "Reconnect to save configuration."
+        elif savingDefaults state then
+            failure "A default settings save is already pending."
+        else
+            let state =
+                { state with
+                    feedback =
+                        ClientFeedback.resolve
+                            (localOwner target (ClientOperation.Settings SettingsOperation.Update))
+                            state.feedback }
+
+            let id, next = requestId state
+
+            sendAs
+                target
+                None
+                (RequestContext.ModelPickerDefaultSave chatApplied)
+                (Request.Settings(id, SettingsRequest.Update(version, [ ConfigurationSection.Model(Some model) ])))
+                next
+
     let queryHistoryRequest request (state: ClientSnapshot) =
         let operation = ClientOperation.ofHistory request
         let state = resolveLocal operation state
@@ -1172,7 +1250,7 @@ module internal ClientState =
         | Some { state = PanelState.Context _ } ->
             let refreshed, read = requestContext next
             refreshed, effects @ read
-        | Some({ state = PanelState.Settings(None, _, _)
+        | Some({ state = PanelState.Settings None
                  request = None
                  notice = None } as panel) when next.connected ->
             let loaded, read =

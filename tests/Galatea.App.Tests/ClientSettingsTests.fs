@@ -32,13 +32,6 @@ let private receive id settings state =
 
 let private panelSettings (state: ClientSnapshot) = state.panel |> Option.bind _.settings
 
-let private edit name value state =
-    act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.EditSetting(PanelField.Default name, value))) state
-    |> fst
-
-let private editedValue name (state: ClientSnapshot) =
-    ClientState.pageText (PanelField.Default name) "" state
-
 let private sent effects =
     effects
     |> List.pick (function
@@ -47,11 +40,7 @@ let private sent effects =
 
 let private refresh snapshot state =
     let pending, effects = act (ClientAction.OpenPanel PanelKind.Settings) state
-
-    let id, _ = sent effects
-
-    (ClientTransition.update) (ClientEvent.Received(Notification.Settings(id, snapshot))) pending
-    |> fst
+    receive (sent effects |> fst) snapshot pending
 
 let private temporary action =
     let root =
@@ -237,224 +226,7 @@ let private integrationTests =
 
                   let gateway = switch chatgpt "gateway"
                   Expect.equal gateway.saved.Value.base_url "https://example.test" "existing named endpoint reused"
-                  Expect.equal gateway.saved.Value.key_env (Some "GATEWAY_KEY") "existing credential reference reused")
-          testCase "a refreshed panel keeps the edit's original version until the user retries a refusal"
-          <| fun () ->
-              temporary (fun root ->
-                  File.WriteAllText(
-                      Path.Combine(root, "config.json"),
-                      """{"providers":{"openai":{"kind":"openai","key_env":"TEST_API_KEY"}},"model":{"provider":"openai","model":"first"}}"""
-                  )
-
-                  let effective = Config.load root |> ok
-
-                  let read () =
-                      SettingsFixtures.handle root effective (SettingsRequest.Get None) |> ok
-
-                  let first = read ()
-                  let field = PanelField.Default SettingField.Model
-
-                  let editor =
-                      (Galatea.Terminal.TextEditor "my").Insert("-edit").SetCursor(2).SetCursor(4, true)
-
-                  let editing =
-                      ClientState.create root "main"
-                      |> refresh first
-                      |> edit SettingField.Model editor.Text
-                      |> ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetField(field, editor))
-
-                  SettingsFixtures.handle
-                      root
-                      effective
-                      (SettingsFixtures.update first [ SettingEdit.Model(Some "other-client") ])
-                  |> ok
-                  |> ignore
-
-                  let latest = read ()
-                  let refreshed = refresh latest editing
-                  let saving, effects = act ClientAction.SubmitInlineSetting refreshed
-                  let id, stale = sent effects
-
-                  Expect.equal
-                      stale
-                      (SettingsRequest.Update(
-                          first.version,
-                          [ ConfigurationSection.Model(
-                                Some
-                                    { latest.config.model.Value with
-                                        model = editor.Text }
-                            ) ]
-                      ))
-                      "the background read cannot change the edit's expected version"
-
-                  let reason =
-                      match SettingsFixtures.handle root effective stale with
-                      | Error reason -> reason
-                      | Ok _ -> failtest "the backend must reject the stale version"
-
-                  Expect.equal saving.panel.Value.editors[field] editor "sending retains the editor"
-
-                  Expect.equal
-                      (Config.load root |> ok).model.Value.model
-                      "other-client"
-                      "a stale commit preserves the saved value"
-
-                  let refused, effects =
-                      ClientTransition.update
-                          (ClientEvent.Received(
-                              Notification.Problem
-                                  { id = Some id
-                                    session = None
-                                    code = ProblemCode.Refused
-                                    text = reason }
-                          ))
-                          saving
-
-                  Expect.isEmpty effects "refusal does not retry automatically"
-                  Expect.equal refused.notice (Some reason) "the refusal is visible"
-                  Expect.equal refused.panel.Value.settingField (Some field) "the same field stays active"
-                  Expect.equal refused.panel.Value.editors[field] editor "text, cursor, selection and undo survive"
-
-                  let retrying, effects = act ClientAction.SubmitInlineSetting refused
-                  let retryId, current = sent effects
-
-                  Expect.equal
-                      current
-                      (SettingsFixtures.update latest [ SettingEdit.Model(Some editor.Text) ])
-                      "explicit retry uses the refreshed version"
-
-                  let confirmed =
-                      receive retryId (SettingsFixtures.handle root effective current |> ok) retrying
-
-                  Expect.equal (Config.load root |> ok).model.Value.model editor.Text "the retry reaches disk"
-                  Expect.isNone confirmed.panel.Value.settingField "the correlated reply closes the edit"
-                  Expect.isFalse (confirmed.panel.Value.editors.ContainsKey field) "the saved field editor is removed")
-          testCase "repeated save clicks produce one write and retain its successful receipt"
-          <| fun () ->
-              temporary (fun root ->
-                  File.WriteAllText(
-                      Path.Combine(root, "config.json"),
-                      """{"providers":{"openai":{"kind":"openai","key_env":"TEST_API_KEY"}},"model":{"provider":"openai","model":"first"}}"""
-                  )
-
-                  let effective = Config.load root |> ok
-
-                  let backend request =
-                      SettingsFixtures.handle root effective request |> ok
-
-                  let snapshot = backend (SettingsRequest.Get None)
-
-                  let settings, effects =
-                      act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create root "main")
-
-                  let loaded = receive (sent effects |> fst) snapshot settings
-                  let editing = edit SettingField.Model "chosen" loaded
-                  let saving, effects = act ClientAction.SubmitInlineSetting editing
-                  let id, request = sent effects
-                  let repeated, duplicate = act ClientAction.SubmitInlineSetting saving
-                  Expect.isEmpty duplicate "the existing write owns confirmation"
-                  Expect.isTrue repeated.pending[id].current "repeated Apply cannot obsolete the write"
-                  let written = backend request
-                  let accepted = receive id written repeated
-                  Expect.equal (Config.load root |> ok).model.Value.model "chosen" "the one write reached disk"
-
-                  Expect.equal
-                      (panelSettings accepted
-                       |> Option.map (fun settings -> settings.saved.Value.model))
-                      (Some "chosen")
-                      "the acknowledged value reaches the view"
-
-                  Expect.isNone accepted.panel.Value.settingField "the unchanged submitted draft retires"
-
-                  Expect.isNone accepted.notice "no false conflict remains"
-
-                  Expect.equal
-                      accepted.panel.Value.notice
-                      (Some "Configuration saved")
-                      "the successful receipt stays visible")
-          testCase "saved configuration reaches returning editors despite an overlapping failed refresh"
-          <| fun () ->
-              for covered in [ false; true ] do
-                  temporary (fun root ->
-                      File.WriteAllText(
-                          Path.Combine(root, "config.json"),
-                          """{"providers":{"openai":{"kind":"openai","key_env":"TEST_API_KEY"}},"model":{"provider":"openai","model":"first"}}"""
-                      )
-
-                      let effective = Config.load root |> ok
-
-                      let backend request =
-                          SettingsFixtures.handle root effective request |> ok
-
-                      let snapshot = backend (SettingsRequest.Get None)
-
-                      let opened, effects =
-                          act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create root "main")
-
-                      let loaded = receive (sent effects |> fst) snapshot opened
-
-                      let editing =
-                          if covered then
-                              let help = act (ClientAction.OpenPanel PanelKind.Help) loaded |> fst
-                              let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) help
-                              receive (sent effects |> fst) snapshot settings
-                          else
-                              loaded
-
-                      let saving, effects =
-                          editing
-                          |> edit SettingField.Model "chosen"
-                          |> act ClientAction.SubmitInlineSetting
-
-                      let saveId, request = sent effects
-
-                      let refreshing, effects = act (ClientAction.OpenPanel PanelKind.Settings) saving
-
-                      let readId, _ = sent effects
-                      let confirmed = receive saveId (backend request) refreshing
-
-                      let failed =
-                          ClientTransition.update
-                              (ClientEvent.Received(
-                                  Notification.Problem
-                                      { id = Some readId
-                                        session = None
-                                        code = ProblemCode.Refused
-                                        text = "Configuration read failed." }
-                              ))
-                              confirmed
-                          |> fst
-
-                      let returned =
-                          if covered then
-                              failed
-                              |> act ClientAction.ClosePanel
-                              |> fst
-                              |> act ClientAction.ClosePanel
-                              |> fst
-                          else
-                              failed
-
-                      Expect.equal (Config.load root |> ok).model.Value.model "chosen" "the write reached disk"
-
-                      Expect.equal
-                          (returned.panel |> Option.map _.name)
-                          (Some PanelKind.Settings)
-                          "the original editor is visible"
-
-                      Expect.equal
-                          (panelSettings returned |> Option.map _.saved.Value.model)
-                          (Some "chosen")
-                          "the visible editor agrees with disk"
-
-                      Expect.isNone returned.panel.Value.settingField "the submitted draft is confirmed"
-
-                      Expect.isNone returned.notice "the obsolete refresh cannot report a new failure"
-
-                      Expect.equal
-                          returned.panel.Value.notice
-                          (Some "Configuration saved")
-                          "confirmation survives refresh and navigation") ]
+                  Expect.equal gateway.saved.Value.key_env (Some "GATEWAY_KEY") "existing credential reference reused") ]
 
 let private filter text =
     act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.SettingsFilter, text)))
@@ -579,8 +351,8 @@ let private unitTests =
 
               Expect.equal
                   config.focusOrigin.key
-                  (Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter))
-                  "Config opens on Filter"
+                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  "Config opens on its list"
 
               let context, _ = act (ClientAction.OpenPanel PanelKind.Context) initial
 
@@ -597,218 +369,14 @@ let private unitTests =
                   (Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main))
                   "Model focuses the list"
 
-          testCase "Model applies to the draft with or without a versioned snapshot"
-          <| fun () ->
-              for connected, loaded in [ false, true; true, false; true, true ] do
-                  let initial =
-                      { ClientState.create "/project" "main" with
-                          connected = connected }
-
-                  let opened, effects = act ClientAction.OpenModelSettings initial
-
-                  let picker =
-                      if loaded && connected then
-                          let id, _ = sent effects
-                          receive id SettingsFixtures.defaults opened
-                      elif loaded then
-                          { opened with
-                              conversationDefaults = Some SettingsFixtures.defaults }
-                      else
-                          opened
-
-                  let ready, _ = act (ClientAction.ModelPicker(ModelPickerAction.StepEffort 1)) picker
-
-                  let provider = ClientState.modelPickerProvider ready.panel.Value ready
-
-                  let applied, effects =
-                      act (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(provider, " custom "))) ready
-
-                  let draft = ClientState.conversation applied
-
-                  Expect.equal draft.model (Some "custom") "the draft uses the chosen model"
-                  Expect.equal draft.effort (Some "low") "the draft uses the chosen effort"
-                  Expect.isNone applied.panel "applying closes the picker"
-                  Expect.isEmpty applied.feedback.conditions "applying to a draft needs no connection or settings read"
-
-                  if loaded && connected then
-                      Expect.equal
-                          (sent effects |> snd)
-                          (SettingsFixtures.update
-                              SettingsFixtures.defaults
-                              [ SettingEdit.Model(Some "custom"); SettingEdit.ReasoningEffort(Some "low") ])
-                          "Enter also saves both defaults with the loaded version"
-                  else
-                      Expect.isEmpty effects "without a connection or version, the change is local"
-
-          testCaseTask "Config dividers separate groups and preserve pointer and keyboard targeting"
-          <| fun () ->
-              task {
-                  let state = configurationTab None
-                  let width, height = 100, 47
-                  let device = TestTerminalDevice(width, height)
-                  let actions = Channel.CreateUnbounded<ClientAction>()
-
-                  let view () =
-                      ClientPresentationFixture.renderPanels
-                          { dispatch = fun action -> actions.Writer.TryWrite action |> ignore
-                            palette = TerminalTheme.createForBackground None }
-                          state
-                          width
-                          height
-                      |> Ui.inRegion FocusRegion.Panel
-
-                  let app = UiApp(device, view)
-
-                  let key =
-                      { panel = PanelKind.Settings
-                        slot = PanelListSlot.SettingsFields }
-
-                  app.Focus(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter)
-                  use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                  let running = app.RunAsync cancellation.Token
-
-                  let expectAction expected =
-                      task {
-                          let! ready =
-                              Galatea.TestSupport.TestWait.Until(
-                                  (fun () -> actions.Reader.TryPeek() |> fst),
-                                  TimeSpan.FromSeconds 3.
-                              )
-
-                          if not ready then
-                              failtestf "Expected %A with focus %A. Screen:\n%s" expected app.FocusedTarget device.Text
-
-                          let! action = actions.Reader.ReadAsync cancellation.Token
-
-                          Expect.equal
-                              action
-                              (ClientAction.PanelGesture(state.panel.Value.scope, [ expected ]))
-                              "Config action"
-                      }
-
-                  let expectSelection (field: PanelField) =
-                      expectAction (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(key, field.key)))
-
-                  do!
-                      Galatea.TestSupport.withAsyncCleanup
-                          (fun () ->
-                              task {
-                                  let! ready =
-                                      Galatea.TestSupport.TestWait.Until(
-                                          (fun () -> (app.Bounds key.terminalKey).IsSome),
-                                          TimeSpan.FromSeconds 5.
-                                      )
-
-                                  Expect.isTrue ready "Config list reached the terminal"
-                                  let bounds = (app.Bounds key.terminalKey).Value
-
-                                  let rows =
-                                      device.Read(fun screen ->
-                                          [ for y in bounds.Y .. bounds.Bottom - 1 ->
-                                                (screen.RowText y).Substring(bounds.X, bounds.Width) ])
-
-                                  let headings =
-                                      [ for title in [ "Session"; "Global"; "Avatar"; "Client preferences" ] ->
-                                            rows |> List.findIndex (fun row -> row.Trim() = title) ]
-
-                                  let divider = String.replicate bounds.Width "─"
-
-                                  let dividerRows =
-                                      rows
-                                      |> List.indexed
-                                      |> List.choose (fun (index, row) -> if row = divider then Some index else None)
-
-                                  Expect.equal
-                                      dividerRows
-                                      (headings |> List.tail |> List.map (fun index -> index - 1))
-                                      "one full-width divider directly precedes each later heading"
-
-                                  let x, y = bounds.X + 1, bounds.Y + List.head dividerRows + 1
-                                  let click = sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y
-                                  let down = "\u001b[B"
-                                  let up = "\u001b[A"
-                                  let lastSession = PanelField.Session SettingField.Tools
-                                  let provider = PanelField.Default SettingField.Provider
-                                  let display = PanelField.Avatar AvatarSettingField.Display
-
-                                  device.Push(click + down + down)
-                                  do! expectSelection (PanelField.Session SettingField.ReasoningEffort)
-
-                                  device.Push(String.replicate 7 down + "\u001b[C")
-                                  do! expectSelection (PanelField.Session SettingField.Workdir)
-                                  do! expectSelection lastSession
-
-                                  for key in
-                                      [ SettingsRowId.SessionPermissionMode
-                                        SettingsRowId.SessionProfile
-                                        SettingsRowId.SessionRawPrompt
-                                        SettingsRowId.SessionInstructions ] do
-                                      do! expectSelection (PanelField.SettingsRow key)
-
-                                  do! expectSelection provider
-                                  do! expectAction (ClientAction.StepSetting(provider, 1))
-
-                                  let activate (label: string) field =
-                                      task {
-                                          device.Push "\r "
-                                          do! expectAction (ClientAction.StepSetting(field, 1))
-                                          do! expectAction (ClientAction.StepSetting(field, 1))
-
-                                          let row =
-                                              rows
-                                              |> List.findIndex (fun text ->
-                                                  text.TrimStart().StartsWith(label + " ", StringComparison.Ordinal))
-
-                                          let y = bounds.Y + row + 1
-                                          device.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
-                                          do! expectSelection field
-                                          do! expectAction (ClientAction.StepSetting(field, 1))
-                                      }
-
-                                  do! activate "Provider" provider
-
-                                  let details =
-                                      [ SettingsRowId.Providers
-                                        SettingsRowId.DefaultModel
-                                        SettingsRowId.ClassifierModel
-                                        SettingsRowId.GlobalPermissionMode
-                                        SettingsRowId.Permissions RuleGroup.Allow
-                                        SettingsRowId.Permissions RuleGroup.Ask
-                                        SettingsRowId.Permissions RuleGroup.Deny
-                                        SettingsRowId.ShellPassEnv
-                                        SettingsRowId.Mcp
-                                        SettingsRowId.Hooks HookGroup.PreToolUse
-                                        SettingsRowId.Hooks HookGroup.PostToolUse
-                                        SettingsRowId.Hooks HookGroup.Stop ]
-
-                                  device.Push(up + String.replicate (7 + details.Length) down + "\u001b[D")
-                                  do! expectSelection (PanelField.SettingsRow SettingsRowId.SessionInstructions)
-                                  do! expectSelection provider
-                                  do! expectSelection (PanelField.Default SettingField.Model)
-                                  do! expectSelection (PanelField.Default SettingField.ReasoningEffort)
-                                  do! expectSelection (PanelField.Default SettingField.KeyEnvironment)
-                                  do! expectSelection (PanelField.Default SettingField.BaseUrl)
-
-                                  for key in details do
-                                      do! expectSelection (PanelField.SettingsRow key)
-
-                                  do! expectSelection (PanelField.Avatar AvatarSettingField.Model)
-                                  do! expectSelection display
-                                  do! expectAction (ClientAction.StepSetting(display, -1))
-                                  do! activate "Display" display
-                              })
-                          (fun () ->
-                              task {
-                                  app.Stop()
-                                  do! running.WaitAsync(TimeSpan.FromSeconds 5.)
-                              })
-              }
-
           testCase "Config omits dividers when the filter leaves one group"
           <| fun () ->
               let state = configurationTab None
 
-              for query, title in [ "workdir", "Session"; "Global", "Global"; "Avatar", "Avatar" ] do
+              for query, title in
+                  [ "workdir", "Session"
+                    "Defaults & providers", "Defaults & providers"
+                    "Avatar", "Client" ] do
                   let spec = renderedList (filter query state) ignore
                   Expect.equal spec.SectionHeaders (Set.singleton 0) ("only one group matches " + query)
                   Expect.stringStarts spec.Items[0] title "the heading belongs to the matching group"
@@ -831,62 +399,60 @@ let private unitTests =
 
               let avatarRows = renderedList (filter "Avatar" state) ignore
               Expect.equal avatarRows.Items.Length 3 "the Avatar heading has two settings"
-              Expect.isTrue (contains "Display" avatarRows.Items) "a configured avatar exposes Display"
+              Expect.isTrue (contains "Avatar display" avatarRows.Items) "a configured avatar exposes Display"
 
               let models = rows state "MoDeL"
 
-              for heading in [ "Session"; "Global"; "Avatar" ] do
+              for heading in [ "Session"; "Defaults & providers"; "Client" ] do
                   Expect.isTrue (contains heading models) ("model filter matches " + heading)
 
               for query, label in
                   [ "workdir", "Working directory"
-                    "new chats", "Provider"
-                    "draws the avatar", "Display"
-                    "pmx", "Model"
-                    "OAuth sign-in", "Auth file" ] do
+                    "new chats", "Default model"
+                    "draws the avatar", "Avatar display"
+                    "pmx", "Avatar model" ] do
                   Expect.isTrue (contains label (rows state query)) ("matches " + query)
 
-              for provider, expected in
-                  [ None, [ "API key variable"; "Base URL" ]
-                    Some ProviderKind.ChatGpt, [ "Auth file"; "Base URL" ]
-                    Some ProviderKind.OpenAi, [ "API key variable"; "Base URL" ] ] do
+              for provider in [ None; Some ProviderKind.ChatGpt; Some ProviderKind.OpenAi ] do
                   let fields = rows (configurationTab provider) ""
 
-                  for field in
+                  for hidden in
                       [ "Auth file"
                         "Base URL"
                         "API key variable"
                         "Context window"
                         "Max output tokens" ] do
-                      Expect.equal (contains field fields) (List.contains field expected) ("visibility for " + field)
+                      Expect.isFalse (contains hidden fields) (hidden + " belongs to a covered form")
 
               let disabled =
                   { state with
                       preferences = ClientPreferences.defaults }
 
               let avatarRows = rows disabled "Avatar"
-              Expect.isTrue (contains "Model" avatarRows) "model remains available"
+              Expect.isTrue (contains "Avatar model" avatarRows) "model remains available"
 
-              Expect.isFalse (contains "Display" avatarRows) "Display requires an avatar model"
+              Expect.isFalse (contains "Avatar display" avatarRows) "Display requires an avatar model"
 
           testCase "activating closed choices cycles forward without opening an editor"
           <| fun () ->
               let state = configurationTab None
-              let display, preferences = activateRow "Display" (filter "display" state)
-              let provider, settings = activateRow "Provider" (filter "provider" state)
+              let display, preferences = activateRow "Avatar display" (filter "display" state)
+
+              let changed, effects =
+                  activateRow "Default permission mode" (filter "Default permission mode" state)
 
               Expect.isNone display.panel.Value.settingField "Display has no inline editor"
-              Expect.isNone provider.panel.Value.settingField "Provider has no inline editor"
+              Expect.isNone changed.panel.Value.settingField "Permission mode has no inline editor"
 
               match preferences with
               | [ ClientEffect.SavePreferences(_, saved) ] ->
                   Expect.equal saved.avatar.Value.Display AvatarDisplay.Chars "Display steps from Auto to Chars"
               | _ -> failtestf "Expected a preference save, got %A" preferences
 
-              Expect.equal
-                  (sent settings |> snd)
-                  (SettingsFixtures.update SettingsFixtures.unconfigured [ SettingEdit.Provider(Some "anthropic") ])
-                  "the first provider choice configures Anthropic"
+              match sent effects |> snd with
+              | SettingsRequest.Update(_, [ ConfigurationSection.Permissions(Some permissions) ]) ->
+                  Expect.equal permissions.mode (Some "ask") "default permission cycles directly"
+              | _ -> failtest "Expected a versioned permission update"
 
           testCase "Config saves notification choices live without restarting the avatar"
           <| fun () ->
@@ -957,132 +523,6 @@ let private unitTests =
                   (Message.provider message, Message.model message)
                   (Some "gateway", Some "gateway-model")
                   "admission carries the explicit selections"
-
-          testCase "Config steps, edits, and browses filtered rows by their owning scope"
-          <| fun () ->
-              let state = configurationTab (Some ProviderKind.ChatGpt)
-              let display = PanelField.Avatar AvatarSettingField.Display
-
-              let stepped, effects =
-                  act (ClientAction.StepSetting(display, 1)) (filter "display" state)
-
-              let id =
-                  match effects with
-                  | [ ClientEffect.SavePreferences(id, saved) ] ->
-                      Expect.equal
-                          saved.avatar.Value.Display
-                          AvatarDisplay.Chars
-                          "the avatar choice applies immediately"
-
-                      id
-                  | _ -> failtestf "Expected an avatar save, got %A" effects
-
-              let state, _ =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) stepped
-
-              let effort = PanelField.Session SettingField.ReasoningEffort
-
-              let stepped, effects =
-                  act (ClientAction.StepSetting(effort, 1)) (filter "effort" state)
-
-              Expect.isEmpty effects "draft Session effort is local"
-              Expect.equal (ClientState.conversation stepped).effort (Some "low") "the Session preset applies"
-
-              let provider = PanelField.Default SettingField.Provider
-
-              let _, effects =
-                  act (ClientAction.StepSetting(provider, 1)) (filter "provider" state)
-
-              Expect.equal
-                  (sent effects |> snd)
-                  (SettingsFixtures.update (panelSettings state).Value [ SettingEdit.Provider(Some "anthropic") ])
-                  "a Global preset uses the same versioned save route"
-
-              let editAndSubmit query label field value =
-                  let editing, _ = activateRow label (filter query state)
-                  Expect.equal editing.panel.Value.settingField (Some field) ("opens " + label)
-
-                  editing
-                  |> act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(field, value)))
-                  |> fst
-                  |> act ClientAction.SubmitInlineSetting
-
-              let sessionField = PanelField.Session SettingField.Model
-              let edited, effects = editAndSubmit "Session" "Model" sessionField "session-model"
-              Expect.isEmpty effects "saving a draft Session model is local"
-              Expect.equal (ClientState.conversation edited).model (Some "session-model") "the Session edit applies"
-              Expect.isNone edited.panel.Value.settingField "saving the Session value closes the editor"
-
-              let globalField = PanelField.Default SettingField.Model
-              let saving, effects = editAndSubmit "Global" "Model" globalField "new-default"
-              let id, request = sent effects
-
-              Expect.equal
-                  request
-                  (SettingsFixtures.update (panelSettings state).Value [ SettingEdit.Model(Some "new-default") ])
-                  "a global inline save uses the active tab's version"
-
-              let refused, _ =
-                  ClientTransition.update
-                      (ClientEvent.Received(
-                          Notification.Problem
-                              { id = Some id
-                                session = None
-                                code = ProblemCode.Refused
-                                text = "Global save refused." }
-                      ))
-                      saving
-
-              Expect.equal
-                  refused.panel.Value.notice
-                  (Some "Global save refused.")
-                  "the failure appears in the initiating tab"
-
-              Expect.equal refused.panel.Value.settingField (Some globalField) "the failure keeps the inline draft"
-
-              let saved = receive id SettingsFixtures.defaults saving
-              Expect.isNone saved.panel.Value.settingField "confirmation closes the global editor"
-
-              for query, label, field in
-                  [ "workdir", "Working directory", PanelField.Session SettingField.Workdir
-                    "auth", "Auth file", PanelField.Default SettingField.AuthFile
-                    "pmx", "Model", PanelField.Avatar AvatarSettingField.Model ] do
-                  let picker, effects = activateRow label (filter query state)
-
-                  match picker.panel.Value.state, effects with
-                  | PanelState.PathPicker path, [ ClientEffect.ReadPathPicker _ ] ->
-                      Expect.equal path.target.field field ("picker opens for " + label)
-                  | _ -> failtestf "Expected a path picker for %s, got %A" label effects
-
-                  let returned, _ = act ClientAction.Escape picker
-
-                  Expect.equal
-                      returned.focusOrigin.key
-                      (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
-                      "returns to the originating settings list"
-
-                  Expect.equal
-                      (ClientState.pageText PanelField.SettingsFilter "" returned)
-                      query
-                      "the picker preserves the filter"
-
-                  let list =
-                      { panel = PanelKind.Settings
-                        slot = PanelListSlot.SettingsFields }
-
-                  Expect.equal
-                      (returned.panel.Value.listSelections.TryFind list)
-                      (Some field.key)
-                      "the originating row remains selected"
-
-                  let cleared, _ = act ClientAction.Escape returned
-
-                  Expect.equal
-                      (ClientState.pageText PanelField.SettingsFilter "" cleared)
-                      ""
-                      "Escape clears the filter from the row"
-
-                  Expect.equal cleared.panel.Value.name PanelKind.Settings "clearing the filter keeps the tab open"
 
           testCase "offline Avatar searches local settings and loads Global settings after reconnect"
           <| fun () ->
@@ -1220,52 +660,6 @@ let private unitTests =
                   (Response.matches catalog (Notification.Settings("r", SettingsFixtures.defaults)))
                   "defaults cannot satisfy catalog reads"
 
-          testCase "default commits validate and send exactly one field"
-          <| fun () ->
-              let settings = SettingsFixtures.defaults
-              let loaded = refresh settings (ClientState.create "/project" "main")
-
-              let invalid, effects =
-                  loaded
-                  |> edit SettingField.ContextWindow "invalid"
-                  |> act ClientAction.SubmitInlineSetting
-
-              Expect.isEmpty effects "invalid integers send no write"
-              Expect.equal (editedValue SettingField.ContextWindow invalid) "invalid" "the input remains editable"
-              Expect.stringContains invalid.notice.Value "integer" "the editor reports the validation failure"
-
-              let configured =
-                  { settings with
-                      config =
-                          { settings.config with
-                              model =
-                                  Some
-                                      { settings.config.model.Value with
-                                          reasoning_effort = Some "high" } }
-                      saved =
-                          Some
-                              { settings.saved.Value with
-                                  reasoning_effort = Some "high" } }
-
-              let _, effects =
-                  refresh configured loaded
-                  |> edit SettingField.ReasoningEffort ""
-                  |> act ClientAction.SubmitInlineSetting
-
-              Expect.equal
-                  (snd (sent effects))
-                  (SettingsFixtures.update configured [ SettingEdit.ReasoningEffort None ])
-                  "a blank optional field explicitly clears that field"
-
-              let _, effects =
-                  act (ClientAction.StepSetting(PanelField.Default SettingField.Provider, 1)) loaded
-
-              match snd (sent effects) with
-              | SettingsRequest.Update(version,
-                                       [ ConfigurationSection.Model(Some _); ConfigurationSection.Providers(Some _) ]) ->
-                  Expect.equal version settings.version "Left and Right use the displayed version"
-              | request -> failtestf "Expected one provider edit, got %A" request
-
           testCase "/cd opens the draft directory directly and restores the composer on cancel and confirm"
           <| fun _ ->
               let initial = ClientState.create (Path.GetTempPath()) "main"
@@ -1314,67 +708,6 @@ let private unitTests =
                   (ClientState.conversation applied).workdir
                   directory
                   "confirmation updates the draft directory"
-
-          testCase "blank working directories leave the inline editor and binding intact"
-          <| fun () ->
-              let loaded =
-                  refresh SettingsFixtures.defaults (ClientState.create "/project" "main")
-
-              let field = PanelField.Session SettingField.Workdir
-
-              let editing =
-                  ClientPanelUpdate.update PanelOwner.Active (PanelAction.EditSetting(field, "  ")) loaded
-
-              let refused, effects = act ClientAction.SubmitInlineSetting editing
-
-              Expect.isEmpty effects "blank edits send no request"
-              Expect.equal refused.panel.Value.settingField (Some field) "the editor stays open"
-              Expect.equal (ClientState.conversation refused).workdir "/project" "workspace stays unchanged"
-              Expect.stringContains refused.notice.Value "working directory" "the refusal explains the input"
-
-          testCase "Settings reads its own current snapshot on every open"
-          <| fun () ->
-              let boot, effects =
-                  ClientTransition.update ClientEvent.LoadConfiguration (ClientState.create "/project" "main")
-
-              let first =
-                  { SettingsFixtures.defaults with
-                      version = "v1" }
-
-              let latest =
-                  { first with
-                      version = "v2"
-                      saved =
-                          Some
-                              { first.saved.Value with
-                                  model = "current" } }
-
-              let boot = receive (sent effects |> fst) first boot
-              let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) boot
-              let id, query = sent effects
-              Expect.equal query (SettingsRequest.Get None) "Settings owns a fresh read"
-              Expect.isNone (panelSettings settings) "startup data is not installed as an editor snapshot"
-              let loaded = receive id latest settings
-              let editing = edit SettingField.Model "edited" loaded
-              let saving, effects = act ClientAction.SubmitInlineSetting editing
-              let id, request = sent effects
-
-              Expect.equal
-                  request
-                  (SettingsFixtures.update latest [ SettingEdit.Model(Some "edited") ])
-                  "submit the displayed version"
-
-              let saved = receive id { latest with version = "v3" } saving
-              let closed = act ClientAction.ClosePanel saved |> fst
-              let reopened, effects = act (ClientAction.OpenPanel PanelKind.Settings) closed
-              let id, _ = sent effects
-              let reloaded = receive id { latest with version = "v3" } reopened
-              Expect.equal (panelSettings reloaded |> Option.map _.version) (Some "v3") "reopening reads again"
-
-              Expect.equal
-                  reloaded.conversationDefaults
-                  (Some { latest with version = "v3" })
-                  "a committed global write updates the defaults for new conversations"
 
           testCase "covered settings panels receive successful and failed reads once"
           <| fun () ->
@@ -1551,7 +884,19 @@ let private unitTests =
               let first, _ =
                   act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create "/project" "main")
 
-              let edited = edit SettingField.Model "keep" first
+              let edited =
+                  first
+                  |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                  |> act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false)))
+                  |> fst
+                  |> act (
+                      ClientAction.UpdatePanel(
+                          PanelOwner.Active,
+                          PanelAction.SetFieldText(PanelField.Detail(DetailFieldId.Model ModelField.Model), "keep")
+                      )
+                  )
+                  |> fst
+
               let covered = act (ClientAction.OpenPanel PanelKind.Help) edited |> fst
 
               let disconnected =
@@ -1561,151 +906,10 @@ let private unitTests =
               Expect.isNone (fst disconnected.coveredPanels.Head).request "covered page stops loading"
               let returned = act ClientAction.ClosePanel disconnected |> fst
 
-              Expect.equal (editedValue SettingField.Model returned) "keep" "navigation preserves the unsaved editor"
-
-          testCase "a save does not take ownership of a newer inline edit"
-          <| fun () ->
-              let settings = SettingsFixtures.defaults
-              let initial = refresh settings (ClientState.create "/project" "main")
-
-              let saving, effects =
-                  initial
-                  |> edit SettingField.Model "submitted"
-                  |> act ClientAction.SubmitInlineSetting
-
-              let saveId, _ = sent effects
-              let editor = Galatea.Terminal.TextEditor("next").Insert("-edit").SetCursor(1)
-
-              let newer =
-                  saving
-                  |> edit SettingField.Model editor.Text
-                  |> ClientPanelUpdate.update
-                      PanelOwner.Active
-                      (PanelAction.SetField(PanelField.Default SettingField.Model, editor))
-
-              let reading, effects = act (ClientAction.OpenPanel PanelKind.Settings) newer
-              let readId, _ = sent effects
-              let covered = act (ClientAction.OpenPanel PanelKind.Help) reading |> fst
-
-              let latest =
-                  { settings with
-                      version = "v2"
-                      saved =
-                          Some
-                              { settings.saved.Value with
-                                  model = "submitted" } }
-
-              for readFirst in [ true; false ] do
-                  let confirmed =
-                      if readFirst then
-                          covered |> receive readId settings |> receive saveId latest
-                      else
-                          covered |> receive saveId latest |> receive readId settings
-
-                  let returned = act ClientAction.ClosePanel confirmed |> fst
-                  Expect.equal (panelSettings returned) (Some latest) "the write retires overlapping reads"
-
-                  Expect.equal
-                      (ClientEditors.pageEditor returned.panel.Value (PanelField.Default SettingField.Model) "")
-                      editor
-                      "a newer edit retains its text, cursor and undo history"
-
-                  Expect.isEmpty returned.pending "all receipts retire"
-
-          testCase "one global save is allowed across conversations"
-          <| fun () ->
-              for succeeds in [ true; false ] do
-                  let settings = SettingsFixtures.defaults
-                  let initial = refresh settings (ClientState.create "/project" "main")
-
-                  let writing, effects =
-                      initial
-                      |> edit SettingField.Model "first"
-                      |> act ClientAction.SubmitInlineSetting
-
-                  let firstId, _ = sent effects
-                  let other, _ = act (ClientAction.NewSession "other") writing
-                  let other = refresh settings other |> edit SettingField.Model "second"
-                  let blocked, effects = act ClientAction.SubmitInlineSetting other
-                  Expect.isEmpty effects "another conversation cannot submit a concurrent write"
-                  Expect.equal (editedValue SettingField.Model blocked) "second" "the second field remains editable"
-
-                  let settled =
-                      if succeeds then
-                          receive firstId { settings with version = "latest" } blocked
-                      else
-                          ClientTransition.update
-                              (ClientEvent.Received(
-                                  Notification.Problem
-                                      { id = Some firstId
-                                        session = None
-                                        code = ProblemCode.Refused
-                                        text = "save refused" }
-                              ))
-                              blocked
-                          |> fst
-
-                  let _, effects = act ClientAction.SubmitInlineSetting settled
-
-                  Expect.equal
-                      (snd (sent effects))
-                      (SettingsFixtures.update settings [ SettingEdit.Model(Some "second") ])
-                      "either result releases the write and the second edit keeps its original version"
-
-          testCase "disconnect releases a write and ignores its late receipt"
-          <| fun () ->
-              let settings = SettingsFixtures.defaults
-              let initial = refresh settings (ClientState.create "/project" "main")
-
-              let saving, effects =
-                  initial
-                  |> edit SettingField.Model "submitted"
-                  |> act ClientAction.SubmitInlineSetting
-
-              let id, _ = sent effects
-              let offline, _ = ClientTransition.update (ClientEvent.Disconnected "offline") saving
-              let online, effects = ClientTransition.update ClientEvent.Reconnected offline
-              Expect.isFalse (ClientRequests.savingDefaults online) "disconnect releases admission"
-
-              Expect.isFalse
-                  (effects
-                   |> List.exists (function
-                       | ClientEffect.Send(Request.Settings(_, SettingsRequest.Update _)) -> true
-                       | _ -> false))
-                  "reconnect does not repeat a write"
-
-              let late = receive id { settings with version = "late" } online
-              Expect.equal (panelSettings late) (panelSettings online) "late reply cannot change the saved snapshot"
-
-          testCase "failed save preserves a concurrent read and reports the refusal"
-          <| fun () ->
-              let settings = SettingsFixtures.defaults
-              let initial = refresh settings (ClientState.create "/project" "main")
-
-              let writing, effects =
-                  initial
-                  |> edit SettingField.Model "submitted"
-                  |> act ClientAction.SubmitInlineSetting
-
-              let saveId, _ = sent effects
-              let reading, effects = act (ClientAction.OpenPanel PanelKind.Settings) writing
-              let readId, _ = sent effects
-
-              let failed, _ =
-                  ClientTransition.update
-                      (ClientEvent.Received(
-                          Notification.Problem
-                              { id = Some saveId
-                                session = None
-                                code = ProblemCode.Refused
-                                text = "save refused" }
-                      ))
-                      reading
-
-              Expect.equal failed.panel.Value.request (Some readId) "the read still owns its reply"
-              let refreshed = receive readId { settings with version = "v2" } failed
-              Expect.equal (panelSettings refreshed |> Option.map _.version) (Some "v2") "the read completes"
-              Expect.equal refreshed.notice (Some "save refused") "the failed write remains visible"
+              Expect.equal
+                  (ClientState.pageText (PanelField.Detail(DetailFieldId.Model ModelField.Model)) "" returned)
+                  "keep"
+                  "navigation preserves the unsaved editor"
 
           testCase "oversized settings replies keep their request correlation"
           <| fun () ->
@@ -1721,60 +925,6 @@ let private unitTests =
               | Notification.Problem problem ->
                   Expect.equal problem.id (Some "large-settings") "bounded fallback matches the request"
               | _ -> failtest "expected bounded failure"
-
-          testCase "inline avatar saves clear the submitted revision and preserve newer edits"
-          <| fun () ->
-              let root = Path.GetTempPath()
-              let model = Path.Combine(root, "avatar.pmx")
-              let field = PanelField.Avatar AvatarSettingField.Model
-
-              let opened, _ =
-                  ClientState.create root "main"
-                  |> act (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
-
-              let edit action state =
-                  act (ClientAction.UpdatePanel(PanelOwner.Active, action)) state |> fst
-
-              let enter value =
-                  edit (PanelAction.EditSetting(field, value)) opened
-
-              let submit state =
-                  act ClientAction.SubmitInlineSetting state
-
-              let selected (state: ClientSnapshot) =
-                  state.panel |> Option.bind _.settingField
-
-              let invalid, refused = enter "relative.pmx" |> submit
-              Expect.isEmpty refused "validation refuses the save"
-              Expect.equal (selected invalid) (Some field) "validation keeps the editor open"
-
-              let unchanged, effects = enter "" |> submit
-              Expect.isEmpty effects "an unchanged value needs no save"
-              Expect.isNone (selected unchanged) "an accepted unchanged value closes the editor"
-
-              let saving, effects = enter model |> submit
-              Expect.equal (selected saving) (Some field) "the submitted editor stays open while saving"
-
-              let operation, preferences =
-                  match effects with
-                  | [ ClientEffect.SavePreferences(id, preferences) ] -> id, preferences
-                  | _ -> failtestf "Expected one preference save, got %A" effects
-
-              let complete state =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(operation, Ok())) state
-
-              let saved, effects = complete saving
-              Expect.isNone (selected saved) "successful save closes the submitted editor"
-              Expect.equal saved.preferences preferences "successful save commits preferences"
-              Expect.equal effects [ ClientEffect.ApplyAvatar preferences.avatar ] "success applies the avatar"
-
-              let newerModel = Path.Combine(root, "newer.pmx")
-
-              let newer, _ =
-                  saving |> edit (PanelAction.SetFieldText(field, newerModel)) |> complete
-
-              Expect.equal (selected newer) (Some field) "successful save keeps the newer editor open"
-              Expect.equal (ClientState.pageText field "" newer) newerModel "the newer value remains available"
 
           testCase "avatar settings validate, serialize saves, and preserve other fields"
           <| fun () ->

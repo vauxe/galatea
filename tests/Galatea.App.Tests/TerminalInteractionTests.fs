@@ -2268,22 +2268,32 @@ let tests =
                             do! presentation.TabToMetric("settings:list:settings-fields", cancellation.Token)
 
                             presentation.Push("\r")
-                            do! presentation.WaitFor("Edit · Model", cancellation.Token)
 
-                            do! presentation.WaitForFocusedMetric("settings:entry:session:model", cancellation.Token)
+                            let! pickerSettings =
+                                expectRequest
+                                    reader
+                                    writer
+                                    presentation
+                                    cancellation.Token
+                                    "model picker settings"
+                                    (function
+                                     | SettingsRequest(_, body) when ClientJson.text "operation" body = "get" -> true
+                                     | _ -> false)
 
-                            presentation.Push("\u001b[F")
+                            do!
+                                sendQuery
+                                    writer
+                                    "settings"
+                                    (Request.id pickerSettings)
+                                    projectSettings
+                                    cancellation.Token
 
-                            do! presentation.WaitForEditorCursor("inherited-model".Length, cancellation.Token)
-
-
-                            for _ in "inherited-model" do
-                                presentation.Push("\u007f")
-                                do! Task.Delay(20, cancellation.Token)
-
-                            presentation.Push("selected-model")
-                            do! presentation.WaitFor("selected-model", cancellation.Token)
+                            do! presentation.WaitFor("Enter apply to chat", cancellation.Token)
+                            do! presentation.WaitForFocusedMetric("model-picker:list", cancellation.Token)
                             presentation.Push("\r")
+                            do! presentation.WaitForFocusedMetric("model-picker:entry:custom-model", cancellation.Token)
+                            presentation.Push("\u0001\u000bselected-model\r")
+                            do! presentation.WaitForFocusedMetric("settings:list:settings-fields", cancellation.Token)
 
                             do!
                                 Galatea.TestSupport.TestWait.Until(
@@ -2621,7 +2631,7 @@ let tests =
                             presentation.Push("\u0010Rename")
                             do! presentation.WaitFor("❯ rename", cancellation.Token)
                             presentation.Push("\r")
-                            do! presentation.WaitFor("Title:", cancellation.Token)
+                            do! presentation.WaitFor("Title", cancellation.Token)
                             do! presentation.TabToMetric("rename:entry:title", cancellation.Token)
 
                             let inlineBounds () =
@@ -3132,7 +3142,7 @@ let tests =
 
                                 do! sendQuery writer "sessions" (Request.id sessionList) sessionsBody cancellation.Token
 
-                                do! presentation.WaitFor("╭─ Search… ─", cancellation.Token)
+                                do! presentation.WaitFor("Search…", cancellation.Token)
 
                                 Expect.isFalse
                                     (presentation.ScreenContains "⌕ review"

@@ -1568,9 +1568,11 @@ let tests =
                                 do! send writer (Notification.Settings(id, SettingsFixtures.defaults)) cancellation
                             | other -> failtestf "Expected Config query, got %A" other
 
-                            do! presentation.WaitFor("https://api.openai.com/v1", cancellation)
+                            do! presentation.WaitFor("Default model", cancellation)
+                            do! presentation.WaitForFocusedMetric("settings:list:settings-fields", cancellation)
+                            presentation.Push "/MCP mounts"
                             do! presentation.WaitForFocusedMetric("settings:entry:settings-filter", cancellation)
-                            presentation.Push "MCP mounts"
+                            do! presentation.WaitFor("⌕ MCP mounts", cancellation)
                             do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
                             presentation.Push "\r"
                             do! presentation.WaitForFocusedMetric("settings-detail:button:detail:add", cancellation)
@@ -1612,9 +1614,11 @@ let tests =
                                 do! send writer (Notification.Settings(id, settings)) cancellation
                             | other -> failtestf "Expected Config query, got %A" other
 
-                            do! presentation.WaitFor("https://api.openai.com/v1", cancellation)
+                            do! presentation.WaitFor("Default model", cancellation)
+                            do! presentation.WaitForFocusedMetric("settings:list:settings-fields", cancellation)
+                            presentation.Push "/Stop hooks"
                             do! presentation.WaitForFocusedMetric("settings:entry:settings-filter", cancellation)
-                            presentation.Push "Hooks · stop"
+                            do! presentation.WaitFor("⌕ Stop hooks", cancellation)
                             do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
                             presentation.Push "\r"
                             do! presentation.WaitForFocusedMetric("settings-detail:list", cancellation)
@@ -1966,54 +1970,35 @@ let tests =
 
                                     do!
                                         presentation.WaitForFocusedMetric(
-                                            "settings:entry:settings-filter",
+                                            "settings:list:settings-fields",
                                             cancellation
                                         )
 
-                                    presentation.Push("effort")
+                                    presentation.Push("/effort")
 
                                     do!
-                                        eventually
-                                            presentation
-                                            cancellation
-                                            "Config filter narrows setting rows"
-                                            (fun () ->
-                                                presentation.ScreenContains "Reasoning effort"
-                                                && not (presentation.ScreenContains "Working directory"))
+                                        eventually presentation cancellation "Config filters inline" (fun () ->
+                                            presentation.ScreenContains "Reasoning effort"
+                                            && not (presentation.ScreenContains "Working directory"))
 
-                                    // Esc clears non-empty Filter first (1-level step-back) without closing Config.
                                     presentation.Push("\u001b")
 
                                     do!
-                                        eventually
-                                            presentation
+                                        presentation.WaitForFocusedMetric(
+                                            "settings:list:settings-fields",
                                             cancellation
-                                            "Esc clears Config filter first"
-                                            (fun () ->
-                                                presentation.ScreenContains "Working directory"
-                                                && presentation.FocusedRegion = Some "panel")
-
-                                    // Down returns to the first Session row and its description.
-                                    presentation.Push("\u001b[B")
+                                        )
 
                                     do!
-                                        presentation.WaitFor("Model that answers next in this chat.", cancellation)
-                                        |> waitUnit
+                                        eventually presentation cancellation "Escape restores Config rows" (fun () ->
+                                            presentation.ScreenContains "Working directory")
 
                                     Expect.isFalse
                                         (presentation.ScreenContains "Save defaults"
                                          || presentation.ScreenContains "Discard default edits")
-                                        "Config omits redundant Save defaults and Discard default edits buttons"
+                                        "no redundant actions"
 
-                                    presentation.Push("\u001b[B")
-
-                                    do!
-                                        presentation.WaitFor(
-                                            "How much the model thinks before replying.",
-                                            cancellation
-                                        )
-
-                                    presentation.Push("\u001b[C")
+                                    presentation.Push("\u001b[B\u001b[C")
 
                                     let! requested = nextUserRequest reader writer cancellation
 
@@ -2035,20 +2020,16 @@ let tests =
                                                             reasoning_effort = None } })
                                             cancellation
 
-                                    do! presentation.WaitFor("◂ default ▸", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("✓ Reasoning effort: default.", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "effort cleared in Config" (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun row ->
+                                                row.Contains "Reasoning effort" && row.Contains "default"))
 
-                                    // Up returns to Session · Model; Enter opens boxed inline Edit · Model dock while keeping the table visible.
                                     presentation.Push("\u001b[A\r")
-                                    do! presentation.WaitFor("⌕ Filter…", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("╭─ Edit · Model · Session ─", cancellation) |> waitUnit
-                                    do! presentation.WaitForFocusedMetric("settings:entry:session:model", cancellation)
+                                    do! presentation.WaitFor("Enter apply to chat", cancellation)
+                                    do! presentation.WaitForFocusedMetric("model-picker:list", cancellation)
 
-                                    Expect.isTrue
-                                        (presentation.ScreenContains "Global" && presentation.ScreenContains "Provider")
-                                        "the Global group remains visible during a Session edit"
-
-                                    // Ctrl+C inside inline Edit · Model cancels the inline strip and returns focus to the Config list.
                                     presentation.Push("\u0003")
 
                                     do!
@@ -2062,12 +2043,12 @@ let tests =
                                         (Some "panel")
                                         "Ctrl+C stepped back 1 level to Config"
 
-                                    presentation.Push("\u001b[B\u001b[B\u001b[B\r")
+                                    presentation.Push("\u001b[B\u001b[B\u001b[B\u001b[B\r")
                                     do! presentation.WaitForFocusedMetric("tools:entry:capability-query", cancellation)
                                     do! presentation.WaitFor("Search tools…", cancellation) |> waitUnit
 
                                     Expect.isFalse
-                                        (presentation.ScreenContains "⌕ Filter…")
+                                        (presentation.Bounds "settings:entry:settings-filter").IsSome
                                         "Tools opens as a sub-panel"
 
                                     presentation.Push("read")
@@ -2099,7 +2080,7 @@ let tests =
                                     for command, title, key in
                                         [ "/status", "◇ Status", "status:scroll:content"
                                           "/context", "◇ Context", "context:scroll:content"
-                                          "/config", "◇ Config", "settings:entry:settings-filter" ] do
+                                          "/config", "◇ Config", "settings:list:settings-fields" ] do
                                         presentation.Push(command + "\r")
                                         do! presentation.WaitFor(title, cancellation)
                                         do! presentation.WaitForFocusedMetric(key, cancellation)

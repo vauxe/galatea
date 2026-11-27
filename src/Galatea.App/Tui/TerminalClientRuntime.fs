@@ -732,13 +732,13 @@ module internal TerminalClientRuntime =
                         match deleteAttachment path with
                         | Ok() -> ()
                         | Error error -> act (ClientAction.Notice("Could not remove staged image. " + error.Message))
-            | ClientEffect.OpenExternalEditor(key, version, text, extension) ->
+            | ClientEffect.OpenExternalEditor(target, version, text, extension) ->
                 app
                 |> Option.iter (fun ui ->
                     ui.Suspend(fun token ->
                         task {
                             let! result = runExternalEditor (text, extension) token
-                            return fun () -> post (ClientEvent.ExternalEditFinished(key, version, result))
+                            return fun () -> post (ClientEvent.ExternalEditFinished(target, version, result))
                         }))
             | ClientEffect.Reconnect ->
                 if reconnect.CurrentCount = 0 then

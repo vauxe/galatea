@@ -265,11 +265,10 @@ let tests =
 
               let settings = config snapshot
 
-              let _, (_, _, mode) =
-                  settings
-                  |> openDetail SettingsDetail.PermissionsMode
-                  |> field DetailFieldId.PermissionsMode "bypass"
-                  |> save
+              let _, effects =
+                  act (ClientAction.StepSetting(PanelField.SettingsRow SettingsRowId.GlobalPermissionMode, 2)) settings
+
+              let _, _, mode = settingsUpdate effects
 
               Expect.equal
                   mode

@@ -63,527 +63,436 @@ module internal SettingsPanel =
 
     [<RequireQualifiedAccess>]
     type private RowMode =
-        | Editable of (unit -> unit)
-        | Subpage of (unit -> unit)
-        | Choice of (unit -> unit)
+        | Choice of step: (int -> unit)
+        | Subpage of openView: (unit -> unit)
+        | Unavailable of openView: (unit -> unit)
         | ReadOnly
 
     type private SettingRow =
         { field: PanelField
           label: string
-          value: PanelValue
           display: string
-          mode: RowMode
-          canStep: bool }
+          mode: RowMode }
 
-    let private settingRow frame field label (raw: string) display canStep =
-        let value =
-            if canStep then
-                panelValue PanelTone.SecondaryAccent ("◂ " + display + " ▸")
-            elif raw = "" then
-                subdued display
-            else
-                emphasized display
-
-        let activate () =
-            match field with
-            | PanelField.Session SettingField.Tools -> renderDispatch frame ClientAction.BrowseTools
-            | _ when field.isClosedChoice -> renderDispatch frame (ClientAction.StepSetting(field, 1))
-            | _ ->
-                match PathPickerTarget.tryCreate field with
-                | Some _ -> renderDispatch frame (ClientAction.BrowseSetting field)
-                | None -> renderChangePage frame (PanelAction.EditSetting(field, raw))
-
+    let private row field label display mode =
         { field = field
           label = label
-          value = value
           display = display
-          mode =
-            match field with
-            | PanelField.Session SettingField.Tools -> RowMode.Subpage activate
-            | _ when field.isClosedChoice -> RowMode.Choice activate
-            | _ -> RowMode.Editable activate
-          canStep = canStep }
+          mode = mode }
 
-    let private editorLabel =
-        function
-        | PanelField.Session field -> "Edit · " + field.label + " · Session"
-        | PanelField.Default field -> "Edit · " + field.label + " · Global"
-        | PanelField.TokenBudget -> "Edit · Token budget"
-        | field -> field.key
+    let private groups (frame: PanelRenderFrame) (settings: SettingsSnapshot option) =
+        let state = frame.state
+        let view = ClientState.conversation state
+        let current = ClientState.selectedSession state
+        let config = settings |> Option.map _.config
+        let dispatch = renderDispatch frame
+        let sf = PanelField.SettingsRow
+        let session = PanelField.Session
 
-    let private avatarStatus (state: ClientSnapshot) =
-        match state.interaction.avatar with
-        | Some live ->
-            let mode =
-                match live.mode with
-                | Galatea.Avatar.AvatarRenderMode.Full -> "Characters"
-                | Galatea.Avatar.AvatarRenderMode.Braille -> "Braille"
-                | Galatea.Avatar.AvatarRenderMode.Graphics -> "Kitty"
-                | Galatea.Avatar.AvatarRenderMode.Sixel -> "Sixel"
+        let step field =
+            RowMode.Choice(fun delta -> dispatch (ClientAction.StepSetting(field, delta)))
 
-            Some("Avatar active · " + mode)
-        | None ->
-            state.feedback.conditions
-            |> Map.toList
-            |> List.choose (fun (owner, condition) ->
-                match owner with
-                | FeedbackOwner.Local(_, ClientOperation.Avatar) -> Some condition
-                | _ -> None)
-            |> List.sortByDescending _.order
-            |> List.tryHead
-            |> Option.map _.text
-            |> Option.orElseWith (fun () -> state.preferences.avatar |> Option.map (fun _ -> "Avatar unavailable."))
+        let openDetail detail =
+            RowMode.Subpage(fun () -> dispatch (ClientAction.Detail(DetailAction.Open detail)))
 
-    let private renderRows (frame: PanelRenderFrame) hasSession groups =
-        let panel = frame.panel
-        let rows = flattenMenuGroups groups
+        let picker destination =
+            RowMode.Subpage(fun () -> dispatch (ClientAction.OpenModelPicker destination))
 
-        let trySetting =
+        let path field =
+            RowMode.Subpage(fun () -> dispatch (ClientAction.BrowseSetting field))
+
+        let count items =
+            items |> Option.map (List.length >> string<int>) |> Option.defaultValue "0"
+
+        let modelSummary missing (model: ModelDto option) =
+            model
+            |> Option.map (fun model -> model.provider + " / " + model.model)
+            |> Option.defaultValue missing
+
+        let permissions = config |> Option.bind _.permissions
+
+        let detail id label value target =
+            row (sf id) label value (openDetail target)
+
+        let providers =
+            config
+            |> Option.map (ConfigForms.providers >> Map.count)
+            |> Option.defaultValue 0
+
+        let readiness =
+            settings |> Option.map _.provider_readiness |> Option.defaultValue Map.empty
+
+        let providerSummary =
+            string<int> providers
+            + " configured"
+            + (if providers = 0 then
+                   ""
+               elif
+                   readiness.Count = providers
+                   && readiness |> Map.forall (fun _ value -> value.credential_present)
+               then
+                   " · ✓ env"
+               else
+                   " · ! env")
+
+        [ if ClientState.modelUnconfigured state then
+              "Setup",
+              [ row
+                    (PanelField.Default SettingField.Provider)
+                    "Configure provider & model"
+                    ""
+                    (RowMode.Subpage(fun () -> dispatch (ClientAction.OpenPanel PanelKind.QuickSetup))) ]
+          "Session",
+          [ row
+                (session SettingField.Model)
+                "Model"
+                (defaultArg view.model "not set")
+                (picker ModelPickerDestination.SessionOnly)
+            row
+                (session SettingField.ReasoningEffort)
+                "Reasoning effort"
+                (defaultArg view.effort "default")
+                (step (session SettingField.ReasoningEffort))
+            if providers > 1 then
+                row
+                    (session SettingField.Provider)
+                    "Provider"
+                    (defaultArg view.provider "not set")
+                    (step (session SettingField.Provider))
+            row
+                (sf SettingsRowId.SessionPermissionMode)
+                "Permission mode"
+                (ClientState.permissionMode settings state).key
+                (step (sf SettingsRowId.SessionPermissionMode))
+            row (session SettingField.Workdir) "Working directory" view.workdir (path (session SettingField.Workdir))
+            row
+                (session SettingField.Tools)
+                "Allowed tools"
+                (match current with
+                 | None -> DetailForms.toolsLabel view.setup.tools
+                 | Some session ->
+                     match ClientState.allowedTools session state with
+                     | [] -> "None selected"
+                     | tools -> sprintf "%d selected" tools.Length)
+                (if view.session.IsNone then
+                     openDetail SettingsDetail.SessionTools
+                 else
+                     RowMode.Subpage(fun () -> dispatch ClientAction.BrowseTools))
+            for session in Option.toList current do
+                let root = ClientState.budgetOwner session state
+
+                row
+                    PanelField.TokenBudget
+                    "Token budget"
+                    (match root, root |> Option.bind _.budget_limit with
+                     | Some _, Some value -> string<int64> value
+                     | Some _, None -> "No limit"
+                     | None, _ -> "Unavailable")
+                    (let visit () =
+                        dispatch (ClientAction.VisitSession(session.root, SessionDestination.Panel PanelKind.Settings))
+
+                     if root.IsNone then
+                         RowMode.Unavailable visit
+                     elif session.root = session.session && session.state <> SessionRunState.Closed then
+                         openDetail SettingsDetail.TokenBudget
+                     else
+                         RowMode.Subpage visit)
+            row
+                (sf SettingsRowId.SessionProfile)
+                "Profile"
+                (if view.session.IsNone then
+                     defaultArg view.setup.profile "None"
+                 else
+                     current |> Option.bind _.profile |> Option.defaultValue "None")
+                (if view.session.IsNone then
+                     openDetail (SettingsDetail.SessionProfile [])
+                 else
+                     RowMode.ReadOnly)
+            row
+                (sf SettingsRowId.SessionRawPrompt)
+                "Raw prompt"
+                (if view.session.IsSome then
+                     "Set at creation"
+                 else
+                     view.setup.rawPrompt
+                     |> Option.map (fun value -> if value then "true" else "false")
+                     |> Option.defaultValue (
+                         if view.setup.profile.IsSome then
+                             "From profile"
+                         else
+                             "false"
+                     ))
+                (if view.session.IsNone then
+                     step (sf SettingsRowId.SessionRawPrompt)
+                 else
+                     RowMode.ReadOnly)
+            row
+                (sf SettingsRowId.SessionInstructions)
+                "Instructions"
+                (if view.session.IsSome then
+                     "Set at creation"
+                 else
+                     (view.setup.instructions
+                      |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
+                      |> Option.defaultValue "None")
+                     + " · Ctrl+G $EDITOR")
+                (if view.session.IsNone then
+                     openDetail SettingsDetail.Instructions
+                 else
+                     RowMode.ReadOnly) ]
+          "Defaults & providers",
+          [ detail
+                SettingsRowId.Providers
+                "Providers"
+                providerSummary
+                (SettingsDetail.Collection SettingsCollection.Providers)
+            row
+                (sf SettingsRowId.DefaultModel)
+                "Default model"
+                (config |> Option.bind _.model |> modelSummary "Unset")
+                (picker ModelPickerDestination.DefaultOnly)
+            detail
+                SettingsRowId.ClassifierModel
+                "Classifier model"
+                (config |> Option.bind _.classifier_model |> modelSummary "Same as Session")
+                (SettingsDetail.Model true)
+            row
+                (sf SettingsRowId.GlobalPermissionMode)
+                "Default permission mode"
+                (permissions |> Option.bind _.mode |> Option.defaultValue "auto")
+                (step (sf SettingsRowId.GlobalPermissionMode)) ]
+          "Permissions & extensions",
+          [ for group, label in
+                [ RuleGroup.Allow, "Allow rules"
+                  RuleGroup.Ask, "Ask rules"
+                  RuleGroup.Deny, "Deny rules" ] do
+                detail
+                    (SettingsRowId.Permissions group)
+                    label
+                    (permissions |> Option.bind (ConfigForms.rules group) |> count)
+                    (SettingsDetail.Rules group)
+            detail
+                SettingsRowId.ShellPassEnv
+                "Shell pass_env"
+                (config |> Option.bind _.shell |> Option.bind _.pass_env |> count)
+                SettingsDetail.Shell
+            detail
+                SettingsRowId.Mcp
+                "MCP mounts"
+                (config |> Option.bind _.mcp |> count)
+                (SettingsDetail.Collection SettingsCollection.Mcp)
+            for group, label in
+                [ HookGroup.PreToolUse, "Pre-tool hooks"
+                  HookGroup.PostToolUse, "Post-tool hooks"
+                  HookGroup.Stop, "Stop hooks" ] do
+                detail
+                    (SettingsRowId.Hooks group)
+                    label
+                    (config |> Option.bind _.hooks |> Option.bind (ConfigForms.hooks group) |> count)
+                    (SettingsDetail.Collection(SettingsCollection.Hooks group)) ]
+          "Client",
+          [ row
+                PanelField.Notifications
+                "Notifications"
+                (match state.preferences.notifications with
+                 | NotificationMode.Desktop -> "Desktop (terminal / bell)"
+                 | NotificationMode.Bell -> "Bell"
+                 | NotificationMode.Off -> "Off")
+                (step PanelField.Notifications)
+            let model = PanelField.Avatar AvatarSettingField.Model
+
+            row
+                model
+                "Avatar model"
+                (AvatarSettingFields.displayValue AvatarSettingField.Model state.preferences.avatar)
+                (path model)
+
+            if state.preferences.avatar.IsSome then
+                let display = PanelField.Avatar AvatarSettingField.Display
+
+                row
+                    display
+                    "Avatar display"
+                    (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
+                    (step display) ] ]
+
+    let private filtered frame settings =
+        let query = (ClientEditors.pageText frame.panel PanelField.SettingsFilter "").Trim()
+
+        groups frame settings
+        |> List.map (fun (title, rows) ->
+            title,
+            rows
+            |> List.filter (fun row ->
+                [ title
+                  row.label
+                  row.field.key
+                  row.display
+                  rowDescription (ClientState.conversation frame.state).session.IsSome (Some row.field) ]
+                |> List.exists (fun text -> text.Contains(query, StringComparison.OrdinalIgnoreCase))))
+
+    let heading frame settings =
+        let all = groups frame settings |> List.sumBy (snd >> List.length)
+        let matched = filtered frame settings |> List.sumBy (snd >> List.length)
+        let field = PanelField.SettingsFilter
+        let editor = ClientEditors.pageEditor frame.panel field ""
+
+        let editing =
+            frame.state.focusOrigin.key = Some(PanelControlKey.entry frame.panel.name field)
+
+        if not editing then
+            let title =
+                if editor.Text = "" then
+                    sprintf "◇ Config · %d items" all
+                else
+                    sprintf "◇ Config · ⌕ %s (%d/%d)" editor.Text matched all
+
+            let title = title + (if frame.panel.request.IsSome then " · Loading…" else "")
+
+            renderRule frame title (if editor.Text = "" then "/ filter" else "Esc clear")
+            |> Ui.key "settings:heading"
+        else
+            let prefix = "── ◇ Config · "
+            let suffix = sprintf " (%d/%d) " matched all
+            let hint = " Esc clear ──"
+
+            let inputWidth =
+                max
+                    1
+                    (min
+                        (TextWidth.measure editor.Text + 3)
+                        (frame.width - TextWidth.measure (prefix + suffix + hint) - 1))
+
+            let gap =
+                max 0 (frame.width - TextWidth.measure (prefix + suffix + hint) - inputWidth)
+
+            let change next =
+                renderChangePage frame (PanelAction.SetField(field, next))
+
+            Ui.horizontal
+                [ text prefix |> Ui.fixedWidth (TextWidth.measure prefix)
+                  Ui.editor
+                      { Editor = editor
+                        OnChange = change
+                        Prompt = "⌕ "
+                        PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                        Placeholder = ""
+                        Wrap = false
+                        Multiline = false
+                        MinimumRows = 1
+                        MaximumRows = 1 }
+                  |> Ui.key (PanelControlKey.entry frame.panel.name field)
+                  |> Ui.bind (fun bindings ->
+                      renderConfigurePanelEditor frame editor change bindings
+
+                      bindings.Bind(
+                          KeyPress.Of Key.Down,
+                          fun () ->
+                              bindings.Focus.Focus(
+                                  PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                              )
+                      ))
+                  |> Ui.fixedWidth inputWidth
+                  text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
+                  Ui.spans
+                      Clip
+                      [ [ Ui.span (String.replicate gap "─" + hint) (TerminalTheme.foreground frame.palette.Hairline) ] ]
+                  |> Ui.fillWidth ]
+            |> Ui.fixedHeight 1
+
+    let view (frame: PanelRenderFrame) settings =
+        let rows = filtered frame settings |> flattenMenuGroups
+
+        let tryRow =
             function
             | PanelListRow.Item row -> Some row
             | _ -> None
 
-        let key =
-            { panel = panel.name
-              slot = PanelListSlot.SettingsFields }
-
-        let focusedRow =
-            rows
-            |> List.choose trySetting
-            |> List.tryFind (fun row -> Some row.field.key = panel.listSelections.TryFind key)
-            |> Option.orElseWith (fun () -> rows |> List.tryPick trySetting)
+        let activate row =
+            match row.mode with
+            | RowMode.Choice step -> step 1
+            | RowMode.Subpage openView
+            | RowMode.Unavailable openView -> openView ()
+            | RowMode.ReadOnly -> ()
 
         let describe row =
-            let activate =
+            let value =
                 match row.mode with
-                | RowMode.Editable run
-                | RowMode.Subpage run
-                | RowMode.Choice run -> run
-                | RowMode.ReadOnly -> ignore
-
-            row.field.key, (row.label, row.value), activate
-
-        let list =
-            rows
-            |> renderGroupedMenuList frame PanelListSlot.SettingsFields describe
-            |> Ui.bind (fun bindings ->
-                let step delta () =
-                    bindings.SelectedListIndex()
-                    |> Option.bind (fun index -> List.tryItem index rows)
-                    |> Option.bind trySetting
-                    |> Option.filter _.canStep
-                    |> Option.iter (fun row -> renderDispatch frame (ClientAction.StepSetting(row.field, delta)))
-
-                TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (step -1)
-                TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (step 1)
-
-                bindings.TryFind(KeyPress.Of Key.Enter)
-                |> Option.iter (TerminalKeys.bindPress bindings (KeyPress.Of Key.Space)))
-
-        [ yield list
-
-          for field in Option.toList panel.settingField do
-              yield
-                  renderPageEntryAccept frame (editorLabel field) field "" (fun () ->
-                      renderDispatch frame ClientAction.SubmitInlineSetting)
-
-          if ClientRequests.savingDefaults frame.state then
-              yield mutedNote frame "Saving default setting…"
-
-          if frame.state.preferencesPending.IsSome then
-              yield mutedNote frame "Saving client preferences…"
-
-          let field =
-              panel.settingField
-              |> Option.orElseWith (fun () -> focusedRow |> Option.map _.field)
-
-          match field with
-          | Some(PanelField.Avatar _) ->
-              for status in Option.toList (avatarStatus frame.state) do
-                  yield renderMenuHint frame status
-          | _ -> ()
-
-          yield
-              Ui.spans
-                  Ellipsis
-                  [ [ Ui.span (rowDescription hasSession field) (TerminalTheme.foreground frame.palette.Foreground) ] ]
-              |> Ui.fixedHeight 1
-
-          let hint =
-              if panel.settingField.IsSome then
-                  "Enter save · Esc cancel"
-              else
-                  match focusedRow with
-                  | Some { mode = RowMode.ReadOnly } -> "↑↓ row · Read only · Esc back"
-                  | Some { field = PanelField.Session SettingField.Tools } -> "↑↓ row · Enter choose tools · Esc back"
-                  | Some { mode = RowMode.Subpage _ } -> "↑↓ row · Enter open · Esc back"
-                  | Some { field = field } when (PathPickerTarget.tryCreate field).IsSome ->
-                      "↑↓ row · Enter browse · Esc back"
-                  | Some { mode = RowMode.Choice _
-                           canStep = true } -> "↑↓ row · ←→/Enter switch · Esc back"
-                  | Some { mode = RowMode.Choice _ } -> "↑↓ row · Enter switch · Esc back"
-                  | Some { canStep = true } -> "↑↓ row · ←→ apply · Enter edit · Esc back"
-                  | Some _ -> "↑↓ row · Enter edit · Esc back"
-                  | None -> "Esc back"
-
-          yield renderMenuHint frame hint ]
-
-    let private actionRow field label value mode =
-        { field = field
-          label = label
-          value = plain value
-          display = value
-          mode = mode
-          canStep = false }
-
-    let private detailRow frame field label value detail =
-        actionRow
-            field
-            label
-            value
-            (RowMode.Subpage(fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open detail))))
-
-    let private settingsRow id = PanelField.SettingsRow id
-
-    let private globalDetails frame (settings: SettingsSnapshot option) =
-        let config = settings |> Option.map _.config
-
-        let count collection =
-            collection
-            |> Option.map (List.length >> sprintf "%d")
-            |> Option.defaultValue "0"
-
-        let modelSummary missing (model: ModelDto option) =
-            model
-            |> Option.map (fun dto -> dto.provider + "/" + dto.model)
-            |> Option.defaultValue missing
-
-        [ detailRow
-              frame
-              (settingsRow SettingsRowId.Providers)
-              "Providers"
-              (config
-               |> Option.map (ConfigForms.providers >> Map.count >> string<int>)
-               |> Option.defaultValue "0")
-              (SettingsDetail.Collection SettingsCollection.Providers)
-          detailRow
-              frame
-              (settingsRow SettingsRowId.DefaultModel)
-              "Default model details"
-              (config |> Option.bind _.model |> modelSummary "Unset")
-              (SettingsDetail.Model false)
-          detailRow
-              frame
-              (settingsRow SettingsRowId.ClassifierModel)
-              "Classifier model"
-              (config |> Option.bind _.classifier_model |> modelSummary "Same as Session")
-              (SettingsDetail.Model true)
-          let permissions = config |> Option.bind _.permissions
-
-          detailRow
-              frame
-              (settingsRow SettingsRowId.GlobalPermissionMode)
-              "Default permission mode"
-              (permissions
-               |> Option.bind _.mode
-               |> Option.defaultValue SessionPermissionMode.Auto.key)
-              SettingsDetail.PermissionsMode
-
-          for group in [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ] do
-              let key = group.key
-
-              detailRow
-                  frame
-                  (settingsRow (SettingsRowId.Permissions group))
-                  ("Permissions · " + key)
-                  (permissions |> Option.bind (ConfigForms.rules group) |> count)
-                  (SettingsDetail.Rules group)
-
-          detailRow
-              frame
-              (settingsRow SettingsRowId.ShellPassEnv)
-              "Shell · pass_env"
-              (config |> Option.bind _.shell |> Option.bind _.pass_env |> count)
-              SettingsDetail.Shell
-
-          detailRow
-              frame
-              (settingsRow SettingsRowId.Mcp)
-              "MCP mounts"
-              (config |> Option.bind _.mcp |> count)
-              (SettingsDetail.Collection SettingsCollection.Mcp)
-
-          for group in [ HookGroup.PreToolUse; HookGroup.PostToolUse; HookGroup.Stop ] do
-              let key = group.key
-
-              detailRow
-                  frame
-                  (settingsRow (SettingsRowId.Hooks group))
-                  ("Hooks · " + key)
-                  (config |> Option.bind _.hooks |> Option.bind (ConfigForms.hooks group) |> count)
-                  (SettingsDetail.Collection(SettingsCollection.Hooks group)) ]
-
-    let private conversationGroups (frame: PanelRenderFrame) (settings: SettingsSnapshot option) =
-        let state = frame.state
-        let view = ClientState.conversation state
-        let current = ClientState.selectedSession state
-        let row = settingRow frame
-
-        let edit field value =
-            renderChangePage frame (PanelAction.EditSetting(field, value))
-
-        let sessionRows =
-            [ let model = defaultArg view.model ""
-
-              yield
-                  row
-                      (PanelField.Session SettingField.Model)
-                      "Model"
-                      model
-                      (if model = "" then "not set" else model)
-                      (not (SettingFields.modelChoicesFor view.provider settings).IsEmpty)
-
-              let effort = defaultArg view.effort ""
-
-              yield
-                  row
-                      (PanelField.Session SettingField.ReasoningEffort)
-                      "Reasoning effort"
-                      effort
-                      (if effort = "" then "default" else effort)
-                      true
-
-              yield
-                  row
-                      (PanelField.Session SettingField.Workdir)
-                      "Working directory"
-                      view.workdir
-                      (if view.workdir = "" then "not set" else view.workdir)
-                      false
-
-              let tools =
-                  match current with
-                  | None -> "Create a Session first"
-                  | Some session ->
-                      match ClientState.allowedTools session state with
-                      | [] -> "None selected"
-                      | [ tool ] -> tool
-                      | [ first; second ] -> first + ", " + second
-                      | tools -> sprintf "%d selected" tools.Length
-
-              match current with
-              | None when view.session.IsNone ->
-                  yield
-                      detailRow
-                          frame
-                          (PanelField.Session SettingField.Tools)
-                          "Allowed tools"
-                          (DetailForms.toolsLabel view.setup.tools)
-                          SettingsDetail.SessionTools
-              | _ -> yield row (PanelField.Session SettingField.Tools) "Allowed tools" "" tools false
-
-              if not (SettingFields.providerChoices settings).IsEmpty then
-                  let provider = defaultArg view.provider ""
-
-                  yield
-                      row
-                          (PanelField.Session SettingField.Provider)
-                          "Provider"
-                          provider
-                          (if provider = "" then "not set" else provider)
-                          true
-
-              for session in Option.toList current do
-                  let root = ClientState.budgetOwner session state
-                  let budget = root |> Option.bind _.budget_limit
-
-                  let display =
-                      match root, budget with
-                      | Some _, Some value -> string<int64> value
-                      | Some _, None -> "No limit"
-                      | None, _ -> "Unavailable"
-
-                  yield
-                      { field = PanelField.TokenBudget
-                        label = "Token budget"
-                        value =
-                          if budget.IsSome then
-                              emphasized display
-                          else
-                              subdued display
-                        display = display
-                        canStep = false
-                        mode =
-                          if session.root = session.session && session.state <> SessionRunState.Closed then
-                              RowMode.Editable(fun () ->
-                                  edit
-                                      PanelField.TokenBudget
-                                      (budget |> Option.map string<int64> |> Option.defaultValue ""))
-                          else
-                              RowMode.Subpage(fun () ->
-                                  renderDispatch
-                                      frame
-                                      (ClientAction.VisitSession(
-                                          session.root,
-                                          SessionDestination.Panel PanelKind.Settings
-                                      ))) }
-
-              let mode = ClientState.permissionMode settings state
-
-              let next =
-                  match mode with
-                  | SessionPermissionMode.Auto -> SessionPermissionMode.Ask
-                  | SessionPermissionMode.Ask -> SessionPermissionMode.Plan
-                  | SessionPermissionMode.Plan -> SessionPermissionMode.Bypass
-                  | SessionPermissionMode.Bypass -> SessionPermissionMode.Auto
-
-              yield
-                  actionRow
-                      (settingsRow SettingsRowId.SessionPermissionMode)
-                      "Permission mode"
-                      mode.key
-                      (RowMode.Choice(fun () ->
-                          renderDispatch frame (ClientAction.Detail(DetailAction.SetSessionPermission next))))
-
-              if view.session.IsNone then
-                  yield
-                      detailRow
-                          frame
-                          (settingsRow SettingsRowId.SessionProfile)
-                          "Profile"
-                          (defaultArg view.setup.profile "None")
-                          (SettingsDetail.SessionProfile [])
-
-                  let raw =
-                      view.setup.rawPrompt
-                      |> Option.map (fun enabled -> if enabled then "true" else "false")
-                      |> Option.defaultValue (
-                          if view.setup.profile.IsSome then
-                              "From profile"
-                          else
-                              "false"
-                      )
-
-                  yield
-                      actionRow
-                          (settingsRow SettingsRowId.SessionRawPrompt)
-                          "Raw prompt"
-                          raw
-                          (RowMode.Choice(fun () ->
-                              renderDispatch frame (ClientAction.Detail DetailAction.ToggleRawPrompt)))
-
-                  let instructions =
-                      view.setup.instructions
-                      |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
-                      |> Option.defaultValue "None"
-
-                  yield
-                      detailRow
-                          frame
-                          (settingsRow SettingsRowId.SessionInstructions)
-                          "Instructions"
-                          instructions
-                          SettingsDetail.Instructions
-              else
-                  yield
-                      actionRow
-                          (settingsRow SettingsRowId.SessionProfile)
-                          "Profile"
-                          (current |> Option.bind _.profile |> Option.defaultValue "None")
-                          RowMode.ReadOnly
-
-                  yield
-                      actionRow
-                          (settingsRow SettingsRowId.SessionRawPrompt)
-                          "Raw prompt"
-                          "Set at creation"
-                          RowMode.ReadOnly
-
-                  yield
-                      actionRow
-                          (settingsRow SettingsRowId.SessionInstructions)
-                          "Instructions"
-                          "Set at creation"
-                          RowMode.ReadOnly ]
-
-        let globalRows =
-            let saved = settings |> Option.bind _.saved
-
-            let fields =
-                [ SettingField.Provider
-                  SettingField.Model
-                  SettingField.ReasoningEffort
-                  match saved |> Option.map _.kind with
-                  | Some ProviderKind.ChatGpt -> SettingField.AuthFile
-                  | _ -> SettingField.KeyEnvironment
-                  SettingField.BaseUrl ]
-
-            [ for field in fields do
-                  let raw = SettingFields.savedField field settings
-
-                  let display =
-                      if raw <> "" then
-                          raw.Replace("\n", ", ")
-                      elif saved.IsSome && field = SettingField.ReasoningEffort then
-                          "default"
-                      else
-                          "not set"
-
-                  let key = PanelField.Default field
-                  yield row key field.label raw display (not (SettingFields.choices settings key).IsEmpty) ]
-
-        [ "Session", sessionRows; "Global", globalRows @ globalDetails frame settings ]
-
-    let private clientGroups (frame: PanelRenderFrame) =
-        let options = frame.state.preferences.avatar
-
-        let fields =
-            [ AvatarSettingField.Model
-              if options.IsSome then
-                  AvatarSettingField.Display ]
-
-        let rows =
-            [ for field in fields do
-                  yield
-                      settingRow
-                          frame
-                          (PanelField.Avatar field)
-                          field.label
-                          (AvatarSettingFields.rawValue field options)
-                          (AvatarSettingFields.displayValue field options)
-                          (not (AvatarSettingFields.choices field).IsEmpty) ]
-
-        let mode = frame.state.preferences.notifications
-
-        let notifications =
-            settingRow frame PanelField.Notifications "Notifications" mode.key (NotificationSetting.label mode) true
-
-        [ "Avatar", rows; "Client preferences", [ notifications ] ]
-
-    let view (frame: PanelRenderFrame) settings =
-        let query = (ClientEditors.pageText frame.panel PanelField.SettingsFilter "").Trim()
-        let hasSession = (ClientState.conversation frame.state).session.IsSome
-
-        let groups =
-            conversationGroups frame settings @ clientGroups frame
-            |> List.map (fun (title, rows) ->
-                title,
-                rows
-                |> List.filter (fun row ->
-                    [ title
-                      row.label
-                      row.field.key
-                      row.display
-                      rowDescription hasSession (Some row.field) ]
-                    |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))))
-
-        [ if ClientState.modelUnconfigured frame.state then
-              yield
-                  renderButton frame PanelButton.Add "Quick setup…" (fun () ->
-                      renderDispatch frame (ClientAction.OpenPanel PanelKind.QuickSetup))
-
+                | RowMode.Choice _ -> panelValue PanelTone.SecondaryAccent row.display
+                | RowMode.Subpage _ -> plain (row.display + " ›")
+                | RowMode.Unavailable _ -> subdued (row.display + " ›")
+                | RowMode.ReadOnly -> subdued row.display
+
+            row.field.key, (row.label, value), fun () -> activate row
+
+        let condition =
+            frame.state.feedback.current
+            |> Option.bind frame.state.feedback.conditions.TryFind
+            |> Option.filter (fun condition ->
+                not condition.dismissed
+                && (condition.target.IsNone || condition.target = Some frame.state.active.target)
+                && frame.panel.notice <> Some condition.text)
+
+        let listFrame =
+            { frame with
+                height = frame.height - (if condition.IsSome then 1 else 0) }
+
+        [ for condition in Option.toList condition do
+              yield renderBlastRadiusBanner frame condition.text ""
           if settings |> Option.exists _.restart_required then
               yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
+          yield
+              rows
+              |> renderGroupedMenuList listFrame PanelListSlot.SettingsFields describe
+              |> (fun element ->
+                  if rows.IsEmpty then
+                      element
+                      |> Ui.focusable
+                      |> Ui.key (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
+                  else
+                      element)
+              |> Ui.bind (fun bindings ->
+                  let selected () =
+                      bindings.SelectedListIndex()
+                      |> Option.bind (fun i -> List.tryItem i rows)
+                      |> Option.bind tryRow
 
-          yield! renderRows frame hasSession groups ]
+                  let step delta () =
+                      selected ()
+                      |> Option.iter (fun row ->
+                          match row.mode with
+                          | RowMode.Choice step -> step delta
+                          | _ -> ())
+
+                  bindings.Bind(KeyPress.Of Key.Left, step -1)
+                  bindings.Bind(KeyPress.Of Key.Right, step 1)
+                  bindings.Bind(KeyPress.Of Key.Space, fun () -> selected () |> Option.iter activate)
+                  bindings.Bind("/", fun () -> renderDispatch frame ClientAction.FocusSettingsFilter)
+                  let up = bindings.TryFind(KeyPress.Of Key.Up)
+
+                  bindings.Bind(
+                      KeyPress.Of Key.Up,
+                      fun () ->
+                          let first = rows |> List.tryFindIndex (tryRow >> Option.isSome)
+
+                          if bindings.SelectedListIndex() = first then
+                              renderDispatch frame ClientAction.FocusSettingsFilter
+                          else
+                              up |> Option.iter (fun run -> run ())
+                  ))
+          let selected =
+              let key =
+                  { panel = PanelKind.Settings
+                    slot = PanelListSlot.SettingsFields }
+
+              rows
+              |> List.choose tryRow
+              |> List.tryFind (fun row -> Some row.field.key = frame.panel.listSelections.TryFind key)
+              |> Option.orElseWith (fun () -> rows |> List.tryPick tryRow)
+
+          yield
+              renderMenuHint
+                  frame
+                  (match selected with
+                   | Some { mode = RowMode.ReadOnly } -> "↑↓ move · Read only · / filter · Esc close"
+                   | _ -> "↑↓ move · Enter open · / filter · Esc close") ]

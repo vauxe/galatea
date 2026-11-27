@@ -665,7 +665,7 @@ module internal UiLayout =
             | Edit spec ->
                 let columns = width - TextWidth.measure spec.Prompt
                 let count = (EditorLayout.geometry spec.Editor.Text columns spec.Wrap).Rows.Length
-                max 1 (min (max spec.MinimumRows spec.MaximumRows) (max spec.MinimumRows count))
+                max 1 (min spec.MaximumRows (max spec.MinimumRows count))
 
     let rec translate dy (arranged: Arranged) =
         { arranged with
@@ -696,8 +696,7 @@ module internal UiLayout =
         | ListBox _
         | Edit _ -> element.Key <> ""
         | Canvas spec -> spec.Focusable && element.Key <> ""
-        | Scroll _ -> element.Focusable && element.Key <> ""
-        | _ -> false
+        | _ -> element.Focusable && element.Key <> ""
 
     /// Lay out an element in bounds. `focused` keeps a focused element inside
     /// a scrolling area visible.

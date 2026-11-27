@@ -40,6 +40,16 @@ module internal ClientDetails =
 
     let private openDetail detail (panel: ClientPanel) (state: ClientSnapshot) =
         match detail with
+        | SettingsDetail.TokenBudget ->
+            match selectedSession state with
+            | Some session when session.root = session.session && session.state <> SessionRunState.Closed ->
+                let text =
+                    session.budget_limit |> Option.map string<int64> |> Option.defaultValue ""
+
+                openSettings detail panel.settings state
+                |> ClientPanels.update (DetailForms.seedValues [ DetailFieldId.TokenBudget, text ]),
+                []
+            | _ -> state, []
         | SettingsDetail.SessionProfile _
         | SettingsDetail.Instructions
         | SettingsDetail.SessionTools ->
@@ -96,6 +106,14 @@ module internal ClientDetails =
         let read = DetailForms.read panel
 
         match panel.state with
+        | PanelState.SettingsDetail(SettingsDetail.TokenBudget, _) ->
+            let next, effects =
+                ClientSettingsActions.submitBudget (read DetailFieldId.TokenBudget) state
+
+            if effects.IsEmpty then
+                next, effects
+            else
+                let closed, cleanup = closePanel next in closed, effects @ cleanup
         | PanelState.SettingsDetail(SettingsDetail.Instructions, _) ->
             let text = read DetailFieldId.Instructions
 
@@ -172,72 +190,19 @@ module internal ClientDetails =
     let private setDeletion value =
         ClientPanels.update (ClientPanel.updateSessions (fun browser -> { browser with deletion = value }))
 
-    let sessionPermission mode state =
-        let current = permissionMode None state
-
-        let state =
-            if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
-                ClientConversations.change
-                    state.selected
-                    (fun view ->
-                        { view with
-                            previousPermissionMode =
-                                if current = SessionPermissionMode.Bypass then
-                                    None
-                                else
-                                    Some current })
-                    state
-            else
-                state
-
-        match (conversation state).session with
-        | None ->
-            let next =
-                setSetup
-                    (fun setup ->
-                        { setup with
-                            permissionMode = Some mode })
-                    state
-
-            { next with
-                feedback = ClientFeedback.permissionMode mode next.feedback },
-            []
-        | Some _ when
-            selectedSession state
-            |> Option.exists (fun session -> session.state = SessionRunState.Closed)
-            ->
-            state, []
-        | Some _ ->
-            sendControl
-                (fun session ->
-                    ControlRequest.Bind(
-                        session,
-                        { BindingRequest.empty with
-                            permission_mode = Some mode }
-                    ))
-                state
-
     let act action (state: ClientSnapshot) =
         match state.panel with
         | Some panel ->
             match action, panel.state with
-            | DetailAction.Open detail, (PanelState.Settings _ | PanelState.SettingsDetail _) ->
+            | DetailAction.Open detail, (PanelState.Settings _ | PanelState.SettingsDetail _ | PanelState.ModelPicker _) ->
                 if ClientRequests.savingDefaults state then
                     state, []
                 else
                     openDetail detail panel state
-            | DetailAction.SetSessionPermission mode, PanelState.Settings _ -> sessionPermission mode state
+            | DetailAction.SetSessionPermission mode, PanelState.Settings _ ->
+                ClientSettingsActions.setSessionPermission mode state
             | DetailAction.ToggleRawPrompt, PanelState.Settings _ when (conversation state).session.IsNone ->
-                setSetup
-                    (fun setup ->
-                        let raw =
-                            match setup.rawPrompt with
-                            | Some false when setup.profile.IsSome -> None
-                            | current -> Some(not (defaultArg current false))
-
-                        { setup with rawPrompt = raw })
-                    state,
-                []
+                ClientSettingsActions.actStepSetting (PanelField.SettingsRow SettingsRowId.SessionRawPrompt) 1 state
             | DetailAction.SetSessionProfile name, PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) when
                 panel.request.IsNone
                 ->

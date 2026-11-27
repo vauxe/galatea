@@ -421,7 +421,14 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.ConfirmCloseSession -> finish (actSessionControl ControlRequest.Close)
         | ClientEvent.Act(ClientAction.RewindPrompt input) -> finish (actRewindPrompt input)
         | ClientEvent.Act(ClientAction.SetEditor(key, editor)) -> finish (actSetEditor key editor)
-        | ClientEvent.Act ClientAction.OpenExternalEditor -> finish actOpenExternalEditor
+        | ClientEvent.Act(ClientAction.OpenPanelExternalEditor field) -> finish (actOpenPanelExternalEditor field)
+        | ClientEvent.Act ClientAction.OpenExternalEditor ->
+            match
+                state.panel
+                |> Option.bind (fun panel -> ClientState.panelMultilineFields panel |> List.tryHead)
+            with
+            | Some field -> finish (actOpenPanelExternalEditor field)
+            | None -> finish actOpenExternalEditor
         | ClientEvent.ExternalEditFinished(key, version, result) -> finish (externalEditFinished key version result)
         | ClientEvent.Act ClientAction.PasteImage -> finish startAttachment
         | ClientEvent.Act(ClientAction.RemoveAttachment id) -> finish (removeAttachments (fun image -> image.id = id))
@@ -518,9 +525,10 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.CancelChannelMember sid) -> finish (ClientChannels.cancelMember sid)
         | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
         | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
+        | ClientEvent.Act(ClientAction.OpenModelPicker destination) -> finish (actOpenModelPicker destination)
+        | ClientEvent.Act ClientAction.FocusSettingsFilter -> finish (fun state -> state, [])
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
-        | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
         | ClientEvent.Act(ClientAction.BrowseSetting field) -> finish (ClientPathPicker.openSetting field)
         | ClientEvent.Act(ClientAction.PathPicker action) -> finish (ClientPathPicker.act action)
         | ClientEvent.Act(ClientAction.StepSetting(field, delta)) -> finish (actStepSetting field delta)

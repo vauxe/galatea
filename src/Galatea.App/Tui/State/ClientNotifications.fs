@@ -498,7 +498,11 @@ module internal ClientNotifications =
                 ->
                 selectSession false session next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind active session pending next
-            | Request.Control(_, ControlRequest.Bind _)
+            | Request.Control(_, ControlRequest.Bind _) ->
+                match pending.context with
+                | RequestContext.ModelPickerBind(version, model) ->
+                    savePickedDefault pending.target true version model next
+                | _ -> next, []
             | Request.Control(_, ControlRequest.Budget _) -> next, []
             | Request.Answer(_, _, question, _) -> acceptedAnswer session question pending next
             | Request.Control(_, ControlRequest.Cancel _) when pending.context = RequestContext.ChannelCancel ->
@@ -507,15 +511,6 @@ module internal ClientNotifications =
                 { next with
                     feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback },
                 []
-
-    let private matchesInlineSave (pending: PendingRequest) (panel: ClientPanel) =
-        match pending.context with
-        | RequestContext.InlineDefaultSave(scope, field, version) ->
-            obj.ReferenceEquals(panel.scope, scope)
-            && panel.owner = pending.target
-            && panel.settingField = Some field
-            && panel.editors[field].Version = version
-        | _ -> false
 
     let private receivedProblem (problem: ProtocolProblem) (state: ClientSnapshot) =
         let initialState = state
@@ -536,20 +531,6 @@ module internal ClientNotifications =
                     state
             | _ -> state
 
-        let state =
-            match pending with
-            | Some({ context = RequestContext.InlineDefaultSave _ } as request) ->
-                ClientPanels.mapConfiguration
-                    (fun panel ->
-                        match panel.state with
-                        | PanelState.Settings(settings, editing, _) when matchesInlineSave request panel ->
-                            { panel with
-                                state = PanelState.Settings(settings, editing, true)
-                                notice = Some problem.text }
-                        | _ -> panel)
-                    state
-            | _ -> state
-
         let state = ClientReads.failed pending state
 
         let next =
@@ -565,6 +546,9 @@ module internal ClientNotifications =
 
         match pending, problem.id with
         | Some { request = Request.Btw _ }, Some _ -> next, []
+        | Some { context = RequestContext.ModelPickerDefaultSave true
+                 target = target },
+          Some _ -> modelDefaultFailure target problem.text next, []
         | Some request, Some problemId ->
             let applies =
                 match request.context with
@@ -762,15 +746,20 @@ module internal ClientNotifications =
                         ||> List.fold (fun feedback panel ->
                             ClientFeedback.resolve (ClientRequests.settingsReadOwner target panel) feedback))
 
+                let feedback =
+                    match pending.request with
+                    | Request.Settings(_, SettingsRequest.Update(_, sections)) when
+                        sections
+                        |> List.exists (function
+                            | ConfigurationSection.Model _ -> true
+                            | _ -> false)
+                        ->
+                        ClientFeedback.resolve modelDefaultWarningOwner feedback
+                    | _ -> feedback
+
                 let next =
                     ClientPanels.mapConfiguration
                         (fun panel ->
-                            let panel =
-                                if matchesInlineSave pending panel then
-                                    ClientPanel.clearSettingEdit panel
-                                else
-                                    panel
-
                             { ClientPanel.acceptSettings settings panel with
                                 request =
                                     panel.request

@@ -83,6 +83,7 @@
     <Compile Include="CollaborationTests.fs" />
     <Compile Include="MilestoneOneTests.fs" />
     <Compile Include="MilestoneTwoTests.fs" />
+    <Compile Include="MilestoneThreeTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

@@ -235,7 +235,7 @@ let tests =
                                     do! shown presentation token "1000"
                                     let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
                                     do! presentation.TabToMetric(key, token)
-                                    presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\r"
+                                    presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\u001b[B\r"
 
                                     let! arrived =
                                         TestWait.Until((fun () -> (fst (snapshot ())).selected = "root"), 2000)
@@ -315,10 +315,9 @@ let tests =
                                             do! shown presentation token "Loading"
 
                                             let headerRow () =
-                                                presentation.Bounds "settings:entry:settings-filter" |> Option.map _.Y
+                                                presentation.Bounds "settings:heading" |> Option.map _.Y
 
-                                            let! loadingBounds =
-                                                presentation.WaitForBounds("settings:entry:settings-filter", token)
+                                            let! loadingBounds = presentation.WaitForBounds("settings:heading", token)
 
                                             let loadingY = Some loadingBounds.Y
                                             do! replace settled
@@ -440,14 +439,15 @@ let tests =
                     let start =
                         initial PanelKind.Settings
                         |> ClientPanels.openPanel (
-                            PanelState.SettingsDetail(SettingsDetail.PermissionsMode, Some SettingsFixtures.defaults)
+                            PanelState.SettingsDetail(SettingsDetail.Provider None, Some SettingsFixtures.defaults)
                         )
 
                     inspect start (fun presentation token _ replace snapshot ->
                         task {
-                            do! shown presentation token "Permission mode · auto"
+                            do! shown presentation token "←/→ switch"
+                            do! shown presentation token "openai"
 
-                            let field = PanelField.Detail DetailFieldId.PermissionsMode
+                            let field = PanelField.Detail(DetailFieldId.Provider ProviderField.Kind)
 
                             do!
                                 replace (
@@ -465,13 +465,13 @@ let tests =
                             let key =
                                 PanelControlKey.button
                                     PanelKind.SettingsDetail
-                                    (PanelButton.CycleChoice DetailFieldId.PermissionsMode)
+                                    (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind))
 
                             do! click presentation token key
 
                             let! changed =
                                 TestWait.Until(
-                                    (fun () -> ClientState.pageText field "" (fst (snapshot ())) = "ask"),
+                                    (fun () -> ClientState.pageText field "" (fst (snapshot ())) = "openai-compat"),
                                     2000
                                 )
 
@@ -671,76 +671,6 @@ let tests =
                                 "the target provider, model, and effort travel together"
                         })
 
-                testCaseTask "Settings preserves an edited global field and saves it with Enter"
-                <| fun () ->
-                    let settings = SettingsFixtures.defaults
-
-                    let state =
-                        initial PanelKind.Settings
-                        |> ClientPanels.update (ClientPanel.acceptSettings settings)
-                        |> ClientPanelUpdate.update
-                            PanelOwner.Active
-                            (PanelAction.EditSetting(PanelField.Default SettingField.Model, settings.saved.Value.model))
-
-                    inspectSized 110 50 state (fun presentation token act _ snapshot ->
-                        task {
-                            let key = "settings:entry:default:model"
-                            let field = PanelField.Default SettingField.Model
-
-                            let editor () =
-                                ClientEditors.pageEditor (snapshot () |> fst).panel.Value field ""
-
-                            do! focusEditor presentation token key
-                            presentation.Push "\u001b[H"
-
-                            let! atStart = Galatea.TestSupport.TestWait.Until((fun () -> (editor ()).Cursor = 0), 2000)
-
-                            Expect.isTrue atStart "the cursor moved without changing text"
-
-                            Expect.equal
-                                (snapshot () |> fst).panel.Value.settingField
-                                state.panel.Value.settingField
-                                "cursor movement leaves the selected field's draft unchanged"
-
-                            Expect.equal
-                                (editor ()).Text
-                                settings.saved.Value.model
-                                "cursor movement leaves the saved text"
-
-                            Expect.isEmpty (snapshot () |> snd) "cursor movement emits no save or other effect"
-
-                            presentation.Push "next-"
-                            do! shown presentation token "next-echo"
-                            let edited = editor ()
-
-                            do! act (ClientAction.OpenPanel PanelKind.Help)
-                            do! presentation.WaitForNoBounds(key, token)
-                            do! act ClientAction.ClosePanel
-                            do! shown presentation token "next-echo"
-
-                            let restored = editor ()
-                            Expect.equal restored.Text edited.Text "returning restores the edited text"
-                            Expect.equal restored.Cursor edited.Cursor "returning restores the insertion cursor"
-                            Expect.equal (restored.Undo()).Text "echo" "returning preserves undo history"
-
-                            do! presentation.TabToMetric(key, token)
-                            presentation.Push "\r"
-                            do! shown presentation token "Saving default setting"
-
-                            let sent =
-                                snapshot ()
-                                |> snd
-                                |> List.choose (function
-                                    | ClientEffect.Send(Request.Settings(_, (SettingsRequest.Update _ as update))) ->
-                                        Some update
-                                    | _ -> None)
-
-                            Expect.equal
-                                sent
-                                [ SettingsFixtures.update settings [ SettingEdit.Model(Some "next-echo") ] ]
-                                "Enter saves only the edited field with its displayed version"
-                        })
-
                 testCaseTask "The Model command applies a listed model without changing effort"
                 <| fun () ->
                     let catalog =
@@ -813,7 +743,7 @@ let tests =
 
                             let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
                             do! presentation.TabToMetric(settingsKey, token)
-                            presentation.Push "\u001b[B\u001b[B\u001b[B\r"
+                            presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\r"
                             do! shown presentation token "Allowed tools · 1 selected"
                             do! shown presentation token "Search tools…"
                             do! absent presentation token "Filter…"
@@ -834,7 +764,7 @@ let tests =
                                 "a rapid second toggle uses the pending allowlist"
 
                             presentation.Push "\u001b"
-                            do! shown presentation token "Filter…"
+                            do! shown presentation token "/ filter"
                             let returned, _ = snapshot ()
 
                             Expect.equal
@@ -927,11 +857,11 @@ let tests =
                                 inspect state (fun presentation token _ _ snapshot ->
                                     task {
                                         let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
-                                        do! shown presentation token "↑↓ model · ←→ effort · Enter apply · Esc cancel"
+                                        do! shown presentation token "Enter save default · s this session"
                                         do! shown presentation token "1. fixture · ✓"
                                         do! presentation.TabToMetric(key, token)
                                         presentation.Push "\u001b[C"
-                                        do! shown presentation token "◂ low ▸"
+                                        do! shown presentation token "effort: low (←/→)"
 
                                         if model = "next" then
                                             presentation.Push "\u001b[B\r"
@@ -945,37 +875,39 @@ let tests =
                                             do! presentation.TabToMetric(custom, token)
                                             presentation.Push "\u0001\u000bcustom-id\r"
 
-                                        let! applied = TestWait.Until((fun () -> (snd (snapshot ())).Length = 2), 2000)
-                                        Expect.isTrue applied "Enter issues the Session binding and default save"
+                                        let! applied = TestWait.Until((fun () -> (snd (snapshot ())).Length = 1), 2000)
+                                        Expect.isTrue applied "Enter issues the Session binding first"
+                                        let pending, effects = snapshot ()
 
-                                        let current, effects = snapshot ()
+                                        let id, change =
+                                            match effects with
+                                            | [ ClientEffect.Send(Request.Control(id,
+                                                                                  ControlRequest.Bind("root", change))) ] ->
+                                                id, change
+                                            | _ -> failtestf "Expected only Bind, got %A" effects
 
-                                        match effects with
-                                        | [ ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", change)))
-                                            ClientEffect.Send(Request.Settings(_,
+                                        Expect.equal change.model (Some model) "Session binding model"
+                                        Expect.equal change.reasoning_effort (Some(Some "low")) "Session effort"
+
+                                        let accepted, saves =
+                                            ClientTransition.update
+                                                (ClientEvent.Received(Notification.Accepted(id, "root", "control", 0L)))
+                                                pending
+
+
+                                        match saves with
+                                        | [ ClientEffect.Send(Request.Settings(_,
                                                                                SettingsRequest.Update(version, edits))) ] ->
-                                            Expect.equal change.model (Some model) "the Session binding uses the model"
-
-                                            Expect.equal
-                                                change.reasoning_effort
-                                                (Some(Some "low"))
-                                                "the effort applies with the model"
-
-                                            Expect.equal
-                                                version
-                                                SettingsFixtures.defaults.version
-                                                "the save uses the loaded version"
-
                                             Expect.equal
                                                 (SettingsRequest.Update(version, edits))
                                                 (SettingsFixtures.update
                                                     SettingsFixtures.defaults
                                                     [ SettingEdit.Model(Some model)
                                                       SettingEdit.ReasoningEffort(Some "low") ])
-                                                "the same settings become defaults"
-                                        | _ -> failtestf "Expected a binding and default save, got %A" effects
+                                                "defaults saved after acceptance"
+                                        | _ -> failtestf "Expected follow-up default save, got %A" saves
 
-                                        Expect.isNone current.panel "Enter closes the model picker"
+                                        Expect.isNone accepted.panel "Enter closes the model picker"
                                     })
                     }
 

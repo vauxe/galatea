@@ -304,10 +304,7 @@ let tests =
                             (min 96 (width - 4))
                             "body measure is bounded in the actual layout"
 
-                        Expect.equal
-                            (find (PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter) tree).Bounds.Y
-                            baseline.Y
-                            "one top rule"
+                        Expect.equal (find "settings:heading" tree).Bounds.Y baseline.Y "one top rule"
 
                         Expect.equal (find "settings:keybar" tree).Bounds.Y (baseline.Bottom - 1) "keybar is pinned"
 

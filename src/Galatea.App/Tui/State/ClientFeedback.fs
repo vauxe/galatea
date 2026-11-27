@@ -89,6 +89,7 @@ type FeedbackOwner =
     | Connection
     | Server of session: string option
     | StartupNotice of instance: string * index: int
+    | Global of action: ClientOperation
     | Local of target: string * action: ClientOperation
     | Message of target: string * id: string
     | Request of target: string * operation: ClientOperation * source: RequestSource

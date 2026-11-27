@@ -111,7 +111,7 @@ module internal ClientSettingsActions =
                 | Error reason -> reportValidation operation reason state
             | _ -> reportValidation operation "Load configuration before editing defaults." state
 
-    let private savePreferences inlineEditorVersion (updated: ClientPreferences) (state: ClientSnapshot) =
+    let private savePreferences (updated: ClientPreferences) (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
 
         let next = ClientPanels.update (fun panel -> { panel with notice = None }) next
@@ -120,14 +120,13 @@ module internal ClientSettingsActions =
             { operation = id
               target = next.selected
               preferences = updated
-              panelScope = state.panel |> Option.map _.scope
-              inlineEditorVersion = inlineEditorVersion }
+              panelScope = state.panel |> Option.map _.scope }
 
         { next with
             preferencesPending = Some pending },
         [ ClientEffect.SavePreferences(id, updated) ]
 
-    let private applyAvatarField inlineEditorVersion field value (state: ClientSnapshot) =
+    let private applyAvatarField field value (state: ClientSnapshot) =
         if state.preferencesPending.IsSome then
             state, []
         else
@@ -139,11 +138,9 @@ module internal ClientSettingsActions =
                 if updated = state.preferences && not retryingFailedAvatar then
                     let next = resolveLocal ClientOperation.Preferences state
 
-                    match inlineEditorVersion with
-                    | Some _ -> ClientPanels.update ClientPanel.clearSettingEdit next, []
-                    | None -> next, []
+                    next, []
                 else
-                    savePreferences inlineEditorVersion updated state
+                    savePreferences updated state
 
     let onPreferencesLoaded result (state: ClientSnapshot) =
         match result with
@@ -196,11 +193,6 @@ module internal ClientSettingsActions =
                             resolveOperation ClientOperation.Avatar
                         else
                             id)
-                    |> updateOrigin (fun panel ->
-                        match pending.inlineEditorVersion, panel.settingField with
-                        | Some version, Some field when panel.editors[field].Version = version ->
-                            ClientPanel.clearSettingEdit panel
-                        | _ -> panel)
 
                 { next with
                     feedback = ClientFeedback.progress summary next.feedback },
@@ -208,7 +200,9 @@ module internal ClientSettingsActions =
                       ClientEffect.ApplyAvatar saved.avatar ]
         | _ -> state, []
 
-    let private submitBudget (value: string) state =
+    let submitBudget (value: string) state =
+        let value = if String.IsNullOrWhiteSpace value then "0" else value
+
         match Int64.TryParse value with
         | true, value when value >= 0L -> sendControl (fun session -> ControlRequest.Budget(session, value)) state
         | _ -> reportValidation ClientOperation.Budget "Enter a nonnegative integer total token budget." state
@@ -261,57 +255,6 @@ module internal ClientSettingsActions =
         | SettingField.ReasoningEffort -> actSetBinding None None (Some(value.Trim())) state
         | _ -> state, []
 
-    let actSubmitInline (state: ClientSnapshot) =
-        let clear =
-            ClientPanelUpdate.update PanelOwner.Active PanelAction.ClearSelectedField
-
-        match state.panel with
-        | Some({ state = PanelState.Settings(settings, Some(field, baseVersion), refused) } as panel) ->
-            let editor = panel.editors[field]
-            let value = editor.Text
-
-            match field with
-            | PanelField.Session SettingField.Workdir when String.IsNullOrWhiteSpace value ->
-                actSetBinding (Some value) None None state
-            | PanelField.Session setting ->
-                let next, effects = actApplySessionField setting value state
-                clear next, effects
-            | PanelField.TokenBudget ->
-                let next, effects = submitBudget value state
-                (if effects.IsEmpty then next else clear next), effects
-            | PanelField.Avatar avatarField -> applyAvatarField (Some editor.Version) avatarField value state
-            | PanelField.Default _ when savingDefaults state -> state, []
-            | PanelField.Default setting ->
-                let currentVersion = settings |> Option.map _.version |> Option.defaultValue ""
-                let version = if refused then currentVersion else baseVersion
-
-                if
-                    version <> ""
-                    && version = currentVersion
-                    && value = SettingFields.savedField setting settings
-                then
-                    clear state, []
-                else
-                    let next, effects =
-                        applyDefault
-                            (RequestContext.InlineDefaultSave(panel.scope, field, editor.Version))
-                            version
-                            setting
-                            value
-                            state
-
-                    if refused && not effects.IsEmpty then
-                        ClientPanels.update
-                            (fun panel ->
-                                { panel with
-                                    state = PanelState.Settings(settings, Some(field, version), false) })
-                            next,
-                        effects
-                    else
-                        next, effects
-            | _ -> state, []
-        | _ -> state, []
-
     let applyPickedPath target version value state =
         match target with
         | PanelField.Session field -> actApplySessionField field value state
@@ -326,8 +269,56 @@ module internal ClientSettingsActions =
                 state, []
             else
                 applyDefault RequestContext.Default version field value state
-        | PanelField.Avatar AvatarSettingField.Model -> applyAvatarField None AvatarSettingField.Model value state
+        | PanelField.Avatar AvatarSettingField.Model -> applyAvatarField AvatarSettingField.Model value state
         | _ -> state, []
+
+    let setSessionPermission mode state =
+        let current = permissionMode None state
+
+        let state =
+            if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
+                ClientConversations.change
+                    state.selected
+                    (fun view ->
+                        { view with
+                            previousPermissionMode =
+                                if current = SessionPermissionMode.Bypass then
+                                    None
+                                else
+                                    Some current })
+                    state
+            else
+                state
+
+        match (conversation state).session with
+        | None ->
+            let next =
+                change
+                    state.selected
+                    (fun view ->
+                        { view with
+                            setup =
+                                { view.setup with
+                                    permissionMode = Some mode } })
+                    state
+
+            { next with
+                feedback = ClientFeedback.permissionMode mode next.feedback },
+            []
+        | Some _ when
+            selectedSession state
+            |> Option.exists (fun session -> session.state = SessionRunState.Closed)
+            ->
+            state, []
+        | Some _ ->
+            sendControl
+                (fun session ->
+                    ControlRequest.Bind(
+                        session,
+                        { BindingRequest.empty with
+                            permission_mode = Some mode }
+                    ))
+                state
 
     let actStepSetting field delta (state: ClientSnapshot) =
         let settings = state.panel |> Option.bind _.settings
@@ -368,13 +359,56 @@ module internal ClientSettingsActions =
                 let version = settings |> Option.map _.version |> Option.defaultValue ""
                 applyDefault RequestContext.Default version name value state
             | _ -> state, []
+        | PanelField.SettingsRow SettingsRowId.SessionRawPrompt when (conversation state).session.IsNone ->
+            let setup = (conversation state).setup
+
+            let choices, current =
+                if setup.profile.IsSome then
+                    [ None; Some true; Some false ], setup.rawPrompt
+                else
+                    [ Some false; Some true ], Some(defaultArg setup.rawPrompt false)
+
+            match cycleChoice choices current delta with
+            | Some value ->
+                change
+                    state.selected
+                    (fun view ->
+                        { view with
+                            setup = { view.setup with rawPrompt = value } })
+                    state,
+                []
+            | None -> state, []
+        | PanelField.SettingsRow SettingsRowId.SessionPermissionMode ->
+            let current = permissionMode settings state
+
+            match cycleChoice DetailForms.modes current delta with
+            | Some mode -> setSessionPermission mode state
+            | None -> state, []
+        | PanelField.SettingsRow SettingsRowId.GlobalPermissionMode ->
+            match settings with
+            | Some snapshot when not (savingDefaults state) ->
+                let permissions =
+                    defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
+
+                let current = defaultArg permissions.mode "auto"
+
+                match cycleChoice (DetailForms.modes |> List.map _.key) current delta with
+                | Some mode ->
+                    querySettings
+                        RequestContext.Default
+                        (SettingsRequest.Update(
+                            snapshot.version,
+                            [ ConfigurationSection.Permissions(Some { permissions with mode = Some mode }) ]
+                        ))
+                        state
+                | None -> state, []
+            | _ -> state, []
         | PanelField.Notifications when state.preferencesPending.IsNone ->
             let current = state.preferences.notifications
 
             match cycleChoice NotificationSetting.choices current delta with
             | Some mode when mode <> current ->
                 savePreferences
-                    None
                     { state.preferences with
                         notifications = mode }
                     state
@@ -384,25 +418,48 @@ module internal ClientSettingsActions =
             let avatarChoices = AvatarSettingFields.choices name
 
             match cycleChoice avatarChoices current delta with
-            | Some value when value <> current -> applyAvatarField None name value state
+            | Some value when value <> current -> applyAvatarField name value state
             | _ -> state, []
         | _ -> state, []
 
     let actModelPicker action (state: ClientSnapshot) =
         match state.panel with
-        | Some({ state = PanelState.ModelPicker(settings, selection, customProvider) } as panel) ->
+        | Some({ state = PanelState.ModelPicker(destination, settings, selection, customProvider) } as panel) ->
             let activeModel, activeEffort = modelPickerBinding panel state
             let activeProvider = modelPickerProvider panel state
             let effort = selection |> Option.defaultValue (defaultArg activeEffort "")
             let optional value = if value = "" then None else Some value
 
-            let apply provider (model: string) =
+            let apply destination (provider: string option) (model: string) =
                 let model = model.Trim()
                 let view = conversation state
+                let snapshot = modelPickerSettings panel state
+
+                let saveDefault = destination <> ModelPickerDestination.SessionOnly
+                let applyChat = destination <> ModelPickerDestination.DefaultOnly
 
                 if model = "" then
                     reportValidation ClientOperation.Binding "Enter a model ID." state
+                elif saveDefault && (snapshot.IsNone || provider.IsNone) then
+                    reportValidation ClientOperation.Binding "Load configuration and choose a provider first." state
+                elif destination = ModelPickerDestination.DefaultOnly && savingDefaults state then
+                    reportValidation ClientOperation.Binding "A default settings save is already pending." state
                 else
+                    let replacement =
+                        snapshot
+                        |> Option.bind _.config.model
+                        |> Option.filter (fun dto -> Some dto.provider = provider)
+                        |> Option.defaultValue
+                            { provider = defaultArg provider ""
+                              model = model
+                              reasoning_effort = None
+                              max_tokens = None
+                              context_window = None }
+                        |> fun dto ->
+                            { dto with
+                                model = model
+                                reasoning_effort = optional effort }
+
                     let changedEffort =
                         if provider <> activeProvider || selection.IsSome then
                             Some(optional effort)
@@ -410,70 +467,52 @@ module internal ClientSettingsActions =
                             None
 
                     let next, effects =
-                        match view.session with
-                        | Some _ ->
-                            let binding =
-                                { BindingRequest.empty with
-                                    provider = if provider <> activeProvider then provider else None
-                                    model = Some model
-                                    reasoning_effort = changedEffort }
+                        if not applyChat then
+                            state, []
+                        else
+                            match view.session with
+                            | Some session ->
+                                let binding =
+                                    { BindingRequest.empty with
+                                        provider = if provider <> activeProvider then provider else None
+                                        model = Some model
+                                        reasoning_effort = changedEffort }
 
-                            sendControl (fun session -> ControlRequest.Bind(session, binding)) state
-                        | None ->
-                            change
-                                state.selected
-                                (fun view ->
-                                    { view with
-                                        providerChoice = view.providerChoice.choose provider
-                                        modelChoice = BindingChoice.Explicit model
-                                        effortChoice =
-                                            match changedEffort with
-                                            | Some(Some value) -> BindingChoice.Explicit value
-                                            | Some None -> BindingChoice.Inherited None
-                                            | None -> view.effortChoice })
-                                state,
-                            []
+                                let id, next = requestId state
 
-                    if view.session.IsSome && effects.IsEmpty then
+                                let context =
+                                    if saveDefault then
+                                        RequestContext.ModelPickerBind(snapshot.Value.version, replacement)
+                                    else
+                                        RequestContext.Default
+
+                                sendRequest context (Request.Control(id, ControlRequest.Bind(session, binding))) next
+                            | None ->
+                                change
+                                    state.selected
+                                    (fun view ->
+                                        { view with
+                                            providerChoice = view.providerChoice.choose provider
+                                            modelChoice = BindingChoice.Explicit model
+                                            effortChoice =
+                                                match changedEffort with
+                                                | Some(Some value) -> BindingChoice.Explicit value
+                                                | Some None -> BindingChoice.Inherited None
+                                                | None -> view.effortChoice })
+                                    state,
+                                []
+
+                    if applyChat && view.session.IsSome && effects.IsEmpty then
                         next, effects
                     else
-                        let next, saveEffects =
-                            match modelPickerSettings panel state, provider with
-                            | Some snapshot, Some provider when
-                                next.connected && snapshot.version <> "" && not (savingDefaults next)
-                                ->
-                                let initial = snapshot.config.model
+                        let next, saves =
+                            if saveDefault && (not applyChat || view.session.IsNone) then
+                                savePickedDefault state.selected applyChat snapshot.Value.version replacement next
+                            else
+                                next, []
 
-                                let saved =
-                                    initial
-                                    |> Option.filter (fun model -> model.provider = provider)
-                                    |> Option.defaultValue
-                                        { provider = provider
-                                          model = model
-                                          reasoning_effort = None
-                                          max_tokens = None
-                                          context_window = None }
-
-                                let replacement =
-                                    Some
-                                        { saved with
-                                            model = model
-                                            reasoning_effort = optional effort }
-
-                                if initial = replacement then
-                                    next, []
-                                else
-                                    querySettings
-                                        RequestContext.Default
-                                        (SettingsRequest.Update(
-                                            snapshot.version,
-                                            [ ConfigurationSection.Model replacement ]
-                                        ))
-                                        next
-                            | _ -> next, []
-
-                        let closed, closeEffects = closePanel next
-                        closed, effects @ saveEffects @ closeEffects
+                        let closed, cleanup = closePanel next
+                        closed, effects @ saves @ cleanup
 
             match action with
             | ModelPickerAction.StepEffort delta ->
@@ -484,7 +523,7 @@ module internal ClientSettingsActions =
                     ClientPanels.update
                         (fun panel ->
                             { panel with
-                                state = PanelState.ModelPicker(settings, Some value, customProvider) })
+                                state = PanelState.ModelPicker(destination, settings, Some value, customProvider) })
                         state,
                     []
                 | None -> state, []
@@ -495,18 +534,22 @@ module internal ClientSettingsActions =
                     else
                         ""
 
-                let editor = Galatea.Terminal.TextEditor value
-
                 let next =
                     ClientPanels.update
                         (fun panel ->
                             { panel with
-                                state = PanelState.ModelPicker(settings, selection, provider) })
+                                state = PanelState.ModelPicker(destination, settings, selection, provider) })
                         state
 
-                ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetField(PanelField.CustomModel, editor)) next,
+                ClientPanelUpdate.update
+                    PanelOwner.Active
+                    (PanelAction.SetField(PanelField.CustomModel, Galatea.Terminal.TextEditor value))
+                    next,
                 []
-            | ModelPickerAction.ApplyProvider(provider, model) -> apply provider model
+            | ModelPickerAction.ApplyProvider(provider, model) -> apply destination provider model
+            | ModelPickerAction.ApplySessionOnly(provider, model) when destination = ModelPickerDestination.Interactive ->
+                apply ModelPickerDestination.SessionOnly provider model
+            | ModelPickerAction.ApplySessionOnly _ -> state, []
         | _ -> state, []
 
     let actToggleTool tool (state: ClientSnapshot) =

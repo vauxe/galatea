@@ -3345,9 +3345,7 @@ let tests =
 
                                     device.Push "\u0010Avatar: Display\r"
 
-                                    do!
-                                        waitFor "Display settings focused" (fun () ->
-                                            device.Contains "←→/Enter switch")
+                                    do! waitFor "Display settings focused" (fun () -> device.Contains "Avatar display")
 
                                     device.Push "\r"
 
@@ -4281,7 +4279,7 @@ let tests =
                                                         "no renderer created before configuration"
 
                                                     presentation.Push "/Avatar\r"
-                                                    do! shown "Choose a PMX model"
+                                                    do! shown "Avatar model"
 
                                                     do! enterSettingsList ()
 
@@ -4311,8 +4309,9 @@ let tests =
                                                     do!
                                                         waitFor "avatar enabled" (fun () ->
                                                             createdRenderers.Count = 1
-                                                            && presentation.ScreenContains
-                                                                "Avatar active · Characters")
+                                                            && (presentation.FocusedListItem
+                                                                |> Option.exists (fun row ->
+                                                                    row.Contains "Avatar model")))
 
                                                     let savedA =
                                                         ClientPreferences.load prefPath |> Result.defaultWith failtest
@@ -4347,13 +4346,13 @@ let tests =
                                                             liveRenderer.Count > 0
                                                             && presentation.ScreenContains "AAAAAAAA")
 
-                                                    do! pickerRow "Model"
+                                                    do! pickerRow "Avatar model"
                                                     presentation.Push "\u001b[B"
-                                                    do! pickerRow "Display"
+                                                    do! pickerRow "Avatar display"
                                                     presentation.Push "\u001b[C"
-                                                    do! shown "◂ chars ▸"
+                                                    do! pickerRow "chars"
                                                     presentation.Push "\r"
-                                                    do! shown "Avatar active · Braille"
+                                                    do! shown "braille"
 
                                                     do!
                                                         waitFor
@@ -4398,9 +4397,9 @@ let tests =
                                                         "renderer stays alive after the display edit"
 
                                                     presentation.Push "/Avatar\r"
-                                                    do! shown "Avatar active · Braille"
+                                                    do! shown "Avatar model"
                                                     do! enterSettingsList ()
-                                                    do! pickerRow "Model"
+                                                    do! pickerRow "Avatar model"
                                                     presentation.Push "\r"
                                                     do! shown "Choose Model"
 
@@ -4436,7 +4435,7 @@ let tests =
                                                         shown
                                                             "Avatar renderer cleanup failed: fixture cleanup failure"
 
-                                                    do! shown "Choose a PMX model"
+                                                    do! shown "Avatar model"
 
                                                     Expect.isTrue
                                                         (snd (created 1)).Disposed

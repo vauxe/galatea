@@ -650,13 +650,33 @@ let tests =
                                         presentation.Push "\u001b"
                                         do! presentation.WaitForAbsent("◇ Context", lifetime.Token)
                                         presentation.Push "/config\r"
+
+                                        let mutable loaded = false
+
+                                        while not loaded do
+                                            let! request = peer.ReadRequest lifetime.Token
+
+                                            match request with
+                                            | Request.Settings(id, SettingsRequest.Get directory) ->
+                                                do!
+                                                    peer.Notify(
+                                                        Notification.Settings(id, SettingsFixtures.defaults),
+                                                        lifetime.Token
+                                                    )
+
+                                                loaded <- directory.IsNone
+                                            | _ -> ()
+
+                                        do! shown "openai / echo"
                                         do! shown "◇ Config"
                                         let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                        presentation.Push "/"
                                         do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
                                         presentation.Push "\u001b[B"
                                         do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
                                         do! shown "Session"
-                                        do! shown "Global"
+                                        do! shown "Defaults & providers"
 
                                         let! listBounds =
                                             presentation.WaitForBounds(key PanelKind.Settings, lifetime.Token)
@@ -683,7 +703,7 @@ let tests =
 
                                         Expect.isTrue
                                             moved
-                                            ("Down skips Global header. Screen:\n" + presentation.Screen)
+                                            ("Down skips Defaults & providers header. Screen:\n" + presentation.Screen)
 
                                         presentation.Push "\u001b[A"
 
@@ -698,9 +718,9 @@ let tests =
 
                                         Expect.isTrue
                                             movedBack
-                                            ("Up skips Global header. Screen:\n" + presentation.Screen)
+                                            ("Up skips Defaults & providers header. Screen:\n" + presentation.Screen)
 
-                                        presentation.Push(String.replicate 4 "\u001b[A")
+                                        presentation.Push(String.replicate 3 "\u001b[A")
 
                                         let! reachedTools =
                                             Galatea.TestSupport.TestWait.Until(
@@ -732,7 +752,11 @@ let tests =
                                         presentation.Push "provider\u001b[B"
                                         do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
                                         do! shown "Provider"
-                                        presentation.Push "\r\u001b[A"
+                                        presentation.Push "\r"
+                                        do! presentation.WaitForFocusedMetric("settings-detail:list", lifetime.Token)
+                                        presentation.Push "\u001b"
+                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                        presentation.Push "\u001b[A"
                                         do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
 
                                         Expect.isFalse
@@ -745,7 +769,7 @@ let tests =
                                         do! presentation.WaitForFocusedRegion("composer", lifetime.Token)
                                         presentation.Push "\u0010Avatar\r"
                                         do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        do! shown "Choose a PMX model"
+                                        do! shown "Avatar model"
                                         presentation.Push "\r"
                                         do! shown "Choose Model"
                                     })

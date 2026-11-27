@@ -105,7 +105,19 @@ module ItemInspectionState =
           selectedPartIndex = None }
 
 [<RequireQualifiedAccess>]
+type ModelPickerDestination =
+    | Interactive
+    | SessionOnly
+    | DefaultOnly
+
+[<RequireQualifiedAccess>]
+type ExternalEditTarget =
+    | Composer of EditorKey
+    | Panel of scope: obj * field: PanelField
+
+[<RequireQualifiedAccess>]
 type ModelPickerAction =
+    | ApplySessionOnly of provider: string option * model: string
     | StepEffort of int
     | EditCustom of provider: string option
     | ApplyProvider of provider: string option * model: string
@@ -123,7 +135,7 @@ type SettingsDetail =
     | Mount of index: int option
     | Hook of group: HookGroup * index: int option
     | Model of classifier: bool
-    | PermissionsMode
+    | TokenBudget
     | Rules of RuleGroup
     | Shell
     | SessionProfile of names: string list
@@ -219,8 +231,12 @@ type ChannelAction =
 [<RequireQualifiedAccess>]
 type PanelState =
     | QuickSetup of SettingsSnapshot option * dialect: Galatea.App.Common.ProviderKind
-    | Settings of SettingsSnapshot option * editing: (PanelField * string) option * refused: bool
-    | ModelPicker of SettingsSnapshot option * effort: string option * customProvider: string option
+    | Settings of SettingsSnapshot option
+    | ModelPicker of
+        destination: ModelPickerDestination *
+        settings: SettingsSnapshot option *
+        effort: string option *
+        customProvider: string option
     | SettingsDetail of SettingsDetail * SettingsSnapshot option
     | Profiles of string list
     | Channels of ChannelBrowser
@@ -280,7 +296,7 @@ module PanelState =
     let tryCreate =
         function
         | PanelKind.QuickSetup -> Some(PanelState.QuickSetup(None, Galatea.App.Common.ProviderKind.Anthropic))
-        | PanelKind.Settings -> Some(PanelState.Settings(None, None, false))
+        | PanelKind.Settings -> Some(PanelState.Settings None)
         | PanelKind.Profiles -> Some(PanelState.Profiles [])
         | PanelKind.Channels -> Some(PanelState.Channels { ids = []; next = None })
         | PanelKind.Btw
@@ -288,7 +304,7 @@ module PanelState =
         | PanelKind.SettingsDetail
         | PanelKind.ProfileDetail
         | PanelKind.PathPicker -> None
-        | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(None, None, None))
+        | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(ModelPickerDestination.Interactive, None, None, None))
         | PanelKind.Reference -> Some(PanelState.Reference None)
         | PanelKind.Search -> Some(PanelState.Search None)
         | PanelKind.PromptHistory -> Some(PanelState.PromptHistory)
@@ -335,14 +351,13 @@ type ClientPanel =
     member this.settings =
         match this.state with
         | PanelState.QuickSetup(settings, _)
-        | PanelState.Settings(settings, _, _)
-        | PanelState.ModelPicker(settings, _, _)
+        | PanelState.Settings settings
+        | PanelState.ModelPicker(_, settings, _, _)
         | PanelState.SettingsDetail(_, settings) -> settings
         | _ -> None
 
     member this.settingField =
         match this.state with
-        | PanelState.Settings(_, editing, _) -> Option.map fst editing
         | PanelState.ModelPicker _ when this.editors.ContainsKey PanelField.CustomModel -> Some PanelField.CustomModel
         | _ -> None
 
@@ -384,23 +399,19 @@ module ClientPanel =
         | PanelState.QuickSetup(_, dialect) ->
             { panel with
                 state = PanelState.QuickSetup(Some settings, dialect) }
-        | PanelState.Settings(_, editing, refused) ->
+        | PanelState.Settings _ ->
             { panel with
-                state = PanelState.Settings(Some settings, editing, refused) }
+                state = PanelState.Settings(Some settings) }
         | PanelState.SettingsDetail(SettingsDetail.Collection _ as detail, _) ->
             { panel with
                 state = PanelState.SettingsDetail(detail, Some settings) }
-        | PanelState.ModelPicker(_, effort, customProvider) ->
+        | PanelState.ModelPicker(destination, _, effort, customProvider) ->
             { panel with
-                state = PanelState.ModelPicker(Some settings, effort, customProvider) }
+                state = PanelState.ModelPicker(destination, Some settings, effort, customProvider) }
         | _ -> panel
 
     let clearSettingEdit panel =
         match panel.state with
-        | PanelState.Settings(settings, Some(field, _), _) ->
-            { panel with
-                state = PanelState.Settings(settings, None, false)
-                editors = panel.editors.Remove field }
         | PanelState.ModelPicker _ ->
             { panel with
                 editors = panel.editors.Remove PanelField.CustomModel }
@@ -434,7 +445,6 @@ module ClientPanel =
 type PanelAction =
     | SetField of PanelField * TextEditor
     | SetFieldText of PanelField * string
-    | EditSetting of PanelField * string
     | SetPart of int option
     | ClearSelectedField
     | SelectList of PanelListKey * string
@@ -520,7 +530,8 @@ type RequestContext =
     | QuickSetupSave of provider: string * model: string
     | SettingsRead of panel: PanelKind
     | DetailSettingsSave of SettingsSaveDestination
-    | InlineDefaultSave of scope: obj * field: PanelField * editorVersion: int64
+    | ModelPickerBind of version: string * model: ModelDto
+    | ModelPickerDefaultSave of chatApplied: bool
     | Configuration
     | SessionMetadata
     | Default
@@ -811,8 +822,7 @@ type PreferencesPending =
     { operation: string
       target: string
       preferences: ClientPreferences
-      panelScope: obj option
-      inlineEditorVersion: int64 option }
+      panelScope: obj option }
 
 [<RequireQualifiedAccess>]
 type SessionDestination =
@@ -830,6 +840,8 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
+    | OpenModelPicker of ModelPickerDestination
+    | FocusSettingsFilter
     | StepSetupDialect of int
     | SaveQuickSetup
     | ReloadSettings
@@ -843,7 +855,6 @@ type ClientAction =
     | ChannelQuestion of int
     | CancelChannelMember of string
     | BrowseTools
-    | SubmitInlineSetting
     | BrowseSetting of PanelField
     | PathPicker of PathPickerAction
     | SearchCapabilities
@@ -874,6 +885,7 @@ type ClientAction =
     | ComposerDismiss
     | ComposerBackspace
     | OpenExternalEditor
+    | OpenPanelExternalEditor of PanelField
     | PasteImage
     | RemoveAttachment of id: string
     | ComposerDelete
@@ -1082,7 +1094,7 @@ type ClientEvent =
     | ClipboardBusy of target: string
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
-    | ExternalEditFinished of EditorKey * baseVersion: int64 * Result<string, string>
+    | ExternalEditFinished of ExternalEditTarget * baseVersion: int64 * Result<string, string>
     | AttachmentRead of id: string * Result<PendingAttachment option, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
@@ -1098,7 +1110,7 @@ type ClientEffect =
     | Send of Request
     | Copy of target: string * text: string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
-    | OpenExternalEditor of EditorKey * baseVersion: int64 * initialText: string * extension: string
+    | OpenExternalEditor of ExternalEditTarget * baseVersion: int64 * initialText: string * extension: string
     | ReadAttachment of id: string
     | ReleaseAttachments of paths: string list
     | RunShell of target: string * id: string * directory: string * command: string * share: bool
