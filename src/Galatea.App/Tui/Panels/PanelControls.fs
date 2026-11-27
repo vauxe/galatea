@@ -42,8 +42,6 @@ module internal PanelControls =
 
         dispatchMany [ action ]
 
-    let kvLabelWidth = 22
-
     let panelValue tone text = { text = text; tone = tone }
     let emphasized = panelValue PanelTone.Accent
     let subdued = panelValue PanelTone.Muted
@@ -74,11 +72,12 @@ module internal PanelControls =
         function
         | PanelRowText.Plain label -> safeDisplay label, None
         | PanelRowText.WithValue(label, value) ->
-            let label = safeDisplay label
-            let rowCols = max 32 (width - 2)
-            let maxValCols = max 10 (rowCols - TextWidth.measure label - 4)
+            let rowCols = max 1 (width - 2)
+            let labelWidth = min 36 (max 28 (rowCols / 3)) |> min (max 1 (rowCols / 2))
+            let label = ClientChrome.abbreviate (max 1 (labelWidth - 2)) (safeDisplay label)
+            let maxValCols = max 1 (rowCols - labelWidth)
             let text = ClientChrome.abbreviate maxValCols (safeDisplay value.text)
-            let gap = max 3 (rowCols - TextWidth.measure label - TextWidth.measure text)
+            let gap = max 2 (labelWidth - TextWidth.measure label)
             label + String.replicate gap " " + text, Some(label.Length + gap, listTone value.tone)
 
     let renderConfigurePanelEditor (frame: PanelRenderFrame) editor onChange (bindings: Bindings) =
@@ -253,9 +252,9 @@ module internal PanelControls =
             | PanelKind.PathPicker -> max 2 (height - 8)
             | PanelKind.Settings ->
                 let inlineOpen = panel.settingField.IsSome
-                let reserve = if inlineOpen then 14 else 11
+                let reserve = if inlineOpen then 6 else 2
                 max 3 (height - reserve)
-            | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 8 else 5)))
+            | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 4 else 1)))
             | PanelKind.Tools -> max 1 (min 10 (height - 8))
             | _ -> max 1 (min 10 (height - 6))
 
@@ -468,12 +467,52 @@ module internal PanelControls =
                       (button PanelButton.RefreshMetadata "Refresh Session details" (fun () ->
                           dispatch ClientAction.RefreshSelectedSessionMetadata)) ]
 
+    let renderRule (frame: PanelRenderFrame) (left: string) (right: string) =
+        let right =
+            if frame.width < 60 then
+                right.Split(" · ", StringSplitOptions.None) |> Array.head
+            else
+                right
+
+        let right =
+            ClientChrome.abbreviate (max 0 (frame.width / 3 - 4)) (safeDisplay right)
+
+        let rightWidth = if right = "" then 0 else TextWidth.measure right + 4
+
+        let left =
+            ClientChrome.abbreviate (max 0 (frame.width - rightWidth - 4)) (safeDisplay left)
+
+        let gap = max 0 (frame.width - TextWidth.measure left - rightWidth - 4)
+
+        Ui.spans
+            Clip
+            [ [ Ui.span "── " (TerminalTheme.foreground frame.palette.Hairline)
+                Ui.span
+                    left
+                    (TerminalTheme.foreground (
+                        if left.StartsWith("◇", StringComparison.Ordinal) then
+                            frame.palette.Accent
+                        else
+                            frame.palette.Muted
+                    ))
+                Ui.span (" " + String.replicate gap "─") (TerminalTheme.foreground frame.palette.Hairline)
+                if right <> "" then
+                    Ui.span (" " + right + " ") (TerminalTheme.foreground frame.palette.Muted)
+                    Ui.span "──" (TerminalTheme.foreground frame.palette.Hairline) ] ]
+        |> Ui.fixedHeight 1
+
+    let questionIsApproval question (snapshot: ClientSnapshot) =
+        let visible =
+            match snapshot.active with
+            | ActiveSurface.Channel _ -> ClientChannels.currentQuestion snapshot |> Option.map (fun (_, _, q) -> q)
+            | ActiveSurface.Session _ -> question
+
+        visible |> Option.exists QuestionSnapshot.isApproval
+
     let renderHeading (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
         let palette = frame.palette
-        let button = renderButton frame
-        let close = renderClose frame
 
         let activeCondition =
             state.feedback.current
@@ -504,6 +543,7 @@ module internal PanelControls =
         [ if panel.name <> PanelKind.Reference then
               let title =
                   match panel.name with
+                  | PanelKind.QuickSetup -> "Quick setup"
                   | PanelKind.Settings -> "Config"
                   | PanelKind.SettingsDetail ->
                       match panel.state with
@@ -562,6 +602,26 @@ module internal PanelControls =
                       match panel.state with
                       | PanelState.PathPicker picker -> "Choose " + picker.target.label
                       | _ -> "Choose path"
+                  | PanelKind.Context ->
+                      match panel.state with
+                      | PanelState.Context(Some value) ->
+                          let input = max 0L value.estimated_input
+                          let usable = max 0L value.usable_window
+
+                          let percent =
+                              if usable > 0L then
+                                  100M * decimal input / decimal usable
+                              else
+                                  0M
+
+                          "Context · "
+                          + percent.ToString("0.#", Globalization.CultureInfo.InvariantCulture)
+                          + "% ("
+                          + string<int64> input
+                          + " / "
+                          + string<int64> usable
+                          + " usable)"
+                      | _ -> "Context"
                   | PanelKind.Notice -> "Alerts"
                   | PanelKind.Btw -> "Side question"
                   | PanelKind.Help -> "Shortcuts"
@@ -572,60 +632,112 @@ module internal PanelControls =
                   | PanelKind.Rewind -> "Rewind prompt"
                   | _ -> panel.name.key.Substring(0, 1).ToUpperInvariant() + panel.name.key.Substring(1)
 
-              // Pending state and transient confirmations share the title row, so controls below keep their positions
-              // when responses arrive and a click cannot land on a shifted control.
+              let title =
+                  match state.coveredPanels |> List.tryHead with
+                  | Some(parent, _) when parent.name = PanelKind.Settings -> "Config · " + title
+                  | _ -> title
+
               let loading =
-                  if panel.notice.IsNone && panel.request.IsSome then
-                      [ TerminalTheme.secondary
-                            palette
-                            (if panel.name = PanelKind.Question then
-                                 " · Submitting…"
-                             else
-                                 " · Loading…") ]
+                  if panel.request.IsSome then
+                      [ TerminalTheme.secondary palette " · Loading…" ]
                   else
                       []
 
-              let statusSpans =
-                  if panel.name = PanelKind.Btw then
-                      loading
+              let status =
+                  (if panel.name = PanelKind.Btw && panel.request.IsSome then
+                       loading
+                   else
+                       feedbackSpans loading)
+                  |> List.map _.Text
+                  |> String.concat ""
+
+              let right =
+                  match panel.state with
+                  | PanelState.Status -> if state.connected then "connected" else "offline"
+                  | PanelState.Context(Some value) ->
+                      let latest = value.cache_audit |> Option.bind _.latest_hit_rate
+
+                      let rate =
+                          match latest with
+                          | Some rate -> rate.ToString("0.#%", Globalization.CultureInfo.InvariantCulture)
+                          | None when value.spent.input > 0L ->
+                              (100M * decimal value.spent.cache_read / decimal value.spent.input)
+                                  .ToString("0.#", Globalization.CultureInfo.InvariantCulture)
+                              + "%"
+                          | None -> "—"
+
+                      "cache " + rate
+                  | PanelState.Settings _ -> "/ filter"
+                  | PanelState.ModelPicker _ ->
+                      let _, effort = ClientState.modelPickerBinding panel state
+                      "effort: " + defaultArg effort "default" + " (←/→)"
+                  | _ -> ""
+
+              let title =
+                  if panel.name = PanelKind.Settings then
+                      let query = ClientEditors.pageText panel PanelField.SettingsFilter ""
+                      if query = "" then title else title + " · ⌕ " + query
                   else
-                      feedbackSpans loading
+                      title
 
-              let emblem =
-                  Ui.span
-                      "◇ "
-                      (TerminalTheme.foreground palette.Accent
-                       |> Style.withAttributes TextAttributes.Bold)
+              if panel.name = PanelKind.Settings then
+                  let field = PanelField.SettingsFilter
+                  let editor = ClientEditors.pageEditor panel field ""
 
-              yield
-                  (Ui.horizontal
-                      [ (Ui.spans
-                            Ellipsis
-                            [ (emblem :: TerminalTheme.strong palette (safeDisplay title) :: statusSpans) ])
-                            .FillWidth()
-                        button
-                            PanelButton.Back
-                            (if panel.name = PanelKind.PathPicker then
-                                 "Cancel"
-                             else
-                                 "Back")
-                            close
-                        |> Ui.skipVertical ]
-                   |> Ui.fixedHeight 1)
+                  let change next =
+                      renderChangePage frame (PanelAction.SetField(field, next))
 
-              yield
-                  (Ui.spans
-                      Clip
-                      [ [ Ui.span (String.replicate (max 1 frame.width) "─") (TerminalTheme.foreground palette.Hairline) ] ]
-                   |> Ui.fixedHeight 1)
+                  let prefix = "── ◇ Config · "
 
-              if panel.name <> PanelKind.PathPicker then
-                  for n in panel.notice |> Option.toList do
-                      let isSuccess = n = ClientFeedback.defaultsSavedNotice
-                      let color = if isSuccess then palette.Accent else palette.Attention
-                      let prefix = if isSuccess then "✓ " else ""
+                  yield
+                      Ui.horizontal
+                          [ text prefix |> Ui.fixedWidth (TextWidth.measure prefix)
+                            Ui.editor
+                                { Editor = editor
+                                  OnChange = change
+                                  Prompt = "⌕ "
+                                  PromptStyle = TerminalTheme.foreground palette.Accent
+                                  Placeholder = "Filter…"
+                                  Wrap = false
+                                  Multiline = false
+                                  MinimumRows = 1
+                                  MaximumRows = 1 }
+                            |> Ui.key (PanelControlKey.entry panel.name field)
+                            |> Ui.bind (fun bindings -> renderConfigurePanelEditor frame editor change bindings)
+                            |> Ui.fillWidth
+                            let hint =
+                                if status <> "" then status.TrimStart(' ', '·')
+                                elif editor.Length > 0 then "Esc clear"
+                                else "/ filter"
 
-                      yield Ui.spans Wrap [ [ Ui.span (prefix + safeDisplay n) (TerminalTheme.foreground color) ] ] ]
+                            let limit =
+                                if frame.width < 60 then
+                                    frame.width / 3
+                                else
+                                    frame.width - 20
+
+                            let rightWidth = min (max 4 limit) (max 10 (TextWidth.measure hint + 3))
+
+                            text (ClientChrome.abbreviate (rightWidth - 3) hint + " ──")
+                            |> Ui.fixedWidth rightWidth ]
+                      |> Ui.fixedHeight 1
+              else
+                  let frame =
+                      match panel.state with
+                      | PanelState.Question question ->
+                          let accent =
+                              if questionIsApproval question state then
+                                  palette.SecondaryAccent
+                              else
+                                  palette.Attention
+
+                          { frame with
+                              palette = { palette with Accent = accent } }
+                      | _ -> frame
+
+                  yield
+                      renderRule frame ("◇ " + title + status) right
+                      |> Ui.key (panel.name.key + ":heading") ]
 
     let renderSectionHeader (frame: PanelRenderFrame) (title: string) =
         let palette = frame.palette
@@ -653,133 +765,30 @@ module internal PanelControls =
         | PanelTone.Foreground -> palette.Foreground
 
     let renderKvGrid (frame: PanelRenderFrame) (pairs: (string * PanelValue) list) =
-        let palette = frame.palette
         let width = max 1 frame.width
+        let labelWidth = min 36 (max 28 (width / 3)) |> min (max 1 (width - 12))
 
         Ui.vertical
             [ for key, value in pairs do
-                  let cleanKey = (safeDisplay key).TrimEnd(':')
-                  let keyText = "  " + cleanKey
-                  let valStr = safeDisplay value.text
-                  let keyStyle = TerminalTheme.foreground palette.Muted
-                  let valStyle = TerminalTheme.foreground (valueColor palette value.tone)
-                  let availSingle = width - TextWidth.measure keyText - 3
-
-                  if availSingle >= 12 && TextWidth.measure valStr <= availSingle then
-                      let gap = max 3 (width - TextWidth.measure keyText - TextWidth.measure valStr)
-
-                      yield
-                          Ui.spans
-                              Clip
-                              [ [ Ui.span keyText keyStyle
-                                  Ui.span (String.replicate gap " ") Style.Default
-                                  Ui.span valStr valStyle ] ]
-                          |> Ui.fixedHeight 1
-                  else
-                      let paddedKey = "  " + cleanKey.PadRight kvLabelWidth
-
-                      yield
-                          Ui.horizontal
-                              [ Ui.spans
-                                    Clip
-                                    [ [ Ui.span paddedKey keyStyle
-                                        Ui.span " · " (TerminalTheme.foreground palette.Hairline) ] ]
-                                |> Ui.fixedWidth (min (max 16 (width / 2)) (TextWidth.measure paddedKey + 3))
-                                Ui.spans Wrap [ [ Ui.span valStr valStyle ] ] |> Ui.fillWidth ] ]
-
-    let renderTabDeck (frame: PanelRenderFrame) (options: (PanelKind * string * bool * (unit -> unit)) list) =
-        let palette = frame.palette
-        let items = List.toArray options
-
-        let tabsFlow =
-            Ui.flow
-                [ for idx = 0 to items.Length - 1 do
-                      let tab, label, active, action = items[idx]
-
-                      if idx > 0 then
-                          yield Ui.text " " |> Ui.fixedWidth 1
-
-                      if active then
-                          let activeStyle =
-                              { Style.Default with
-                                  Foreground = palette.Accent
-                                  Background = Color.Default
-                                  Attributes = TextAttributes.Bold }
-
-                          yield
-                              Ui.styledButton activeStyle ("◂" + safeDisplay label + "▸") action
-                              |> Ui.key (PanelControlKey.button frame.panel.name (PanelButton.Tab tab))
-                              |> Ui.bind (fun bindings ->
-                                  TerminalKeys.configureControl bindings
-
-                                  if items.Length > 1 then
-                                      TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
-                                          let _, _, _, prevAction = items[(idx - 1 + items.Length) % items.Length]
-                                          prevAction ())
-
-                                      TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
-                                          let _, _, _, nextAction = items[(idx + 1) % items.Length]
-                                          nextAction ())
-
-                                  TerminalKeys.bindPress bindings (KeyPress.Of Key.Up) (fun () ->
-                                      bindings.Focus.FocusVertical -1)
-
-                                  TerminalKeys.bindPress bindings (KeyPress.Of Key.Down) (fun () ->
-                                      bindings.Focus.FocusVertical 1))
-                      else
-                          let pillText = "[" + safeDisplay label + "]"
-                          let pillWidth = TextWidth.measure pillText
-
-                          yield
-                              Ui.canvas
-                                  { Draw =
-                                      fun painter ->
-                                          painter.Write(
-                                              0,
-                                              0,
-                                              pillText,
-                                              { Style.Default with
-                                                  Foreground = palette.Muted
-                                                  Background = Color.Default }
-                                          )
-                                          |> ignore
-                                    Measure = fun _ -> 1
-                                    Focusable = false }
-                              |> Ui.fixedWidth pillWidth
-                              |> Ui.fixedHeight 1
-                              |> Ui.key (PanelControlKey.button frame.panel.name (PanelButton.Tab tab))
-                              |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ())) ]
-
-        if frame.width >= 64 && items.Length > 1 then
-            let navHint = "←/→ · Alt+←/→"
-            let hintW = TextWidth.measure navHint
-
-            Ui.horizontal
-                [ tabsFlow |> Ui.fillWidth
-                  Ui.spans Clip [ [ Ui.span navHint (TerminalTheme.foreground palette.Muted) ] ]
-                  |> Ui.fixedWidth hintW ]
-        else
-            tabsFlow
-
-    let renderInspectorTabs (frame: PanelRenderFrame) =
-        let dispatch = renderDispatch frame
-
-        InspectorDeck.tabs
-        |> Array.map (fun (kind, label) ->
-            let active = frame.panel.name = kind
-
-            kind,
-            label,
-            active,
-            (fun () ->
-                if not active then
-                    dispatch (ClientAction.SwitchPanel kind)))
-        |> Array.toList
-        |> renderTabDeck frame
+                  yield
+                      Ui.horizontal
+                          [ Ui.spans
+                                Clip
+                                [ [ Ui.span
+                                        ("  " + (safeDisplay key).TrimEnd(':'))
+                                        (TerminalTheme.foreground frame.palette.Muted) ] ]
+                            |> Ui.fixedWidth labelWidth
+                            Ui.spans
+                                Wrap
+                                [ [ Ui.span
+                                        (safeDisplay value.text)
+                                        (TerminalTheme.foreground (valueColor frame.palette value.tone)) ] ]
+                            |> Ui.fillWidth ] ]
 
     let renderMenuHint (frame: PanelRenderFrame) (hint: string) =
         Ui.spans Ellipsis [ [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ] ]
         |> Ui.fixedHeight 1
+        |> Ui.key (frame.panel.name.key + ":keybar-hint")
 
     let renderBlastRadiusBanner (frame: PanelRenderFrame) (headline: string) (detail: string) =
         let palette = frame.palette

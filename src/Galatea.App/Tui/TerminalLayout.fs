@@ -20,6 +20,9 @@ type TerminalLayout =
 module TerminalLayout =
     let panelSurface =
         function
+        | PanelKind.ModelPicker
+        | PanelKind.Btw
+        | PanelKind.PromptHistory
         | PanelKind.Question
         | PanelKind.Rewind
         | PanelKind.Rename
@@ -30,21 +33,19 @@ module TerminalLayout =
         | PanelKind.Call
         | PanelKind.Item
         | PanelKind.Diagnostics
+        | PanelKind.QuickSetup
         | PanelKind.Settings
         | PanelKind.SettingsDetail
         | PanelKind.Channels
         | PanelKind.ChannelDetail
         | PanelKind.Profiles
         | PanelKind.ProfileDetail
-        | PanelKind.ModelPicker
         | PanelKind.PathPicker
         | PanelKind.Sessions
         | PanelKind.Search
-        | PanelKind.PromptHistory
         | PanelKind.Status
         | PanelKind.Context
         | PanelKind.Tools
-        | PanelKind.Btw
         | PanelKind.Notice -> PanelSurface.BottomSheet
 
     let isDockedGate name =
@@ -55,10 +56,9 @@ module TerminalLayout =
 
     let hasDrawer (panel: PanelKind option) = panel |> Option.exists isBottomSheet
 
-    let drawerHeight lines headerRows naturalRows =
-        let available = max 0 (lines - headerRows - 1)
-        let maxDrawerRows = max 6 available
-        min available (max 6 (min naturalRows maxDrawerRows))
+    let sheetHeight available =
+        let available = max 0 available
+        min available (max 12 (available * 3 / 4))
 
     let avatarBackdropActive columns rows avatarEnabled =
         avatarEnabled && columns >= 20 && rows >= 8

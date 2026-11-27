@@ -7,32 +7,57 @@ open Galatea.Protocol
 open PanelControls
 
 module internal TerminalPanels =
-    let isSelfScrolling name =
-        name = PanelKind.Sessions
-        || name = PanelKind.Question
-        || name = PanelKind.Rewind
-        || name = PanelKind.Item
-        || name = PanelKind.Diagnostics
+    let rec private listRange (view: UiViewState) width (element: Element) =
+        match element.Node with
+        | ListBox spec ->
+            let rows = UiMeasure.height element width
+
+            if spec.Items.Length > rows then
+                let top = view.ListTop(element.Key, spec, rows)
+                Some(sprintf "%d–%d/%d" (top + 1) (min spec.Items.Length (top + rows)) spec.Items.Length)
+            else
+                None
+        | Stack(_, children)
+        | Flow children -> children |> List.tryPick (listRange view width)
+        | Padded(left, right, _, _, child) -> listRange view (max 1 (width - left - right)) child
+        | Painted(_, child)
+        | Bordered(_, child)
+        | Scroll child -> listRange view width child
+        | _ -> None
 
     let render dispatch palette state (panel: ClientPanel) width height currentReader prepareReader =
+        let bodyWidth =
+            if panel.name = PanelKind.Reference then
+                width
+            else
+                min 96 (max 1 (width - 4))
+
+        let bodyHeight = max 1 (height - 2)
+
         let frame =
             { state = state
               panel = panel
-              width = width
-              height = height
+              width = bodyWidth
+              height = bodyHeight
               prepareReader = prepareReader
               currentReader = currentReader
               dispatch = dispatch
               palette = palette }
 
+        let chrome =
+            { frame with
+                width = width
+                height = height }
+
         let header =
-            if panel.name = PanelKind.PromptHistory || panel.name = PanelKind.Help then
+            if panel.name = PanelKind.Reference then
                 []
             else
-                renderHeading frame @ renderMissingMetadata frame
+                renderHeading chrome
 
         let body =
             match panel.state with
+            | PanelState.QuickSetup(settings, dialect) -> DetailPanels.quickSetup frame settings dialect
             | PanelState.Reference _ -> ReferencePanel.view frame
             | PanelState.Question question -> QuestionPanel.view frame question
             | PanelState.Item _
@@ -53,7 +78,7 @@ module internal TerminalPanels =
                       panel
                       dispatch ]
             | PanelState.Rename -> RenamePanel.view frame
-            | PanelState.Sessions browser -> SessionsPanel.view frame header browser
+            | PanelState.Sessions browser -> SessionsPanel.view frame browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
             | PanelState.PromptHistory -> PromptHistoryPanel.view frame
             | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
@@ -70,32 +95,100 @@ module internal TerminalPanels =
             | PanelState.ModelPicker(_, effort, customProvider) -> ModelPickerPanel.view frame effort customProvider
             | PanelState.Tools -> ToolsPanel.view frame
 
-        let cycleDeck delta =
-            let deck = InspectorDeck.tabs
+        let reference = body
+        let hintKey = panel.name.key + ":keybar-hint"
 
-            deck
-            |> Array.tryFindIndex (fun (kind, _) -> kind = panel.name)
-            |> Option.iter (fun index ->
-                let next, _ = deck[(index + delta + deck.Length) % deck.Length]
-                renderDispatch frame (ClientAction.SwitchPanel next))
+        let body, hint =
+            match List.tryLast body with
+            | Some { Key = key; Node = Label(lines, _) } when key = hintKey ->
+                List.take (body.Length - 1) body, (lines |> List.collect id |> List.map _.Text |> String.concat "")
+            | _ ->
+                body,
+                (match panel.name with
+                 | PanelKind.Context -> "c compact now · t manage tools · Esc close"
+                 | PanelKind.QuickSetup -> "↑↓ field · ←→ dialect · Enter save · Esc cancel"
+                 | PanelKind.Btw -> "Esc close"
+                 | PanelKind.Question -> "↑↓ select · Enter answer · Esc cancel"
+                 | PanelKind.Rewind -> "↑↓ prompt · Enter rewind · Esc cancel"
+                 | PanelKind.Rename -> "Enter rename · Esc cancel"
+                 | _ -> "↑↓ select · Enter open · Esc close")
+
+        let body =
+            Ui.vertical
+                [ yield! renderMissingMetadata frame
+                  if panel.name <> PanelKind.PathPicker then
+                      for notice in Option.toList panel.notice do
+                          yield mutedNote frame notice
+                  yield! body ]
+            |> Ui.fixedWidth bodyWidth
+            |> fun content -> Ui.horizontal [ content; Ui.empty |> Ui.fillWidth ]
+            |> Ui.pad 2 2 0 0
+
+        let total = UiMeasure.height body width
+        let key = PanelControlKey.scroll panel.name PanelScroll.Content
+
+        let height =
+            if TerminalLayout.isDockedGate panel.name then
+                min height (total + 2)
+            else
+                height
+
+        let bodyHeight = max 1 (height - 2)
 
         let content =
-            Ui.vertical (header @ body)
-            |> Ui.fillWidth
+            body
+            |> Ui.scroll
+            |> Ui.focusable
+            |> Ui.skipVertical
+            |> Ui.key key
+            |> Ui.fill
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
 
-                let navigate delta =
-                    if panel.name = PanelKind.PathPicker then
-                        let action =
-                            if delta < 0 then
-                                PathPickerAction.Back
-                            else
-                                PathPickerAction.Forward
+                TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
+                    renderDispatch frame ClientAction.Escape)
 
-                        renderDispatch frame (ClientAction.PathPicker action)
-                    else
-                        cycleDeck delta
+                if panel.name = PanelKind.Context then
+                    bindings.Bind("C", fun () -> renderDispatch frame (ClientAction.CompactContext None))
+                    bindings.Bind("T", fun () -> renderDispatch frame ClientAction.BrowseTools))
+
+        let range =
+            if total > bodyHeight then
+                let bounds =
+                    { X = 0
+                      Y = 0
+                      Width = width
+                      Height = bodyHeight }
+
+                let arranged =
+                    UiLayout.arrange
+                        state.interaction.terminal.View
+                        state.interaction.terminal.FocusedKey
+                        content
+                        bounds
+                        bounds
+
+                let top = arranged.Bounds.Y - arranged.Children.Head.Bounds.Y
+                sprintf "%d–%d/%d" (top + 1) (min total (top + bodyHeight)) total
+            else
+                listRange state.interaction.terminal.View width body |> Option.defaultValue ""
+
+        if panel.name = PanelKind.Reference then
+            Ui.vertical reference |> Ui.fillWidth
+        else
+            Ui.vertical
+                [ yield! header
+                  yield content
+                  if panel.name <> PanelKind.Reference then
+                      yield renderRule chrome hint range |> Ui.key (panel.name.key + ":keybar") ]
+            |> Ui.fixedHeight height
+            |> Ui.inRegion FocusRegion.Panel
+            |> Ui.focusScope
+            |> Ui.bind (fun bindings ->
+                TerminalKeys.configureNavigation bindings
+
+                TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
+                    renderDispatch frame ClientAction.Escape)
 
                 if panel.name = PanelKind.Question && (ClientChannels.questions state).Length > 1 then
                     for key, delta in [ Key.Left, -1; Key.Right, 1 ] do
@@ -104,23 +197,13 @@ module internal TerminalPanels =
                             fun () -> renderDispatch frame (ClientAction.ChannelQuestion delta)
                         )
 
-                bindings.Bind("Alt+Left", fun () -> navigate -1)
-                bindings.Bind("Alt+Right", fun () -> navigate 1)
-                bindings.Bind("Alt+[", fun () -> navigate -1)
-                bindings.Bind("Alt+]", fun () -> navigate 1)
-
                 if panel.name = PanelKind.PathPicker then
-                    let browse (key: string) action =
-                        bindings.Bind(key, fun () -> renderDispatch frame (ClientAction.PathPicker action))
-
-                    browse "Alt+Home" PathPickerAction.Home
-                    browse "Alt+H" PathPickerAction.ToggleHidden
-                    browse "Alt+A" PathPickerAction.ToggleAllFiles)
-
-
-        if isSelfScrolling panel.name then
-            content
-            |> Ui.scroll
-            |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.Content)
-        else
-            content
+                    for key, action in
+                        [ "Alt+Left", PathPickerAction.Back
+                          "Alt+[", PathPickerAction.Back
+                          "Alt+Right", PathPickerAction.Forward
+                          "Alt+]", PathPickerAction.Forward
+                          "Alt+Home", PathPickerAction.Home
+                          "Alt+H", PathPickerAction.ToggleHidden
+                          "Alt+A", PathPickerAction.ToggleAllFiles ] do
+                        bindings.Bind(key, fun () -> renderDispatch frame (ClientAction.PathPicker action)))

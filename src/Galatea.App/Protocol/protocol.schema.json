@@ -3284,6 +3284,18 @@
             }
           }
         },
+        "provider_readiness": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ProviderReadiness"
+          }
+        },
+        "preset_env_present": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "project": {
           "$ref": "#/$defs/ProjectSettings"
         },
@@ -3313,6 +3325,8 @@
         "version",
         "config",
         "provider_models",
+        "provider_readiness",
+        "preset_env_present",
         "model_choices",
         "reasoning_choices",
         "restart_required"
@@ -3398,6 +3412,22 @@
         }
       },
       "required": [],
+      "additionalProperties": false
+    },
+    "ProviderReadiness": {
+      "type": "object",
+      "properties": {
+        "credential_present": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "credential_present",
+        "status"
+      ],
       "additionalProperties": false
     },
     "ProjectSettings": {

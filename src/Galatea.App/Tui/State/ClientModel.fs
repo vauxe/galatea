@@ -218,6 +218,7 @@ type ChannelAction =
 
 [<RequireQualifiedAccess>]
 type PanelState =
+    | QuickSetup of SettingsSnapshot option * dialect: Galatea.App.Common.ProviderKind
     | Settings of SettingsSnapshot option * editing: (PanelField * string) option * refused: bool
     | ModelPicker of SettingsSnapshot option * effort: string option * customProvider: string option
     | SettingsDetail of SettingsDetail * SettingsSnapshot option
@@ -247,6 +248,7 @@ type PanelState =
 
     member this.kind =
         match this with
+        | PanelState.QuickSetup _ -> PanelKind.QuickSetup
         | PanelState.Settings _ -> PanelKind.Settings
         | PanelState.SettingsDetail _ -> PanelKind.SettingsDetail
         | PanelState.Profiles _ -> PanelKind.Profiles
@@ -277,6 +279,7 @@ type PanelState =
 module PanelState =
     let tryCreate =
         function
+        | PanelKind.QuickSetup -> Some(PanelState.QuickSetup(None, Galatea.App.Common.ProviderKind.Anthropic))
         | PanelKind.Settings -> Some(PanelState.Settings(None, None, false))
         | PanelKind.Profiles -> Some(PanelState.Profiles [])
         | PanelKind.Channels -> Some(PanelState.Channels { ids = []; next = None })
@@ -331,6 +334,7 @@ type ClientPanel =
 
     member this.settings =
         match this.state with
+        | PanelState.QuickSetup(settings, _)
         | PanelState.Settings(settings, _, _)
         | PanelState.ModelPicker(settings, _, _)
         | PanelState.SettingsDetail(_, settings) -> settings
@@ -377,6 +381,9 @@ module ClientPanel =
 
     let acceptSettings settings panel =
         match panel.state with
+        | PanelState.QuickSetup(_, dialect) ->
+            { panel with
+                state = PanelState.QuickSetup(Some settings, dialect) }
         | PanelState.Settings(_, editing, refused) ->
             { panel with
                 state = PanelState.Settings(Some settings, editing, refused) }
@@ -510,6 +517,7 @@ type RequestContext =
     | RecordText of displayId: string
     | ChannelAnswer of channelId: string
     | ChannelCancel
+    | QuickSetupSave of provider: string * model: string
     | SettingsRead of panel: PanelKind
     | DetailSettingsSave of SettingsSaveDestination
     | InlineDefaultSave of scope: obj * field: PanelField * editorVersion: int64
@@ -822,6 +830,8 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
+    | StepSetupDialect of int
+    | SaveQuickSetup
     | ReloadSettings
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
@@ -845,7 +855,6 @@ type ClientAction =
     | SelectSession of string
     | VisitSession of session: string * destination: SessionDestination
     | OpenPanel of PanelKind
-    | SwitchPanel of PanelKind
     | OpenAttention
     | OpenCall of string
     | InspectConversationItem of id: string
@@ -1274,6 +1283,7 @@ module internal ClientPanels =
         map
             (fun panel ->
                 match panel.state with
+                | PanelState.QuickSetup _
                 | PanelState.Settings _
                 | PanelState.ModelPicker _
                 | PanelState.SettingsDetail _ -> transform panel

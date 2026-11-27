@@ -383,7 +383,7 @@ type private PtyBackend(directory: string) =
                 :> Task
             )
 
-let private run () =
+let private run setupOnly () =
     task {
         let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
@@ -565,319 +565,410 @@ let private run () =
             Expect.isFalse (initialRows |> Array.exists isComposerBorder) "input has no enclosing border"
             Expect.stringContains initialRows[23] "? keys" "idle footer advertises command discovery"
             Expect.isTrue (initialRows[23].Contains "─") "datum closes on the final row"
-            write "hello\r"
-            let! first = nextWorkRequest ()
-            Expect.equal (requireText first "kind") "message" "first submission"
-            Expect.equal (requireText first "text") "hello" "first message text"
-            let selected = requireText first "session"
-            Expect.contains backend.Subscriptions (Some selected) "the draft subscribes before first submission"
 
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText first "id")
-                    + ",\"session\":\"s\",\"input\":\"i\",\"sequence\":1}"
-                )
+            if setupOnly then
+                File.WriteAllText(Path.Combine(agent, "config.json"), "{}")
 
-            let snapshot = QueryResponseFixtures.snapshot "s"
+                let settings =
+                    ClientSettings.State(agent, Config.load agent |> Result.defaultWith failtest)
 
-            do!
-                emit (
-                    Protocol.encode (
-                        Notification.Session
-                            { snapshot with
-                                instance = "00112233445566778899aabbccddeeff"
-                                selector = selected
-                                title = Some "Fix login"
-                                state = SessionRunState.Running
-                                head = Some "i"
-                                stepping = true
-                                binding =
-                                    { snapshot.binding with
-                                        model = "fake"
-                                        workdir = repository }
-                                context =
-                                    { estimated_tokens = Some 10L
-                                      window_tokens = 1000L } }
-                    )
-                )
-
-
-            let initialHistory = nextRequest ()
-            Expect.equal (requireText initialHistory "kind") "history" "the Session head starts a history read"
-            Expect.contains backend.Subscriptions (Some "s") "the admitted Session subscribes before its history read"
-
-            do!
-                Notification.History(requireText initialHistory "id", HistoryResponseFixtures.page [] [] None)
-                |> Protocol.encode
-                |> emit
-
-            let draft = "中文草稿\nsecond line"
-            write ("\u001b[200~" + draft + "\u001b[201~")
-
-            let streamed =
-                String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible"
-
-            do! Notification.Delta("s", Some "turn", false, streamed) |> Protocol.encode |> emit
-
-            until (fun () -> screen.Contains "stream-visible") "stream while editing"
-            let activeRows = screen.Rows
-
-            let activeComposerY =
-                activeRows
-                |> Array.findIndexBack (fun row ->
-                    row.StartsWith("❯ ", StringComparison.Ordinal)
-                    || (List.exists
-                            (fun glyph -> row.StartsWith(glyph + " ", StringComparison.Ordinal))
-                            [ "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" ]))
-
-            Expect.isFalse (screen.Contains "Describe what you want to do.") "conversation contains no introduction"
-
-            let activeHorizon = activeRows[activeComposerY - 1]
-
-            Expect.stringContains activeHorizon "Fix login" "the actual Session title appears in the horizon"
-            Expect.stringContains activeHorizon "fake" "wide horizon keeps the configured model"
-            Expect.isFalse (activeHorizon.Contains "working") "routine work state stays out of horizon"
-
-            Expect.stringContains
-                activeRows[23]
-                "No model configured · press Ctrl+P or type /config"
-                "the notice takes priority over key hints"
-
-            clickTextButton "Details"
-            until (fun () -> screen.Contains "Hide notice") "notice details"
-            clickTextButton "Hide notice"
-
-            until
-                (fun () -> not (screen.Rows[23].Contains "No model configured · press Ctrl+P or type /config"))
-                "notice hidden"
-
-            clickTextButton "Back"
-            until (fun () -> screen.Rows[23].Contains "interrupt") "active execution controls"
-            Expect.stringContains screen.Rows[23] "interrupt" "active execution has contextual controls"
-            Expect.isTrue (screen.Rows[23].Contains "─") "active datum closes on the final row"
-            Expect.isGreaterThan activeComposerY 17 "accepted message keeps editor at bottom"
-            Expect.isFalse (activeRows |> Array.exists isComposerBorder) "active editor remains borderless"
-
-            Expect.isFalse (screen.Rows[0].Contains "Fix login") "row zero remains free of permanent chrome"
-
-            write "\u001b[<64;5;5MX"
-
-            until
-                (fun () -> screen.Contains "second lineX" && not (screen.Contains "stream-visible"))
-                "wheel up scrolls history while typing continues"
-
-            write ("\u007f" + String.replicate 5 "\u001b[<65;5;5M" + "Y")
-
-            until
-                (fun () -> screen.Contains "second lineY" && screen.Contains "stream-visible")
-                "wheel down returns to the reply while typing continues"
-
-            write "\u007f"
-
-            Expect.isFalse
-                (requests.ToArray()
-                 |> Array.exists (fun request -> requireText request "kind" = "message"))
-                "pasted newline did not submit a message"
-
-            do! emit (Protocol.encode (HistoryResponseFixtures.reply "s" "turn" 3L "committed-answer"))
-            until (fun () -> screen.Contains "committed-answer") "committed reply"
-            let mutable resized = WindowSize(18us, 40us)
-            screen.Resize(40, 18)
-            checkedCall "resize PTY" (Linux.ioctl (master, 0x5414n, &resized))
-            checkedCall "SIGWINCH" (Linux.kill (pid, 28))
-            let mutable narrowRows = [||]
-
-            until
-                (fun () ->
-                    let rows = screen.Rows
-
-                    let composerY = rows |> Array.tryFindIndexBack (isComposerRow)
-
-                    let ready =
-                        rows.Length >= 18
-                        && (composerY |> Option.exists (fun y -> y > 0 && rows[y - 1].Contains "fake"))
-                        && not (rows |> Array.exists isComposerBorder)
-
-                    if ready then
-                        narrowRows <- rows
-
-                    ready)
-                "narrow status"
-
-            let narrowComposerY = narrowRows |> Array.findIndexBack (isComposerRow)
-
-            let narrowHorizonY = narrowComposerY - 1
-            let narrowStatus = narrowRows[narrowHorizonY]
-            Expect.isFalse (narrowStatus.Contains "New session") "PTY narrow view has no placeholder heading"
-            Expect.isFalse (narrowStatus.Contains "working") "PTY narrow status omits routine execution state"
-
-            Expect.isFalse
-                (narrowStatus.Contains "Fix login")
-                "narrow horizon drops low-priority title before model and context"
-
-            Expect.isFalse (narrowStatus.Contains "Shared") "narrow horizon omits internal host launch mode"
-            Expect.stringContains narrowStatus "fake" "narrow status leaves room for the configured model"
-
-            Expect.isTrue
-                (narrowRows[narrowComposerY + 1].Contains "second line")
-                "PTY narrow multiline editor remains above the composer gap"
-
-            Expect.stringContains narrowRows[narrowComposerY + 2] "Enter queue" "supporting status follows the editor"
-
-            Expect.isTrue (narrowRows[17].Contains "─") "narrow datum closes the composer"
-            write "\r"
-            let! submitted = nextWorkRequest ()
-            Expect.equal (requireText submitted "text") draft "multiline paste survives output and resize"
-            Expect.equal (requireText submitted "session_id") "s" "follow-up uses admitted Session ID"
-
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText submitted "id")
-                    + ",\"session\":\"s\",\"input\":\"followup-input\",\"sequence\":4}"
-                )
-
-            let expected = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-            for index, character in expected |> Seq.indexed do
-                write (string character)
+                let initial = settings.Get None |> Result.defaultWith failtest
+                let first = nextRequest ()
+                Expect.equal (requireText first "kind") "settings" "first launch reads host metadata"
 
                 do!
-                    Notification.Delta("s", Some "turn2", false, $"background-{index}")
+                    Notification.Settings(requireText first "id", initial)
                     |> Protocol.encode
                     |> emit
 
-                pump false
+                until (fun () -> screen.Contains "No model configured. …standing by.") "confirmed unconfigured landing"
+                write "\r"
+                let load = nextRequest ()
+                Expect.equal (requireText load "kind") "settings" "empty Enter opens Quick Setup"
+                do! Notification.Settings(requireText load "id", initial) |> Protocol.encode |> emit
+                until (fun () -> screen.Contains "◇ Quick setup") "single-screen setup"
+                write "\u001b[C"
+                until (fun () -> screen.Contains "gpt-5.4") "public starter model"
+                write "\r"
+                let save = nextRequest ()
 
-            until
-                (fun () ->
-                    screen.Rows
-                    |> Array.map _.Trim()
-                    |> String.concat ""
-                    |> fun text -> text.Contains "background-35")
-                "concurrent replies"
+                let saved =
+                    match Protocol.decode ClientLimits.maxObjectUtf8Bytes (save.GetRawText()) with
+                    | Ok(Request.Settings(_, SettingsRequest.Update(version, sections))) ->
+                        Expect.equal
+                            (List.map ConfigurationSection.key sections)
+                            [ "providers"; "model" ]
+                            "atomic provider and model write"
 
-            write "\r"
-            let! typed = nextWorkRequest ()
-            Expect.equal (requireText typed "text") expected "no input lost while output enters scrollback"
+                        settings.Update(version, sections) |> Result.defaultWith failtest
+                    | other -> failtestf "Expected versioned setup save: %A" other
 
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText typed "id")
-                    + ",\"session\":\"s\",\"input\":\"typed-input\",\"sequence\":5}"
-                )
+                do! Notification.Settings(requireText save "id", saved) |> Protocol.encode |> emit
 
-            write "\u001b"
-            let! interrupted = nextWorkRequest ()
-            Expect.equal (requireText interrupted "kind") "control" "Escape stops active work"
-            Expect.equal (requireText interrupted "control") "cancel" "Escape requests Session cancellation"
-            Expect.equal (requireText interrupted "session") "s" "Escape targets the current Session"
+                until
+                    (fun () -> not (screen.Contains "◇ Quick setup") && screen.Contains "gpt-5.4")
+                    "ready-to-chat canvas"
 
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText interrupted "id")
-                    + ",\"session\":\"s\",\"input\":\"escape-stop\",\"sequence\":6}"
-                )
+                write "/context\r"
+                until (fun () -> screen.Contains "Send a message to inspect context usage.") "pre-turn context"
+                write "\u001b[B\u001b[6~\u001b"
+
+                until
+                    (fun () -> not (screen.Contains "Send a message to inspect context usage."))
+                    "read-only context dismisses"
+
+                write "/status\r"
+                let status = nextRequest ()
+                Expect.equal (requireText status "kind") "host_status" "independent Status request"
+
+                do!
+                    Notification.HostStatus(requireText status "id", QueryResponseFixtures.hostStatus)
+                    |> Protocol.encode
+                    |> emit
+
+                until (fun () -> screen.Contains "Database" && screen.Contains "Uptime") "read-only status"
+                let before = screen.Rows
+                let top = before |> Array.findIndex (fun row -> row.Contains "◇ Status")
+                write "\u001b[6~"
+                until (fun () -> screen.Rows[top + 1] <> before[top + 1]) "read-only status PageDown"
+                Expect.equal screen.Rows[top] before[top] "scrolling keeps the top rule pinned"
+                write "\u001b[5~"
+                until (fun () -> screen.Rows[top + 1] = before[top + 1]) "read-only status PageUp"
+                write "\u001b"
+                until (fun () -> not (screen.Contains "◇ Status")) "read-only status Esc"
+                write "\u0004"
+            else
+                write "hello\r"
+                let! first = nextWorkRequest ()
+                Expect.equal (requireText first "kind") "message" "first submission"
+                Expect.equal (requireText first "text") "hello" "first message text"
+                let selected = requireText first "session"
+                Expect.contains backend.Subscriptions (Some selected) "the draft subscribes before first submission"
+
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText first "id")
+                        + ",\"session\":\"s\",\"input\":\"i\",\"sequence\":1}"
+                    )
+
+                let snapshot = QueryResponseFixtures.snapshot "s"
+
+                do!
+                    emit (
+                        Protocol.encode (
+                            Notification.Session
+                                { snapshot with
+                                    instance = "00112233445566778899aabbccddeeff"
+                                    selector = selected
+                                    title = Some "Fix login"
+                                    state = SessionRunState.Running
+                                    head = Some "i"
+                                    stepping = true
+                                    binding =
+                                        { snapshot.binding with
+                                            model = "fake"
+                                            workdir = repository }
+                                    context =
+                                        { estimated_tokens = Some 10L
+                                          window_tokens = 1000L } }
+                        )
+                    )
 
 
-            let shortWait () =
-                let deadline = DateTime.UtcNow.AddMilliseconds 150.
+                let initialHistory = nextRequest ()
+                Expect.equal (requireText initialHistory "kind") "history" "the Session head starts a history read"
 
-                while DateTime.UtcNow < deadline do
+                Expect.contains
+                    backend.Subscriptions
+                    (Some "s")
+                    "the admitted Session subscribes before its history read"
+
+                do!
+                    Notification.History(requireText initialHistory "id", HistoryResponseFixtures.page [] [] None)
+                    |> Protocol.encode
+                    |> emit
+
+                let draft = "中文草稿\nsecond line"
+                write ("\u001b[200~" + draft + "\u001b[201~")
+
+                let streamed =
+                    String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible"
+
+                do! Notification.Delta("s", Some "turn", false, streamed) |> Protocol.encode |> emit
+
+                until (fun () -> screen.Contains "stream-visible") "stream while editing"
+                let activeRows = screen.Rows
+
+                let activeComposerY =
+                    activeRows
+                    |> Array.findIndexBack (fun row ->
+                        row.StartsWith("❯ ", StringComparison.Ordinal)
+                        || (List.exists
+                                (fun glyph -> row.StartsWith(glyph + " ", StringComparison.Ordinal))
+                                [ "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" ]))
+
+                Expect.isFalse (screen.Contains "Describe what you want to do.") "conversation contains no introduction"
+
+                let activeHorizon = activeRows[activeComposerY - 1]
+
+                Expect.stringContains activeHorizon "Fix login" "the actual Session title appears in the horizon"
+                Expect.stringContains activeHorizon "fake" "wide horizon keeps the configured model"
+                Expect.isFalse (activeHorizon.Contains "working") "routine work state stays out of horizon"
+
+                Expect.stringContains
+                    activeRows[23]
+                    "No model configured · Enter or /setup"
+                    "the notice takes priority over key hints"
+
+                clickTextButton "Details"
+                until (fun () -> screen.Contains "Hide notice") "notice details"
+                clickTextButton "Hide notice"
+
+                until (fun () -> not (screen.Rows[23].Contains "No model configured · Enter or /setup")) "notice hidden"
+
+                write "\u001b"
+                until (fun () -> screen.Rows[23].Contains "interrupt") "active execution controls"
+                Expect.stringContains screen.Rows[23] "interrupt" "active execution has contextual controls"
+                Expect.isTrue (screen.Rows[23].Contains "─") "active datum closes on the final row"
+                Expect.isGreaterThan activeComposerY 17 "accepted message keeps editor at bottom"
+                Expect.isFalse (activeRows |> Array.exists isComposerBorder) "active editor remains borderless"
+
+                Expect.isFalse (screen.Rows[0].Contains "Fix login") "row zero remains free of permanent chrome"
+
+                write "\u001b[<64;5;5MX"
+
+                until
+                    (fun () -> screen.Contains "second lineX" && not (screen.Contains "stream-visible"))
+                    "wheel up scrolls history while typing continues"
+
+                write ("\u007f" + String.replicate 5 "\u001b[<65;5;5M" + "Y")
+
+                until
+                    (fun () -> screen.Contains "second lineY" && screen.Contains "stream-visible")
+                    "wheel down returns to the reply while typing continues"
+
+                write "\u007f"
+
+                Expect.isFalse
+                    (requests.ToArray()
+                     |> Array.exists (fun request -> requireText request "kind" = "message"))
+                    "pasted newline did not submit a message"
+
+                do! emit (Protocol.encode (HistoryResponseFixtures.reply "s" "turn" 3L "committed-answer"))
+                until (fun () -> screen.Contains "committed-answer") "committed reply"
+                let mutable resized = WindowSize(18us, 40us)
+                screen.Resize(40, 18)
+                checkedCall "resize PTY" (Linux.ioctl (master, 0x5414n, &resized))
+                checkedCall "SIGWINCH" (Linux.kill (pid, 28))
+                let mutable narrowRows = [||]
+
+                until
+                    (fun () ->
+                        let rows = screen.Rows
+
+                        let composerY = rows |> Array.tryFindIndexBack (isComposerRow)
+
+                        let ready =
+                            rows.Length >= 18
+                            && (composerY |> Option.exists (fun y -> y > 0 && rows[y - 1].Contains "fake"))
+                            && not (rows |> Array.exists isComposerBorder)
+
+                        if ready then
+                            narrowRows <- rows
+
+                        ready)
+                    "narrow status"
+
+                let narrowComposerY = narrowRows |> Array.findIndexBack (isComposerRow)
+
+                let narrowHorizonY = narrowComposerY - 1
+                let narrowStatus = narrowRows[narrowHorizonY]
+                Expect.isFalse (narrowStatus.Contains "New session") "PTY narrow view has no placeholder heading"
+                Expect.isFalse (narrowStatus.Contains "working") "PTY narrow status omits routine execution state"
+
+                Expect.isFalse
+                    (narrowStatus.Contains "Fix login")
+                    "narrow horizon drops low-priority title before model and context"
+
+                Expect.isFalse (narrowStatus.Contains "Shared") "narrow horizon omits internal host launch mode"
+                Expect.stringContains narrowStatus "fake" "narrow status leaves room for the configured model"
+
+                Expect.isTrue
+                    (narrowRows[narrowComposerY + 1].Contains "second line")
+                    "PTY narrow multiline editor remains above the composer gap"
+
+                Expect.stringContains
+                    narrowRows[narrowComposerY + 2]
+                    "Enter queue"
+                    "supporting status follows the editor"
+
+                Expect.isTrue (narrowRows[17].Contains "─") "narrow datum closes the composer"
+                write "\r"
+                let! submitted = nextWorkRequest ()
+                Expect.equal (requireText submitted "text") draft "multiline paste survives output and resize"
+                Expect.equal (requireText submitted "session_id") "s" "follow-up uses admitted Session ID"
+
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText submitted "id")
+                        + ",\"session\":\"s\",\"input\":\"followup-input\",\"sequence\":4}"
+                    )
+
+                let expected = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+                for index, character in expected |> Seq.indexed do
+                    write (string character)
+
+                    do!
+                        Notification.Delta("s", Some "turn2", false, $"background-{index}")
+                        |> Protocol.encode
+                        |> emit
+
                     pump false
 
-            // Let the client record the Escape cancellation receipt before the next cancel.
-            shortWait ()
-            write "\u0003"
-            let! cancelled = nextWorkRequest ()
-            Expect.equal (requireText cancelled "kind") "control" "Ctrl+C sends a control while work is active"
-            Expect.equal (requireText cancelled "control") "cancel" "Ctrl+C cancels"
-            Expect.equal (requireText cancelled "session") "s" "cancel targets the admitted Session ID"
+                until
+                    (fun () ->
+                        screen.Rows
+                        |> Array.map _.Trim()
+                        |> String.concat ""
+                        |> fun text -> text.Contains "background-35")
+                    "concurrent replies"
 
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText cancelled "id")
-                    + ",\"session\":\"s\",\"input\":\"cancel-input\",\"sequence\":6}"
-                )
+                write "\r"
+                let! typed = nextWorkRequest ()
+                Expect.equal (requireText typed "text") expected "no input lost while output enters scrollback"
 
-            write "\u0010new session\r"
-            shortWait ()
-            write "first draft\r"
-            let! refused = nextWorkRequest ()
-            Expect.equal (requireText refused "kind") "message" "new conversation first admission"
-            Expect.isFalse (requireText refused "session" = selected) "new conversation has a fresh selector"
-            write "second draft\r"
-            shortWait ()
-            Expect.isTrue requests.IsEmpty "message waits for the creation receipt"
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText typed "id")
+                        + ",\"session\":\"s\",\"input\":\"typed-input\",\"sequence\":5}"
+                    )
 
-            do!
-                Notification.Problem
-                    { id = Some(requireText refused "id")
-                      session = None
-                      code = ProblemCode.Refused
-                      text = "creation refused" }
-                |> Protocol.encode
-                |> emit
+                write "\u001b"
+                let! interrupted = nextWorkRequest ()
+                Expect.equal (requireText interrupted "kind") "control" "Escape stops active work"
+                Expect.equal (requireText interrupted "control") "cancel" "Escape requests Session cancellation"
+                Expect.equal (requireText interrupted "session") "s" "Escape targets the current Session"
 
-            until (fun () -> screen.Contains "creation refused") "creation refusal"
-            shortWait ()
-            write "\r"
-            let! secondRetry = nextWorkRequest ()
-            Expect.equal (requireText secondRetry "text") "second draft" "newer queued message remains its own draft"
-            Expect.equal (requireText secondRetry "workdir") repository "rejected selector retains its directory"
-            write "\u0010warnings\r"
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText interrupted "id")
+                        + ",\"session\":\"s\",\"input\":\"escape-stop\",\"sequence\":6}"
+                    )
 
-            until
-                (fun () -> screen.Contains "Restore to empty composer" && screen.Contains "first draft")
-                "separate recovered first draft"
 
-            clickTextButton "Restore to empty composer"
-            until (fun () -> screen.Contains "Recovered message restored") "first message restored separately"
-            write "\u0003"
+                let shortWait () =
+                    let deadline = DateTime.UtcNow.AddMilliseconds 150.
 
-            until
-                (fun () ->
-                    let rows = screen.Rows
-                    rows[rows.Length - 2].Contains "first draft")
-                "restored first draft in composer"
+                    while DateTime.UtcNow < deadline do
+                        pump false
 
-            write "\r"
-            shortWait ()
-            Expect.isTrue requests.IsEmpty "restored first draft waits behind the new creation observation"
-            write "\u0004"
-            // The admitted Session still runs, so leaving first asks whether to keep that work.
-            until (fun () -> screen.Contains "Leave running") "leave prompt for running work"
-            Expect.isTrue (screen.Contains "Background tasks are still running.") "the prompt explains what is running"
-            Expect.isTrue (screen.Contains "Stop tasks & exit") "the second choice explains that work stops"
-            write "\r"
-            shortWait ()
-            Expect.isNone exitStatus "the client waits for both message admissions before exiting"
+                // Let the client record the Escape cancellation receipt before the next cancel.
+                shortWait ()
+                write "\u0003"
+                let! cancelled = nextWorkRequest ()
+                Expect.equal (requireText cancelled "kind") "control" "Ctrl+C sends a control while work is active"
+                Expect.equal (requireText cancelled "control") "cancel" "Ctrl+C cancels"
+                Expect.equal (requireText cancelled "session") "s" "cancel targets the admitted Session ID"
 
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText secondRetry "id")
-                    + ",\"session\":\"retry-session\",\"input\":\"retry-input\",\"sequence\":3}"
-                )
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText cancelled "id")
+                        + ",\"session\":\"s\",\"input\":\"cancel-input\",\"sequence\":6}"
+                    )
 
-            let! firstRetry = nextWorkRequest ()
-            Expect.equal (requireText firstRetry "text") "first draft" "recovered message sends as a distinct request"
+                write "\u0010new session\r"
+                shortWait ()
+                write "first draft\r"
+                let! refused = nextWorkRequest ()
+                Expect.equal (requireText refused "kind") "message" "new conversation first admission"
+                Expect.isFalse (requireText refused "session" = selected) "new conversation has a fresh selector"
+                write "second draft\r"
+                shortWait ()
+                Expect.isTrue requests.IsEmpty "message waits for the creation receipt"
 
-            Expect.equal
-                (requireText firstRetry "session_id")
-                "retry-session"
-                "recovered request follows admitted Session"
+                do!
+                    Notification.Problem
+                        { id = Some(requireText refused "id")
+                          session = None
+                          code = ProblemCode.Refused
+                          text = "creation refused" }
+                    |> Protocol.encode
+                    |> emit
 
-            do!
-                emit (
-                    "{\"kind\":\"accepted\",\"id\":"
-                    + JsonSerializer.Serialize(requireText firstRetry "id")
-                    + ",\"session\":\"retry-session\",\"input\":\"recovered-input\",\"sequence\":4}"
-                )
+                until (fun () -> screen.Contains "creation refused") "creation refusal"
+                shortWait ()
+                write "\r"
+                let! secondRetry = nextWorkRequest ()
+
+                Expect.equal
+                    (requireText secondRetry "text")
+                    "second draft"
+                    "newer queued message remains its own draft"
+
+                Expect.equal (requireText secondRetry "workdir") repository "rejected selector retains its directory"
+                write "\u0010warnings\r"
+
+                until
+                    (fun () -> screen.Contains "Restore to empty composer" && screen.Contains "first draft")
+                    "separate recovered first draft"
+
+                clickTextButton "Restore to empty composer"
+                until (fun () -> screen.Contains "Recovered message restored") "first message restored separately"
+                write "\u0003"
+
+                until
+                    (fun () ->
+                        let rows = screen.Rows
+                        rows[rows.Length - 2].Contains "first draft")
+                    "restored first draft in composer"
+
+                write "\r"
+                shortWait ()
+                Expect.isTrue requests.IsEmpty "restored first draft waits behind the new creation observation"
+                write "\u0004"
+                // The admitted Session still runs, so leaving first asks whether to keep that work.
+                until (fun () -> screen.Contains "Leave running") "leave prompt for running work"
+
+                until
+                    (fun () -> screen.Contains "Background tasks are still running.")
+                    "the prompt explains what is running"
+
+                Expect.isTrue (screen.Contains "Stop tasks & exit") "the second choice explains that work stops"
+                write "\r"
+                shortWait ()
+                Expect.isNone exitStatus "the client waits for both message admissions before exiting"
+
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText secondRetry "id")
+                        + ",\"session\":\"retry-session\",\"input\":\"retry-input\",\"sequence\":3}"
+                    )
+
+                let! firstRetry = nextWorkRequest ()
+
+                Expect.equal
+                    (requireText firstRetry "text")
+                    "first draft"
+                    "recovered message sends as a distinct request"
+
+                Expect.equal
+                    (requireText firstRetry "session_id")
+                    "retry-session"
+                    "recovered request follows admitted Session"
+
+                do!
+                    emit (
+                        "{\"kind\":\"accepted\",\"id\":"
+                        + JsonSerializer.Serialize(requireText firstRetry "id")
+                        + ",\"session\":\"retry-session\",\"input\":\"recovered-input\",\"sequence\":4}"
+                    )
 
             let deadline = DateTime.UtcNow.AddSeconds 8.
 
@@ -1384,7 +1475,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let disclosureFocused () =
                 let target = buttonStyle "Show children"
-                target <> buttonStyle "Back"
+                target <> buttonStyle "Delete"
 
             let mutable steps = 0
 
@@ -1482,14 +1573,15 @@ let private runKeyboardWorkflow remoteClipboard () =
             let! settingsQuery = expectRequest "session settings" (fun request -> text "kind" request = "settings")
             do! respond "settings" (text "id" settingsQuery) settings
             settle ()
-            until (fun () -> screen.Contains "[Status]") "Config inspector tabs"
-            clickTextButton 0 "Status"
+            until (fun () -> screen.Contains "◇ Config") "independent Config sheet"
+            write "\u001b"
+            until (fun () -> not (screen.Contains "◇ Config")) "Config closes"
+            write "/status\r"
 
-            let! status =
-                expectRequest "host status on tab selection" (fun request -> text "kind" request = "host_status")
+            let! status = expectRequest "independent host status" (fun request -> text "kind" request = "host_status")
 
             do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
-            until (fun () -> screen.Contains "◂Status▸" && screen.Contains "Connection") "status inspector"
+            until (fun () -> screen.Contains "◇ Status" && screen.Contains "Connection") "status inspector"
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
 
@@ -1506,23 +1598,22 @@ let private runKeyboardWorkflow remoteClipboard () =
                     do! send (Notification.History(text "id" query, HistoryReply.Context breakdown))
 
                     until
-                        (fun () -> screen.Contains "◂Context▸" && screen.Contains "42%" && screen.Contains "25%")
+                        (fun () -> screen.Contains "◇ Context" && screen.Contains "42%" && screen.Contains "25%")
                         "context tab displays input usage and cache hit rate"
 
                     Expect.equal
-                        (screen.Contains "Latest cache hit")
+                        (screen.Contains "Estimated prior-input shortfall")
                         audit.IsSome
                         "audit appears only with recorded usage"
                 }
 
-            write "\u001b[C"
+            write "\u001b"
+            until (fun () -> not (screen.Contains "◇ Status")) "Status closes independently"
+            write "/context\r"
             do! contextReply None
-            write "\u001b[1;3C"
-            until (fun () -> screen.Contains "◂Config▸") "Alt+Right switches from Context to Config"
-            write "\u001b[D"
-            do! contextReply None
-            write "\u001b[1;3D"
-            until (fun () -> screen.Contains "◂Status▸") "Alt+Left switches from Context to Status"
+            write "\u001b"
+            until (fun () -> not (screen.Contains "◇ Context")) "Context closes independently"
+            write "/status\r"
 
             let! status =
                 expectRequest "host status after returning to the tab" (fun request ->
@@ -1531,7 +1622,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
             write "\u001b"
             settle ()
-            until (fun () -> not (screen.Contains "◂Status▸")) "Status returns to the conversation"
+            until (fun () -> not (screen.Contains "◇ Status")) "Status returns to the conversation"
 
             write "/context\r"
 
@@ -1547,15 +1638,15 @@ let private runKeyboardWorkflow remoteClipboard () =
                           notable_shortfalls = 1 }
                 )
 
-            Expect.isTrue (screen.Contains "Latest cache hit 75%") "latest turn hit fraction"
-            clickTextButton 0 "Compact now"
+            Expect.isTrue (screen.Contains "cache 75%") "latest turn hit fraction"
+            write "c"
 
             let! compact =
                 expectRequest "compact from Context" (fun request ->
                     text "kind" request = "control" && text "control" request = "compact")
 
             do! send (Notification.Accepted(text "id" compact, "main-session", "compact", 0L))
-            clickTextButton 0 "Manage tools"
+            write "t"
 
             let! capabilities =
                 expectRequest "manage tools from Context" (fun request ->
@@ -1577,11 +1668,14 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! send (Notification.History(text "id" refreshed, HistoryReply.Context malformed))
 
             until
-                (fun () -> screen.Contains "◂Context▸" && screen.Contains "[░░░░░░░░░░] 0% · 0 / 1000")
+                (fun () ->
+                    screen.Contains "Context · 0%"
+                    && screen.Contains "0 / 1000 usable"
+                    && screen.Contains("[" + String('░', 35) + String('╳', 5) + "]"))
                 "refreshed Context clamps malformed usage without breaking the terminal"
 
             write "\u001b"
-            until (fun () -> not (screen.Contains "◂Context▸")) "Context returns to the conversation"
+            until (fun () -> not (screen.Contains "◇ Context")) "Context returns to the conversation"
             write "/compact preserve file paths"
             write "\u001b[13;2u"
             write "/src/app.fs\r"
@@ -2062,7 +2156,15 @@ let tests =
                         if not (OperatingSystem.IsLinux()) then
                             skiptest "Linux PTY required"
 
-                        do! runPty run
+                        do! runPty (run false)
+                    }
+                testCaseTask "first launch, Quick Setup, and read-only sheets work through a real PTY"
+                <| fun () ->
+                    task {
+                        if not (OperatingSystem.IsLinux()) then
+                            skiptest "Linux PTY required"
+
+                        do! runPty (run true)
                     }
                 testCaseTask "one interactive workflow runs in a real PTY"
                 <| fun () ->

@@ -578,8 +578,10 @@ module internal SettingsPanel =
                       rowDescription hasSession (Some row.field) ]
                     |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))))
 
-        [ yield renderInspectorTabs frame
-          yield renderPanelEntry frame "Filter" PanelField.SettingsFilter "" None
+        [ if ClientState.modelUnconfigured frame.state then
+              yield
+                  renderButton frame PanelButton.Add "Quick setup…" (fun () ->
+                      renderDispatch frame (ClientAction.OpenPanel PanelKind.QuickSetup))
 
           if settings |> Option.exists _.restart_required then
               yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""

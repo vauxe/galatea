@@ -724,7 +724,7 @@ module internal ClientNotifications =
                     { next with
                         feedback =
                             if
-                                settings.saved.IsNone
+                                modelUnconfigured next
                                 && pending.target = next.selected
                                 && next.feedback.transient.IsNone
                             then
@@ -740,10 +740,13 @@ module internal ClientNotifications =
                 let reload = pending.request = Request.Settings(id, SettingsRequest.Reload)
 
                 let notice =
-                    match settings.notices with
-                    | Some notices when not notices.IsEmpty -> String.concat " " notices
-                    | _ when reload -> "Reloaded MCP servers and Skills."
-                    | _ -> ClientFeedback.defaultsSavedNotice
+                    match pending.context with
+                    | RequestContext.QuickSetupSave(provider, _) -> settings.provider_readiness[provider].status
+                    | _ ->
+                        match settings.notices with
+                        | Some notices when not notices.IsEmpty -> String.concat " " notices
+                        | _ when reload -> "Reloaded MCP servers and Skills."
+                        | _ -> ClientFeedback.defaultsSavedNotice
 
                 let retired, remaining =
                     next.pending
@@ -804,6 +807,43 @@ module internal ClientNotifications =
                                 feedback }
 
                 match pending.context with
+                | RequestContext.QuickSetupSave(provider, model) ->
+                    let saved =
+                        { saved with
+                            feedback = ClientFeedback.progress notice saved.feedback }
+
+                    let saved =
+                        if state.panel |> Option.exists (ClientPanels.matchesRequest pending id) then
+                            ClientPanels.showConversation saved
+                        else
+                            saved
+
+                    match saved.conversations[pending.target].session with
+                    | None ->
+                        change
+                            pending.target
+                            (fun view ->
+                                { view with
+                                    providerChoice = BindingChoice.Explicit provider
+                                    modelChoice = BindingChoice.Explicit model
+                                    effortChoice = BindingChoice.Inherited None })
+                            saved,
+                        []
+                    | Some session ->
+                        let binding =
+                            { BindingRequest.empty with
+                                provider = Some provider
+                                model = Some model
+                                reasoning_effort = Some None }
+
+                        let requestId, next = ClientRequests.requestId saved
+
+                        sendAs
+                            pending.target
+                            None
+                            RequestContext.Default
+                            (Request.Control(requestId, ControlRequest.Bind(session, binding)))
+                            next
                 | RequestContext.DetailSettingsSave SettingsSaveDestination.Parent when
                     state.panel |> Option.exists (ClientPanels.matchesRequest pending id)
                     ->
@@ -1396,21 +1436,11 @@ module internal ClientNotifications =
                 settleStep snapshot.session (Some "Stopped.") next, effects @ refresh
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
         | Notification.Problem problem -> receivedProblem problem state
+        | Notification.StartupNotice(_, _, text) when text = SettingsSnapshot.noModelNotice -> state, []
         | Notification.StartupNotice(instance, index, text) ->
-            let display =
-                if text = SettingsSnapshot.noModelNotice then
-                    ClientFeedback.unconfiguredModelHint
-                else
-                    text
-
             { state with
                 feedback =
-                    ClientFeedback.report
-                        (FeedbackOwner.StartupNotice(instance, index))
-                        text
-                        None
-                        display
-                        state.feedback },
+                    ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback },
             []
         | Notification.Settings(id, settings) -> receivedSettings id settings state
         | Notification.History(id, reply) -> receivedHistory id reply state

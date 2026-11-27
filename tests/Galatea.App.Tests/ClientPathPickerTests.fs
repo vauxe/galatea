@@ -597,7 +597,7 @@ let tests =
                             root.Delete true
                 )
 
-                testCaseTask "Inspector focus moves between tabs, Filter, and settings rows"
+                testCaseTask "independent sheets retain focus between Filter and settings rows"
                 <| fun () ->
                     task {
                         use peer = new Galatea.App.ClientConnectionFixture()
@@ -626,38 +626,32 @@ let tests =
                                     task {
                                         do! shown "Message Galatea"
                                         presentation.Push "/Status\r"
-                                        do! shown "◂Status▸"
+                                        do! shown "◇ Status"
 
                                         do!
                                             presentation.WaitForFocusedMetric(
-                                                PanelControlKey.button
-                                                    PanelKind.Status
-                                                    (PanelButton.Tab PanelKind.Status),
+                                                PanelControlKey.scroll PanelKind.Status PanelScroll.Content,
                                                 lifetime.Token
                                             )
 
                                         presentation.Push "\u001b[C"
-                                        do! shown "◂Context▸"
+                                        do! shown "◇ Status"
+                                        presentation.Push "\u001b"
+                                        do! presentation.WaitForAbsent("◇ Status", lifetime.Token)
+                                        presentation.Push "/context\r"
+                                        do! shown "◇ Context"
 
                                         do!
                                             presentation.WaitForFocusedMetric(
-                                                PanelControlKey.button
-                                                    PanelKind.Context
-                                                    (PanelButton.Tab PanelKind.Context),
+                                                PanelControlKey.scroll PanelKind.Context PanelScroll.Content,
                                                 lifetime.Token
                                             )
 
-                                        presentation.Push "\u001b[C"
-                                        do! shown "◂Config▸"
-
-                                        let activeTab =
-                                            PanelControlKey.button
-                                                PanelKind.Settings
-                                                (PanelButton.Tab PanelKind.Settings)
-
+                                        presentation.Push "\u001b"
+                                        do! presentation.WaitForAbsent("◇ Context", lifetime.Token)
+                                        presentation.Push "/config\r"
+                                        do! shown "◇ Config"
                                         let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
-                                        do! presentation.WaitForFocusedMetric(activeTab, lifetime.Token)
-                                        presentation.Push "\u001b[B"
                                         do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
                                         presentation.Push "\u001b[B"
                                         do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
@@ -732,11 +726,8 @@ let tests =
                                             "cancel returns to the same row"
 
                                         presentation.Push "\u001b[1;3C"
-
-                                        do! shown "◂Status▸"
-                                        presentation.Push "\u001b[D"
-                                        do! presentation.WaitForFocusedMetric(activeTab, lifetime.Token)
-                                        presentation.Push "\u001b[B"
+                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                        presentation.Push "\u001b[H\u001b[A"
                                         do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
                                         presentation.Push "provider\u001b[B"
                                         do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)

@@ -413,7 +413,7 @@ let tests =
                     task {
                         let device = TestTerminalDevice(24, 6)
                         let scrollKey = PanelControlKey.scroll PanelKind.Settings PanelScroll.Content
-                        let backKey = PanelControlKey.button PanelKind.Settings PanelButton.Back
+                        let backKey = PanelControlKey.button PanelKind.Settings PanelButton.Cancel
 
                         let mutable state =
                             ClientState.create (absolutePath "/project") "draft"

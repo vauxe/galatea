@@ -659,7 +659,7 @@ let tests =
                         |> Option.get
 
                     let row = buffer.RowText datum.Y
-                    Expect.stringStarts row "── ! No model configured" "the rule starts symmetrically"
+                    Expect.stringStarts row "── ! No model configured · Enter or /setup" "the rule starts symmetrically"
                     Expect.isTrue (row.TrimEnd().EndsWith " [Details] ──") "action is separated on the right"
 
                     match details.Element.Node with
@@ -685,11 +685,14 @@ let tests =
                         let screen =
                             [ for y in 0 .. editor.Y - 1 -> buffer.RowText y ] |> String.concat "\n"
 
-                        Expect.stringContains screen "G A L A T E A" "the landing hero stays visible above the composer"
+                        Expect.stringContains screen "◇ Galatea" "the landing hero stays visible above the composer"
                         let datum = buffer.RowText (bounds "footer.supporting" tree).Y
 
                         if state.notice.IsSome then
-                            Expect.stringContains datum "! No model configured" "active errors keep priority"
+                            Expect.stringContains
+                                datum
+                                "! No model configured · Enter or /setup"
+                                "active errors keep priority"
                         else
                             Expect.stringStarts datum "── shortcuts " "tray context starts inside the rule"
                             Expect.isTrue (datum.EndsWith " Esc close ──") "close hint finishes the rule"

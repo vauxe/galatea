@@ -6,6 +6,35 @@ open Galatea.Protocol
 open PanelControls
 
 module internal StatusPanel =
+    let internal duration milliseconds =
+        let seconds = max 0L milliseconds / 1000L
+
+        let days, hours, minutes, seconds =
+            seconds / 86400L, seconds / 3600L % 24L, seconds / 60L % 60L, seconds % 60L
+
+        if days > 0L then
+            sprintf "%dd %dh %dm" days hours minutes
+        elif hours > 0L then
+            sprintf "%dh %dm %ds" hours minutes seconds
+        elif minutes > 0L then
+            sprintf "%dm %ds" minutes seconds
+        else
+            sprintf "%ds" seconds
+
+    let internal storage bytes =
+        if bytes < 1024L then
+            sprintf "%d B" bytes
+        else
+            let amount, unit =
+                if bytes >= 1_073_741_824L then
+                    float bytes / 1_073_741_824., "GiB"
+                elif bytes >= 1_048_576L then
+                    float bytes / 1_048_576., "MiB"
+                else
+                    float bytes / 1024., "KiB"
+
+            amount.ToString("0.#", CultureInfo.InvariantCulture) + " " + unit
+
     let private formatContextTokens tokens =
         if tokens < 1000L then
             string<int64> tokens
@@ -116,6 +145,21 @@ module internal StatusPanel =
                   if settings.base_url <> "" then
                       "Base URL", plain settings.base_url
 
+              let effectiveProvider =
+                  provider |> Option.orElse (defaults |> Option.map _.provider)
+
+              for readiness in
+                  effectiveProvider
+                  |> Option.bind (fun name ->
+                      state.conversationDefaults
+                      |> Option.bind (fun settings -> settings.provider_readiness.TryFind name))
+                  |> Option.toList do
+                  "Credentials",
+                  (if readiness.credential_present then
+                       plain readiness.status
+                   else
+                       attention readiness.status)
+
               for value in Option.toList context do
                   let window = formatContextTokens value.window_tokens
 
@@ -195,11 +239,11 @@ module internal StatusPanel =
               renderKvGrid
                   frame
                   [ "PID", plain (string<int> status.pid)
-                    "Uptime", plain (sprintf "%d ms" status.uptime_ms)
+                    "Uptime", plain (duration status.uptime_ms)
                     "Connected clients", plain (string<int> status.connected_clients)
-                    "Database", plain (sprintf "%d bytes" status.db_bytes)
-                    "WAL", plain (sprintf "%d bytes" status.wal_bytes)
-                    "Session files", plain (sprintf "%d bytes" status.sessions_dir_bytes)
+                    "Database", plain (storage status.db_bytes)
+                    "WAL", plain (storage status.wal_bytes)
+                    "Session files", plain (storage status.sessions_dir_bytes)
                     "Leaf task slots",
                     plain (
                         sprintf
@@ -231,9 +275,7 @@ module internal StatusPanel =
             |> Option.map (fun snapshot -> ClientState.blockedCalls snapshot.session state)
             |> Option.defaultValue []
 
-        [ yield renderInspectorTabs frame
-
-          if not actions.IsEmpty then
+        [ if not actions.IsEmpty then
               yield buttons actions
 
           for heading, rows in sections state do
@@ -255,6 +297,4 @@ module internal StatusPanel =
                        |> List.map (fun call ->
                            call.call,
                            (call.target.name, emphasized call.call),
-                           fun () -> dispatch (ClientAction.OpenCall call.call)))
-
-          yield renderMenuHint frame "←→ switch tab · Esc back" ]
+                           fun () -> dispatch (ClientAction.OpenCall call.call))) ]

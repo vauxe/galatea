@@ -115,6 +115,7 @@
     <Compile Include="Tui/State/ClientRequests.fs" />
     <Compile Include="Tui/State/ClientReads.fs" />
     <Compile Include="Tui/State/ClientState.fs" />
+    <Compile Include="Tui/State/QuickSetup.fs" />
     <Compile Include="Tui/State/ClientDrafts.fs" />
     <Compile Include="Tui/State/ClientChannels.fs" />
     <Compile Include="Tui/State/ClientManagementReplies.fs" />

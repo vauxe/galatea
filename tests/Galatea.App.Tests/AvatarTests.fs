@@ -3308,7 +3308,7 @@ let tests =
 
                             do!
                                 waitFor "Config with live backdrop" (fun () ->
-                                    device.Contains "◂Config▸" && device.Contains "AAAAAAAA")
+                                    device.Contains "◇ Config" && device.Contains "AAAAAAAA")
 
                             device.Resize(136, 38)
 
@@ -3316,16 +3316,16 @@ let tests =
                                 waitFor "full resize with Config" (fun () ->
                                     renderer.Request.Columns = 136
                                     && renderer.Request.Rows = 38
-                                    && device.Contains "◂Config▸")
+                                    && device.Contains "◇ Config")
 
                             device.Push "\u001bv"
 
                             do!
                                 waitFor "Config hidden" (fun () ->
-                                    device.Contains "Esc show UI" && not (device.Contains "◂Config▸"))
+                                    device.Contains "Esc show UI" && not (device.Contains "◇ Config"))
 
                             device.Push "\u001b"
-                            do! waitFor "Config restored" (fun () -> device.Contains "◂Config▸")
+                            do! waitFor "Config restored" (fun () -> device.Contains "◇ Config")
                             device.Push "\u001b"
                             do! waitFor "Config closed" (fun () -> device.Contains "Message Galatea")
                         })
@@ -4361,7 +4361,7 @@ let tests =
                                                             (fun () ->
                                                                 liveRenderer.Request.State.Mode = AvatarRenderMode.Braille
                                                                 && presentation.ScreenContains "⣿⣿⣿⣿"
-                                                                && presentation.ScreenContains "◂Config▸")
+                                                                && presentation.ScreenContains "◇ Config")
 
                                                     Expect.equal
                                                         (savedAvatar () |> Option.map _.Display)

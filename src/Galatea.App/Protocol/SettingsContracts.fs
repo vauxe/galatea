@@ -290,11 +290,17 @@ type ProjectSettings =
       model: string
       reasoning_effort: string option }
 
+type ProviderReadiness =
+    { credential_present: bool
+      status: string }
+
 type SettingsSnapshot =
     { version: string
       saved: ProviderSettings option
       config: ConfigDto
       provider_models: Map<string, string list>
+      provider_readiness: Map<string, ProviderReadiness>
+      preset_env_present: string list
       project: ProjectSettings option
       model_choices: string list
       reasoning_choices: string list
@@ -302,5 +308,7 @@ type SettingsSnapshot =
       notices: string list option }
 
 module internal SettingsSnapshot =
+    let chatGptAuthPreset = "CHATGPT_AUTH_FILE"
+
     let noModelNotice =
         "No model is configured. Open /config to choose a provider and model."

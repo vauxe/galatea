@@ -314,11 +314,11 @@ let tests =
                                         task {
                                             do! shown presentation token "Loading"
 
-                                            let tabRow () =
-                                                presentation.Bounds "settings:button:tab:settings" |> Option.map _.Y
+                                            let headerRow () =
+                                                presentation.Bounds "settings:entry:settings-filter" |> Option.map _.Y
 
                                             let! loadingBounds =
-                                                presentation.WaitForBounds("settings:button:tab:settings", token)
+                                                presentation.WaitForBounds("settings:entry:settings-filter", token)
 
                                             let loadingY = Some loadingBounds.Y
                                             do! replace settled
@@ -326,7 +326,7 @@ let tests =
 
                                             return
                                                 Expect.equal
-                                                    (tabRow ())
+                                                    (headerRow ())
                                                     loadingY
                                                     "the response leaves each control in place"
                                         }
@@ -514,7 +514,7 @@ let tests =
                         |> receive (Notification.Task toolTask)
 
                     let opened, effects =
-                        ClientTransition.update (ClientEvent.Act(ClientAction.SwitchPanel PanelKind.Status)) state
+                        ClientTransition.update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) state
 
                     let id =
                         effects
@@ -562,10 +562,10 @@ let tests =
                                 [ "reviewer"
                                   "read-write"
                                   "14087"
-                                  "32123 ms"
-                                  "123456 bytes"
-                                  "98765 bytes"
-                                  "54321 bytes"
+                                  "32s"
+                                  "120.6 KiB"
+                                  "96.5 KiB"
+                                  "53 KiB"
                                   "1 running"
                                   "2 queued"
                                   "19 turn steps"
@@ -816,7 +816,7 @@ let tests =
                             presentation.Push "\u001b[B\u001b[B\u001b[B\r"
                             do! shown presentation token "Allowed tools · 1 selected"
                             do! shown presentation token "Search tools…"
-                            do! absent presentation token "◂Config▸"
+                            do! absent presentation token "Filter…"
                             do! presentation.TabToMetric(toolsKey, token)
                             presentation.Push "\r\u001b[B "
                             do! shown presentation token "[✓] file.write"
@@ -833,8 +833,8 @@ let tests =
                                 [ []; [ "file.write" ] ]
                                 "a rapid second toggle uses the pending allowlist"
 
-                            do! click presentation token (PanelControlKey.button PanelKind.Tools PanelButton.Back)
-                            do! shown presentation token "◂Config▸"
+                            presentation.Push "\u001b"
+                            do! shown presentation token "Filter…"
                             let returned, _ = snapshot ()
 
                             Expect.equal
@@ -1186,7 +1186,7 @@ let tests =
 
                                     let status =
                                         ClientTransition.update
-                                            (ClientEvent.Act(ClientAction.SwitchPanel PanelKind.Status))
+                                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
                                             state
                                         |> fst
 

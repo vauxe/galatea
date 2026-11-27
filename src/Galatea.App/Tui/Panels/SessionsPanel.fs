@@ -160,7 +160,7 @@ module internal SessionsPanel =
 
         footerButtons
 
-    let view (frame: PanelRenderFrame) header (browser: SessionBrowserState) =
+    let view (frame: PanelRenderFrame) (browser: SessionBrowserState) =
         let state = frame.state
         let panel = frame.panel
         let width = frame.width
@@ -238,8 +238,7 @@ module internal SessionsPanel =
           let hint = renderMenuHint frame "↑↓ chats · Enter search or open · Esc back"
 
           let usedRows =
-              (searchBox :: actions :: hint :: header)
-              |> List.sumBy (fun row -> UiMeasure.height row width)
+              [ searchBox; actions ] |> List.sumBy (fun row -> UiMeasure.height row width)
 
           let sessionListHeight = max 1 (height - usedRows)
 

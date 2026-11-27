@@ -42,22 +42,31 @@ module internal UiDefaults =
             target.Bind(KeyPress.Of Key.Down, (fun () -> target.Focus.FocusVertical 1))
             target.Click <- Some(fun _ -> spec.Activate())
         | Scroll _ when key <> "" ->
-            target.Wheel <-
-                Some(fun delta _ ->
-                    match node.Children with
-                    | child :: _ ->
-                        let maximum = max 0 (child.Bounds.Height - node.Bounds.Height)
+            let scroll delta =
+                match node.Children with
+                | child :: _ ->
+                    let maximum = max 0 (child.Bounds.Height - node.Bounds.Height)
 
-                        updateInteraction (fun state ->
-                            let current = state.View.Scrolls |> Map.tryFind key |> Option.defaultValue 0
-                            let next = max 0 (min maximum (current + delta))
+                    updateInteraction (fun state ->
+                        let current = state.View.Scrolls |> Map.tryFind key |> Option.defaultValue 0
+                        let next = max 0 (min maximum (current + delta))
 
-                            if next = current then
-                                state
-                            else
-                                { state with
-                                    View = state.View.WithManualScroll(key, next) })
-                    | [] -> ())
+                        if next = current then
+                            state
+                        else
+                            { state with
+                                View = state.View.WithManualScroll(key, next) })
+                | [] -> ()
+
+            target.Wheel <- Some(fun delta _ -> scroll delta)
+
+            if element.Focusable then
+                for keyPress, delta in
+                    [ Key.Up, -1
+                      Key.Down, 1
+                      Key.PageUp, -(max 1 (node.Bounds.Height - 1))
+                      Key.PageDown, max 1 (node.Bounds.Height - 1) ] do
+                    target.Bind(KeyPress.Of keyPress, fun () -> scroll delta)
         | ListBox spec when not spec.Items.IsEmpty ->
             let current () =
                 (interaction ()).View.ListIndex(key, spec)

@@ -387,6 +387,8 @@ type Element =
         /// A named area for focus navigation, such as "composer".
         Region: string
         FocusScope: bool
+        Focusable: bool
+        PointerTransparent: bool
         /// Exclude from `FocusVertical` unless no other target exists in that direction.
         SkipVerticalNavigation: bool
         Width: Size
@@ -442,6 +444,8 @@ module Ui =
           Key = ""
           Region = ""
           FocusScope = false
+          Focusable = false
+          PointerTransparent = false
           SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
@@ -534,6 +538,12 @@ module Ui =
 
     let listBox spec = element (ListBox spec)
     let editor spec = element (Edit spec)
+
+    let pointerTransparent (element: Element) =
+        { element with
+            PointerTransparent = true }
+
+    let focusable (element: Element) = { element with Focusable = true }
 
     let scroll child =
         { element (Scroll child) with

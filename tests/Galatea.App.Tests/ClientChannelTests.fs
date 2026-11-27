@@ -261,7 +261,7 @@ let private unitTests =
               let snapshot = room [ human "me" ]
               let drawer, effects = act (ClientAction.OpenPanel PanelKind.Channels) (baseState ())
               let id = channelRequest (ChannelRequest.List(None, 16)) effects
-              let back = PanelControlKey.button PanelKind.Channels PanelButton.Back
+              let back = PanelControlKey.scroll PanelKind.Channels PanelScroll.Content
 
               let newGroup =
                   PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel ChannelKind.Group)
@@ -470,14 +470,14 @@ let private unitTests =
               Expect.isSome (ClientState.userApprovalCall id initial) "fixture has a colliding call"
 
               Expect.isTrue
-                  (TerminalClientView.questionIsApproval (Some privateApproval) initial)
+                  (PanelControls.questionIsApproval (Some privateApproval) initial)
                   "private question is an approval"
 
               let prompt = question id "Authorize this suggestion?" [ "Deny"; "Approve once" ]
               let opened, _ = enter (room [ waiting "reviewer" prompt ]) initial
 
               Expect.isFalse
-                  (TerminalClientView.questionIsApproval (Some privateApproval) opened)
+                  (PanelControls.questionIsApproval (Some privateApproval) opened)
                   "the dock uses the active channel prompt even when the private approval shares its ID"
 
           testCase "dismissed Question dock opens on a new member's question and keeps the answer footer"
@@ -2252,9 +2252,8 @@ let private managementJourney =
                                       do! peer.Notify(Notification.ChannelDeleted "room", token)
                                       do! terminal.WaitFor("This channel was deleted.", token)
                                       do! terminal.WaitForNoBounds(saveMember, token)
-                                      do! activate "channel-detail:button:back"
-                                      do! terminal.WaitFor("Manage channel", token)
-                                      do! activate "channel-detail:button:back"
+                                      terminal.Push "\u0003\u0003"
+                                      do! terminal.WaitForNoBounds("channel-detail:scroll:content", token)
 
                                       do! activate "channels:button:detail:new-dm"
 

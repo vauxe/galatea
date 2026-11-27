@@ -49,6 +49,7 @@ type ChannelMemberSource =
 /// Closed page identity. Keys are emitted only for terminal controls and display.
 [<RequireQualifiedAccess>]
 type PanelKind =
+    | QuickSetup
     | Settings
     | SettingsDetail
     | Profiles
@@ -78,6 +79,7 @@ type PanelKind =
 
     member this.key =
         match this with
+        | PanelKind.QuickSetup -> "quick-setup"
         | PanelKind.Settings -> "settings"
         | PanelKind.SettingsDetail -> "settings-detail"
         | PanelKind.Profiles -> "profiles"
@@ -104,12 +106,6 @@ type PanelKind =
         | PanelKind.Close -> "close"
         | PanelKind.Leave -> "leave"
         | PanelKind.Rewind -> "rewind"
-
-module internal InspectorDeck =
-    let tabs =
-        [| PanelKind.Status, "Status"
-           PanelKind.Context, "Context"
-           PanelKind.Settings, "Config" |]
 
 [<RequireQualifiedAccess>]
 type PanelListSlot =
@@ -616,7 +612,6 @@ type PanelButton =
     | StepWaitingMember of direction: int
     | OpenMemberSession
     | CancelMemberTurn
-    | Back
     | RefreshMetadata
     | CloseSession
     | MoreResults
@@ -649,9 +644,6 @@ type PanelButton =
     | PathAllFiles
     | PathSelectFolder
     | PathClear
-    | Tab of PanelKind
-    | CompactContext
-    | ManageTools
     | LoadPartText of string * int
     | CopyPartText of string * int
     | RestoreRecovered of string
@@ -703,7 +695,6 @@ type PanelButton =
                 "detail:next-member"
         | PanelButton.OpenMemberSession -> "detail:open-member-session"
         | PanelButton.CancelMemberTurn -> "detail:cancel-member-turn"
-        | PanelButton.Back -> "back"
         | PanelButton.RefreshMetadata -> "refresh-metadata"
         | PanelButton.CloseSession -> "close-session"
         | PanelButton.MoreResults -> "more-results"
@@ -726,8 +717,6 @@ type PanelButton =
         | PanelButton.FollowUpParent -> "follow-up-parent"
         | PanelButton.MoreSessions -> "more-sessions"
         | PanelButton.OpenParent -> "open-parent"
-        | PanelButton.CompactContext -> "compact-context"
-        | PanelButton.ManageTools -> "manage-tools"
         | PanelButton.MoreCapabilities -> "more-capabilities"
         | PanelButton.RefreshCapabilities -> "refresh-capabilities"
         | PanelButton.KeepWork -> "keep-work"
@@ -738,7 +727,6 @@ type PanelButton =
         | PanelButton.PathAllFiles -> "path-all-files"
         | PanelButton.PathSelectFolder -> "path-select-folder"
         | PanelButton.PathClear -> "path-clear"
-        | PanelButton.Tab(panel) -> "tab:" + panel.key
         | PanelButton.LoadPartText(id, index) -> "load-part-text:" + id + ":" + string<int> index
         | PanelButton.CopyPartText(id, index) -> "copy-part-text:" + id + ":" + string<int> index
         | PanelButton.RestoreRecovered id -> "restore-recovered:" + id

@@ -7,7 +7,10 @@ type ClientCommand =
 
 module ClientCommands =
     let root =
-        [ { name = "clear"
+        [ { name = "setup"
+            purpose = "Connect a provider and model"
+            action = ClientAction.OpenPanel PanelKind.QuickSetup }
+          { name = "clear"
             purpose = "Start a new chat"
             action = ClientAction.NewSession "" }
           { name = "resume"

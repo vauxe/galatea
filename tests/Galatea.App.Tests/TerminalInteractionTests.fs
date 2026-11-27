@@ -1878,17 +1878,19 @@ let tests =
                                             presentation.Push "\u001b[27u"
                                             do! wait "Esc Esc rewind"
                                             presentation.Push "\u001b[27u"
-                                            do! wait "Restore a prior prompt to the composer"
+                                            do! wait "Restore a prior prompt to the"
+                                            do! wait "composer"
                                             presentation.Push "\u001b"
 
                                             do!
                                                 presentation.WaitForAbsent(
-                                                    "Restore a prior prompt to the composer",
+                                                    "Restore a prior prompt",
                                                     cancellation.Token
                                                 )
 
                                             presentation.Push "\u001b[27u\u001b[27u"
-                                            do! wait "Restore a prior prompt to the composer"
+                                            do! wait "Restore a prior prompt to the"
+                                            do! wait "composer"
                                             presentation.Push "\u001b[D"
 
                                             presentation.Push "\r"
@@ -1977,11 +1979,15 @@ let tests =
                                                 "empty-composer exit preserves pending recovery"
 
                                             let! _ =
-                                                presentation.WaitForBounds("notice:button:back", cancellation.Token)
+                                                presentation.WaitForBounds("notice:scroll:content", cancellation.Token)
 
                                             presentation.Push "\u001b"
 
-                                            do! presentation.WaitForNoBounds("notice:button:back", cancellation.Token)
+                                            do!
+                                                presentation.WaitForNoBounds(
+                                                    "notice:scroll:content",
+                                                    cancellation.Token
+                                                )
 
                                             do! presentation.TabToRegion("composer", cancellation.Token)
                                             presentation.Push "\u001b[27u\u001b[27u"
@@ -2113,7 +2119,7 @@ let tests =
 
 
                                             presentation.Push "\u0010status\r"
-                                            do! presentation.WaitFor("◂Status▸", cancellation.Token)
+                                            do! presentation.WaitFor("◇ Status", cancellation.Token)
 
                                             let! statusRequest =
                                                 expectRequest
@@ -2372,11 +2378,7 @@ let tests =
                                     (Notification.Settings(Request.id settings, SettingsFixtures.unconfigured))
                                     cancellation.Token
 
-                            do!
-                                presentation.WaitFor(
-                                    "No model configured · press Ctrl+P or type /config",
-                                    cancellation.Token
-                                )
+                            do! presentation.WaitFor("No model configured · Enter or /setup", cancellation.Token)
 
                             let! awaited85 = presentation.WaitForBounds("footer.details", cancellation.Token)
                             awaited85 |> ignore
@@ -2399,7 +2401,7 @@ let tests =
 
                             let titleCell =
                                 presentation.Cell(
-                                    footer.IndexOf("No model configured", StringComparison.Ordinal),
+                                    footer.IndexOf("No model configured · Enter or /setup", StringComparison.Ordinal),
                                     footerY
                                 )
                                 |> Option.get
@@ -2448,7 +2450,11 @@ let tests =
                                 (Some(2, inputY))
                                 "the terminal cursor sits at the insertion point"
 
-                            Expect.stringContains footer "No model configured" "the datum prioritizes the active notice"
+                            Expect.stringContains
+                                footer
+                                "No model configured · Enter or /setup"
+                                "the datum prioritizes the active notice"
+
                             Expect.isFalse (horizon.Contains "Menu") "horizon has no menu labels"
                             presentation.Push("draft")
                             do! presentation.WaitFor("draft", cancellation.Token)
@@ -2615,14 +2621,14 @@ let tests =
                             presentation.Push("\u0010Rename")
                             do! presentation.WaitFor("❯ rename", cancellation.Token)
                             presentation.Push("\r")
-                            do! presentation.WaitFor("╭─ Title ─", cancellation.Token)
+                            do! presentation.WaitFor("Title:", cancellation.Token)
                             do! presentation.TabToMetric("rename:entry:title", cancellation.Token)
 
                             let inlineBounds () =
                                 let backBounds =
-                                    presentation.Bounds "rename:button:back"
+                                    presentation.Bounds "rename:heading"
                                     |> Option.defaultWith (fun () ->
-                                        failtestf "Rename form lacks Back button: %s" presentation.Screen)
+                                        failtestf "Rename form lacks embedded heading: %s" presentation.Screen)
 
                                 let submitBounds =
                                     presentation.Bounds "rename:button:rename"
@@ -3169,7 +3175,7 @@ let tests =
                                 do! waitKvRow "Title" "Child analysis"
                                 do! waitKvRow "Session" "child-id"
                                 presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("◂Status▸", cancellation.Token)
+                                do! presentation.WaitForAbsent("◇ Status", cancellation.Token)
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
                                 do!

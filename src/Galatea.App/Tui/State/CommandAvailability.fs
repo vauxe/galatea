@@ -26,9 +26,7 @@ module CommandAvailability =
         | ActiveSurface.Channel _,
           (ClientAction.AskSideQuestion _ | ClientAction.CompactContext _ | ClientAction.CyclePermissionMode | ClientAction.TogglePlanMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
             Some "Available in a private Session."
-        | ActiveSurface.Channel _, (ClientAction.OpenPanel panel | ClientAction.SwitchPanel panel) when
-            privatePanel panel
-            ->
+        | ActiveSurface.Channel _, ClientAction.OpenPanel panel when privatePanel panel ->
             Some "Available in a private Session."
         | ActiveSurface.Channel _, (ClientAction.RestoreRecovered id | ClientAction.CopyRecovered id) when
             match state.drafts.TryFind id with

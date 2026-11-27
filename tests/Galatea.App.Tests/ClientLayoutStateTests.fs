@@ -89,7 +89,7 @@ let tests =
         "client layout state"
         [ testList
               "unit"
-              [ testCase "drawers use full pane width and grow upward from the bottom"
+              [ testCase "Standard Sheets keep fixed heights and Compact Docks leave the composer visible"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "first"
 
@@ -140,24 +140,24 @@ let tests =
 
                     for width, height in [ 80, 24; 126, 40 ] do
                         let compact = frame width height picker
-                        let drawer = bounds "inspector.sheet" compact
-                        let rule = bounds "drawer.divider" compact
+                        let drawer = bounds "compact.dock" compact
+                        let rule = bounds "model-picker:heading" compact
                         let transcript = bounds "conversation" compact
 
                         Expect.equal
                             (drawer.X, drawer.Width, drawer.Y + drawer.Height)
-                            (0, width, height)
-                            "the drawer fills the pane width and ends on the last row"
+                            (0, width, (bounds ComposerControl.Editor.key compact).Y - 1)
+                            "the dock fills the pane width and ends on the last row"
 
-                        Expect.isTrue (drawer.Height >= 10 && drawer.Height <= 14) "the populated picker stays compact"
+                        Expect.isTrue (drawer.Height > 0 && drawer.Height <= 12) "the populated picker stays compact"
 
                         Expect.equal
                             (rule.X, rule.Width, rule.Height, rule.Y)
-                            (0, width, 1, drawer.Y - 1)
+                            (0, width, 1, drawer.Y)
                             "one full-width divider is immediately above the drawer"
 
                         Expect.isTrue
-                            (transcript.Height > 0 && transcript.Y + transcript.Height <= rule.Y)
+                            (transcript.Height > 0 && transcript.Y + transcript.Height <= drawer.Y)
                             "the transcript still has reading rows above the divider"
 
                         Expect.equal
@@ -165,7 +165,9 @@ let tests =
                             2
                             "the drawer has two horizontal padding cells"
 
-                        Expect.isNone (find ComposerControl.Editor.key compact) "the composer has no drawer entry point"
+                        Expect.isSome
+                            (find ComposerControl.Editor.key compact)
+                            "the composer remains visible behind the focus trap"
 
                     let config =
                         initial
@@ -192,13 +194,13 @@ let tests =
                         "Config spans the backdrop"
 
                     Expect.isTrue
-                        (drawer.Height > (bounds "inspector.sheet" (frame 126 40 picker)).Height)
+                        (drawer.Height > (bounds "compact.dock" (frame 126 40 picker)).Height)
                         "Config grows beyond the compact model drawer"
 
                     let narrow = frame 90 40 config
                     Expect.equal (bounds "test.stage" narrow).Width 90 "the backdrop stays active under compact Config"
                     let short = frame 80 12 config |> bounds "inspector.sheet"
-                    Expect.equal (short.Y, short.Height) (1, 11) "a tall drawer stops below the separator"
+                    Expect.equal (short.Y, short.Height) (0, 12) "a tall drawer stops below the separator"
 
                 testCase "the full backdrop is bright in the empty center and frosted only where covered"
                 <| fun () ->

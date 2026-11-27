@@ -151,6 +151,18 @@ module internal ClientState =
 
     let conversation state = state.conversations[state.selected]
 
+    let modelUnconfigured (state: ClientSnapshot) =
+        let view = conversation state
+
+        state.connected
+        && (state.conversationDefaults
+            |> Option.exists (fun settings ->
+                view.session.IsNone
+                && (view.model.IsNone || view.provider.IsNone)
+                && settings.saved.IsNone
+                && (settings.project
+                    |> Option.forall (fun project -> project.workdir <> view.workdir))))
+
     let permissionMode settings (state: ClientSnapshot) =
         let defaults = settings |> Option.orElse state.conversationDefaults
         let view = conversation state
@@ -560,7 +572,8 @@ module internal ClientState =
     let sendRequest context request (state: ClientSnapshot) =
         let view =
             match request, context with
-            | Request.Settings(_, SettingsRequest.Update _), RequestContext.DetailSettingsSave _ ->
+            | Request.Settings(_, SettingsRequest.Update _),
+              (RequestContext.DetailSettingsSave _ | RequestContext.QuickSetupSave _) ->
                 state.panel |> Option.map _.scope
             | Request.Settings(_, SettingsRequest.Update _), _
             | _, RequestContext.Configuration -> None

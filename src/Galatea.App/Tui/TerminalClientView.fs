@@ -515,99 +515,21 @@ module internal TerminalClientView =
         else
             scrim content
 
-    let internal questionIsApproval question (snapshot: ClientSnapshot) =
-        let visible =
-            match snapshot.active with
-            | ActiveSurface.Channel _ -> ClientChannels.currentQuestion snapshot |> Option.map (fun (_, _, q) -> q)
-            | ActiveSurface.Session _ -> question
-
-        visible |> Option.exists QuestionSnapshot.isApproval
-
-    let private workPane
-        (inputs: FrameInputs)
-        (snapshot: ClientSnapshot)
-        columns
-        effectiveWorkRows
-        dockedGateRows
-        conversationRows
-        scrim
-        panelWidget
-        drawer
-        conversationView
-        =
-        let escape () = inputs.dispatch ClientAction.Escape
-
-        let renderPanel (panel: ClientPanel) content =
-            let content =
-                if not (TerminalPanels.isSelfScrolling panel.name) then
-                    Ui.scroll content
-                    |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.Content)
-                    |> Ui.fill
-                    |> Ui.bind (fun bindings ->
-                        TerminalKeys.configureNavigation bindings
-                        bindAction bindings KeyActionId.PanelDismiss escape)
-                else
-                    content.Fill()
-
-            Ui.vertical [ content ]
-            |> Ui.inRegion FocusRegion.Panel
+    let private workPane effectiveWorkRows dockedGateRows conversationRows scrim dockedGate drawer conversationView =
+        match dockedGate with
+        | Some panel ->
+            Ui.vertical
+                [ if effectiveWorkRows > dockedGateRows then
+                      yield conversationView |> Ui.fill
+                  yield panel |> Ui.key "compact.dock" |> Ui.fixedHeight dockedGateRows |> scrim ]
             |> Ui.fill
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.configureNavigation bindings
-                bindAction bindings KeyActionId.PanelDismiss escape)
-
-        match snapshot.panel with
-        | Some gatePanel when TerminalLayout.isDockedGate gatePanel.name ->
-            if effectiveWorkRows >= 10 then
-                let dividerColor =
-                    if gatePanel.name = PanelKind.Question then
-                        let isApproval =
-                            match gatePanel.state with
-                            | PanelState.Question question -> questionIsApproval question snapshot
-                            | _ -> false
-
-                        if isApproval then
-                            inputs.palette.SecondaryAccent
-                        else
-                            inputs.palette.Attention
-                    else
-                        inputs.palette.Hairline
-
-                let divider =
-                    Ui.spans
-                        Clip
-                        [ [ Ui.span (String.replicate (max 1 columns) "─") (TerminalTheme.foreground dividerColor) ] ]
-                    |> Ui.fixedHeight 1
-
-                Ui.vertical
-                    [ conversationView |> Ui.fill
-                      divider
-                      Ui.pad 1 1 0 0 (renderPanel gatePanel (panelWidget gatePanel))
-                      |> Ui.fixedHeight dockedGateRows
-                      |> scrim ]
-                |> Ui.fill
-            else
-                renderPanel gatePanel (panelWidget gatePanel) |> scrim
         | _ ->
             match drawer with
-            | Some(active, panel, rows) ->
-                let divider =
-                    Ui.spans
-                        Clip
-                        [ [ Ui.span (String.replicate columns "─") (TerminalTheme.foreground inputs.palette.Hairline) ] ]
-                    |> Ui.key "drawer.divider"
-                    |> Ui.fixedHeight 1
-
+            | Some(_, panel, rows) ->
                 Ui.vertical
                     [ if conversationRows > 0 then
-                          conversationView
-                      divider
-                      renderPanel active panel
-                      |> Ui.pad 2 2 0 0
-                      |> Ui.key "inspector.sheet"
-                      |> Ui.focusScope
-                      |> Ui.fixedHeight rows
-                      |> scrim ]
+                          yield conversationView |> Ui.fill
+                      yield panel |> Ui.key "inspector.sheet" |> Ui.fixedHeight rows |> scrim ]
                 |> Ui.fill
             | None -> conversationView
 
@@ -717,8 +639,13 @@ module internal TerminalClientView =
         let cardSurface = if backdropActive then Some scrim else None
 
         let conversationWidget =
-            if backdropActive && emptyLanding then
-                Ui.empty |> Ui.fill
+            if emptyLanding && (ClientState.conversation snapshot).session.IsNone then
+                let landing = ConversationView.landing inputs.palette snapshot
+
+                if backdropActive then
+                    Ui.pointerTransparent landing
+                else
+                    landing
             else
                 conversationWidget inputs snapshot backdropActive
 
@@ -726,7 +653,7 @@ module internal TerminalClientView =
 
         let effectiveWorkRows = max 1 layout.workRows
 
-        let dockedGateRows =
+        let dockedGateLimit =
             match snapshot.panel with
             | Some panel when
                 panel.name = PanelKind.Rename
@@ -742,8 +669,8 @@ module internal TerminalClientView =
             | Some panel when TerminalLayout.isBottomSheet panel.name -> Some panel
             | _ -> None
 
-        let drawerWidth = max 1 (columns - 4)
-        let drawerLimit = TerminalLayout.drawerHeight lines layout.headerRows lines
+        let drawerWidth = columns
+        let drawerLimit = TerminalLayout.sheetHeight (max 0 (lines - layout.headerRows))
 
         let panelWidget (panel: ClientPanel) =
             let width =
@@ -755,7 +682,7 @@ module internal TerminalClientView =
 
             let height =
                 match TerminalLayout.panelSurface panel.name with
-                | PanelSurface.DockedGate -> dockedGateRows
+                | PanelSurface.DockedGate -> dockedGateLimit
                 | PanelSurface.BottomSheet -> drawerLimit
                 | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
                 | PanelSurface.InlineShortcuts -> layout.shortcutRows
@@ -770,22 +697,28 @@ module internal TerminalClientView =
                 inputs.currentReader
                 inputs.prepareReader
 
+        let dockedGate =
+            match snapshot.panel with
+            | Some panel when TerminalLayout.isDockedGate panel.name -> Some(panelWidget panel)
+            | _ -> None
+
+        let dockedGateRows =
+            dockedGate
+            |> Option.map (fun panel -> UiMeasure.height panel columns)
+            |> Option.defaultValue 0
+
         let drawer =
             bottomSheetPanel
             |> Option.map (fun panel ->
                 let content = panelWidget panel
 
-                let rows =
-                    if panel.name = PanelKind.PathPicker then
-                        drawerLimit
-                    else
-                        TerminalLayout.drawerHeight lines layout.headerRows (UiMeasure.height content drawerWidth)
+                let rows = drawerLimit
 
                 panel, content, rows)
 
         let conversationRows =
             drawer
-            |> Option.map (fun (_, _, rows) -> lines - layout.headerRows - 1 - rows)
+            |> Option.map (fun (_, _, rows) -> max 0 (lines - layout.headerRows - rows))
             |> Option.defaultValue effectiveWorkRows
 
         let conversationView =
@@ -800,17 +733,7 @@ module internal TerminalClientView =
                 conversationWidget
 
         let content =
-            workPane
-                inputs
-                snapshot
-                columns
-                effectiveWorkRows
-                dockedGateRows
-                conversationRows
-                scrim
-                panelWidget
-                drawer
-                conversationView
+            workPane effectiveWorkRows dockedGateRows conversationRows scrim dockedGate drawer conversationView
 
         let screen =
             ClientBottomPane.render

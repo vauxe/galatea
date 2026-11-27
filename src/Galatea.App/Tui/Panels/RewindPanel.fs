@@ -78,7 +78,7 @@ module internal RewindPanel =
 
         [ if compact then
               yield text headline
-              yield text description
+              yield mutedNote frame description
           else
               yield renderBlastRadiusBanner frame headline description
               yield renderSectionHeader frame "Select a prompt"

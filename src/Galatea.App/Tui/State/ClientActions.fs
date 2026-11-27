@@ -208,7 +208,7 @@ module internal ClientActions =
 
         let state =
             match name, state.active with
-            | PanelKind.Settings, ActiveSurface.Channel _ ->
+            | (PanelKind.Settings | PanelKind.QuickSetup), ActiveSurface.Channel _ ->
                 { state with
                     active = ActiveSurface.Session state.lastSession
                     channelReturn = None }
@@ -255,6 +255,7 @@ module internal ClientActions =
             | PanelKind.Sessions ->
                 let query = sessionQuery panel
                 actQuerySessions query next
+            | PanelKind.QuickSetup
             | PanelKind.Settings
             | PanelKind.ModelPicker when next.connected ->
                 let request = SettingsRequest.Get None
@@ -283,11 +284,6 @@ module internal ClientActions =
                 | _ -> state
 
             openPanel ClientPanels.openPanel page state
-
-    let actSwitchPanel name state =
-        match PanelState.tryCreate name with
-        | None -> state, []
-        | Some page -> openPanel ClientPanels.switch page state
 
     let actOpenModelSettings = actOpenPanel PanelKind.ModelPicker
 

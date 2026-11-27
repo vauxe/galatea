@@ -16,6 +16,10 @@ module internal ModelPickerPanel =
         let act action =
             renderDispatch frame (ClientAction.ModelPicker action)
 
+        let noProviders =
+            settings
+            |> Option.exists (fun settings -> SettingFields.providerChoices (Some settings) |> List.isEmpty)
+
         let providers =
             match SettingFields.providerChoices settings with
             | [] -> [ activeProvider ]
@@ -81,8 +85,17 @@ module internal ModelPickerPanel =
 
         let value = if effort = "" then "default" else effort
 
-        [ yield modelList
-          yield renderMenuHint frame ("Reasoning effort  ◂ " + value + " ▸")
+        [ if noProviders then
+              yield
+                  renderList
+                      frame
+                      [ "quick-setup",
+                        "Quick setup…",
+                        fun () -> renderDispatch frame (ClientAction.OpenPanel PanelKind.QuickSetup) ]
+          else
+              yield modelList
+          if not noProviders then
+              yield renderMenuHint frame ("Reasoning effort  ◂ " + value + " ▸")
 
           if editing then
               let custom = ClientEditors.pageText panel PanelField.CustomModel ""

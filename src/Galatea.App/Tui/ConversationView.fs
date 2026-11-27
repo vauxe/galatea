@@ -6,6 +6,70 @@ open System
 open Galatea.Terminal
 
 module ConversationView =
+    let private workspaceName (workspace: string) =
+        let trimmed = workspace.TrimEnd('/', '\\')
+
+        if String.IsNullOrWhiteSpace trimmed then
+            workspace
+        else
+            match System.IO.Path.GetFileName trimmed with
+            | null
+            | "" -> trimmed
+            | name -> name
+
+
+    let internal landing (palette: TerminalPalette) (snapshot: ClientSnapshot) =
+        let view = ClientState.conversation snapshot
+
+        let inherited = ClientState.draft snapshot view.workdir
+        let model = view.model |> Option.orElse inherited.model
+        let effort = view.effort |> Option.orElse inherited.effort
+
+        let lines =
+            [ "◇ Galatea", palette.Accent
+              DisplayText.sanitize true None (workspaceName view.workdir)
+              + (ClientState.gitBranch snapshot
+                 |> Option.map (fun branch -> " · ⌥ " + branch)
+                 |> Option.defaultValue ""),
+              palette.Muted
+              match model with
+              | Some model ->
+                  model
+                  + (effort |> Option.map (fun effort -> " · " + effort) |> Option.defaultValue "")
+                  + " · "
+                  + (ClientState.permissionMode None snapshot).key,
+                  palette.Foreground
+              | None when ClientState.modelUnconfigured snapshot ->
+                  "No model configured. …standing by.", palette.Attention
+                  "Press Enter or /setup (or edit ~/.galatea/config.json).", palette.Muted
+              | None ->
+                  (if snapshot.connected then
+                       "Loading model settings…"
+                   else
+                       "Offline · reconnect to load settings"),
+                  palette.Muted
+              "/ commands · @ files · ! shell · ? shortcuts", palette.Muted ]
+
+        Ui.canvas
+            { Focusable = true
+              Measure = fun _ -> lines.Length
+              Draw =
+                fun painter ->
+                    let x =
+                        if painter.Width >= 60 then
+                            max 2 ((painter.Width - 64) / 2)
+                        else
+                            1
+
+                    let y = max 0 ((painter.Height - lines.Length) / 2)
+
+                    for index, (line, color) in List.indexed lines do
+                        painter.Write(x, y + index, DisplayText.sanitize true None line, TerminalTheme.foreground color)
+                        |> ignore }
+        |> Ui.key "conversation"
+        |> Ui.inRegion FocusRegion.Conversation
+        |> Ui.fill
+
     let private selected
         (ranges: ((string * TranscriptRegion) * (int * int)) list)
         (row: TranscriptRow)
@@ -129,18 +193,9 @@ module ConversationView =
             Link = link }
 
     let private drawSigil (palette: TerminalPalette) (workspace: string) (painter: Painter) =
-        let mark = "◇  G A L A T E A"
+        let mark = "◇ Galatea"
 
-        let folder =
-            let trimmed = workspace.TrimEnd('/', '\\')
-
-            if String.IsNullOrWhiteSpace trimmed then
-                ""
-            else
-                match System.IO.Path.GetFileName trimmed with
-                | null
-                | "" -> trimmed
-                | name -> name
+        let folder = workspaceName workspace
 
         let hints = "/ commands · @ reference · ! shell"
 

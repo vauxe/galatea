@@ -231,8 +231,8 @@ module internal ClientRuntimeEvents =
 
         let refreshed, effects =
             match next.panel with
-            | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
-                                                                                                          _) } as panel) ->
+            | Some({ state = PanelState.QuickSetup _ | PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
+                                                                                                                                    _) } as panel) ->
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
             | Some { state = PanelState.Status } ->
                 let id, next = requestId next

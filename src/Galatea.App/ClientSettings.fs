@@ -25,6 +25,32 @@ module internal ClientSettings =
           max_tokens = model.maxOutputTokens
           reasoning_effort = model.reasoningEffort }
 
+    let private envPresent name =
+        Environment.GetEnvironmentVariable name |> String.IsNullOrWhiteSpace |> not
+
+    let private readiness (provider: ProviderDefinition) =
+        let present, status =
+            match provider.auth with
+            | ProviderAuth.ApiKeyEnv name ->
+                let present = envPresent name
+
+                present,
+                (if present then
+                     "✓ " + name + " set"
+                 else
+                     "! " + name + " not set")
+            | ProviderAuth.ChatGptAuthFile path ->
+                let present = File.Exists path
+
+                present,
+                (if present then
+                     "✓ Auth file present"
+                 else
+                     "! Auth file not found")
+
+        { credential_present = present
+          status = status + " · authentication not checked" }
+
     let private snapshot loadedMcp (saved: HostConfiguration) version project =
         let configured =
             [ yield! Option.toList saved.model
@@ -50,6 +76,13 @@ module internal ClientSettings =
                   model = model.model
                   reasoning_effort = model.reasoningEffort })
           provider_models = providerModels
+          provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
+          preset_env_present =
+            [ for name in [ "ANTHROPIC_API_KEY"; "OPENAI_API_KEY" ] do
+                  if envPresent name then
+                      yield name
+              if File.Exists(ChatGptCredentials.defaultAuthPath ()) then
+                  yield SettingsSnapshot.chatGptAuthPreset ]
           model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
           reasoning_choices =
             [ "low"; "medium"; "high"; yield! List.choose _.reasoningEffort configured ]

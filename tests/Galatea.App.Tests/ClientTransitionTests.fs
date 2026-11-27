@@ -2450,9 +2450,7 @@ let tests =
                           SkipVerticalNavigation = false }
 
                     let targets =
-                        [ target "settings:button:back" "panel"
-                          target "settings:button:tab:status" "panel"
-                          target "settings:button:tab:settings" "panel"
+                        [ target "settings:scroll:content" "panel"
                           target "settings:entry:settings-filter" "panel"
                           target "settings:list:settings-fields" "panel"
                           target "main:message" "composer" ]

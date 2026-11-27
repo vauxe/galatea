@@ -102,7 +102,8 @@ module internal LeavePanel =
         let button = renderButton frame
         let dispatch = renderDispatch frame
 
-        [ Ui.wrapped "Background tasks are still running. You can reattach later with galatea attach."
+        [ Ui.wrapped "Background tasks are still running."
+          Ui.wrapped "Reattach later with galatea attach."
           Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
           buttons
               [ button PanelButton.KeepWork "Leave running" (fun () -> dispatch (ClientAction.Leave false))

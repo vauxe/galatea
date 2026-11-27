@@ -565,38 +565,29 @@ let private unitTests =
                   (Error "Choose a configured provider.")
                   "the stale model selection is an ordinary refusal"
 
-          testCase "the Inspector has three tabs and commands focus their primary controls"
+          testCase "independent sheets focus their primary controls"
           <| fun () ->
               let initial = ClientState.create "/project" "main"
-
-              Expect.equal
-                  InspectorDeck.tabs
-                  [| PanelKind.Status, "Status"
-                     PanelKind.Context, "Context"
-                     PanelKind.Settings, "Config" |]
-                  "the Inspector shows Status, Context, and Config in order"
-
               let state, _ = act (ClientAction.OpenPanel PanelKind.Status) initial
 
               Expect.equal
                   state.focusOrigin.key
-                  (Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status)))
-                  "Status opens on its tab"
-
-              let filterKey =
-                  Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter)
+                  (Some(PanelControlKey.scroll PanelKind.Status PanelScroll.Content))
+                  "Status owns a reading target"
 
               let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) initial
-              Expect.equal config.focusOrigin.key filterKey "Config opens on Filter"
-              let switched, _ = act (ClientAction.SwitchPanel PanelKind.Settings) state
 
               Expect.equal
-                  switched.focusOrigin.key
-                  (Some(PanelControlKey.button PanelKind.Settings (PanelButton.Tab PanelKind.Settings)))
-                  "switching to Config keeps focus on its tab"
+                  config.focusOrigin.key
+                  (Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter))
+                  "Config opens on Filter"
 
-              let returned, _ = act (ClientAction.SwitchPanel PanelKind.Status) switched
-              Expect.equal returned.focusOrigin.key state.focusOrigin.key "switching back focuses the Status tab"
+              let context, _ = act (ClientAction.OpenPanel PanelKind.Context) initial
+
+              Expect.equal
+                  context.focusOrigin.key
+                  (Some(PanelControlKey.scroll PanelKind.Context PanelScroll.Content))
+                  "Context owns a reading target"
 
               let model, _ = act ClientAction.OpenModelSettings initial
               Expect.equal model.panel.Value.name PanelKind.ModelPicker "Model opens its own picker"

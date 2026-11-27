@@ -6,6 +6,88 @@ open Galatea.Terminal
 open PanelControls
 
 module internal DetailPanels =
+    let quickSetup (frame: PanelRenderFrame) settings (dialect: Galatea.App.Common.ProviderKind) =
+        let dispatch = renderDispatch frame
+        let panel = frame.panel
+        let labelWidth = min 28 (max 14 (frame.width / 3))
+
+        let row label control =
+            Ui.horizontal [ text label |> Ui.fixedWidth labelWidth; control |> Ui.fillWidth ]
+            |> Ui.fixedHeight 1
+
+        let step delta () =
+            dispatch (ClientAction.StepSetupDialect delta)
+
+        let save () = dispatch ClientAction.SaveQuickSetup
+
+        let dialectControl =
+            renderButton frame (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind)) dialect.key (step 1)
+            |> Ui.bind (fun bindings ->
+                bindings.Bind(KeyPress.Of Key.Left, step -1)
+                bindings.Bind(KeyPress.Of Key.Right, step 1)
+                bindings.Bind(KeyPress.Of Key.Space, step 1)
+                bindings.Bind(KeyPress.Of Key.Enter, save))
+
+        let entry field label placeholder =
+            let key = PanelField.Default field
+
+            let editor =
+                ClientEditors.pageEditor panel key (QuickSetup.seed settings dialect field)
+
+            let change next =
+                renderChangePage frame (PanelAction.SetField(key, next))
+
+            let control =
+                Ui.editor
+                    { Editor = editor
+                      OnChange = change
+                      Prompt = "▸ "
+                      PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                      Placeholder = placeholder
+                      Wrap = false
+                      Multiline = false
+                      MinimumRows = 1
+                      MaximumRows = 1 }
+                |> Ui.key (PanelControlKey.entry panel.name key)
+                |> Ui.bind (fun bindings ->
+                    renderConfigurePanelEditor frame editor change bindings
+                    TerminalKeys.configureEditorAccept save bindings
+                    bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
+                    bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
+
+            row label control
+
+        let status, ready = QuickSetup.credentialStatus panel dialect settings
+
+        [ row "Dialect" dialectControl
+          entry SettingField.Provider "Provider name" ""
+          entry SettingField.Model "Model ID" "Enter a model ID"
+          if dialect = Galatea.App.Common.ProviderKind.ChatGpt then
+              entry SettingField.AuthFile "Auth file" "Default ChatGPT registration"
+          else
+              entry SettingField.KeyEnvironment "API key variable" "Environment variable name"
+          Ui.spans
+              Wrap
+              [ [ Ui.span
+                      status
+                      (TerminalTheme.foreground (
+                          if ready then
+                              frame.palette.Muted
+                          else
+                              frame.palette.Attention
+                      )) ] ]
+          if dialect <> Galatea.App.Common.ProviderKind.ChatGpt then
+              entry
+                  SettingField.BaseUrl
+                  "Base URL"
+                  (if dialect = Galatea.App.Common.ProviderKind.OpenAiCompat then
+                       "Required endpoint URL"
+                   else
+                       "Provider default")
+          buttons
+              [ renderButton frame PanelButton.Save "Save & use model" save
+                renderButton frame PanelButton.Cancel "Cancel" (renderClose frame) ] ]
+
     let private action frame value =
         renderDispatch frame (ClientAction.Detail value)
 

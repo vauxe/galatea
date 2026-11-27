@@ -317,6 +317,34 @@ type UiViewState =
             |> List.tryFind spec.IsSelectable
             |> Option.defaultValue index
 
+    member internal this.ListTop(key: string, spec: ListSpec, height: int) =
+        let count = spec.Items.Length
+        let current = this.ListIndex(key, spec)
+        let height = max 1 height
+
+        let mutable top =
+            match this.Scrolls.TryGetValue(spec.StateKey key) with
+            | true, value -> value
+            | _ -> 0
+
+        if current < top then
+            top <- current
+
+        if current >= top + height then
+            top <- current - height + 1
+
+        let earliest = max 0 (current - height + 1)
+        let mutable heading = current
+
+        // Reveal the heading when it fits, without pulling in its preceding divider.
+        while heading > earliest && spec.SectionHeaders.Contains(heading - 1) do
+            heading <- heading - 1
+
+        top <- min top heading
+        top <- max 0 (min (max 0 (count - height)) top)
+
+        top
+
     member this.MoveList(key: string, spec: ListSpec, index: int) =
         let key = spec.StateKey key
         let index = max 0 (min (spec.Items.Length - 1) index)
@@ -668,6 +696,7 @@ module internal UiLayout =
         | ListBox _
         | Edit _ -> element.Key <> ""
         | Canvas spec -> spec.Focusable && element.Key <> ""
+        | Scroll _ -> element.Focusable && element.Key <> ""
         | _ -> false
 
     /// Lay out an element in bounds. `focused` keeps a focused element inside
@@ -887,7 +916,7 @@ module internal UiLayout =
 
     /// The chain from the root to the deepest element at a point.
     let rec pathAt column row (arranged: Arranged) =
-        if not (arranged.Clip.Contains(column, row)) then
+        if arranged.Element.PointerTransparent || not (arranged.Clip.Contains(column, row)) then
             None
         else
             match arranged.Element.Node with
@@ -931,30 +960,10 @@ module internal UiPrepare =
             match element.Node with
             | ListBox spec ->
                 let key = spec.StateKey element.Key
-                let count = spec.Items.Length
                 let current = state.ListIndex(element.Key, spec)
                 let height = max 1 arranged.Bounds.Height
 
-                let mutable top =
-                    match state.Scrolls.TryGetValue key with
-                    | true, value -> value
-                    | _ -> 0
-
-                if current < top then
-                    top <- current
-
-                if current >= top + height then
-                    top <- current - height + 1
-
-                let earliest = max 0 (current - height + 1)
-                let mutable heading = current
-
-                // Reveal the heading when it fits, without pulling in its preceding divider.
-                while heading > earliest && spec.SectionHeaders.Contains(heading - 1) do
-                    heading <- heading - 1
-
-                top <- min top heading
-                top <- max 0 (min (max 0 (count - height)) top)
+                let top = state.ListTop(element.Key, spec, height)
 
                 { state with
                     Lists = state.Lists.Add(key, struct (spec.Selected, current))

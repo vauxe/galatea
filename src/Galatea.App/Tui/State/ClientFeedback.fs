@@ -121,7 +121,7 @@ type ClientFeedback =
 
 module ClientFeedback =
     [<Literal>]
-    let unconfiguredModelHint = "No model configured · press Ctrl+P or type /config"
+    let unconfiguredModelHint = "! No model configured · Enter or /setup"
 
     let defaultsSavedNotice = "Configuration saved"
 

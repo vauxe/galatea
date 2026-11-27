@@ -330,7 +330,7 @@ let tests =
                             do! presentation.WaitFor("Select model", cancellation) |> waitUnit
                             do! presentation.WaitForFocusedMetric("model-picker:list", cancellation)
                             presentation.Push("\u001b[Z")
-                            do! presentation.WaitForFocusedMetric("model-picker:button:back", cancellation)
+                            do! presentation.WaitForFocusedMetric("model-picker:scroll:content", cancellation)
                             do! expectNoUserRequest reader writer cancellation
                             presentation.Push("\u001b")
                             do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -370,9 +370,10 @@ let tests =
                                 presentation.WaitFor("↑↓ select · Enter use · Esc cancel", cancellation)
                                 |> waitUnit
 
-                            let! sheet = presentation.WaitForBounds("inspector.sheet", cancellation)
-                            Expect.equal sheet.Bottom 36 "history is bottom-anchored"
-                            Expect.isLessThanOrEqual sheet.Height 8 "history uses a compact drawer"
+                            let! sheet = presentation.WaitForBounds("compact.dock", cancellation)
+                            let! editor = presentation.WaitForBounds(ComposerControl.Editor.key, cancellation)
+                            Expect.equal sheet.Bottom (editor.Y - 1) "history is anchored above the composer rule"
+                            Expect.isLessThanOrEqual sheet.Height 12 "history uses a Compact Dock"
 
                             presentation.Push("REVIEW")
 
@@ -495,16 +496,13 @@ let tests =
                                 (fun presentation _ _ peer _ cancellation ->
                                     task {
                                         do!
-                                            presentation.WaitFor(
-                                                "No model configured · press Ctrl+P or type /config",
-                                                cancellation
-                                            )
+                                            presentation.WaitFor("No model configured · Enter or /setup", cancellation)
                                             |> waitUnit
 
                                         clickText presentation "Details"
                                         do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
                                         clickText presentation "Hide notice"
-                                        clickText presentation "Back"
+                                        presentation.Push "\u001b"
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
                                         do! presentation.WaitFor("? keys", cancellation) |> waitUnit
 
@@ -549,7 +547,7 @@ let tests =
                                         clickText presentation "Details"
                                         do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
                                         clickText presentation "Hide notice"
-                                        clickText presentation "Back"
+                                        presentation.Push "\u001b"
 
                                         do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
                                         let! _ = presentation.WaitForBounds("composer:horizon", cancellation)
@@ -587,7 +585,7 @@ let tests =
                                         clickText presentation "Details"
                                         do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
                                         clickText presentation "Hide notice"
-                                        clickText presentation "Back"
+                                        presentation.Push "\u001b"
 
                                         do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
 
@@ -640,10 +638,10 @@ let tests =
                                     do! presentation.WaitFor("Cannot send:", cancellation) |> waitUnit
                                     do! presentation.TabToMetric("footer.status", cancellation)
                                     presentation.Push("\r")
-                                    do! presentation.WaitFor("◂Status▸", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("◇ Status", cancellation) |> waitUnit
                                     presentation.Push("\u001b")
 
-                                    do! presentation.WaitForAbsent("◂Status▸", cancellation) |> waitUnit
+                                    do! presentation.WaitForAbsent("◇ Status", cancellation) |> waitUnit
 
                                     do! presentation.TabToMetric("composer:editor", cancellation)
 
@@ -1437,7 +1435,7 @@ let tests =
                                             |> Array.exists (fun r ->
                                                 r.Contains "Connection" && r.Contains "disconnected"))
 
-                                    do! presentation.WaitFor("◂Status▸", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("◇ Status", cancellation) |> waitUnit
                                     presentation.Push("\u001b")
 
                                     do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -1512,7 +1510,7 @@ let tests =
                                 })
 
                     }
-                testCaseTask "a populated Profiles reply moves focus from Back to the list"
+                testCaseTask "a populated Profiles reply moves focus from the empty view to the list"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         task {
@@ -1524,7 +1522,7 @@ let tests =
                                 | Request.Profile(id, ProfileRequest.List) -> id
                                 | other -> failtestf "Expected profile list, got %A" other
 
-                            do! presentation.WaitForFocusedMetric("profiles:button:back", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:scroll:content", cancellation)
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [ "reviewer" ])) cancellation
                             do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
 
@@ -1534,7 +1532,7 @@ let tests =
                                 "the loaded profile is selected"
                         })
 
-                testCaseTask "an empty Profiles reply moves focus from Back to New profile"
+                testCaseTask "an empty Profiles reply moves focus from the empty view to New profile"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         task {
@@ -1546,7 +1544,7 @@ let tests =
                                 | Request.Profile(id, ProfileRequest.List) -> id
                                 | other -> failtestf "Expected profile list, got %A" other
 
-                            do! presentation.WaitForFocusedMetric("profiles:button:back", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:scroll:content", cancellation)
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
                             do! presentation.WaitForFocusedMetric("profiles:button:detail:new", cancellation)
                             presentation.Push "\r"
@@ -2042,7 +2040,7 @@ let tests =
 
                                     // Up returns to Session · Model; Enter opens boxed inline Edit · Model dock while keeping the table visible.
                                     presentation.Push("\u001b[A\r")
-                                    do! presentation.WaitFor("╭─ Filter ─", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("⌕ Filter…", cancellation) |> waitUnit
                                     do! presentation.WaitFor("╭─ Edit · Model · Session ─", cancellation) |> waitUnit
                                     do! presentation.WaitForFocusedMetric("settings:entry:session:model", cancellation)
 
@@ -2069,7 +2067,7 @@ let tests =
                                     do! presentation.WaitFor("Search tools…", cancellation) |> waitUnit
 
                                     Expect.isFalse
-                                        (presentation.ScreenContains "◂Config▸")
+                                        (presentation.ScreenContains "⌕ Filter…")
                                         "Tools opens as a sub-panel"
 
                                     presentation.Push("read")
@@ -2095,51 +2093,25 @@ let tests =
                                         "Allowed tools"
                                         "Escape returns to the originating Config row"
 
-                                    let statusTab = "status:button:tab:status"
-                                    let contextTab = "context:button:tab:context"
-                                    let configTab = "settings:button:tab:settings"
-
-                                    for chord, tab in
-                                        [ "\u001b[1;3D", contextTab
-                                          "\u001b[1;3D", statusTab
-                                          "\u001b[C", contextTab
-                                          "\u001b[C", configTab
-                                          "\u001b[D", contextTab
-                                          "\u001b[D", statusTab
-                                          "\u001b[1;3C", contextTab
-                                          "\u001b[1;3C", configTab ] do
-                                        presentation.Push chord
-                                        do! presentation.WaitForFocusedMetric(tab, cancellation)
-
-                                    presentation.Push("\u001b[B")
-
-                                    do!
-                                        presentation.WaitForFocusedMetric(
-                                            "settings:entry:settings-filter",
-                                            cancellation
-                                        )
-
-                                    presentation.Push("\u001b[B")
-
-                                    do!
-                                        presentation.WaitForFocusedMetric(
-                                            "settings:list:settings-fields",
-                                            cancellation
-                                        )
-
-                                    presentation.Push("\u001b[1;3D")
-                                    do! presentation.WaitForFocusedMetric(contextTab, cancellation)
-                                    presentation.Push("\u001b[1;3D")
-                                    do! presentation.WaitForFocusedMetric(statusTab, cancellation)
-
-                                    // Top-level Status: Ctrl+C closes back to composer.
-                                    presentation.Push("\u0003")
+                                    presentation.Push "\u001b"
                                     do! presentation.WaitForFocusedRegion("composer", cancellation)
-                                    do! presentation.WaitForNoBounds(statusTab, cancellation)
 
-                                    Expect.isNone
-                                        (presentation.Bounds "status:button:tab:status")
-                                        "Top-level Status closed to composer"
+                                    for command, title, key in
+                                        [ "/status", "◇ Status", "status:scroll:content"
+                                          "/context", "◇ Context", "context:scroll:content"
+                                          "/config", "◇ Config", "settings:entry:settings-filter" ] do
+                                        presentation.Push(command + "\r")
+                                        do! presentation.WaitFor(title, cancellation)
+                                        do! presentation.WaitForFocusedMetric(key, cancellation)
+
+                                        if command <> "/config" then
+                                            presentation.Push "\u001b[1;3D\u001b[1;3C"
+                                            do! presentation.WaitForFocusedMetric(key, cancellation)
+
+                                        presentation.Push "\u0003"
+                                        do! presentation.WaitForFocusedRegion("composer", cancellation)
+                                        do! presentation.WaitForNoBounds(key, cancellation)
+
                                 })
                     }
                 testCaseTask "in-place rewind keeps timeline visible and can fork before the selected prompt"

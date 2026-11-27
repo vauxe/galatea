@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open System
 open System.Globalization
 open Galatea.Protocol
+open Galatea.Terminal
 
 open PanelControls
 
@@ -14,34 +15,75 @@ module internal ContextPanel =
         else
             "—"
 
-    let private tokens count = string<int64> count
+    let internal tokens count =
+        if count >= 1000L then
+            (float count / 1000.).ToString("0.0", CultureInfo.InvariantCulture) + "k"
+        else
+            string<int64> count
 
-    let private usage (value: ContextBreakdownSnapshot) =
-        let input = max 0L value.estimated_input
-        let usable = max 0L value.usable_window
+    let internal segments cells (value: ContextBreakdownSnapshot) =
+        let window = max 1L value.context_window
+        let reserved = max 0L (min window value.reserved_output)
+        let usable = window - reserved
+        let used = min usable (max 0L value.estimated_input)
 
-        let filled =
-            if usable > 0L then
-                int (min 10M (Decimal.Round(10M * decimal input / decimal usable)))
-            elif input > 0L then
-                10
-            else
-                0
+        let categories =
+            [ '▓', max 0L value.system_instructions_tokens
+              '█', max 0L (value.builtin_tools_tokens + value.mcp_tools_tokens)
+              '▒', max 0L (value.user_tokens + value.assistant_tokens + value.summary_and_notices_tokens)
+              '▥', max 0L value.tool_results_tokens ]
 
-        $"[%s{String('█', filled)}%s{String('░', 10 - filled)}] %s{percent input usable} · %d{input} / %d{usable} (%d{value.context_window} window)"
+        let total = categories |> List.sumBy snd |> max 1L
+
+        let portions =
+            [ for glyph, count in categories do
+                  yield glyph, decimal count / decimal total * decimal used
+              yield '░', decimal (usable - used)
+              yield '╳', decimal reserved ]
+
+        let mutable edge = 0M
+        let mutable previous = 0
+
+        [ for glyph, portion in portions do
+              edge <- edge + portion
+              let finish = int (Decimal.Round(decimal cells * edge / decimal window)) |> min cells
+              let count = max 0 (finish - previous)
+              previous <- finish
+              yield glyph, count ]
+
+    let private bar frame value =
+        let cells = max 8 (min 40 (frame.width - 2))
+        let palette = frame.palette
+
+        let spans =
+            [ Ui.span "[" (TerminalTheme.foreground palette.Muted)
+              for glyph, count in segments cells value do
+                  let color =
+                      match glyph with
+                      | '▓' -> palette.SecondaryAccent
+                      | '█' -> palette.Accent
+                      | '▒' -> palette.Foreground
+                      | '▥' -> palette.Literal
+                      | _ -> palette.Muted
+
+                  Ui.span (String(glyph, count)) (TerminalTheme.foreground color)
+              Ui.span
+                  ("]  "
+                   + tokens value.context_window
+                   + " window · "
+                   + tokens value.reserved_output
+                   + " reserved output")
+                  (TerminalTheme.foreground palette.Muted) ]
+
+        Ui.spans Wrap [ spans ]
 
     let view (frame: PanelRenderFrame) breakdown =
-        let dispatch = renderDispatch frame
-        let button = renderButton frame
-
         let counts rows =
             renderKvGrid frame (List.map (fun (label, count) -> label, plain (tokens count)) rows)
 
-        [ yield renderInspectorTabs frame
-
-          match breakdown with
+        [ match breakdown with
           | None ->
-              let text =
+              let message =
                   if frame.state.activeChannel.IsSome then
                       "Open a private Session to inspect its context."
                   elif (ClientState.conversation frame.state).session.IsNone then
@@ -53,54 +95,54 @@ module internal ContextPanel =
                   else
                       "Context usage is unavailable."
 
-              yield mutedNote frame text
+              yield mutedNote frame message
           | Some value ->
-              yield renderSectionHeader frame "Context usage"
-              yield mutedNote frame (usage value)
+              yield bar frame value
+
+              let breakdown =
+                  [ "▓ System instructions", value.system_instructions_tokens
+                    "█ Built-in tools", value.builtin_tools_tokens
+                    "█ MCP tools", value.mcp_tools_tokens
+                    "▒ User & assistant", value.user_tokens + value.assistant_tokens
+                    "▥ Tool results", value.tool_results_tokens
+                    "▒ Summaries & notices", value.summary_and_notices_tokens
+                    "· Microcompacted", int64 value.microcompacted_results
+                    "Image parts", int64 value.image_parts ]
+                  |> List.map (fun (label, count) -> label, plain (tokens count))
+
+              let spend =
+                  [ "Input", plain (tokens value.spent.input)
+                    "Output", plain (tokens value.spent.output)
+                    "Cache read", plain (tokens value.spent.cache_read)
+                    "Cache write", plain (tokens value.spent.cache_write)
+                    "Cache hit", plain (percent value.spent.cache_read value.spent.input) ]
+
+              let column frame title rows =
+                  Ui.vertical [ renderSectionHeader frame title; renderKvGrid frame rows ]
+
+              if frame.width >= 80 then
+                  let half = (frame.width - 2) / 2
+                  let narrow = { frame with width = half }
+
+                  yield
+                      Ui.horizontal
+                          [ column narrow "Breakdown" breakdown |> Ui.fixedWidth half
+                            Ui.text "" |> Ui.fixedWidth 2
+                            column narrow "Session spend" spend |> Ui.fixedWidth half ]
+              else
+                  yield column frame "Breakdown" breakdown
+                  yield column frame "Session spend" spend
 
               for audit in Option.toList value.cache_audit do
-                  let latest =
-                      audit.latest_hit_rate
-                      |> Option.map (fun rate -> rate.ToString("0.#%", CultureInfo.InvariantCulture))
-                      |> Option.defaultValue "—"
-
                   yield
                       mutedNote
                           frame
-                          $"Latest cache hit %s{latest} · estimated prior-input shortfall %d{audit.estimated_prior_input_shortfall} tokens"
+                          ("Estimated prior-input shortfall "
+                           + tokens audit.estimated_prior_input_shortfall
+                           + " tokens")
 
               if value.anchored_to_reported then
                   yield mutedNote frame "Total anchored to provider-reported input. Categories are approximate."
-
-              yield
-                  buttons
-                      [ button PanelButton.CompactContext "Compact now" (fun () ->
-                            dispatch (ClientAction.CompactContext None))
-                        button PanelButton.ManageTools "Manage tools" (fun () -> dispatch ClientAction.BrowseTools) ]
-
-              yield
-                  counts
-                      [ "Reserved output", value.reserved_output
-                        "System instructions", value.system_instructions_tokens
-                        "Built-in tools", value.builtin_tools_tokens
-                        "MCP tools", value.mcp_tools_tokens
-                        "User messages", value.user_tokens
-                        "Assistant turns", value.assistant_tokens
-                        "Tool results", value.tool_results_tokens
-                        "Summaries & notices", value.summary_and_notices_tokens
-                        "Microcompacted results", int64 value.microcompacted_results
-                        "Image parts", int64 value.image_parts ]
-
-              yield renderSectionHeader frame "Session spend"
-
-              yield
-                  renderKvGrid
-                      frame
-                      [ "Input", plain (tokens value.spent.input)
-                        "Output", plain (tokens value.spent.output)
-                        "Cache hit", plain (percent value.spent.cache_read value.spent.input)
-                        "Cache read", plain (tokens value.spent.cache_read)
-                        "Cache write", plain (tokens value.spent.cache_write) ]
 
               if not value.top_consumers.IsEmpty then
                   yield renderSectionHeader frame "Largest consumers"

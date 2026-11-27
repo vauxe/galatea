@@ -78,7 +78,11 @@ module ClientBottomPane =
                 singleLine notice,
                 (if state.interaction.exiting then
                      FooterTone.Quiet
-                 elif problem || notice = ClientFeedback.unconfiguredModelHint then
+                 elif
+                     problem
+                     || notice = ClientFeedback.unconfiguredModelHint
+                     || notice.StartsWith("! ", StringComparison.Ordinal)
+                 then
                      FooterTone.Attention
                  else
                      FooterTone.Confirmation),
@@ -87,6 +91,7 @@ module ClientBottomPane =
                  elif
                      problem
                      || notice = ClientFeedback.unconfiguredModelHint
+                     || notice.StartsWith("! ", StringComparison.Ordinal)
                      || (state.feedback.progress |> Option.exists _.details)
                  then
                      Some FooterAction.Details
@@ -125,6 +130,13 @@ module ClientBottomPane =
                 [ "Esc close" ]
             elif state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
                 [ "Enter insert"; "Tab insert"; "Esc back" ]
+            elif
+                state.panel
+                |> Option.exists (fun panel ->
+                    TerminalLayout.isBottomSheet panel.name
+                    || TerminalLayout.isDockedGate panel.name)
+            then
+                []
             elif state.focusOrigin.key = Some ComposerControl.Sharing.key then
                 [ if conversation.shareShell then
                       "Enter keep output local"
@@ -180,8 +192,18 @@ module ClientBottomPane =
         let left, color =
             match footer.noticeTone with
             | FooterTone.Quiet -> footer.context, palette.Muted
-            | FooterTone.Confirmation -> "✓ " + footer.context, palette.Accent
-            | FooterTone.Attention -> "! " + footer.context, palette.Attention
+            | FooterTone.Confirmation ->
+                (if footer.context.StartsWith("✓ ", StringComparison.Ordinal) then
+                     footer.context
+                 else
+                     "✓ " + footer.context),
+                palette.Accent
+            | FooterTone.Attention ->
+                (if footer.context.StartsWith("! ", StringComparison.Ordinal) then
+                     footer.context
+                 else
+                     "! " + footer.context),
+                palette.Attention
 
         let right =
             if

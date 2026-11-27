@@ -764,7 +764,7 @@ let tests =
                   let failed = refuse id ProblemCode.Unavailable "Temporary failure." opened
                   Expect.equal failed.notice (Some "Temporary failure.") "the original refusal is visible"
 
-                  let retry, effects = act (ClientAction.SwitchPanel panel) failed
+                  let retry, effects = act (ClientAction.OpenPanel panel) failed
                   let id = sent effects |> List.exactlyOne |> Request.id
                   let recovered, _ = receive (reply id) retry
                   Expect.isEmpty recovered.feedback.conditions "success resolves the correlated refusal"

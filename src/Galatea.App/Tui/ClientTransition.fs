@@ -191,6 +191,21 @@ module ClientTransition =
                     returned |> thenAct (ClientAction.SetEditor(composerKey state, editor))
                 | None -> state, []
             | _ -> state, []
+        | ClientEvent.Act ClientAction.ComposerEnter when state.panel.IsSome && not (referenceOpen state) -> state, []
+        | ClientEvent.Act ClientAction.ComposerEnter when
+            ClientState.modelUnconfigured state
+            && state.activeChannel.IsNone
+            && (conversation state).session.IsNone
+            && (composerEditor state).Length = 0
+            && (conversation state).attachments.IsEmpty
+            && (state.interaction.attachmentRead
+                |> Option.forall (fun read -> read.target <> state.selected || read.discard))
+            && not (ClientState.shellMode state)
+            && state.panel.IsNone
+            && not (ClientState.omniPaletteVisible state)
+            && (CommandSuggestions.slash state).IsNone
+            ->
+            act (ClientAction.OpenPanel PanelKind.QuickSetup) state
         | ClientEvent.Act ClientAction.ComposerEnter ->
             match CommandSuggestions.slash state with
             | Some completion ->
@@ -398,7 +413,6 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.VisitSession(session, destination)) ->
             finish (actVisitSession session destination)
         | ClientEvent.Act(ClientAction.OpenPanel name) -> finish (actOpenPanel name)
-        | ClientEvent.Act(ClientAction.SwitchPanel name) -> finish (actSwitchPanel name)
         | ClientEvent.Act ClientAction.OpenAttention -> finish actOpenAttention
         | ClientEvent.Act(ClientAction.OpenCall callId) -> finish (actOpenCall callId)
         | ClientEvent.Act(ClientAction.InspectConversationItem id) -> finish (actInspectConversationItem id)
@@ -502,6 +516,8 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.ChannelSender handle) -> finish (ClientChannels.selectSender handle)
         | ClientEvent.Act(ClientAction.ChannelQuestion delta) -> finish (ClientChannels.stepQuestion delta)
         | ClientEvent.Act(ClientAction.CancelChannelMember sid) -> finish (ClientChannels.cancelMember sid)
+        | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
+        | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
