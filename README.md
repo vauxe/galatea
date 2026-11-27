@@ -2,7 +2,7 @@
 
 # Galatea
 
-A persistent, local AI agent for your terminal.
+*"I'm Galatea. Living in your terminal, ready to write code. …confirmed."*
 
 **English** · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [한국어](docs/i18n/README.ko.md)
 
@@ -13,19 +13,11 @@ A persistent, local AI agent for your terminal.
 
 </div>
 
-> [!NOTE]
-> See [Implementation status](docs/status.md) for current gaps, compatibility limits, and verification boundaries.
-
-## Why Galatea
-
-- **Survives closed terminals** — A local background host keeps tasks and subagents running after you close the window. Reattach anytime from one or more terminals with `galatea attach`.
-- **Rewind, fork, and honest recovery** — Every turn and tool output stays local for search, conversation rewind, and branching. Interrupted actions are marked unknown rather than silently replayed.
-- **Hard local boundaries** — Shell commands stay inside an [offline OS workspace sandbox](docs/execution.md#workspace-write-sandbox) by default, actions outside that scope follow the [permission policy](docs/configuration.md#permissions), and untrusted text can never grant permissions.
-- **Optional 3D avatar** — Load a local PMX model to render an interactive character behind the terminal UI (off by default; see [Terminal avatar](docs/avatar.md)).
+> Hand me a local 3D PMX model and I can sit behind the terminal too ([setup](docs/avatar.md)). …standing by.
 
 ## Quick start
 
-Requires Linux, WSL2, or macOS, a stable .NET 10.0 SDK (10.0.300 or later) selected by [global.json](global.json), and `bubblewrap` on Linux/WSL2 (macOS uses `/usr/bin/sandbox-exec`).
+Runs from source for now. Requires Linux, WSL2, or macOS, the .NET 10.0 SDK (10.0.300+, [global.json](global.json)), and `bubblewrap` on Linux/WSL2. Optional on Linux: `wl-clipboard` or `xclip` for local clipboard and image paste. For the 3D avatar renderer: `cmake` and a C/C++ compiler ([details](docs/avatar.md)).
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -33,22 +25,16 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
-1. First launch creates `config.json` in the [application data directory](docs/configuration.md#application-data). Run `/config` to pick a provider (`anthropic`, `openai`, `openai-compat`, or `chatgpt`) and model.
-2. Add credentials and start a new Session. Restart the host if you exported credentials after it launched. See [Model providers](docs/configuration.md#model-providers).
-3. Start chatting. Press `Ctrl+P` for commands, `/exit` to detach or quit, or `galatea attach` to reconnect (see [commands](docs/configuration.md#commands)).
+Run `/config` to choose a model and credentials. `Ctrl+P` opens commands. `galatea -p` runs from scripts. …complete.
 
-For non-interactive runs, use `galatea -p`. See [Print mode](docs/configuration.md#one-shot-execution) for piped prompts, output formats, and Session selection.
+## Docs
 
-## Documentation
-
-| Area | Documents |
+| | |
 |---|---|
-| **Start here** | [Configuration and operation](docs/configuration.md) · [Security](SECURITY.md) |
-| **Design** | [Architecture](ARCHITECTURE.md) · [Implementation status](docs/status.md) |
-| **Agent** | [Agent core](docs/agent.md) · [Providers](docs/providers.md) · [Execution](docs/execution.md) |
-| **Interface** | [Client protocol](docs/client.md) · [Terminal client](docs/terminal-client.md) · [TUI architecture](docs/tui-architecture.md) |
-| **Avatar** | [Terminal avatar](docs/avatar.md) · [Avatar architecture](docs/avatar-architecture.md) |
-| **Contributing** | [Agent workflow and checks](AGENTS.md) · [Testing](docs/testing.md) · [Contribution guide](CONTRIBUTING.md) |
+| **Start & status** | [Configuration & commands](docs/configuration.md) · [Implementation status](docs/status.md) · [Security](SECURITY.md) |
+| **Terminal & avatar** | [Terminal client](docs/terminal-client.md) · [TUI architecture](docs/tui-architecture.md) · [Terminal avatar](docs/avatar.md) · [Avatar architecture](docs/avatar-architecture.md) |
+| **Core** | [Architecture](ARCHITECTURE.md) · [Agent core](docs/agent.md) · [Providers](docs/providers.md) · [Execution](docs/execution.md) · [Client protocol](docs/client.md) |
+| **Contributing** | [Agent workflow](AGENTS.md) · [Testing](docs/testing.md) · [Contribution guide](CONTRIBUTING.md) |
 
 ## License
 
