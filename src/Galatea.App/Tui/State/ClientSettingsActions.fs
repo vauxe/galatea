@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open Galatea.Avatar
 open Galatea.Protocol
 
 module internal ClientSettingsActions =
@@ -144,7 +145,9 @@ module internal ClientSettingsActions =
 
     let onPreferencesLoaded result (state: ClientSnapshot) =
         match result with
-        | Ok preferences -> { state with preferences = preferences }, []
+        | Ok preferences ->
+            { state with preferences = preferences },
+            [ ClientEffect.ApplyCompanion(state.preferences.companion, preferences.companion) ]
         | Error problem ->
             reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
 
@@ -171,13 +174,15 @@ module internal ClientSettingsActions =
                 let saved = pending.preferences
 
                 let notificationEdit = saved.notifications <> state.preferences.notifications
+                let companionEdit = saved.companion <> state.preferences.companion
                 let avatarEdit = saved.avatar <> state.preferences.avatar
 
                 let avatarRetry =
                     not notificationEdit && saved.avatar.IsSome && state.interaction.avatar.IsNone
 
                 let summary =
-                    if notificationEdit then "Notification preferences saved."
+                    if companionEdit then "Companion settings saved."
+                    elif notificationEdit then "Notification preferences saved."
                     elif saved.avatar.IsSome then "Avatar settings saved."
                     else "Avatar disabled."
 
@@ -186,8 +191,8 @@ module internal ClientSettingsActions =
                         preferences = saved
                         interaction =
                             match saved.avatar with
-                            | None -> { next.interaction with avatar = None }
-                            | Some _ -> next.interaction }
+                            | None when avatarEdit -> { next.interaction with avatar = None }
+                            | _ -> next.interaction }
                     |> resolveOperation ClientOperation.Preferences
                     |> (if avatarEdit then
                             resolveOperation ClientOperation.Avatar
@@ -197,7 +202,9 @@ module internal ClientSettingsActions =
                 { next with
                     feedback = ClientFeedback.progress summary next.feedback },
                 [ if avatarEdit || avatarRetry then
-                      ClientEffect.ApplyAvatar saved.avatar ]
+                      ClientEffect.ApplyAvatar saved.avatar
+                  if companionEdit then
+                      ClientEffect.ApplyCompanion(state.preferences.companion, saved.companion) ]
         | _ -> state, []
 
     let submitBudget (value: string) state =
@@ -411,6 +418,41 @@ module internal ClientSettingsActions =
                 savePreferences
                     { state.preferences with
                         notifications = mode }
+                    state
+            | _ -> state, []
+        | PanelField.Companion field when state.preferencesPending.IsNone ->
+            let current = state.preferences.companion
+
+            let updated =
+                match field with
+                | CompanionSettingField.Character ->
+                    let choices =
+                        CompanionMode.Auto
+                        :: ((state.companionPacks |> List.sort |> List.map CompanionMode.Character)
+                            @ [ CompanionMode.Off ])
+
+                    cycleChoice choices current.Mode delta
+                    |> Option.map (fun mode -> { current with Mode = mode })
+                | CompanionSettingField.Display ->
+                    cycleChoice
+                        [ AvatarDisplay.Auto
+                          AvatarDisplay.Chars
+                          AvatarDisplay.Braille
+                          AvatarDisplay.Kitty
+                          AvatarDisplay.Sixel ]
+                        current.Display
+                        delta
+                    |> Option.map (fun display -> { current with Display = display })
+                | CompanionSettingField.Emotes ->
+                    Some
+                        { current with
+                            Emotes = not current.Emotes }
+
+            match updated with
+            | Some companion when companion <> current ->
+                savePreferences
+                    { state.preferences with
+                        companion = companion }
                     state
             | _ -> state, []
         | PanelField.Avatar name ->

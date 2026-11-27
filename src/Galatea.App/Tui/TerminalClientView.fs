@@ -14,7 +14,7 @@ module internal TerminalClientView =
           copy: string -> unit
           currentReader: ReaderKey -> TranscriptState
           prepareReader: ReaderKey -> TranscriptState -> unit
-          renderAvatar: (int -> int -> AvatarInteraction -> Element * Element option) option }
+          renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option }
 
     let private safe = CommandSuggestions.safe
     let private bindAction = TerminalKeys.bindAction
@@ -413,11 +413,16 @@ module internal TerminalClientView =
 
         let restore = "Esc show UI"
         let display = " · " + ClientKeys.avatarDisplayHint
-        let camera = " · Arrows orbit · +/- zoom · Space pause"
+
+        let controls =
+            if snapshot.preferences.avatar.IsSome then
+                " · Arrows orbit · +/- zoom · Space pause" + display
+            else
+                " · Space pause" + display + " · Click poke"
 
         let secondary =
-            if TextWidth.measure (restore + camera + display) <= columns then
-                camera + display
+            if TextWidth.measure (restore + controls) <= columns then
+                controls
             elif TextWidth.measure (restore + display) <= columns then
                 display
             else
@@ -763,8 +768,8 @@ module internal TerminalClientView =
         let backdrop =
             match inputs.renderAvatar, snapshot.interaction.avatar with
             | Some render, Some avatar when TerminalLayout.avatarBackdropActive columns lines true ->
-                let character, diagnostics = render columns lines avatar
-                Some(avatar, Ui.backdrop character, diagnostics)
+                render columns lines avatar
+                |> Option.map (fun (character, diagnostics) -> avatar, Ui.backdrop character, diagnostics)
             | _ -> None
 
         let layers =

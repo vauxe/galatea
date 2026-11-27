@@ -194,6 +194,18 @@ type AvatarSettingField =
         | AvatarSettingField.Display -> "Display"
 
 [<RequireQualifiedAccess>]
+type CompanionSettingField =
+    | Character
+    | Display
+    | Emotes
+
+    member this.key =
+        match this with
+        | CompanionSettingField.Character -> "character"
+        | CompanionSettingField.Display -> "display"
+        | CompanionSettingField.Emotes -> "emotes"
+
+[<RequireQualifiedAccess>]
 type CapabilityStatus =
     | Unavailable
     | Loading
@@ -406,6 +418,7 @@ type PanelField =
     | Session of SettingField
     | Avatar of AvatarSettingField
     | Notifications
+    | Companion of CompanionSettingField
     | CapabilityQuery
     | CustomModel
     | SessionTitle
@@ -429,6 +442,7 @@ type PanelField =
         | PanelField.Session field -> "session:" + field.key
         | PanelField.Avatar field -> "avatar:" + field.key
         | PanelField.Notifications -> "notifications"
+        | PanelField.Companion field -> "companion:" + field.key
         | PanelField.CapabilityQuery -> "capability-query"
         | PanelField.CustomModel -> "custom-model"
         | PanelField.SessionTitle -> "title"
@@ -449,6 +463,7 @@ type PanelField =
         | PanelField.Session SettingField.Provider
         | PanelField.Default SettingField.Provider
         | PanelField.Avatar AvatarSettingField.Display
+        | PanelField.Companion _
         | PanelField.Notifications -> true
         | _ -> false
 

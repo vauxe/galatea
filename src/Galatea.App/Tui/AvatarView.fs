@@ -8,34 +8,6 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 
-[<RequireQualifiedAccess>]
-type ChoreographyState =
-    | Idle
-    | Thinking
-    | Tool
-    | Streaming
-    | Question
-
-module internal AvatarChoreography =
-    let choreographyWithStreaming assistantStreaming (snapshot: ClientSnapshot) =
-        let conversation = ClientState.conversation snapshot
-        let sessionOpt = conversation.session |> Option.bind snapshot.sessions.TryFind
-
-        let hasQuestion = sessionOpt |> Option.bind _.question |> Option.isSome
-
-        let hasRunningTool =
-            conversation.shellRunning.IsSome
-            || (sessionOpt
-                |> Option.exists (fun session -> ClientState.runningCalls session snapshot > 0))
-
-        let isWorking = sessionOpt |> Option.exists (fun s -> s.stepping)
-
-        if hasQuestion then ChoreographyState.Question
-        elif assistantStreaming then ChoreographyState.Streaming
-        elif hasRunningTool then ChoreographyState.Tool
-        elif isWorking then ChoreographyState.Thinking
-        else ChoreographyState.Idle
-
 /// Client-owned presentation. It cannot submit messages or change Runtime state.
 type internal AvatarView
     (
@@ -56,6 +28,7 @@ type internal AvatarView
 
     let mutable lastActive = 0.
     let mutable activeUi = false
+    let mutable windowFocused = true
 
     let mutable cellPixelWidth, cellPixelHeight = 8, 16
 
@@ -74,10 +47,10 @@ type internal AvatarView
     let mutable image: TerminalFrame.Image option = None
     let mutable columns, rows = 0, 0
     let mutable scrims: GraphicsScrim list = []
-    let mutable observedItems: Map<string, ClientItem> option = None
-    let mutable assistantStreaming = false
+    let mutable tracker = AvatarDirectorBridge.initial
+    let mutable director = AvatarDirector.initial
+    let mutable lastDirectorAction = None
     let mutable reported = false
-    let mutable lastChoreography: ChoreographyState option = None
     let mutable clickGaze: Vector2 option = None
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
@@ -160,54 +133,77 @@ type internal AvatarView
         publishScene ()
 
     member _.Publish(width, height, avatar: AvatarInteraction, snapshot: ClientSnapshot) =
-        let items = (ClientState.conversation snapshot).items
-
-        if
-            not (
-                observedItems
-                |> Option.exists (fun previous -> obj.ReferenceEquals(previous, items))
-            )
-        then
-            observedItems <- Some items
-
-            assistantStreaming <-
-                items
-                |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming)
-
-        let choreographyState =
-            AvatarChoreography.choreographyWithStreaming assistantStreaming snapshot
-
-        let choreographed =
-            if lastChoreography <> Some choreographyState then
-                lastChoreography <- Some choreographyState
-
-                let expr, baseGaze, actionOpt =
-                    match choreographyState with
-                    | ChoreographyState.Question ->
-                        Expression.Happy, Vector2(0.0f, 0.14f), Some Galatea.Avatar.Action.Nod
-                    | ChoreographyState.Streaming -> Expression.Happy, Vector2(0.0f, 0.08f), None
-                    | ChoreographyState.Tool -> Expression.Neutral, Vector2(0.18f, -0.06f), None
-                    | ChoreographyState.Thinking -> Expression.Shy, Vector2(-0.15f, 0.12f), None
-                    | ChoreographyState.Idle -> Expression.Neutral, Vector2.Zero, None
-
-                Some(expr, baseGaze, actionOpt)
-            else
-                None
-
         if columns <> width || rows <> height then
             scrims <- []
 
         columns <- width
         rows <- height
-        clock.Paused <- avatar.paused || rows < 6 || columns < 20
+
+        if snapshot.windowFocused && not windowFocused then
+            noteActivity clock.Time
+
+        windowFocused <- snapshot.windowFocused
+
+        let observation, nextTracker =
+            AvatarDirectorBridge.observe
+                clock.Time
+                0
+                (max 0. (clock.Time - lastActive))
+                inactivitySleepSeconds
+                snapshot
+                tracker
+
+        if tracker.Surface <> nextTracker.Surface || tracker.Session <> nextTracker.Session then
+            lastDirectorAction <- None
+            clickGaze <- None
+            lastActive <- clock.Time
+            activeUi <- false
+
+            animation <-
+                { animation with
+                    Action = Action.Idle
+                    ActionStart = clock.Time
+                    SpeakingUntil = 0. }
+
+        let observation =
+            if tracker.Surface <> nextTracker.Surface || tracker.Session <> nextTracker.Session then
+                { observation with
+                    InactivitySeconds = 0. }
+            else
+                observation
+
+        let observation =
+            if observation.IsTypingComposer || observation.IsBrowsingPanel then
+                { observation with
+                    InactivitySleepSeconds = Double.PositiveInfinity }
+            else
+                observation
+
+        let directorObservation =
+            if avatar.uiHidden then
+                { observation with
+                    IsTypingComposer = false
+                    IsBrowsingPanel = false }
+            else
+                observation
+
+        let output, nextDirector =
+            AvatarDirectorBridge.step directorObservation tracker nextTracker director
+
+        tracker <- nextTracker
+        director <- nextDirector
+        let directive = AvatarDirector.toPmxDirective output
+        clock.Paused <- avatar.paused || output.Paused || rows < 6 || columns < 20
         let now = clock.Time
 
         let active =
-            choreographyState <> ChoreographyState.Idle
-            || (ClientState.composerEditor snapshot).Length > 0
-            || snapshot.panel.IsSome
-            || ClientState.omniPaletteVisible snapshot
-            || ClientState.hasQuestions snapshot
+            observation.IsThinking
+            || observation.IsRunningTool
+            || observation.IsStreaming
+            || observation.HasQuestion
+            || observation.HasDestructiveConfirm
+            || observation.IsTypingComposer
+            || observation.IsBrowsingPanel
 
         if active then
             if image.IsNone && animation.Presence = AvatarPresence.Sleeping then
@@ -224,21 +220,37 @@ type internal AvatarView
 
         activeUi <- active
 
-        animation <-
-            match choreographed with
-            | Some(expression, gaze, actionOpt) ->
-                if actionOpt.IsSome then
-                    clickGaze <- None
+        if not observation.WindowFocused || directive.Presence = AvatarPresence.Sleeping then
+            if animation.Presence <> AvatarPresence.Sleeping then
+                animation <-
+                    { animation with
+                        Presence = AvatarPresence.Sleeping
+                        PresenceStart = now
+                        PresenceFrom =
+                            if observation.WindowFocused then
+                                AvatarPresence.sleepWeight animation
+                            else
+                                1.f }
 
-                { animation with
-                    SpeakingUntil = if assistantStreaming then Double.MaxValue else 0.
-                    Expression = expression
-                    Gaze = gaze
-                    Action = defaultArg actionOpt animation.Action
-                    ActionStart = if actionOpt.IsSome then now else animation.ActionStart }
-            | None ->
-                { animation with
-                    SpeakingUntil = if assistantStreaming then Double.MaxValue else 0. }
+        let action = directive.Action
+
+        let newAction =
+            action.IsSome
+            && (action <> lastDirectorAction || output.TransitionStartedAt = now)
+
+        lastDirectorAction <- action
+
+        if newAction then
+            clickGaze <- None
+
+        animation <-
+            { animation with
+                SpeakingUntil = if directive.Speaking then Double.MaxValue else 0.
+                Expression = directive.Expression
+                Gaze = directive.Gaze
+                Fatigue = directive.Fatigue
+                Action = if newAction then action.Value else animation.Action
+                ActionStart = if newAction then now else animation.ActionStart }
 
         animation <- AvatarInteraction.applyToScene avatar animation
         publishScene ()

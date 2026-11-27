@@ -1226,7 +1226,18 @@ let private rendererTests =
                             Expect.equal image.GraphicsFormat GraphicsFormat.SixelDcs "Sixel encoding"
                         | AvatarRenderMode.Full ->
                             let cells = cellBuffer image
-                            Expect.equal cells[3, 3].Text "▀" "truecolor half block"
+                            Expect.equal cells[3, 3].Text "▀" "opaque character uses truecolor half block"
+                            Expect.equal cells[0, 0].Text " " "fully transparent margin uses ASCII space"
+
+                            Expect.equal
+                                cells[0, 0].Style.Foreground
+                                (Rgb(18uy, 22uy, 31uy))
+                                "transparent foreground is backdrop"
+
+                            Expect.equal
+                                cells[0, 0].Style.Background
+                                (Rgb(18uy, 22uy, 31uy))
+                                "transparent background is backdrop"
                         | AvatarRenderMode.Braille ->
                             let cells = cellBuffer image
                             let code = Char.ConvertToUtf32(cells[3, 3].Text, 0)

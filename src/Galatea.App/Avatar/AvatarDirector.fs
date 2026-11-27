@@ -549,6 +549,33 @@ module AvatarDirector =
           ChunkAt = chunkAt
           LastNowSeconds = now }
 
+    let nextWakeup (input: DirectorInput) (state: DirectorState) =
+        [ for _, _, since in Option.toList state.Pending do
+              yield since + 0.6
+          for _, ends in Option.toList state.Beat do
+              yield ends
+          for since in Option.toList state.ThinkingSince do
+              yield since + 8.
+              yield since + 20.001
+          if state.Streaming then
+              yield state.ChunkAt + 0.35
+          if
+              not (
+                  input.IsThinking
+                  || input.IsRunningTool
+                  || input.IsStreaming
+                  || input.HasQuestion
+                  || input.HasSetupPrompt
+                  || input.HasDestructiveConfirm
+                  || input.IsTypingComposer
+                  || input.IsBrowsingPanel
+              )
+          then
+              yield input.NowSeconds + input.InactivitySleepSeconds - input.InactivitySeconds ]
+        |> List.filter (fun deadline -> Double.IsFinite deadline && deadline > input.NowSeconds + 0.0001)
+        |> List.sort
+        |> List.tryHead
+
     let evaluateMotion nowSeconds renderMode (output: DirectorOutput) =
         let elapsed = max 0. (nowSeconds - output.TransitionStartedAt)
         let mutable x, y = 0, 0

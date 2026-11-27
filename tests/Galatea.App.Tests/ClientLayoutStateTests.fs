@@ -116,11 +116,13 @@ let tests =
                               prepareReader = fun _ _ -> ()
                               renderAvatar =
                                 Some(fun columns rows _ ->
-                                    Ui.text "stage"
-                                    |> Ui.key "test.stage"
-                                    |> Ui.fixedWidth columns
-                                    |> Ui.fixedHeight rows,
-                                    None) }
+                                    Some(
+                                        Ui.text "stage"
+                                        |> Ui.key "test.stage"
+                                        |> Ui.fixedWidth columns
+                                        |> Ui.fixedHeight rows,
+                                        None
+                                    )) }
 
                         let bounds =
                             { X = 0
@@ -225,13 +227,16 @@ let tests =
                               prepareReader = fun _ _ -> ()
                               renderAvatar =
                                 Some(fun _ _ _ ->
-                                    Ui.canvas
-                                        { Measure = fun _ -> viewport.Height
-                                          Focusable = false
-                                          Draw =
-                                            fun painter -> painter.FillAll(Style.withBackground bright Style.Default) }
-                                    |> Ui.fill,
-                                    None) }
+                                    Some(
+                                        Ui.canvas
+                                            { Measure = fun _ -> viewport.Height
+                                              Focusable = false
+                                              Draw =
+                                                fun painter ->
+                                                    painter.FillAll(Style.withBackground bright Style.Default) }
+                                        |> Ui.fill,
+                                        None
+                                    )) }
 
                         let root =
                             UiLayout.arrange

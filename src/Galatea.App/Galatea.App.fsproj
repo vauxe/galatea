@@ -118,6 +118,7 @@
     <Compile Include="Tui/State/ClientRequests.fs" />
     <Compile Include="Tui/State/ClientReads.fs" />
     <Compile Include="Tui/State/ClientState.fs" />
+    <Compile Include="Tui/AvatarDirectorBridge.fs" />
     <Compile Include="Tui/State/QuickSetup.fs" />
     <Compile Include="Tui/State/ClientDrafts.fs" />
     <Compile Include="Tui/State/ClientChannels.fs" />
@@ -158,6 +159,7 @@
     <Compile Include="Tui/State/CommandSuggestions.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
     <Compile Include="Tui/AvatarView.fs" />
+    <Compile Include="Tui/CompanionView.fs" />
     <Compile Include="Tui/LocalPaths.fs" />
     <Compile Include="Tui/CommandCard.fs" />
     <Compile Include="Tui/TerminalClientView.fs" />

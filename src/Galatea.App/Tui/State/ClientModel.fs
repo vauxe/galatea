@@ -940,6 +940,8 @@ type ClientAction =
     | Progress of string
     | DismissNotice
     | Reconnect
+    | DisableCompanion
+    | EnableCompanion of CompanionOptions
     | EnableAvatar of AvatarOptions
     | DisableAvatar of string
     | Avatar of AvatarAction
@@ -1038,6 +1040,8 @@ type ClientSnapshot =
         recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
         pendingCopy: PendingCopy option
         conversationDefaults: SettingsSnapshot option
+        companionCharacter: string option
+        companionPacks: string list
         preferences: ClientPreferences
         preferencesPending: PreferencesPending option
         panel: ClientPanel option
@@ -1102,6 +1106,8 @@ type ClientEvent =
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
     | GitBranchRead of target: string * id: string * directory: string * branch: string option
+    | CompanionResolved of string option
+    | CompanionPacksDiscovered of string list
     | PreferencesLoaded of Result<ClientPreferences, string>
     | PreferencesSaved of operation: string * result: Result<unit, string>
 
@@ -1126,6 +1132,7 @@ type ClientEffect =
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
     | SavePreferences of operation: string * preferences: ClientPreferences
     | ApplyAvatar of AvatarOptions option
+    | ApplyCompanion of previous: CompanionOptions * next: CompanionOptions
     | Quit
     | QuitAgent of closeWindow: bool
 

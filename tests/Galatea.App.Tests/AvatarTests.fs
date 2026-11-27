@@ -1748,10 +1748,10 @@ let tests =
                         let streaming =
                             update (ClientEvent.Received(Notification.Delta("main", None, false, "hello")))
 
-                        Expect.equal
-                            (AvatarChoreography.choreographyWithStreaming true streaming)
-                            ChoreographyState.Streaming
-                            "streaming fixture"
+                        let observation, _ =
+                            AvatarDirectorBridge.observe 0. 0 0. 30. streaming AvatarDirectorBridge.initial
+
+                        Expect.isTrue observation.IsStreaming "streaming fixture"
 
                         for snapshot in [ draft; panel; streaming ] do
                             use renderer = new FakeRenderer()

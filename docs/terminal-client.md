@@ -145,6 +145,8 @@ Scalar fields occupy one row. Multiline wells show at least five rows when space
 
 The **Notifications** preference in Config controls attention alerts when Sessions finish or open a prompt. A focused terminal suppresses alerts for the visible Session and for members of the visible channel. `desktop` emits the terminal's supported notification sequence (falling back to a bell), `bell` always rings the terminal bell, and `off` disables notifications. The initial Session snapshot on connect sets the baseline so pre-existing prompts do not re-alert.
 
+The **Client** section also contains **Companion**, **Companion display**, and **Companion emotes**. These choices save locally and update the 2D backdrop immediately. See [2D companion setup](avatar.md#use-a-2d-companion) for packs, model matching, PMX precedence, and viewport limits.
+
 ### Settings path picker
 
 Run `/cd` from the composer or activate any path row in Config to browse the local filesystem (starting from the saved path, conversation working directory, or home folder). The tree receives focus immediately. Controls stay fixed in one top action bar while listings load. `Esc` clears the filter and returns to the tree before a second `Esc` cancels.

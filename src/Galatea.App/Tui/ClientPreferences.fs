@@ -30,14 +30,16 @@ module NotificationMode =
         | _ -> Error "$.notifications must be desktop, bell, or off."
 
 type ClientPreferences =
-    { avatar: AvatarOptions option
+    { companion: CompanionOptions
+      avatar: AvatarOptions option
       notifications: NotificationMode }
 
 /// Local presentation preferences, read at startup and saved atomically on edit.
 /// Callers choose the exact path; this module never discovers application data on its own.
 module ClientPreferences =
     let defaults: ClientPreferences =
-        { avatar = None
+        { companion = CompanionOptions.defaults
+          avatar = None
           notifications = NotificationMode.Desktop }
 
     let private gate = obj ()
@@ -49,7 +51,8 @@ module ClientPreferences =
         value
 
     type File =
-        { avatar: JsonElement option
+        { companion: JsonElement option
+          avatar: JsonElement option
           notifications: string option }
 
     let private requireAbsolute path =
@@ -106,13 +109,22 @@ module ClientPreferences =
                         else
                             "$.avatar." + reason)
 
+            let! companion =
+                match file.companion with
+                | None -> Ok CompanionOptions.defaults
+                | Some element when element.ValueKind = JsonValueKind.Null -> Ok CompanionOptions.defaults
+                | Some element ->
+                    CompanionOptions.tryParse element
+                    |> Result.mapError (fun reason -> "$.companion: " + reason)
+
             let! mode =
                 file.notifications
                 |> Option.defaultValue defaults.notifications.key
                 |> NotificationMode.parse
 
             return
-                { avatar = avatar
+                { companion = companion
+                  avatar = avatar
                   notifications = mode }
         }
 
@@ -123,7 +135,23 @@ module ClientPreferences =
             match! readFile path with
             | None -> return defaults
             | Some text ->
-                let! file = StrictJson.decode<File> text
+                let! root = StrictJson.parseObject "Preferences" text
+                use normalized = new MemoryStream()
+                use writer = new Utf8JsonWriter(normalized)
+                writer.WriteStartObject()
+
+                for property in root.EnumerateObject() do
+                    writer.WritePropertyName property.Name
+
+                    if property.Name = "companion" && property.Value.ValueKind = JsonValueKind.Null then
+                        writer.WriteStartObject()
+                        writer.WriteEndObject()
+                    else
+                        property.Value.WriteTo writer
+
+                writer.WriteEndObject()
+                writer.Flush()
+                let! file = normalized.ToArray() |> Utf8.decode |> StrictJson.decode<File>
                 return! fromFile file
         }
 
@@ -136,9 +164,16 @@ module ClientPreferences =
                 | None -> Ok None
                 | Some options -> AvatarOptions.tryValidate options |> Result.map Some
 
+            let! companion = CompanionOptions.toJson preferences.companion |> CompanionOptions.tryParse
+
             let serialized =
                 let file: File =
-                    { avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
+                    { companion =
+                        if companion = defaults.companion then
+                            None
+                        else
+                            Some(CompanionOptions.toJson companion)
+                      avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
                       notifications =
                         if preferences.notifications = defaults.notifications then
                             None

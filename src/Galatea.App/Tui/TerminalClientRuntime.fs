@@ -9,6 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 open System.Threading.Channels
 open Galatea.Avatar
+open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -218,11 +219,25 @@ module internal TerminalClientRuntime =
 
         let mutable palette = TerminalTheme.createForBackground None
 
+        let invalidate () = app |> Option.iter _.Invalidate()
+
+        let companionsDirectory =
+            preferencesPath
+            |> Option.map (fun path -> Path.Combine(Path.GetDirectoryName path |> nonNull, "companions"))
+
+        let companion = new CompanionView(companionsDirectory, invalidate)
+
+        let backdropActive columns rows =
+            if state.preferences.avatar.IsSome then
+                TerminalLayout.avatarBackdropActive columns rows state.interaction.avatar.IsSome
+            else
+                TerminalLayout.companionBackdropActive columns rows (companion.Resolve state).IsSome
+
         let framePalette () =
             let struct (columns, lines) = device.Size
 
             let current =
-                if TerminalLayout.avatarBackdropActive columns lines state.interaction.avatar.IsSome then
+                if backdropActive columns lines then
                     TerminalTheme.avatarPalette
                 else
                     palette
@@ -237,8 +252,6 @@ module internal TerminalClientRuntime =
         let mutable pulseTick = 0
         let mutable pulsePending = 0
         let mutable pulseActive = 0
-        let invalidate () = app |> Option.iter _.Invalidate()
-
         let mutable reconciledSize = device.Size
 
         let reconcile () =
@@ -347,6 +360,35 @@ module internal TerminalClientRuntime =
 
                 value.Publish(columns, height, interaction, state)
             | _ -> ()
+
+            let resolved = companion.Resolve state |> Option.map _.Id
+
+            if state.companionCharacter <> resolved then
+                post (ClientEvent.CompanionResolved resolved)
+
+            if state.preferences.avatar.IsSome then
+                companion.Suspend()
+            else
+                if resolved.IsNone && state.interaction.avatar.IsSome then
+                    companion.Suspend()
+                    act ClientAction.DisableCompanion
+
+                if resolved.IsSome && state.interaction.avatar.IsNone then
+                    act (ClientAction.EnableCompanion state.preferences.companion)
+
+                    terminalCapabilities
+                    |> Option.iter (fun caps ->
+                        act (
+                            ClientAction.Avatar(
+                                AvatarInteraction.configureDisplay state.preferences.companion.Display caps
+                            )
+                        ))
+
+                match state.interaction.avatar with
+                | Some interaction ->
+                    let struct (columns, lines) = device.Size
+                    companion.Publish(columns, lines, interaction, state)
+                | None -> ()
 
         let applyAvatar (nextOptions: AvatarOptions option) =
             match nextOptions with
@@ -770,6 +812,16 @@ module internal TerminalClientRuntime =
                 }
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> applyAvatar target
+            | ClientEffect.ApplyCompanion(previous, next) ->
+                companion.ReloadPacks()
+                post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
+
+                if state.preferences.avatar.IsNone then
+                    act (
+                        ClientAction.Avatar(
+                            AvatarAction.ApplyDisplay(previous.Display, next.Display, terminalCapabilities)
+                        )
+                    )
             | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
             | ClientEffect.Quit -> requestExit ()
 
@@ -858,6 +910,13 @@ module internal TerminalClientRuntime =
             let connected = state.connected
             let channelOpenVersion = state.channelOpenVersion
             let effects = apply event
+
+            match event with
+            | ClientEvent.Act ClientAction.ReloadSettings ->
+                companion.ReloadPacks()
+                post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
+            | _ -> ()
+
             syncSubscription (not connected && state.connected) (channelOpenVersion <> state.channelOpenVersion)
             List.iter execute effects
 
@@ -883,6 +942,7 @@ module internal TerminalClientRuntime =
 
             sender <- Some(createSender connection)
             syncSubscription true false
+            post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
 
         member _.LoadPreferences() =
             preferencesPath
@@ -971,8 +1031,18 @@ module internal TerminalClientRuntime =
             let renderAvatar =
                 avatar
                 |> Option.map (fun (view, _) width height interaction ->
-                    view.RenderBackdrop(width, height, interaction, act, framePalette),
-                    view.RenderDiagnostics(interaction, framePalette))
+                    Some(
+                        view.RenderBackdrop(width, height, interaction, act, framePalette),
+                        view.RenderDiagnostics(interaction, framePalette)
+                    ))
+                |> Option.orElseWith (fun () ->
+                    if state.preferences.avatar.IsNone && backdropActive columns lines then
+                        Some(fun width height interaction ->
+                            companion.RenderBackdrop(width, height, interaction, act, framePalette)
+                            |> Option.map (fun backdrop ->
+                                backdrop, companion.RenderDiagnostics(interaction, framePalette)))
+                    else
+                        None)
 
             let inputs: TerminalClientView.FrameInputs =
                 { columns = columns
@@ -998,6 +1068,16 @@ module internal TerminalClientRuntime =
                         (fun capabilities ->
                             terminalCapabilities <- Some capabilities
                             palette <- TerminalTheme.createForCapabilities capabilities
+                            companion.ConfigureTerminal capabilities
+
+                            if state.preferences.avatar.IsNone then
+                                act (
+                                    ClientAction.Avatar(
+                                        AvatarInteraction.configureDisplay
+                                            state.preferences.companion.Display
+                                            capabilities
+                                    )
+                                )
 
                             match avatar with
                             | Some(value, opts) ->
@@ -1021,10 +1101,15 @@ module internal TerminalClientRuntime =
 
             ui.FocusChanged <- ClientEvent.TerminalFocusChanged >> post
 
-            ui.UserActivity <- fun () -> avatar |> Option.iter (fun (view, _) -> view.NotifyUserActivity())
+            ui.UserActivity <-
+                fun () ->
+                    avatar |> Option.iter (fun (view, _) -> view.NotifyUserActivity())
+                    companion.NotifyUserActivity()
 
             ui.FrameDrawn <-
                 fun cells ->
+                    companion.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims)
+
                     avatar
                     |> Option.iter (fun (view, _) ->
                         view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims))
@@ -1048,6 +1133,8 @@ module internal TerminalClientRuntime =
                     |> Option.iter (fun problem ->
                         clearAvatar ()
                         act (ClientAction.DisableAvatar problem))
+
+                    companion.BeforeFrame() |> Option.iter (ClientAction.Notice >> act)
 
                     ui.Theme <- TerminalTheme.theme (framePalette ())
 
@@ -1135,6 +1222,7 @@ module internal TerminalClientRuntime =
                 | error -> failure <- Some error
 
                 stopped <- true
+                (companion :> IDisposable).Dispose()
                 sender |> Option.iter _.Close()
 
                 lifetime.Cancel()

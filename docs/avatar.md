@@ -1,8 +1,59 @@
 # Terminal avatar
 
-The optional terminal avatar renders a local 3D PMX character behind Galatea's terminal interface. It is purely visual: it shares the active terminal client, never sends model requests, and is disabled by default.
+Galatea can render an optional character behind the terminal interface. Install a zero-GPU 2D companion pack or configure a local 3D PMX model. Both use the same stage director and never send model requests. Without an installed pack or configured model, the terminal keeps its native background and typographic landing canvas.
 
 For rendering internals, material profiles, secondary motion schemas, native build requirements, and diagnostic captures, see [Avatar architecture](avatar-architecture.md). See [Implementation status](status.md#terminal-rendering-and-avatar) for GPU and terminal qualification limits.
+
+## Use a 2D companion
+
+Place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/companions/<id>/` beside `tui.json`. The client only discovers this explicit preferences directory. It does not search the working directory. Restart, reload Config, or save a Companion choice to rediscover installed packs.
+
+Run `/config` and open the **Client** section:
+
+- **Companion** cycles through `auto`, installed pack IDs in sorted order, and `off`.
+- **Companion display** cycles through `auto`, `chars`, `braille`, `kitty`, and `sixel`.
+- **Companion emotes** toggles sweatdrops, sparkles, and sleep cues.
+
+Choices save atomically and apply live. Existing preferences without `companion`, or with `companion: null`, use these defaults. Saves omit the object when all values are defaults.
+
+```json
+{
+  "companion": {
+    "mode": "auto",
+    "display": "auto",
+    "emotes": true
+  }
+}
+```
+
+`auto` matches the active model, then provider, against each pack's case-insensitive `model_match` substrings. In a Channel, a streaming member takes priority over a running or waiting member with a known Session binding. Otherwise the active conversation supplies the model and provider. The fallback is the installed `deepseek` pack, then the first installed pack. `off` or an unresolved explicit ID leaves the native canvas visible.
+
+Companions yield completely below 64 columns or 12 rows. They pause immediately when the terminal loses focus or animation is paused. A configured PMX model always takes precedence over 2D packs. Clear **Avatar model** to return to the companion. If a discovered PNG becomes unreadable, the client disables that pack revision, shows one notice, and restores the native canvas. Reloading the same revision does not retry it.
+
+### Pack format
+
+A pack contains `pack.json`, a license file, transparent RGBA PNG pose bases, and optional inner-face patches and emote overlays. Paths are relative to the pack root. This minimal pack uses one pose for missing variants:
+
+```json
+{
+  "schema_version": 1,
+  "id": "deepseek",
+  "display_name": "Example companion",
+  "author": "Artist name",
+  "license": "Artist-specified license",
+  "license_file": "LICENSE.txt",
+  "model_match": ["deepseek"],
+  "canvas": {"width": 640, "height": 960},
+  "face_rect": {"x": 240, "y": 100, "width": 145, "height": 128, "rotation_deg": 0},
+  "poses": {"natural": "poses/natural.png"},
+  "faces": {"natural": {"calm_open": "faces/natural/calm_open.png"}},
+  "overlays": {"sparkle": "overlays/sparkle.png"}
+}
+```
+
+The six pose keys are `natural`, `ponder`, `duty`, `proud`, `fluster`, and `doze`. `natural` is required. Missing poses use it. Face keys combine an emotion with `open`, `half`, `closed`, `lip_small`, `lip_wide`, or `lip_happy_open`. A bare emotion key supplies a fallback face. Patches use `face_rect` dimensions. Overlay keys are `sweatdrop`, `sparkle`, and `sleep_zzz`. See [Avatar architecture](avatar-architecture.md#companion-pipeline) for validation and rendering.
+
+The code is MIT licensed. Optional character packs carry their own artist attribution and licenses. Installing a pack does not change its license or include its art under the code's MIT license.
 
 ## Enable the avatar
 
@@ -54,10 +105,12 @@ For humanoid PMX rigs (using common Japanese bone and expression names), the ren
 
 - **Startup presence**: Starts asleep when the chat and UI are idle; starts awake if there is a draft, an open panel or palette, or active/waiting agent work.
 - **Sleep and wake**: After 30 seconds of inactivity on the animation clock, the character eases into sleep (planted feet, bowed head, closed eyes). Keyboard input, typing, paste, clicks, drags, and scrolling wake it smoothly; passive mouse movement leaves it asleep.
-- **Session activity**: Thinking uses a shy expression. Tools shift the character's gaze, and streaming or a waiting question holds a smile.
-- **Reactions**: Clicking the character's face wakes it with a 2.5-second nod, smile, and glance toward the click. Mouth motion reflects provisional assistant text (not reasoning or tool output) as a visual activity cue, with no audio or lip sync.
+- **Session activity**: Thinking, errors, and fatigue use a troubled expression without blush. Tools and panels draw the gaze toward the workspace. Typing draws it toward the composer. Streaming and questions use welcoming expressions. Context pressure continuously increases fatigue. Substantial completions and successful compaction trigger a nod. Losing window focus puts the character to sleep.
+- **Reactions**: Clicking the character's face wakes it with a 2.5-second nod, smile, and glance toward the click. Mouth motion reflects provisional assistant text (not reasoning or tool output) as a visual activity cue, with no audio.
 
 ## Interaction
+
+Both character views support `Alt+V` to hide or restore the UI and `Shift+M` to cycle display modes while hidden. Clicking an opaque 2D character cell triggers a cheerful proud bounce or wakes it from sleep. Transparent background cells do not trigger a poke. Companions support pause and diagnostics through the shared avatar controls. Camera controls below apply to 3D PMX models.
 
 The avatar fills the terminal whenever a model is configured and the window is at least 20 columns by 8 rows. Messages, drawers, and the bottom bar sit over dark frosted scrims so text remains readable while the empty landing canvas stays full brightness.
 

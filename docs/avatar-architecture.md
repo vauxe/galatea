@@ -1,6 +1,28 @@
 # Avatar architecture
 
-`Galatea.Avatar` (`src/Galatea.App/Avatar/`) implements Galatea's optional 3D terminal character renderer inside `Galatea.App`, with no dependency on `Galatea.Agent`. See [Terminal avatar](avatar.md) for user setup and controls, [Implementation status](status.md#terminal-rendering-and-avatar) for GPU and terminal qualification limits, and `src/Galatea.App/Galatea.App.fsproj` for the file list and compile order.
+`Galatea.Avatar` (`src/Galatea.App/Avatar/`) implements Galatea's unified stage director, zero-GPU 2D companion renderer, and optional 3D terminal character renderer inside `Galatea.App`, with no dependency on `Galatea.Agent`. See [Terminal avatar](avatar.md) for user setup and controls, [Implementation status](status.md#terminal-rendering-and-avatar) for GPU and terminal qualification limits, and `src/Galatea.App/Galatea.App.fsproj` for the file list and compile order.
+
+## Unified stage director
+
+`AvatarDirectorBridge` turns immutable client snapshots into `DirectorInput` observations. Its immutable tracker counts streaming text growth, tracks turn duration and tool calls, and observes completed compaction summaries. It reads the actual `windowFocused` state updated by terminal focus events. Channel observations prefer the streaming, running, or waiting member's Session binding. It never changes agent state. Switching active surfaces or observed Sessions resets the tracker and director, including thinking timers and completion beats.
+
+`AvatarDirector.step` drives both views with six `PoseSlot` values (`Natural`, `Ponder`, `Duty`, `Proud`, `Fluster`, `Doze`), eight emotions (`Calm`, `Cheerful`, `Focused`, `Thoughtful`, `Curious`, `Flustered`, `Weary`, `Sleepy`), and four gazes (`Viewer`, `Composer`, `Workspace`, `Distant`). Ordinary pose and emotion changes dwell for 600 ms. Questions, errors, focus changes, and clicks can bypass this hysteresis.
+
+Thinking deepens after eight seconds and becomes provider waiting after twenty. Context pressure moves from fresh below 55%, through focus, to weariness at 85% and overload at 92%. Continuous `Fatigue` spans zero to one. Turns lasting at least three seconds or using at least two tools produce a 2.5-second proud completion beat. Clean compaction also produces this beat. Trivial replies settle quietly. Completion requires a new completed assistant item in the observed turn, without failure, interruption, or a pending question. History pagination cannot add tools to that turn. Compaction tracking ends on failure, interruption, disconnect, or an operation ending without a newer summary. Only a summary newer than the pre-compact tail can complete the tracked operation.
+
+Three transition families keep the body stable: a roughly 120 ms inner-face dissolve, a snappy cut for urgent expressions and syllables, and a 110–180 ms kinetic pose swap. Proud poses bounce, flustered poses tremble, and sleep sinks gently. Pixel modes apply these offsets. Cell modes suppress them. Three blink phases close the eyelids briefly. Four lip steps advance only when streaming text grows and close after a 350 ms pause.
+
+`toPmxDirective` maps thoughtful, flustered, and weary emotions to `Expression.Troubled`, never blush. It supplies gaze, continuous fatigue, nods or waves, speaking, and sleep presence. `Animator` damps gaze and morph changes over approximately 200 ms. `AvatarView` preserves camera controls and face/body picking reactions while applying these directives.
+
+## Companion pipeline
+
+`Tui.CompanionView` owns one `CompanionRenderer`, animation clock, director state, observation tracker, and explicitly discovered catalog. The runtime derives the catalog path from the preferences file's sibling `companions/` directory. A configured PMX model suppresses this view. Missing or disabled packs and viewports below 64 by 12 cells return no backdrop. File access and PNG decoding failures disable the affected pack revision, clear the image, and report one client notice through `BeforeFrame`. The same revision stays disabled after explicit reload. Other revisions remain eligible.
+
+`CompanionPack` validates strict version-one manifests, relative paths, regular files, PNG dimensions, and license metadata. It rejects links and traversal. Asset SHA-256 content digests identify a pack revision. The optional release installer verifies a pinned SHA-256 archive digest before bounded extraction and validated publication. Art and its license remain separate from MIT source code. [Terminal avatar](avatar.md#pack-format) owns the manifest example.
+
+`CompanionRenderer` composites pose bases, feathered face patches, and optional emotes with CPU SkiaSharp. It encodes Kitty PNG, Sixel, TrueColor Half-block, or Braille frames. A bounded 64-frame LRU cache reuses immutable encoded frames. A separate decoded-bitmap cache has count and byte bounds. Cache keys include asset revision, acting state, dimensions, mode, backdrop color, and graphics scrims. Picking uses character alpha captured before scrims, so transparent canvas and frosted UI do not create character hits. Half-block encoding uses ASCII spaces for fully transparent cells, with both colors set to the backdrop.
+
+`FrameDrawn` supplies frosted graphics scrims. Cell modes use the terminal's cell scrims. Capabilities supply cell pixel dimensions and automatic Kitty/Sixel selection. The view schedules a cancellable `Task.Delay` for the next transition, blink, lip close, thinking milestone, completion, dwell, or sleep deadline. It has no continuous frame loop. Unfocused, paused, disabled, or yielded companions cancel wakeups. Disposal cancels wakeups and releases the renderer's bitmap and frame caches.
 
 ## Ownership and frame flow
 

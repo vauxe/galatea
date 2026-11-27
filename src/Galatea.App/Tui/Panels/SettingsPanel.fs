@@ -314,7 +314,35 @@ module internal SettingsPanel =
                     display
                     "Avatar display"
                     (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
-                    (step display) ] ]
+                    (step display)
+
+            let companion = state.preferences.companion
+            let field = PanelField.Companion CompanionSettingField.Character
+
+            row
+                field
+                "Companion"
+                (match companion.Mode with
+                 | Galatea.Avatar.CompanionMode.Auto ->
+                     if state.companionPacks.IsEmpty then
+                         "auto (no packs installed)"
+                     else
+                         "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
+                 | Galatea.Avatar.CompanionMode.Character id -> id
+                 | Galatea.Avatar.CompanionMode.Off -> "off")
+                (step field)
+
+            if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
+                let display = PanelField.Companion CompanionSettingField.Display
+
+                row
+                    display
+                    "Companion display"
+                    (Galatea.Avatar.AvatarOptions.displayKey companion.Display)
+                    (step display)
+
+                let emotes = PanelField.Companion CompanionSettingField.Emotes
+                row emotes "Companion emotes" (if companion.Emotes then "on" else "off") (step emotes) ] ]
 
     let private filtered frame settings =
         let query = (ClientEditors.pageText frame.panel PanelField.SettingsFilter "").Trim()

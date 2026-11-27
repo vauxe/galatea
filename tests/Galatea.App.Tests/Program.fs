@@ -8,7 +8,8 @@ let private run argv =
         argv
         (testList
             "Galatea.App"
-            [ MilestoneFourTests.tests
+            [ MilestoneFiveTuiTests.tests
+              MilestoneFourTests.tests
               MilestoneThreeTests.tests
               MilestoneTwoTests.tests
               MilestoneOneTests.tests

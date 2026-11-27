@@ -536,7 +536,7 @@ let private unitTests =
 
               Expect.isEmpty effects "local tab requires no backend read"
 
-              Expect.isNone (tryRenderedList (filter "display" opened) ignore) "Display requires a model"
+              Expect.isNone (tryRenderedList (filter "Avatar display" opened) ignore) "Avatar display requires a model"
 
               Expect.equal
                   opened.focusOrigin.key

@@ -63,6 +63,9 @@ module TerminalLayout =
     let avatarBackdropActive columns rows avatarEnabled =
         avatarEnabled && columns >= 20 && rows >= 8
 
+    let companionBackdropActive columns rows companionEnabled =
+        companionEnabled && Galatea.Avatar.CompanionRenderer.shouldRender columns rows
+
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
     let shortcutColumns columns rows =

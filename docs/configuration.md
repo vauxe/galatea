@@ -277,7 +277,7 @@ Project configuration has only these three fields. The host gets endpoint and cr
 
 ## Terminal client preferences
 
-`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display`) and the optional `notifications` mode (`desktop` by default, `bell`, or `off`). Edit these under **Client** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
+`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display`), the optional `companion` object (automatic local pack matching by default), and the optional `notifications` mode (`desktop` by default, `bell`, or `off`). Edit these under **Client** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
 
 ## ChatGPT plan
 

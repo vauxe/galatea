@@ -12,6 +12,7 @@ type AvatarAction =
     | TogglePause
     | CycleRenderMode
     | ConfigureGraphics of preferred: AvatarRenderMode * automatic: AvatarRenderMode option
+    | ApplyDisplay of previous: AvatarDisplay * next: AvatarDisplay * capabilities: TerminalCapabilities option
     | ApplyOptions of previous: AvatarOptions * next: AvatarOptions * capabilities: TerminalCapabilities option
     | CycleComposition
     | ResetCamera
@@ -71,13 +72,24 @@ module internal AvatarInteraction =
         else
             AvatarRenderMode.Graphics
 
-    let create (options: AvatarOptions) =
+    let createForDisplay display =
         { uiHidden = false
           diagnostics = false
           paused = false
-          mode = renderMode options.Display None
-          graphicsMode = graphicsMode options.Display None
+          mode = renderMode display None
+          graphicsMode = graphicsMode display None
           camera = cameraFromScene Scene.initial }
+
+    let create (options: AvatarOptions) = createForDisplay options.Display
+
+    let configureDisplay display capabilities =
+        AvatarAction.ConfigureGraphics(
+            graphicsMode display (Some capabilities),
+            if display = AvatarDisplay.Auto then
+                Some(renderMode display (Some capabilities))
+            else
+                None
+        )
 
     let configureGraphics (options: AvatarOptions) capabilities =
         let capabilities = Some capabilities
@@ -127,6 +139,13 @@ module internal AvatarInteraction =
                 { avatar with
                     mode = renderMode next.Display capabilities
                     graphicsMode = graphicsMode next.Display capabilities }
+        | AvatarAction.ApplyDisplay(previous, next, capabilities) ->
+            if next = previous then
+                avatar
+            else
+                { avatar with
+                    mode = renderMode next capabilities
+                    graphicsMode = graphicsMode next capabilities }
         | AvatarAction.CycleComposition ->
             let composition =
                 match camera.composition with

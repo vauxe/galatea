@@ -445,6 +445,18 @@ module ClientTransition =
                 state,
                 [ if not state.connected then
                       ClientEffect.Reconnect ])
+        | ClientEvent.Act ClientAction.DisableCompanion ->
+            finish (fun state ->
+                { state with
+                    interaction = { state.interaction with avatar = None } },
+                [])
+        | ClientEvent.Act(ClientAction.EnableCompanion options) ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            avatar = Some(AvatarInteraction.createForDisplay options.Display) } },
+                [])
         | ClientEvent.Act(ClientAction.EnableAvatar options) ->
             finish (fun state ->
                 { state with
@@ -632,6 +644,12 @@ module ClientTransition =
                 else
                     state, [])
         | ClientEvent.PathPickerRead(id, result) -> finish (ClientPathPicker.received id result)
+        | ClientEvent.CompanionResolved character ->
+            finish (fun state ->
+                { state with
+                    companionCharacter = character },
+                [])
+        | ClientEvent.CompanionPacksDiscovered packs -> finish (fun state -> { state with companionPacks = packs }, [])
         | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
         | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)
 

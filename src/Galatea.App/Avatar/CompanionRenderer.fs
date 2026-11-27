@@ -358,9 +358,13 @@ type CompanionRenderer(?maxCachedFrames: int) =
                         0x2800u + uint32 bits, fg, backdrop
                     else
                         let middle = (y0 + y1) / 2
-                        let struct (r, g, b, _) = sample x0 y0 x1 middle
-                        let struct (r2, g2, b2, _) = sample x0 middle x1 y1
-                        0x2580u, packed (byte r) (byte g) (byte b), packed (byte r2) (byte g2) (byte b2)
+                        let struct (r, g, b, upperAlpha) = sample x0 y0 x1 middle
+                        let struct (r2, g2, b2, lowerAlpha) = sample x0 middle x1 y1
+
+                        if upperAlpha = 0. && lowerAlpha = 0. then
+                            0x20u, backdrop, backdrop
+                        else
+                            0x2580u, packed (byte r) (byte g) (byte b), packed (byte r2) (byte g2) (byte b2)
 
                 let offset = (row * req.Columns + col) * 5
                 cells.Buffer[offset] <- glyph

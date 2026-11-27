@@ -25,7 +25,7 @@ This page records compatibility baselines, known limits, and verification bounda
 
 ## Client
 
-TUI redesign Milestones 1–4 are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets and Quick Setup, Config and model-picker forms, panel external editing, and unified browsers and Compact Docks. [Terminal client](terminal-client.md) defines the interaction contract. Milestone 5 remains upcoming on this branch: release-downloadable 2D companion packs and `AvatarDirector` UI wiring. Existing 3D avatar support remains separate from that qualification.
+TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets and Quick Setup, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI and Config wiring. [Terminal client](terminal-client.md) defines the interaction contract. The companion engine loads local packs and includes a pinned-digest release installer. Downloadable GitHub Release character art packs and their user-facing download workflow remain pending. Hardware GPU and real-terminal acceptance of the unified director and companion wiring remain pending.
 
 - Pending channel wakes and reply scopes live in memory and do not replay after a host restart; startup also discards unattached isolated input.
 - Session snapshots include the profile name but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
@@ -37,7 +37,8 @@ TUI redesign Milestones 1–4 are implemented: the native-canvas Composer Dock a
 
 ## Terminal rendering and avatar
 
-- Avatar rendering is terminal-only, disabled by default, and tuned for anime-style humanoid PMX 2.0 rigs using common Japanese bone and expression names (no rest-pose retargeting, external HDR environments, or ray-traced reflection occlusion).
+- The 2D companion defaults to automatic matching but draws only when an optional local art pack is installed. The managed engine and TUI wiring are implemented. Release character art remains separate from the MIT repository.
+- 3D PMX rendering is terminal-only, disabled by default, and tuned for anime-style humanoid PMX 2.0 rigs using common Japanese bone and expression names (no rest-pose retargeting, external HDR environments, or ray-traced reflection occlusion).
 - Secondary motion uses a bounded bone-spring and capsule solver without mesh collision, spring self-collision, or VMD camera/light tracks; single-map PCSS soft shadows are bounded by depth-map resolution around tightly layered hair and collar geometry.
 - Driver initialization and serial GPU submission/readback delay the first frame, and hung kernel graphics drivers fall outside managed cleanup timeouts.
 - Real desktop terminal acceptance for Kitty, Sixel, Chars, and Braille, as well as integrated GPUs and macOS native builds, remains open.

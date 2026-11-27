@@ -91,7 +91,7 @@ let private renderWith dispatch width height avatar (state: ClientSnapshot) =
               prepareReader = fun _ _ -> ()
               renderAvatar =
                 if avatar then
-                    Some(fun _ _ _ -> Ui.empty |> Ui.fill, None)
+                    Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
                 else
                     None }
             state
