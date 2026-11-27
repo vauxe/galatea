@@ -49,7 +49,11 @@ let private alive pid =
 
     try
         let stat = File.ReadAllText path
-        stat.Substring(stat.LastIndexOf(')') + 2).Split(' ')[0] <> "Z"
+
+        match stat.Substring(stat.LastIndexOf(')') + 2, 1) with
+        | "Z"
+        | "X" -> false
+        | _ -> true
     with
     | :? FileNotFoundException
     | :? DirectoryNotFoundException -> false
@@ -914,9 +918,9 @@ let private suspendedRetirementTest =
                                 Expect.isTrue exited "shutdown completes before the retirement timeout"
                                 Expect.equal host.ExitCode 0 "shutdown succeeds"
 
-                                Expect.isFalse
-                                    (alive pid || alive childPid)
-                                    "the retired MCP process group was reaped"
+                                do!
+                                    waitUntil "the retired MCP process group was reaped" (fun () ->
+                                        not (alive pid || alive childPid))
                             })
                         (fun () -> stopHost host)
             })
@@ -1009,7 +1013,10 @@ let private forcedRetirementTest =
                     Expect.isTrue (alive pid && alive childPid) "retirement waits before shutdown"
                     do! (tools.close ()).WaitAsync(TimeSpan.FromSeconds 9.)
                     Expect.isFalse blocked.Task.IsCompleted "the original drain remains blocked"
-                    Expect.isFalse (alive pid || alive childPid) "shutdown force-closes the process group"
+
+                    do!
+                        waitUntil "shutdown force-closes the process group" (fun () ->
+                            not (alive pid || alive childPid))
 
                     match! running.WaitAsync(TimeSpan.FromSeconds 1.) with
                     | Outcome.Failed _ -> ()
@@ -2284,9 +2291,10 @@ let tests =
                                                              |> List.collect (fun path -> [ path; path + ".child" ])) do
                                                             let pid = Int32.Parse(File.ReadAllText(owner).Trim())
 
-                                                            Expect.isFalse
-                                                                (alive pid)
-                                                                "every started mount process exits"
+                                                            do!
+                                                                waitUntil
+                                                                    "every started mount process exits"
+                                                                    (fun () -> not (alive pid))
 
                                                         Expect.isFalse
                                                             (Fixtures.hasSharedHost data)

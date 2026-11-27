@@ -17,9 +17,27 @@ type ICommandProcess =
     abstract Stop: unit -> unit
 
 
-module private ProcessGroup =
+module internal ProcessGroup =
     [<DllImport("libc", SetLastError = true)>]
     extern int kill(int pid, int signal)
+
+    let tryStop signal hasExited =
+        let send () =
+            let signaled, error = signal ()
+
+            if signaled <> 0 && error <> 3 then
+                raise (ComponentModel.Win32Exception(error))
+
+            signaled = 0
+
+        if send () then
+            true
+        elif hasExited () then
+            // The first signal may precede setsid, so confirm the group after the child exits.
+            send () |> ignore
+            true
+        else
+            false
 
 /// Starts commands with separate output pipes.
 type CommandProcess =
@@ -64,13 +82,12 @@ type CommandProcess =
 
             let stop () =
                 if grouped && not groupStopped then
-                    let signaled = ProcessGroup.kill (-pid, 9)
-                    let error = Marshal.GetLastPInvokeError()
-
-                    if signaled <> 0 && error <> 3 then
-                        raise (ComponentModel.Win32Exception(error))
-
-                    groupStopped <- signaled = 0 || child.HasExited
+                    groupStopped <-
+                        ProcessGroup.tryStop
+                            (fun () ->
+                                let signaled = ProcessGroup.kill (-pid, 9)
+                                signaled, Marshal.GetLastPInvokeError())
+                            (fun () -> child.HasExited)
 
                 if not groupStopped then
                     try

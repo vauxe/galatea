@@ -36,6 +36,86 @@ let tests =
     testList
         "command process"
         [ testList
+              "unit"
+              [ testCase "a successful group signal completes cleanup without checking exit"
+                <| fun () ->
+                    let stopped =
+                        ProcessGroup.tryStop (fun () -> 0, 0) (fun () ->
+                            failtest "A successful signal needs no exit check.")
+
+                    Expect.isTrue stopped "the group was signaled"
+
+                testCase "a missing group before child exit leaves cleanup pending"
+                <| fun () ->
+                    let mutable signals = 0
+
+                    let stopped =
+                        ProcessGroup.tryStop
+                            (fun () ->
+                                signals <- signals + 1
+                                -1, 3)
+                            (fun () -> false)
+
+                    Expect.isFalse stopped "later lifecycle calls must retry cleanup"
+                    Expect.equal signals 1 "a running child uses the process-tree fallback"
+
+                testCase "a group created between ESRCH and child exit is signaled again"
+                <| fun () ->
+                    let calls = ResizeArray<string>()
+                    let mutable descendantAlive = false
+
+                    let stopped =
+                        ProcessGroup.tryStop
+                            (fun () ->
+                                calls.Add "signal"
+
+                                if calls.Count = 1 then
+                                    descendantAlive <- true
+                                    -1, 3
+                                else
+                                    descendantAlive <- false
+                                    0, 0)
+                            (fun () ->
+                                calls.Add "exit"
+                                true)
+
+                    Expect.isTrue stopped "cleanup completes after the retry"
+                    Expect.isFalse descendantAlive "the descendant cannot survive cleanup"
+                    Expect.sequenceEqual calls [ "signal"; "exit"; "signal" ] "exit precedes the retry"
+
+                testCase "a missing group after confirmed exit completes cleanup"
+                <| fun () ->
+                    let mutable signals = 0
+
+                    let stopped =
+                        ProcessGroup.tryStop
+                            (fun () ->
+                                signals <- signals + 1
+                                -1, 3)
+                            (fun () -> true)
+
+                    Expect.isTrue stopped "the group is absent after exit"
+                    Expect.equal signals 2 "ESRCH is confirmed after observing child exit"
+
+                for failedSignal in [ 1; 2 ] do
+                    testCase $"signal %d{failedSignal} preserves non-ESRCH errors"
+                    <| fun () ->
+                        let mutable signals = 0
+
+                        try
+                            ProcessGroup.tryStop
+                                (fun () ->
+                                    signals <- signals + 1
+                                    -1, (if signals = failedSignal then 1 else 3))
+                                (fun () -> true)
+                            |> ignore
+
+                            failtest "The signal error must propagate."
+                        with :? ComponentModel.Win32Exception as error ->
+                            Expect.equal error.NativeErrorCode 1 "the original errno is retained"
+                            Expect.equal signals failedSignal "cleanup stops at the failed signal" ]
+
+          testList
               "integration"
               [ testCaseTask "stdin is closed and output channels have no terminal"
                 <| fun () ->

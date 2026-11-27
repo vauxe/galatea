@@ -25,6 +25,21 @@ let private temporary action =
 let private awaitResult (work: Task<'T>) =
     task { return! work.WaitAsync(TimeSpan.FromSeconds 10.) }
 
+let private alive pid =
+    let path = $"/proc/%d{pid}/stat"
+
+    try
+        let stat = File.ReadAllText path
+
+        match stat.Substring(stat.LastIndexOf(')') + 2, 1) with
+        | "Z"
+        | "X" -> false
+        | _ -> true
+    with
+    | :? FileNotFoundException
+    | :? DirectoryNotFoundException -> false
+    | :? IOException when not (Directory.Exists(Path.GetDirectoryName path)) -> false
+
 let tests =
     testList
         "client user shell/integration"
@@ -138,15 +153,12 @@ let tests =
                                   let! result = shell.Run(CancellationToken.None) |> awaitResult
                                   Expect.isNone result.problem "background child cleaned"
                                   let pid = result.stdout.Trim().Substring("child:".Length) |> Int32.Parse
-                                  let path = "/proc/" + string pid + "/stat"
 
-                                  if File.Exists path then
-                                      let stat = File.ReadAllText path
-
-                                      Expect.equal
-                                          (stat.Substring(stat.LastIndexOf(')') + 2, 1))
-                                          "Z"
-                                          "descendant not running"
+                                  do!
+                                      Galatea.TestSupport.waitUntil
+                                          (TimeSpan.FromSeconds 5.)
+                                          (fun _ -> Task.FromResult(not (alive pid)))
+                                          "timeout: descendant is still running"
 
                                   use failed =
                                       new UserShell("echo output; sleep 30", root, fun _ -> failwith "preview failed")
