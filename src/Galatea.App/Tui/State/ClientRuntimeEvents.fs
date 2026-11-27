@@ -189,6 +189,17 @@ module internal ClientRuntimeEvents =
                     presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
 
             let next =
+                (next, state.pending)
+                ||> Map.fold (fun current _ pending ->
+                    match pending.context with
+                    | RequestContext.ModelPickerDefaultSave true ->
+                        modelDefaultWarning
+                            pending.target
+                            "Applied to this chat; saving global default was unconfirmed after disconnect."
+                            current
+                    | _ -> current)
+
+            let next =
                 (next, List.rev queued)
                 ||> List.fold (fun current (target, queued) ->
                     match queued.origin with
