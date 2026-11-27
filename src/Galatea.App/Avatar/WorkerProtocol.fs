@@ -29,7 +29,7 @@ module internal WorkerProtocol =
     let graphicsFrame = 6uy
     let sixelFrame = 7uy
     let controlLimit = 65536
-    let private requestHeaderSize = 98
+    let private requestHeaderSize = 102
     let private scrimSize = 27
     let requestLimit = requestHeaderSize + 16 * scrimSize
     let maximumGraphicsFrameBytes = 8 * 1024 * 1024
@@ -137,7 +137,11 @@ module internal WorkerProtocol =
     let private presences = [| AvatarPresence.Awake; AvatarPresence.Sleeping |]
 
     let private expressions =
-        [| Expression.Neutral; Expression.Happy; Expression.Surprise; Expression.Shy |]
+        [| Expression.Neutral
+           Expression.Happy
+           Expression.Surprise
+           Expression.Shy
+           Expression.Troubled |]
 
     let private renderModes =
         [| AvatarRenderMode.Full
@@ -176,6 +180,7 @@ module internal WorkerProtocol =
         | Expression.Happy -> 1
         | Expression.Surprise -> 2
         | Expression.Shy -> 3
+        | Expression.Troubled -> 4
 
     let private renderModeCode =
         function
@@ -214,6 +219,13 @@ module internal WorkerProtocol =
         then
             raise (InvalidDataException "Invalid avatar cell pixel dimensions.")
 
+        if
+            not (Single.IsFinite request.State.Fatigue)
+            || request.State.Fatigue < 0.f
+            || request.State.Fatigue > 1.f
+        then
+            raise (InvalidDataException "Invalid avatar fatigue.")
+
         let length = requestHeaderSize + List.length request.Scrims * scrimSize
 
         if length > requestLimit then
@@ -244,6 +256,8 @@ module internal WorkerProtocol =
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(82, 4), presenceCode state.Presence)
         BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(86, 8), state.PresenceStart)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(94, 4), state.PresenceFrom)
+
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(98, 4), state.Fatigue)
 
         let mutable offset = requestHeaderSize
 
@@ -309,6 +323,7 @@ module internal WorkerProtocol =
               PresenceFrom = readFiniteSingle span 94
               Expression = readChoice span 48 expressions
               SpeakingUntil = readFiniteDouble span 52
+              Fatigue = readFiniteSingle span 98
               Gaze = Vector2(readFiniteSingle span 60, readFiniteSingle span 64)
               Mode = readChoice span 68 renderModes }
 
@@ -319,7 +334,9 @@ module internal WorkerProtocol =
         dimensions columns rows |> ignore
 
         if
-            state.Zoom <= 0.f
+            state.Fatigue < 0.f
+            || state.Fatigue > 1.f
+            || state.Zoom <= 0.f
             || state.PresenceFrom < 0.f
             || state.PresenceFrom > 1.f
             || cellPixelWidth < 1

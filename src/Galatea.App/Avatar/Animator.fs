@@ -90,6 +90,10 @@ module Animator =
         let weights = Array.zeroCreate<float32> model.Morphs.Length
         let scratchWeights = Array.zeroCreate<float32> model.Morphs.Length
         let mutable lastVmdLoop = -1
+        let mutable dampingTime: float option = None
+        let mutable smoothedGaze = Vector2.Zero
+        let expressionWeights = Array.zeroCreate<float32> model.Morphs.Length
+        let expressionTargets = Array.zeroCreate<float32> model.Morphs.Length
 
         let hasGroupMorphs =
             model.Morphs |> Array.exists (fun m -> m.GroupOffsets.Length > 0)
@@ -393,6 +397,16 @@ module Animator =
 
         let evaluatePrimary (state: SceneState) =
             let t = state.Time
+
+            let alpha =
+                match dampingTime with
+                | Some previous when t = previous -> 0.f
+                | Some previous when t > previous && t - previous <= 0.5 -> 1.f - exp (-float32(t - previous) / 0.20f)
+                | _ -> 1.f
+
+            dampingTime <- Some t
+            smoothedGaze <- Vector2.Lerp(smoothedGaze, state.Gaze, alpha)
+            let state = { state with Gaze = smoothedGaze }
             let elapsed = float32 (t - state.ActionStart)
             let oscillate frequency phase = float32 (sin (t * frequency + phase))
             let speaking = t < state.SpeakingUntil
@@ -416,6 +430,7 @@ module Animator =
                     AvatarPresence.sleepWeight state
 
             let awake = 1.f - sleep
+            let fatigue = Math.Clamp(state.Fatigue, 0.f, 1.f) * awake
 
             let wakeBurst =
                 if
@@ -443,7 +458,11 @@ module Animator =
 
             if not vmdDrivesBones then
                 let breath phase =
-                    0.76f * oscillate 1.65 phase + 0.24f * oscillate 3.3 (2. * phase - 0.55)
+                    let rate = 1. / (1. + 0.15 * float fatigue)
+
+                    (1.f + 0.35f * fatigue)
+                    * (0.76f * oscillate (1.65 * rate) phase
+                       + 0.24f * oscillate (3.3 * rate) (2. * phase - 0.55))
 
                 let sleepBreath phase = oscillate 1.21 phase
                 let sway = oscillate 0.48 0.4
@@ -580,8 +599,10 @@ module Animator =
                 else
                     sleep
 
+            let lidBase = max lidSleep (0.28f * fatigue)
+
             let blink =
-                max (lidSleep + (1.f - lidSleep) * idleBlink) (0.72f * wakePulse 0.88f 0.95f 1.06f)
+                max (lidBase + (1.f - lidBase) * idleBlink) (0.72f * wakePulse 0.88f 0.95f 1.06f)
 
             morph blinkMorph blink
 
@@ -598,25 +619,49 @@ module Animator =
                 else
                     max wakeWarmth (0.4f * nod)
 
-            morph grinMorph grin
+            Array.Clear expressionTargets
+
+            let target i weight =
+                if i >= 0 then
+                    expressionTargets[i] <- weight
+
+            target grinMorph grin
 
             match state.Expression with
-            | Expression.Neutral -> morph calmMorph (0.25f * sleep + (if grinMorph < 0 then wakeWarmth else 0.f))
-            | Expression.Happy ->
-                if not speaking then
-                    morph happyMouthMorph 0.35f
+            | Expression.Neutral -> target calmMorph (0.25f * sleep + (if grinMorph < 0 then wakeWarmth else 0.f))
+            | Expression.Happy -> target happyMouthMorph 0.35f
             | Expression.Surprise ->
-                morph surpriseMorph (0.8f * (1.f - blink))
-
-                if not speaking then
-                    morph mouthOMorph 0.45f
+                target surpriseMorph 0.8f
+                target mouthOMorph 0.45f
             | Expression.Shy ->
-                morph troubledMorph 0.5f
-                morph calmMorph (0.3f * (1.f - blink))
-                morph blushMorph 0.75f
+                target troubledMorph 0.5f
+                target calmMorph 0.3f
+                target blushMorph 0.75f
+                target shyMouthMorph 0.2f
+            | Expression.Troubled ->
+                target troubledMorph 0.65f
+                target calmMorph 0.15f
 
-                if not speaking then
-                    morph shyMouthMorph 0.2f
+            for i = 0 to expressionWeights.Length - 1 do
+                expressionWeights[i] <-
+                    if alpha = 1.f then
+                        expressionTargets[i]
+                    else
+                        expressionWeights[i] + (expressionTargets[i] - expressionWeights[i]) * alpha
+                // Troubled must never inherit a lingering blush from Shy.
+                if i = blushMorph && state.Expression = Expression.Troubled then
+                    expressionWeights[i] <- 0.f
+
+                let eyelid =
+                    if i = surpriseMorph || (i = calmMorph && state.Expression <> Expression.Neutral) then
+                        1.f - blink
+                    else
+                        1.f
+
+                let mouth = i = happyMouthMorph || i = mouthOMorph || i = shyMouthMorph
+
+                if not (mouth && speaking) then
+                    morph i (expressionWeights[i] * eyelid)
 
             if speaking then
                 let envA = max 0.f (oscillate 11.7 0.0)
@@ -677,6 +722,9 @@ module Animator =
             struct (locals, world, skin)
 
         member _.Reset() =
+            dampingTime <- None
+            Array.Clear expressionWeights
+            smoothedGaze <- Vector2.Zero
             secondary |> Option.iter (fun solver -> solver.Reset())
 
         member _.Evaluate(state: SceneState) =

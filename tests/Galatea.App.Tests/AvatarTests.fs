@@ -491,7 +491,8 @@ let private withClient enabled fail check =
 let tests =
     testList
         "avatar"
-        [ testList
+        [ MilestoneFiveAvatarTests.tests
+          testList
               "unit"
               [ testCase "a reverse-ordered 10000-bone chain evaluates parent first"
                 <| fun () ->

@@ -75,7 +75,10 @@
     <Compile Include="Avatar/FrameCoordinator.fs" />
     <Compile Include="Avatar/FrameMeasurements.fs" />
     <Compile Include="Avatar/AvatarOptions.fs" />
+    <Compile Include="Avatar/AvatarDirector.fs" />
+    <Compile Include="Avatar/CompanionPack.fs" />
     <Compile Include="Avatar/WorkerProtocol.fs" />
+    <Compile Include="Avatar/CompanionRenderer.fs" />
     <Compile Include="Avatar/WorkerProcess.fs" />
 
     <Compile Include="Tui/UserShell.fs" />

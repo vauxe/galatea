@@ -22,6 +22,7 @@ type Expression =
     | Happy
     | Surprise
     | Shy
+    | Troubled
 
 [<RequireQualifiedAccess>]
 type AvatarRenderMode =
@@ -50,6 +51,7 @@ type SceneState =
       Expression: Expression
       SpeakingUntil: float
       Gaze: Vector2
+      Fatigue: float32
       Mode: AvatarRenderMode }
 
 module SceneState =

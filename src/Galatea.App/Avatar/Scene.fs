@@ -21,6 +21,7 @@ module Scene =
           Expression = Expression.Neutral
           SpeakingUntil = 0.
           Gaze = Vector2.Zero
+          Fatigue = 0.f
           Mode = AvatarRenderMode.Full }
 
     let fullView (state: SceneState) =

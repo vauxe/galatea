@@ -73,6 +73,7 @@
     <Compile Include="ClientControlPanelTests.fs" />
     <Compile Include="ClientBrowserStateTests.fs" />
     <Compile Include="GlyphAtlasTests.fs" />
+    <Compile Include="MilestoneFiveAvatarTests.fs" />
     <Compile Include="AvatarTests.fs" />
     <Compile Include="AvatarWorkerTests.fs" />
     <Compile Include="QuestionInteractionTests.fs" />
