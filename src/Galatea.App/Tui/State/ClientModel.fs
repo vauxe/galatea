@@ -978,10 +978,16 @@ module TerminalInteractionState =
           focusReturns = []
           referenceOrigin = None }
 
+type TurnTiming =
+    { startedMs: int64
+      firstByteReceived: bool }
+
 type ClientSnapshot =
     {
         active: ActiveSurface
         windowFocused: bool
+        nowMs: int64
+        turnTimings: Map<string, TurnTiming>
         liveSessions: Set<string>
         lastSession: string
         channelReturn: ChannelReturn option
@@ -1057,6 +1063,7 @@ type ClientEvent =
     | LoadInitialSession
     | Received of Notification
     | TerminalFocusChanged of bool
+    | ClockAdvanced of milliseconds: int64
     | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected

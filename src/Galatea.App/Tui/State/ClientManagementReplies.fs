@@ -224,6 +224,7 @@ module internal ClientManagementReplies =
             { state with
                 conversations = filter state.conversations
                 sessions = state.sessions |> Map.filter (fun id _ -> keepSession id)
+                turnTimings = state.turnTimings |> Map.filter (fun id _ -> keepSession id)
                 liveSessions = Set.difference state.liveSessions ids
                 records = state.records |> Map.filter (fun id _ -> keepSession id)
                 attention = Set.difference state.attention ids

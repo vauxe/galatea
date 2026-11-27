@@ -240,7 +240,9 @@ let private unitTests =
                   Expect.equal viewing.active (ActiveSurface.Channel snapshot.channel_id) "the channel is on screen"
 
                   let blurred, _ =
-                      ClientTransition.update (ClientEvent.TerminalFocusChanged false) viewing
+                      ClientTransition.update
+                          (ClientEvent.TerminalFocusChanged false)
+                          (ClientTransition.update (ClientEvent.ClockAdvanced 5000L) viewing |> fst)
 
                   let attention next state =
                       receive (Notification.Session next) state
@@ -252,7 +254,7 @@ let private unitTests =
                   [ attention idle viewing; attention waiting viewing; attention idle blurred ]
 
               Expect.equal (emit member_.actor_id) [ false; false; true ] "focus controls member notifications"
-              Expect.equal (emit human_.actor_id) [ true; true; true ] "only Session members count"
+              Expect.equal (emit human_.actor_id) [ false; false; true ] "focus gating applies across surfaces"
 
           testCase "initial list reply moves focus and pagination keeps the current control"
           <| fun () ->

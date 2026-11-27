@@ -55,6 +55,12 @@ let private makeState (session: SessionSnapshot) (items: ClientItem list) =
 
     { baseState with
         connected = true
+        nowMs = 4000L
+        turnTimings =
+            Map.ofList
+                [ session.session,
+                  { startedMs = 0L
+                    firstByteReceived = true } ]
         sessionInstance = Some session.instance
         sessions = Map.ofList [ session.session, session ]
         conversations =
@@ -188,7 +194,11 @@ let tests =
 
                     let baseline, initial = notify running unfocused
                     Expect.isEmpty (attention initial) "first snapshot establishes a baseline"
-                    let _, finish = notify idle baseline
+
+                    let elapsed =
+                        ClientTransition.update (ClientEvent.ClockAdvanced 5000L) baseline |> fst
+
+                    let _, finish = notify idle elapsed
 
                     Expect.equal
                         (attention finish)
@@ -216,7 +226,10 @@ let tests =
                         ClientTransition.update (ClientEvent.Act(ClientAction.NewSession "other")) focused
 
                     Expect.equal background.active (ActiveSurface.Session "other") "another Session is selected"
-                    Expect.equal (attention (notify waiting background |> snd)).Length 1 "another surface is active"
+
+                    Expect.isEmpty
+                        (attention (notify waiting background |> snd))
+                        "a focused terminal stays silent across surfaces"
 
                     let off =
                         { background with
@@ -709,10 +722,13 @@ let tests =
 
                     let horizon = ClientChrome.horizonSpans palette 96 0 false idleZero |> spanText
 
-                    Expect.stringContains horizon "Alpha task" "the Session title fits in the horizon"
+                    Expect.stringContains
+                        (ClientChrome.identity 80 idleZero)
+                        "Alpha task"
+                        "Session identity remains available outside telemetry"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 80 idleZero).text
+                        (ClientBottomPane.supporting 80 idleZero).context
                         "project"
                         "footer displays workspace folder"
 
@@ -727,7 +743,7 @@ let tests =
                         "the track ends at the compaction point, so it has no separate tick"
 
                     Expect.stringContains horizon "claude-sonnet" "horizon displays active model"
-                    Expect.stringContains horizon "effort high" "horizon displays reasoning effort"
+                    Expect.stringContains horizon "high" "horizon displays reasoning effort"
 
                     let childSession =
                         { makeSession SessionRunState.Running 0L None None None 1000L with
@@ -761,7 +777,7 @@ let tests =
                     let meteredHorizon =
                         ClientChrome.horizonSpans palette 96 1 false metered |> spanText
 
-                    Expect.stringContains meteredHorizon "1.2k/50k tok" "horizon formats token usage and budget"
+                    Expect.stringContains meteredHorizon "  1.2k/   50k tok" "horizon formats token usage and budget"
 
                     Expect.isFalse
                         (meteredHorizon.Contains("$", StringComparison.Ordinal))
@@ -771,7 +787,7 @@ let tests =
 
                     Expect.stringContains
                         activeHorizon
-                        "Working"
+                        "thinking"
                         "horizon shows live pulse when main activity is hidden"
 
                     // The host's head is a message this client has not read and no read is pending.
@@ -799,9 +815,9 @@ let tests =
                         "horizon stays free of effort label when reasoning effort is unset"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 80 idleZero).text
-                        "/ commands"
-                        "supporting row advertises / commands"
+                        (ClientBottomPane.supporting 80 idleZero).hints
+                        "? keys"
+                        "datum advertises the inline shortcut tray"
 
                 testCase "connected tabular audit spine renders without copy pollution"
                 <| fun () ->
@@ -1050,13 +1066,13 @@ let tests =
 
                     Expect.equal
                         buffer[1, 0].Style.Background
-                        palette.FloatingSurface
-                        "button inside a Surface drawer elevates onto FloatingSurface pill"
+                        palette.Surface
+                        "unfocused button inherits its canvas without a mismatched pill"
 
                     Expect.equal
                         buffer[1, 0].Style.Foreground
-                        palette.Accent
-                        "unfocused keycap label uses Accent foreground"
+                        palette.Foreground
+                        "unfocused label stays quiet in the text foreground"
 
                     let commandNames = ClientCommands.registry |> List.map _.name
                     Expect.isFalse (List.contains "Preferences" commandNames) "pruned Preferences command"

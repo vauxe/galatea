@@ -380,11 +380,11 @@ let tests =
                                 eventually presentation cancellation "filter text stays focused" (fun () ->
                                     presentation.FocusedEditor = Some("REVIEW", 6))
 
-                            do! presentation.WaitFor("▍ review newest", cancellation) |> waitUnit
+                            do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
                             presentation.Push("\u001b[B")
-                            do! presentation.WaitFor("▍ review older", cancellation) |> waitUnit
+                            do! presentation.WaitFor("❯ review older", cancellation) |> waitUnit
                             presentation.Push("\t\u001b[A")
-                            do! presentation.WaitFor("▍ review newest", cancellation) |> waitUnit
+                            do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
                             presentation.Push("\u001b")
                             do! presentation.WaitFor("Filter history…", cancellation) |> waitUnit
                             presentation.Push("\u001b")
@@ -506,20 +506,19 @@ let tests =
                                         clickText presentation "Hide notice"
                                         clickText presentation "Back"
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-                                        do! presentation.WaitFor("/ commands", cancellation) |> waitUnit
+                                        do! presentation.WaitFor("? keys", cancellation) |> waitUnit
 
                                         let footerGeometry () =
                                             (presentation.Bounds "composer:horizon" |> Option.get).Y,
                                             (presentation.Bounds "composer:editor" |> Option.get).Y,
-                                            (presentation.Bounds "footer.supporting" |> Option.get).Y,
-                                            (presentation.Bounds "footer.padding" |> Option.get).Y
+                                            (presentation.Bounds "footer.supporting" |> Option.get).Y
 
                                         let idleGeometry = footerGeometry ()
                                         let idleRows = presentation.Screen.Split('\n')
 
                                         Expect.isTrue
-                                            (String.IsNullOrWhiteSpace idleRows[idleRows.Length - 1])
-                                            "idle outer row is blank"
+                                            (idleRows[idleRows.Length - 1].Contains "─")
+                                            "datum closes the composer on the final row"
 
                                         peer.Disconnect()
                                         do! presentation.WaitFor("Offline", cancellation) |> waitUnit
@@ -532,8 +531,8 @@ let tests =
                                         let noticeRows = presentation.Screen.Split('\n')
 
                                         Expect.isTrue
-                                            (String.IsNullOrWhiteSpace noticeRows[noticeRows.Length - 1])
-                                            "notice keeps outer blank row"
+                                            (noticeRows[noticeRows.Length - 1].Contains "─")
+                                            "notice illuminates the same datum row"
 
                                         let offlineRows = presentation.Screen.Split('\n')
                                         let offlineY = (presentation.Bounds "composer:horizon" |> Option.get).Y
@@ -570,7 +569,7 @@ let tests =
                                         do! presentation.WaitFor("Reconnect", cancellation) |> waitUnit
 
                                         Expect.isFalse
-                                            (presentation.Screen.Contains "Enter Send")
+                                            (presentation.Screen.Contains "Enter send")
                                             "hint omits unavailable backend action"
 
                                         Expect.stringContains
@@ -695,10 +694,10 @@ let tests =
 
                                     presentation.Push("keep this draft")
 
-                                    do! presentation.WaitFor("Send later", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("Enter queue", cancellation) |> waitUnit
 
                                     presentation.Resize(40, 16)
-                                    do! presentation.WaitFor("Send later", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("Enter queue", cancellation) |> waitUnit
                                     do! presentation.WaitFor("!1", cancellation) |> waitUnit
                                     let! attention = presentation.WaitForBounds("status.attention", cancellation)
                                     let! horizon = presentation.WaitForBounds("composer:horizon", cancellation)
@@ -707,7 +706,7 @@ let tests =
 
                                     Expect.stringContains
                                         presentation.Screen
-                                        "Interrupt"
+                                        "Esc interrupt"
                                         "narrow footer still names interruption"
 
                                     clickText presentation "!1"
@@ -888,7 +887,7 @@ let tests =
                                     do!
                                         eventually presentation cancellation "compact shell controls" (fun () ->
                                             presentation.ScreenContains "! Shell"
-                                            && presentation.ScreenContains "[Shared]"
+                                            && presentation.ScreenContains "Share output: on"
                                             && presentation.ScreenContains "Esc exit")
 
                                     Expect.isNone
@@ -912,10 +911,49 @@ let tests =
                         do!
                             withClient (fun presentation reader writer _ _ cancellation ->
                                 task {
-                                    do! presentation.WaitFor("? shortcuts", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("? keys", cancellation) |> waitUnit
                                     presentation.Push("?")
-                                    do! presentation.WaitFor("Shortcuts", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("Shift+M display", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("shortcuts", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
+                                    let helpKey = PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)
+                                    let! wide = presentation.WaitForBounds(helpKey, cancellation)
+                                    Expect.equal wide.Height 4 "wide shortcuts use three columns"
+
+                                    Expect.isSome
+                                        (presentation.Bounds ComposerControl.Editor.key)
+                                        "inline help retains the composer"
+
+                                    presentation.Resize(60, 24)
+
+                                    do!
+                                        eventually presentation cancellation "two-column shortcut tray" (fun () ->
+                                            presentation.Bounds helpKey
+                                            |> Option.exists (fun bounds -> bounds.Height = 6))
+
+                                    presentation.Resize(40, 12)
+
+                                    do!
+                                        eventually
+                                            presentation
+                                            cancellation
+                                            "compact scrollable shortcut tray"
+                                            (fun () ->
+                                                presentation.Bounds helpKey
+                                                |> Option.exists (fun bounds -> bounds.Height = 5))
+
+                                    presentation.Push(String.replicate 8 "\u001b[B")
+                                    do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
+                                    presentation.Push("x")
+
+                                    do!
+                                        eventually presentation cancellation "editing dismisses shortcuts" (fun () ->
+                                            presentation.FocusedEditor = Some("x", 1)
+                                            && (presentation.Bounds helpKey).IsNone)
+
+                                    presentation.Push("\u0003")
+                                    presentation.Resize(80, 24)
+                                    presentation.Push("?")
+                                    do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
                                     presentation.Push("\u001b")
                                     do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
 
@@ -930,7 +968,10 @@ let tests =
                                         eventually presentation cancellation "literal question mark" (fun () ->
                                             presentation.FocusedEditor = Some("Hi?", 3))
 
-                                    Expect.isFalse (presentation.ScreenContains "Shift+M display") "Help stays closed"
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "Ctrl+G edit in $EDITOR")
+                                        "Help stays closed"
+
                                     presentation.Push("\u0003\u001b[200~?\u001b[201~")
 
                                     do!
@@ -1253,10 +1294,7 @@ let tests =
                                     presentation.Push("\u0010copy")
 
                                     do!
-                                        presentation.WaitFor(
-                                            "Unavailable: There is no completed reply to copy.",
-                                            cancellation
-                                        )
+                                        presentation.WaitFor("There is no completed reply to copy.", cancellation)
                                         |> waitUnit
 
                                     presentation.Push("\r")
@@ -1286,16 +1324,16 @@ let tests =
                                             presentation.FocusedRegion = Some "omni")
 
                                     for query, expected, absent in
-                                        [ "", "▍ clear", "  Preferences"
+                                        [ "", "❯ avatar", "  Preferences"
                                           "", "  config", "  Connection setup"
-                                          "settings", "▍ config", "▍ Settings"
-                                          "quit agent", "▍ stop-host", "▍ Quit agent"
-                                          "tools", "▍ tools", "/new"
-                                          "status", "▍ status", "Connection and status"
-                                          "notice", "▍ warnings", "Notice details"
-                                          "reconnect", "No matching commands", "▍ Reconnect"
-                                          "hide ui", "No matching commands", "▍ Hide UI"
-                                          "avatar: display", "No matching commands", "▍ Avatar: Display" ] do
+                                          "settings", "❯ config", "❯ Settings"
+                                          "quit agent", "❯ stop-host", "❯ Quit agent"
+                                          "tools", "❯ tools", "/new"
+                                          "status", "❯ status", "Connection and status"
+                                          "notice", "❯ warnings", "Notice details"
+                                          "reconnect", "No matching commands", "❯ Reconnect"
+                                          "hide ui", "No matching commands", "❯ Hide UI"
+                                          "avatar: display", "No matching commands", "❯ Avatar: Display" ] do
                                         if query <> "" then
                                             presentation.Push(query)
 
@@ -1431,10 +1469,7 @@ let tests =
 
 
                                         do!
-                                            presentation.WaitFor(
-                                                "Unavailable: Send a message to start this chat.",
-                                                cancellation
-                                            )
+                                            presentation.WaitFor("Send a message to start this chat.", cancellation)
                                             |> waitUnit
 
                                         presentation.Push("\r")
@@ -1820,7 +1855,7 @@ let tests =
                                     | other -> failtestf "Expected Beta answer from Down+Enter, got %A" other
                                 })
                     }
-                testCaseTask "leading slash command menu switches sessions and Up/Down+Left/Right switches menu scopes"
+                testCaseTask "slash stays isolated while omni switches Sessions and panels"
                 <| fun () ->
                     task {
                         do!
@@ -1866,42 +1901,52 @@ let tests =
                                     do! presentation.WaitFor("subagent", cancellation) |> waitUnit
 
                                     presentation.Push("/")
-                                    let! _ = presentation.WaitForBounds("omni:card", cancellation)
+                                    let! tray = presentation.WaitForBounds("slash.tray", cancellation)
                                     do! presentation.WaitFor("/clear", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("/resume", cancellation) |> waitUnit
-
+                                    do! presentation.WaitFor("/config", cancellation) |> waitUnit
+                                    Expect.equal tray.X 0 "slash completion is flush left"
+                                    Expect.isLessThanOrEqual tray.Height 8 "slash browsing is bounded"
                                     let rows = presentation.Screen.Split('\n')
                                     let clear = rows |> Array.find (fun line -> line.Contains "/clear")
-                                    let resume = rows |> Array.find (fun line -> line.Contains "/resume")
+                                    let config = rows |> Array.find (fun line -> line.Contains "/config")
                                     Expect.stringContains clear "Start a new chat" "description shares the command row"
-
-                                    Expect.stringContains
-                                        resume
-                                        "Resume a previous chat"
-                                        "second row also has a description"
+                                    Expect.stringContains config "Edit settings" "second row also has a description"
 
                                     Expect.equal
                                         (clear.IndexOf("Start a new chat", StringComparison.Ordinal))
-                                        (resume.IndexOf("Resume a previous chat", StringComparison.Ordinal))
-                                        "descriptions align in both rows"
+                                        (config.IndexOf("Edit settings", StringComparison.Ordinal))
+                                        "the two description columns align"
 
                                     Expect.isNone
-                                        (presentation.Bounds "omni:preview")
-                                        "command card has two text columns"
+                                        (presentation.Bounds "omni:card")
+                                        "slash does not borrow the omni modal"
 
                                     Expect.isFalse
-                                        (clear.Contains "Session" || resume.Contains "│  │")
-                                        "category tags are absent"
+                                        (clear.Contains "Session" || config.Contains "Command")
+                                        "category badges stay out of slash completion"
 
                                     Expect.equal presentation.FocusedRegion (Some "composer") "composer retains focus"
+                                    presentation.Push("\u001b")
 
-                                    presentation.Push("Session:")
-                                    do! presentation.WaitFor("/Session: Verifier worker", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "slash dismissed" (fun () ->
+                                            presentation.FocusedEditor = Some("", 0))
+
+                                    presentation.Push("\u0010Session: Verifier")
+                                    do! presentation.WaitFor("Session: Verifier worker", cancellation) |> waitUnit
+
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "/Session:")
+                                        "session quick actions have no slash prefix"
+
                                     presentation.Push("\r")
 
-                                    do! presentation.WaitFor("Verifier worker", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "child Session opened" (fun () ->
+                                            presentation.FocusedRegion = Some "composer"
+                                            && not (presentation.ScreenContains "Search…"))
 
-                                    presentation.Push("/Session: Root\r")
+                                    presentation.Push("\u0010Session: Root\r")
 
                                     do!
                                         eventually presentation cancellation "returned to root session" (fun () ->
@@ -1910,7 +1955,7 @@ let tests =
                                             rows[horizon.Y].Contains "Root session")
 
                                     presentation.Push("/settings")
-                                    do! presentation.WaitFor("▍ /config", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("❯ /config", cancellation) |> waitUnit
                                     presentation.Push("\t")
                                     do! presentation.WaitForEditorCursor(7, cancellation)
 

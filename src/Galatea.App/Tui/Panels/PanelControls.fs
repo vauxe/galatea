@@ -162,6 +162,7 @@ module internal PanelControls =
                   Placeholder = safeDisplay placeholder
                   Wrap = false
                   Multiline = false
+                  MinimumRows = 1
                   MaximumRows = 1 }
             |> Ui.key (PanelControlKey.entry frame.panel.name field)
             |> Ui.fixedHeight 1
@@ -227,6 +228,7 @@ module internal PanelControls =
                   Placeholder = ""
                   Wrap = true
                   Multiline = true
+                  MinimumRows = 5
                   MaximumRows = max 2 (min 8 (frame.height - 6)) }
             |> Ui.key (PanelControlKey.entry frame.panel.name field)
             |> Ui.bind (fun bindings ->

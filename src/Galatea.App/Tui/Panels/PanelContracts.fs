@@ -13,38 +13,135 @@ type SessionListRow =
 
     override this.ToString() = this.label
 
-module TerminalHelp =
-    let content =
+module ShortcutTray =
+    let entries =
         let key action = ClientKeys.keysFor action |> List.head
-        let esc = key KeyActionId.PanelDismiss
 
-        [ "Input"
-          "/ commands · ! run shell command · @ reference path"
-          "? shortcuts (empty input)"
-          key KeyActionId.PromptHistory + " search prompt history"
-          key KeyActionId.PanelPreviousControl + " cycle permission mode (no drawer)"
-          key KeyActionId.OpenModelPicker + " choose model and effort"
-          key KeyActionId.OpenExternalEditor + " external editor"
-          key KeyActionId.PasteImage + " paste image"
-          key KeyActionId.ComposerSend
-          + " send · "
-          + key KeyActionId.ComposerNewline
-          + " newline"
-          key KeyActionId.ComposerInterrupt + " stop / clear / exit"
-          ""
-          "Navigation"
-          key KeyActionId.OmniPalette + " command menu · ↑ History (empty input)"
-          key KeyActionId.PanelNextControl
-          + " / "
-          + key KeyActionId.PanelPreviousControl
-          + " switch focus in drawers"
-          esc + " close drawer / cancel · " + esc + " " + esc + " rewind (empty, idle)"
-          ""
-          "Avatar"
-          key KeyActionId.ToggleUiOverlay + " hide/show UI (with avatar)"
-          esc + " show UI · " + ClientKeys.avatarDisplayHint + " (UI hidden)"
-          "Arrows orbit · +/- zoom · Space pause (UI hidden)" ]
-        |> String.concat "\n"
+        [ "!", "shell mode"
+          "/", "slash commands"
+          "@", "files & members"
+          "?", "shortcuts"
+          key KeyActionId.PanelPreviousControl, "cycle mode"
+          key KeyActionId.OpenModelPicker, "switch model"
+          key KeyActionId.OmniPalette, "omni-palette"
+          "Esc Esc", "rewind prompt"
+          key KeyActionId.OpenExternalEditor, "edit in $EDITOR"
+          key KeyActionId.PromptHistory, "prompt history"
+          key KeyActionId.PasteImage, "paste image"
+          key KeyActionId.ToggleUiOverlay, "hide/show avatar" ]
+
+    let render
+        (palette: TerminalPalette)
+        columns
+        terminalRows
+        height
+        (state: ClientSnapshot)
+        (panel: ClientPanel)
+        dispatch
+        =
+        let columnCount = TerminalLayout.shortcutColumns columns terminalRows
+        let key = PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)
+
+        let listKey =
+            { panel = PanelKind.Help
+              slot = PanelListSlot.Main }
+
+        let labels = entries |> List.map (fun (key, label) -> key + " " + label)
+
+        let content =
+            if columnCount = 1 then
+                let selected =
+                    panel.listSelections.TryFind listKey
+                    |> Option.bind (fun label -> labels |> List.tryFindIndex ((=) label))
+                    |> Option.defaultValue 0
+
+                Ui.listBox
+                    { Items = labels
+                      SectionHeaders = Set.empty
+                      Dividers = Set.empty
+                      ActivateOnClick = false
+                      ValueColumns = []
+                      ActiveWhenUnfocused = false
+                      ViewKey = None
+                      Selected = selected
+                      OnFocus =
+                        fun index ->
+                            dispatch (
+                                ClientAction.UpdatePanel(
+                                    PanelOwner.Active,
+                                    PanelAction.SelectList(listKey, labels[index])
+                                )
+                            )
+                      OnActivate = fun _ -> dispatch ClientAction.ClosePanel }
+            else
+                Ui.canvas
+                    { Focusable = true
+                      Measure = fun _ -> height
+                      Draw =
+                        fun painter ->
+                            let rows = 12 / columnCount
+                            let cellWidth = columns / columnCount
+
+                            for index, (key, label) in List.indexed entries do
+                                let x = index / rows * cellWidth
+                                let y = index % rows
+                                let key = key + " "
+
+                                painter.Write(x + 1, y, key, TerminalTheme.foreground palette.Foreground)
+                                |> ignore
+
+                                painter.Write(
+                                    x + 1 + TextWidth.measure key,
+                                    y,
+                                    ClientChrome.abbreviate (max 0 (cellWidth - TextWidth.measure key - 2)) label,
+                                    TerminalTheme.foreground palette.Muted
+                                )
+                                |> ignore }
+
+        content
+        |> Ui.key key
+        |> Ui.inRegion FocusRegion.Panel
+        |> Ui.focusScope
+        |> Ui.fixedHeight height
+        |> Ui.bind (fun bindings ->
+            let editor = ClientState.composerEditor state
+
+            let change value =
+                dispatch ClientAction.ClosePanel
+                dispatch (ClientAction.SetEditor(ClientState.composerKey state, value))
+
+            TerminalKeys.configureEditing
+                editor
+                change
+                (fun () -> dispatch ClientAction.ClosePanel)
+                (fun () -> dispatch ClientAction.ClosePanel)
+                (fun () -> dispatch ClientAction.ClosePanel)
+                bindings
+
+            for press, edit in
+                [ Key.Backspace, (fun () -> editor.DeleteBackward())
+                  Key.Delete, (fun () -> editor.DeleteForward())
+                  Key.Left, (fun () -> editor.MoveLeft())
+                  Key.Right, (fun () -> editor.MoveRight())
+                  Key.Home, (fun () -> editor.MoveLineStart())
+                  Key.End, (fun () -> editor.MoveLineEnd()) ] do
+                bindings.Bind(KeyPress.Of press, fun () -> change (edit ()))
+
+            bindings.Bind(KeyPress.Of Key.Enter, fun () -> dispatch ClientAction.ClosePanel)
+
+            TerminalKeys.bindAction bindings KeyActionId.OpenExternalEditor (fun () ->
+                dispatch ClientAction.ClosePanel
+                dispatch ClientAction.OpenExternalEditor)
+
+            bindings.Text <-
+                Some(fun text ->
+                    dispatch (ClientAction.TypeComposerText text)
+                    true)
+
+            bindings.Paste <-
+                Some(fun text ->
+                    dispatch (ClientAction.PasteComposerText text)
+                    true))
 
 module SessionListPresentation =
     let rows (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =

@@ -6,13 +6,6 @@ open Galatea.Terminal
 
 /// Snapshot queries shared by input routing, frame composition, and reader preparation.
 module ClientComposer =
-    let jumpVisible (state: ClientSnapshot) =
-        (match state.activeChannel with
-         | Some view -> not view.messages.IsEmpty || not view.streams.IsEmpty
-         | None -> not (ClientState.conversation state).items.IsEmpty)
-        && (state.interaction.readers.TryFind state.readerKey
-            |> Option.exists (fun reader -> not reader.Follow))
-
     let referencePaths (state: ClientSnapshot) =
         state.panel
         |> Option.bind _.referenceSearch
@@ -62,30 +55,22 @@ module ClientComposer =
             |> List.chunkBySize (attachmentColumns columns)
 
     let layout columns rows state =
-        let shell = ClientState.shellMode state
         let current = ClientState.composerEditor state
-        // The editor prompt occupies two cells. Use exactly the same width as UiLayout.
         let draftRows = (EditorLayout.rows current.Text (max 1 (columns - 2)) true).Length
-        // Focus changes must not move the editor in short windows.
-        let supporting =
-            state.activeChannel.IsSome
-            || state.channelReturn.IsSome
-            || state.notice.IsSome
-            || not state.connected
-            || current.Length > 0
-            || not (ClientState.conversation state).attachments.IsEmpty
-            || state.panel.IsSome
-            || ClientState.hasQuestions state
-            || shell
-            || ClientState.executionActive state
-            || (current.Length > 0 && (CommandAvailability.messageReason state).IsSome)
+        let extraRows = max 0 (rows - 7)
 
-        let attachmentRows =
-            min (max 1 (min 4 (rows - 6))) (List.length (attachments columns state))
+        let attachmentRows = min (min 4 extraRows) (List.length (attachments columns state))
+
+        let shortcutRows =
+            if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help) then
+                min (TerminalLayout.shortcutRows columns rows) (extraRows - attachmentRows)
+            else
+                0
 
         let layout =
-            TerminalLayout.calculate (rows - attachmentRows) draftRows supporting shell (jumpVisible state)
+            TerminalLayout.calculate (rows - attachmentRows - shortcutRows) draftRows
 
         { layout with
+            shortcutRows = shortcutRows
             attachmentRows = attachmentRows
             minimumRows = layout.minimumRows + attachmentRows }

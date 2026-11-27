@@ -676,11 +676,13 @@ let tests =
 
                     let reset, effects =
                         diagnostics
-                        |> apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("/Avatar: Reset camera")))
+                        |> apply ClientAction.OpenOmniPalette
                         |> fst
-                        |> apply ClientAction.ComposerEnter
+                        |> apply (ClientAction.SetOmniEditor(TextEditor "Avatar: Reset camera"))
+                        |> fst
+                        |> apply (ClientAction.AcceptOmni None)
 
-                    Expect.equal (avatar reset).camera (avatar initial).camera "slash reset restores the default camera"
+                    Expect.equal (avatar reset).camera (avatar initial).camera "omni reset restores the default camera"
                     Expect.isEmpty effects "camera reset requires no renderer effect"
 
                 testCase "SDEF preserves joint volume and rigid endpoint transforms"
@@ -3111,7 +3113,7 @@ let tests =
                                         do!
                                             waitFor "full backdrop with footer" (fun () ->
                                                 renderer.Request.Rows = 29
-                                                && (app.Value.Bounds "footer.padding"
+                                                && (app.Value.Bounds "footer.supporting"
                                                     |> Option.exists (fun b -> b.Y = 28)))
 
                                         let editorHeight () =
@@ -3341,7 +3343,7 @@ let tests =
                                             && renderer.Request.State.Mode = AvatarRenderMode.Full
                                             && device.Contains "AAAAAAAA")
 
-                                    device.Push "/Avatar: Display\r"
+                                    device.Push "\u0010Avatar: Display\r"
 
                                     do!
                                         waitFor "Display settings focused" (fun () ->

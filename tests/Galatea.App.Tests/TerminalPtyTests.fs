@@ -14,7 +14,13 @@ open Galatea.App
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Terminal
+open Galatea.Tui
 open Galatea.App.Transport
+
+let private isComposerRow (row: string) =
+    row.StartsWith("❯ ", StringComparison.Ordinal)
+    || ([ 0..9 ]
+        |> List.exists (fun frame -> row.StartsWith(ClientChrome.pulseGlyph frame + " ", StringComparison.Ordinal)))
 
 /// Reconstruct PTY output; raw ANSI diffs do not contain complete visible lines.
 type private PtyScreen() =
@@ -506,24 +512,24 @@ let private run () =
 
                 nextWorkRequest
 
-            until (fun () -> screen.Contains "Message Galatea" && screen.Contains "? shortcuts") "initial render"
+            until (fun () -> screen.Contains "Message Galatea" && screen.Contains "? keys") "initial render"
 
             until
                 (fun () ->
                     let rows = screen.Rows
 
                     let composerY =
-                        rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("┃ "))
+                        rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("❯ "))
 
                     backgroundSearch > 0
-                    && rows[22].Contains "/ commands"
-                    && String.IsNullOrWhiteSpace rows[23]
+                    && rows[23].Contains "? keys"
+                    && rows[23].Contains "─"
                     && not (String.IsNullOrWhiteSpace rows[composerY - 1])
-                    && rows[composerY + 1].Contains "/ commands")
+                    && rows[composerY + 1].Contains "? keys")
                 "reported light background and stable idle footer"
 
             let initialRows = screen.Rows
-            let initialFooter = initialRows[22]
+            let initialFooter = initialRows[23]
 
             let directoryName =
                 Path.GetFileName(repository.TrimEnd(Path.DirectorySeparatorChar))
@@ -538,7 +544,7 @@ let private run () =
             let footerX = initialFooter.IndexOf(directoryName, StringComparison.Ordinal)
 
             Expect.equal
-                (screen.Cell(footerX, 22)).Background
+                (screen.Cell(footerX, 23)).Background
                 (Nullable())
                 "supporting footer leaves the host background visible in Auto mode"
 
@@ -550,15 +556,15 @@ let private run () =
             Expect.isFalse (screen.Contains "/sessions to resume") "PTY startup omits the old history hint"
 
             let composerY =
-                initialRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("┃ "))
+                initialRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("❯ "))
 
             let initialHorizon = initialRows[composerY - 1]
             Expect.isFalse (initialHorizon.Contains "Idle") "PTY idle horizon omits routine state"
-            Expect.equal composerY 21 "borderless editor sits directly above the supporting footer"
+            Expect.equal composerY 22 "borderless editor sits directly above the supporting footer"
             Expect.isTrue (initialRows[composerY - 1].StartsWith("─")) "PTY horizon draws a full-width rule"
             Expect.isFalse (initialRows |> Array.exists isComposerBorder) "input has no enclosing border"
-            Expect.stringContains initialRows[22] "/ commands" "idle footer advertises command discovery"
-            Expect.isTrue (String.IsNullOrWhiteSpace initialRows[23]) "PTY outer footer row stays blank"
+            Expect.stringContains initialRows[23] "? keys" "idle footer advertises command discovery"
+            Expect.isTrue (initialRows[23].Contains "─") "datum closes on the final row"
             write "hello\r"
             let! first = nextWorkRequest ()
             Expect.equal (requireText first "kind") "message" "first submission"
@@ -620,8 +626,10 @@ let private run () =
             let activeComposerY =
                 activeRows
                 |> Array.findIndexBack (fun row ->
-                    row.StartsWith("┃ ", StringComparison.Ordinal)
-                    || row.StartsWith("┃· ", StringComparison.Ordinal))
+                    row.StartsWith("❯ ", StringComparison.Ordinal)
+                    || (List.exists
+                            (fun glyph -> row.StartsWith(glyph + " ", StringComparison.Ordinal))
+                            [ "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" ]))
 
             Expect.isFalse (screen.Contains "Describe what you want to do.") "conversation contains no introduction"
 
@@ -632,7 +640,7 @@ let private run () =
             Expect.isFalse (activeHorizon.Contains "working") "routine work state stays out of horizon"
 
             Expect.stringContains
-                activeRows[22]
+                activeRows[23]
                 "No model configured · press Ctrl+P or type /config"
                 "the notice takes priority over key hints"
 
@@ -641,13 +649,13 @@ let private run () =
             clickTextButton "Hide notice"
 
             until
-                (fun () -> not (screen.Rows[22].Contains "No model configured · press Ctrl+P or type /config"))
+                (fun () -> not (screen.Rows[23].Contains "No model configured · press Ctrl+P or type /config"))
                 "notice hidden"
 
             clickTextButton "Back"
-            until (fun () -> screen.Rows[22].Contains "Interrupt") "active execution controls"
-            Expect.stringContains screen.Rows[22] "Interrupt" "active execution has contextual controls"
-            Expect.isTrue (String.IsNullOrWhiteSpace screen.Rows[23]) "active footer keeps its outer blank row"
+            until (fun () -> screen.Rows[23].Contains "interrupt") "active execution controls"
+            Expect.stringContains screen.Rows[23] "interrupt" "active execution has contextual controls"
+            Expect.isTrue (screen.Rows[23].Contains "─") "active datum closes on the final row"
             Expect.isGreaterThan activeComposerY 17 "accepted message keeps editor at bottom"
             Expect.isFalse (activeRows |> Array.exists isComposerBorder) "active editor remains borderless"
 
@@ -684,9 +692,7 @@ let private run () =
                 (fun () ->
                     let rows = screen.Rows
 
-                    let composerY =
-                        rows
-                        |> Array.tryFindIndexBack (fun row -> row.StartsWith("┃", StringComparison.Ordinal))
+                    let composerY = rows |> Array.tryFindIndexBack (isComposerRow)
 
                     let ready =
                         rows.Length >= 18
@@ -699,15 +705,17 @@ let private run () =
                     ready)
                 "narrow status"
 
-            let narrowComposerY =
-                narrowRows
-                |> Array.findIndexBack (fun row -> row.StartsWith("┃", StringComparison.Ordinal))
+            let narrowComposerY = narrowRows |> Array.findIndexBack (isComposerRow)
 
             let narrowHorizonY = narrowComposerY - 1
             let narrowStatus = narrowRows[narrowHorizonY]
             Expect.isFalse (narrowStatus.Contains "New session") "PTY narrow view has no placeholder heading"
             Expect.isFalse (narrowStatus.Contains "working") "PTY narrow status omits routine execution state"
-            Expect.stringContains narrowStatus "Fix login" "narrow horizon retains the Session title when it fits"
+
+            Expect.isFalse
+                (narrowStatus.Contains "Fix login")
+                "narrow horizon drops low-priority title before model and context"
+
             Expect.isFalse (narrowStatus.Contains "Shared") "narrow horizon omits internal host launch mode"
             Expect.stringContains narrowStatus "fake" "narrow status leaves room for the configured model"
 
@@ -715,9 +723,9 @@ let private run () =
                 (narrowRows[narrowComposerY + 1].Contains "second line")
                 "PTY narrow multiline editor remains above the composer gap"
 
-            Expect.stringContains narrowRows[narrowComposerY + 2] "Enter Send" "supporting status follows the editor"
+            Expect.stringContains narrowRows[narrowComposerY + 2] "Enter queue" "supporting status follows the editor"
 
-            Expect.isTrue (String.IsNullOrWhiteSpace narrowRows[17]) "narrow outer footer row is blank"
+            Expect.isTrue (narrowRows[17].Contains "─") "narrow datum closes the composer"
             write "\r"
             let! submitted = nextWorkRequest ()
             Expect.equal (requireText submitted "text") draft "multiline paste survives output and resize"
@@ -834,7 +842,7 @@ let private run () =
             until
                 (fun () ->
                     let rows = screen.Rows
-                    rows[rows.Length - 3].Contains "first draft")
+                    rows[rows.Length - 2].Contains "first draft")
                 "restored first draft in composer"
 
             write "\r"
@@ -1111,19 +1119,19 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                 expectRequest
 
-            until (fun () -> screen.Contains "/ commands" && screen.Contains "? shortcuts") "initial render"
+            until (fun () -> screen.Contains "/ commands" && screen.Contains "? keys") "initial render"
             let startupRows = screen.Rows
 
             let startupComposerY =
-                startupRows |> Array.findIndex (fun row -> row.StartsWith("┃ "))
+                startupRows |> Array.findIndex (fun row -> row.StartsWith("❯ "))
 
             Expect.isTrue
                 (startupRows[startupComposerY - 1].StartsWith("─"))
                 "unknown PTY background keeps horizon rule"
 
-            Expect.equal (startupComposerY + 1) 22 "supporting status follows input directly"
-            Expect.stringContains startupRows[22] "/ commands" "PTY idle footer keeps command discovery"
-            Expect.isTrue (String.IsNullOrWhiteSpace startupRows[23]) "PTY idle footer has an outer blank row"
+            Expect.equal (startupComposerY + 1) 23 "supporting status follows input directly"
+            Expect.stringContains startupRows[23] "? keys" "PTY idle footer keeps command discovery"
+            Expect.isTrue (startupRows[23].Contains "─") "PTY idle datum closes on the final row"
             let! startupSettings = expectRequest "startup settings" (fun request -> text "kind" request = "settings")
             do! respond "settings" (text "id" startupSettings) settings
             write "/new session\r"
@@ -1236,13 +1244,13 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u0012"
             until (fun () -> screen.Contains "Filter history…") "Ctrl+R opens the prompt history drawer"
             write "retained"
-            until (fun () -> screen.Contains "▍ retained prompt") "the filtered prompt is selected"
+            until (fun () -> screen.Contains "❯ retained prompt") "the filtered prompt is selected"
             write "\r"
 
             until
                 (fun () ->
                     screen.Rows
-                    |> Array.exists (fun row -> row.StartsWith("┃ retained prompt", StringComparison.Ordinal)))
+                    |> Array.exists (fun row -> row.StartsWith("❯ retained prompt", StringComparison.Ordinal)))
                 "Enter recalls the selected prompt to the composer"
 
             write "\u0015"
@@ -1965,11 +1973,11 @@ printf 'edited PTY draft' > "$1"
                                                 ("idle composer and " + usage + " before Ctrl+D")
                                                 (fun () ->
                                                     let rows = screen.Rows
-                                                    let composer = rows[rows.Length - 3]
-                                                    let horizon = rows[rows.Length - 4]
+                                                    let composer = rows[rows.Length - 2]
+                                                    let horizon = rows[rows.Length - 3]
 
                                                     horizon.Contains usage
-                                                    && composer.StartsWith("┃ ", StringComparison.Ordinal)
+                                                    && composer.StartsWith("❯ ", StringComparison.Ordinal)
                                                     && composer.Contains "Message Galatea"
                                                     && not (
                                                         screen.Contains "Working"

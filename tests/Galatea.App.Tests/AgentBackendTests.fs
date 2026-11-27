@@ -3613,7 +3613,7 @@ let private configTests =
 
                   Expect.hasLength config.permissions.rules.deny 1 "deny rules"
 
-          testCase "settings combine saved and project choices with the bundled catalog"
+          testCase "settings expose only saved and project model choices"
           <| fun () ->
               Fixtures.withDirectorySync "agent-backend-settings" (fun directory ->
                   let config model effort =
@@ -3645,11 +3645,15 @@ let private configTests =
                       |> Result.defaultWith failtest
 
                   Expect.equal
-                      (List.take 2 snapshot.provider_models["openai"])
+                      snapshot.provider_models["openai"]
                       [ "saved-model"; "project-model" ]
                       "configured choices"
 
-                  Expect.contains snapshot.model_choices "gpt-6-astra" "bundled catalog"
+                  Expect.equal
+                      snapshot.model_choices
+                      [ "saved-model"; "project-model" ]
+                      "image capability catalog never becomes a model menu"
+
                   Expect.equal snapshot.model_choices (List.distinct snapshot.model_choices) "unique models"
 
                   Expect.equal

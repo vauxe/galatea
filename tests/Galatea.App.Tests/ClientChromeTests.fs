@@ -43,6 +43,12 @@ let private state () =
 
     { initial with
         connected = true
+        nowMs = 4000L
+        turnTimings =
+            Map.ofList
+                [ "abcd-one",
+                  { startedMs = 0L
+                    firstByteReceived = true } ]
         sessions =
             Map.ofList
                 [ "abcd-one", session "abcd-one" "Fix login"
@@ -173,12 +179,12 @@ let tests =
                     let horizon = ClientChrome.horizonSpans palette 100 0 true current
 
                     let field list (text: string) =
-                        list |> List.find (fun (span: Span) -> span.Text = text)
+                        list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
 
                     Expect.isTrue
                         ((horizon
                           |> List.exists (fun span ->
-                              span.Text.Contains "Working" && span.Style.Foreground = palette.Accent)))
+                              span.Text.Contains "thinking" && span.Style.Foreground = palette.Accent)))
                         "live activity in horizon uses accent"
 
                     Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
@@ -219,15 +225,15 @@ let tests =
                     let horizon = ClientChrome.horizonSpans palette 180 0 false current
 
                     let field list (text: string) =
-                        list |> List.find (fun (span: Span) -> span.Text = text)
+                        list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
 
                     Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
-                    Expect.equal (field horizon "effort high").Style.Foreground palette.Muted "reasoning is secondary"
+                    Expect.equal (field horizon "high").Style.Foreground palette.Muted "reasoning is secondary"
                     Expect.equal (field horizon "62%").Style.Foreground palette.Muted "ordinary context is secondary"
                     Expect.equal (field horizon " · ").Style.Foreground palette.Muted "separator is secondary"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 80 current).text
+                        (ClientBottomPane.supporting 80 current).context
                         "project · ⌥ topic"
                         "workspace and branch appear below the composer"
 
@@ -274,7 +280,7 @@ let tests =
                                 sessions = original.sessions.Add("abcd-one", snapshot) }
 
                         let spans = ClientChrome.horizonSpans palette 120 0 false current
-                        let context = spans |> List.find (fun span -> span.Text = displayed)
+                        let context = spans |> List.find (fun span -> span.Text.Trim() = displayed)
                         Expect.equal context.Style.Foreground color (sprintf "context at %d tokens" estimated)
                 testCase "state labels keep their colors independently of context"
                 <| fun _ ->
@@ -301,7 +307,7 @@ let tests =
                         let horizon = ClientChrome.horizonSpans palette 120 0 false current
 
                         let badge = horizon |> List.find (fun span -> span.Text = label)
-                        let pct = horizon |> List.find (fun span -> span.Text = "96%")
+                        let pct = horizon |> List.find (fun span -> span.Text.Trim() = "96%")
                         Expect.equal badge.Style.Foreground color (label + " keeps its color")
                         Expect.equal pct.Style.Foreground palette.Error "critical context stays red independently"
                 testCase "horizon fits while Status exposes recorded charges"
@@ -438,7 +444,7 @@ let tests =
                                         workdir = "/项目/" + System.String('界', 80) }
                                 ) }
 
-                    let footer = (ClientBottomPane.supporting 108 updated).text
+                    let footer = (ClientBottomPane.supporting 108 updated).context
                     let horizon = ClientChrome.horizonSpans palette 108 0 false updated |> spanText
                     Expect.isLessThanOrEqual (TextWidth.measure footer) 106 "workspace label fits the footer"
 
@@ -457,7 +463,7 @@ let tests =
                     let shownHorizon = ClientChrome.horizonSpans palette 80 0 true current |> spanText
                     let quietHorizon = ClientChrome.horizonSpans palette 80 0 false current |> spanText
                     Expect.stringContains quietHorizon "fixture" "model uses horizon space"
-                    Expect.stringContains shownHorizon "Working" "activity appears when main work is not visible"
+                    Expect.stringContains shownHorizon "thinking" "activity appears when main work is not visible"
 
                     Expect.isFalse
                         (quietHorizon.Contains "Working")
@@ -505,7 +511,13 @@ let tests =
                         Expect.equal
                             (line.Contains "Active project")
                             (title = Some "Active project")
-                            "custom title fits"
+                            "custom identity appears when telemetry leaves room"
+
+                        if title = Some "Active project" then
+                            Expect.stringContains
+                                (ClientChrome.identity 80 current)
+                                "Active project"
+                                "custom identity remains available"
                 testCase
                     "horizon renders model, reasoning effort, and context percentage while details expose full model ID"
                 <| fun _ ->
@@ -597,8 +609,8 @@ let tests =
                                 ) }
 
                     let line = ClientChrome.horizonSpans palette 120 0 false current |> spanText
-                    Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("effort high")) "model precedes reasoning"
-                    Expect.isTrue (line.IndexOf("effort high") < line.IndexOf("62%")) "reasoning precedes context"
+                    Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("high")) "model precedes reasoning"
+                    Expect.isTrue (line.IndexOf("high") < line.IndexOf("62%")) "reasoning precedes context"
 
                     let closed =
                         { current with
@@ -633,7 +645,7 @@ let tests =
                           SessionPermissionMode.Auto, "auto"
                           SessionPermissionMode.Bypass, "bypass permissions" ] do
                         let footer = ClientBottomPane.supporting 120 (withMode mode)
-                        Expect.stringContains footer.text label "permission mode has a footer label"
+                        Expect.stringContains footer.context label "permission mode has a footer label"
 
                 testCase "long title and path keep session identity and fit within 80 columns"
                 <| fun _ ->
@@ -668,7 +680,12 @@ let tests =
                                 ) }
 
                     let horizon = ClientChrome.horizonSpans palette 80 0 false current |> spanText
-                    Expect.stringContains horizon "Investigate a" "horizon abbreviates the title"
+
+                    Expect.stringContains
+                        (statusText current)
+                        "Investigate a very long project issue"
+                        "Status retains the full title"
+
                     Expect.stringContains horizon "vendor/gpt-6-lu" "horizon displays active model"
                     Expect.isLessThanOrEqual (TextWidth.measure horizon) 80 "horizon fits"
                 testCase "git branch is a separate field after the actual directory"
@@ -684,7 +701,7 @@ let tests =
                                         gitBranchCache = Some("/project", Some "abcd-one", Some "topic") }
                                 ) }
 
-                    let line = (ClientBottomPane.supporting 100 current).text
+                    let line = (ClientBottomPane.supporting 100 current).context
                     Expect.stringContains line "project · ⌥ topic" "path and branch are distinct"
 
                     Expect.stringContains (statusText current) "Git branch: topic" "full Status exposes the branch"

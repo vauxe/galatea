@@ -170,6 +170,24 @@ module internal ClientNotifications =
         let next = applySessionFacts key snapshot state
 
         let next =
+            if
+                snapshot.state = SessionRunState.Running
+                && (not (state.turnTimings.ContainsKey snapshot.session)
+                    || previousOpt
+                       |> Option.exists (fun previous ->
+                           previous.state = SessionRunState.Idle || previous.state = SessionRunState.Closed))
+            then
+                { next with
+                    turnTimings =
+                        next.turnTimings.Add(
+                            snapshot.session,
+                            { startedMs = state.nowMs
+                              firstByteReceived = false }
+                        ) }
+            else
+                next
+
+        let next =
             match stateChangeFeedback with
             | Some feedback ->
                 { next with
@@ -242,24 +260,13 @@ module internal ClientNotifications =
                 else
                     current, []
 
-        let visible =
-            match state.active with
-            | ActiveSurface.Session selected -> selected = key
-            | ActiveSurface.Channel _ ->
-                state.activeChannel
-                |> Option.exists (fun channel ->
-                    channel.snapshot.members
-                    |> List.exists (fun member_ ->
-                        member_.actor_kind = ChannelActorKind.Session
-                        && member_.actor_id = snapshot.session))
-
         let notice =
             if
                 live
                 && state.connected
                 && state.liveSessions.Contains snapshot.session
                 && state.preferences.notifications <> NotificationMode.Off
-                && (not state.windowFocused || not visible)
+                && not state.windowFocused
             then
                 previousOpt
                 |> Option.bind (fun previous ->
@@ -270,9 +277,12 @@ module internal ClientNotifications =
                     if question.IsSome && question <> before then
                         Some(ClientEffect.NotifyAttention $"Galatea: waiting for input (%s{title})")
                     elif
-                        previous.state = SessionRunState.Running
+                        (previous.state = SessionRunState.Running
+                         || previous.state = SessionRunState.Waiting)
                         && snapshot.state = SessionRunState.Idle
                         && question.IsNone
+                        && (state.turnTimings.TryFind snapshot.session
+                            |> Option.exists (fun timing -> state.nowMs - timing.startedMs >= 5000L))
                     then
                         Some(ClientEffect.NotifyAttention $"Galatea: finished (%s{title})")
                     else
@@ -1180,6 +1190,15 @@ module internal ClientNotifications =
             []
 
     let private receivedDelta session turn reasoning text (state: ClientSnapshot) =
+        let state =
+            if text = "" then
+                state
+            else
+                { state with
+                    turnTimings =
+                        state.turnTimings
+                        |> Map.change session (Option.map (fun timing -> { timing with firstByteReceived = true })) }
+
         let target = keyFor session state
         let id = "stream:" + turn + (if reasoning then ":reasoning" else "")
 
@@ -1240,12 +1259,29 @@ module internal ClientNotifications =
                                     if item.turn = Some turn && item.state = ItemState.Streaming then
                                         { item with
                                             state = ItemState.Interrupted
-                                            label = "Interrupted · " + reason }
+                                            label =
+                                                match state.turnTimings.TryFind session with
+                                                | Some timing ->
+                                                    sprintf
+                                                        "✕ interrupted after %ds"
+                                                        ((state.nowMs - timing.startedMs) / 1000L)
+                                                | None -> "✕ interrupted · " + reason }
                                     else
                                         item) })
                     next
 
     let private receivedMessage (message: MessageSnapshot) (state: ClientSnapshot) =
+        let state =
+            match message.body with
+            | MessageContent.Assistant _ ->
+                { state with
+                    turnTimings =
+                        state.turnTimings
+                        |> Map.change
+                            message.session
+                            (Option.map (fun timing -> { timing with firstByteReceived = true })) }
+            | _ -> state
+
         let next =
             updateRecords message.session (SessionRecords.addMessages [ message ]) state
 

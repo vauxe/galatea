@@ -790,7 +790,7 @@ let tests =
                     Expect.equal (ClientState.composerEditor accepted).Text "still typing" "acceptance keeps the draft"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 120 accepted).text
+                        (ClientBottomPane.supporting 120 accepted).context
                         "Permission mode: plan."
                         "footer confirms the permission mode with a draft"
 

@@ -38,16 +38,13 @@ let tests =
               [ testCase "full terminal retains composer geometry and required controls"
                 <| fun _ ->
                     for draftRows in 1..6 do
-                        for shell in [ false; true ] do
-                            for jump in [ false; true ] do
-                                let full = TerminalLayout.calculate 45 draftRows true shell jump
-                                let rows = 18
-                                let shared = TerminalLayout.calculate rows draftRows true shell jump
-                                Expect.equal shared.composerRows draftRows "all input rows remain visible"
-                                Expect.equal shared.composerGapRows full.composerGapRows "horizon row"
-                                Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
-                                Expect.equal shared.supportingRows full.supportingRows "supporting controls"
-                                Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
+                        let full = TerminalLayout.calculate 45 draftRows
+                        let rows = 18
+                        let shared = TerminalLayout.calculate rows draftRows
+                        Expect.equal shared.composerRows draftRows "all input rows remain visible"
+                        Expect.equal shared.composerGapRows full.composerGapRows "horizon row"
+                        Expect.equal shared.supportingRows full.supportingRows "supporting controls"
+                        Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
                 testCase "image-only draft retains the supporting Send row in a short terminal"
                 <| fun () ->
                     let initial = draft ""
@@ -66,51 +63,40 @@ let tests =
                     let layout = ClientComposer.layout 60 8 attached
                     Expect.equal layout.attachmentRows 1 "the image occupies one row"
                     Expect.equal layout.supportingRows 1 "the image-only draft still gets a footer"
-                    Expect.stringContains (footer 60 attached).text "Send" "the footer offers Send"
+                    Expect.stringContains (footer 60 attached).hints "send" "the footer offers Send"
 
-                testCase "idle footer advertises commands and shortcuts"
-                <| fun _ ->
+                testCase "idle datum separates context from responsive shortcut hints"
+                <| fun () ->
                     let empty = draft ""
                     let wide = footer 80 empty
-                    Expect.stringContains wide.text "/ commands · ? shortcuts" "both menus are discoverable"
-
+                    Expect.equal wide.context "auto · project" "quiet context lives on the left"
+                    Expect.stringContains wide.hints "Shift+Tab mode · ? keys" "idle key hints live on the right"
                     let narrow = footer 40 empty
-                    Expect.stringContains narrow.text "/ commands" "40-column idle footer retains / commands"
+                    Expect.stringContains narrow.hints "/ commands" "compact discoverability"
+                    Expect.isLessThanOrEqual (TextWidth.measure narrow.hints) 20 "whole hint tokens fit"
+                testCase "avatar overlay hints stay optional and typing prioritizes send"
+                <| fun () ->
+                    let state = draft ""
 
-                    Expect.isLessThanOrEqual
-                        (TextWidth.measure narrow.text)
-                        38
-                        "narrow hint fits available footer width"
-                testCase "the idle composer advertises Alt+V only when the avatar is active and the hint fits"
-                <| fun _ ->
-                    let active (state: ClientSnapshot) =
-                        let avatar =
-                            Path.Combine(Path.GetTempPath(), "avatar.pmx")
-                            |> AvatarSettingFields.defaultsForModel
-                            |> AvatarInteraction.create
+                    let avatar =
+                        Path.Combine(Path.GetTempPath(), "avatar.pmx")
+                        |> AvatarSettingFields.defaultsForModel
+                        |> AvatarInteraction.create
 
+                    let active =
                         { state with
                             interaction =
                                 { state.interaction with
                                     avatar = Some avatar } }
 
-                    let empty = draft ""
-
                     Expect.stringContains
-                        (footer 80 (active empty)).text
-                        "auto · project · / commands · ? shortcuts · Alt+V Hide UI"
-                        "hint follows commands"
+                        (footer 100 active).hints
+                        "Alt+V Hide UI"
+                        "wide idle windows retain the optional shortcut"
 
-                    Expect.isFalse
-                        ((footer 20 (active empty)).text.Contains "Alt+V")
-                        "narrow footer drops the complete hint"
-
-                    Expect.isFalse ((footer 80 empty).text.Contains "Alt+V") "disabled avatar has no overlay shortcut"
-
-                    Expect.stringStarts
-                        (footer 80 (active (draft "hello"))).text
-                        "Enter Send"
-                        "typing shows the send action"
+                    Expect.isFalse ((footer 20 active).hints.Contains "Alt+V") "compact windows drop secondary keys"
+                    Expect.isFalse ((footer 100 state).hints.Contains "Alt+V") "disabled avatar has no overlay hint"
+                    Expect.stringStarts (footer 80 (draft "hello")).hints "Enter send" "typing prioritizes send"
                 testCase "compact drafts retain the Send hint"
                 <| fun _ ->
                     Expect.equal
@@ -120,10 +106,10 @@ let tests =
                 testCase "draft hints follow the send binding and focused surface"
                 <| fun _ ->
                     let state = draft "Explain this code"
-                    Expect.stringStarts (footer 80 state).text "Enter Send" "typing has an explicit next action"
+                    Expect.stringStarts (footer 80 state).hints "Enter send" "typing has an explicit next action"
                     let reading = footer 80 (focus "conversation" state)
-                    Expect.isFalse (reading.text.Contains "Send") "reading does not advertise a composer key"
-                    Expect.stringContains reading.text "Esc Back" "reading exposes its return key"
+                    Expect.isFalse (reading.hints.Contains "send") "reading does not advertise a composer key"
+                    Expect.stringContains reading.hints "Esc Back" "reading exposes its return key"
                 testCase "work-area panels leave composer hints attached to the input owner"
                 <| fun _ ->
                     let opened, _ =
@@ -134,11 +120,11 @@ let tests =
                     let editing = focus "composer" opened
 
                     Expect.equal
-                        (footer 80 editing).text
-                        "Enter Send"
-                        "an open work area does not turn send into choose"
+                        (footer 80 editing).hints
+                        "Esc close"
+                        "an inline help tray does not turn send into choose"
 
-                    Expect.isFalse ((footer 80 opened).text.Contains "Send") "panel focus has its own actions"
+                    Expect.isFalse ((footer 80 opened).hints.Contains "send") "panel focus has its own actions"
                 testCase "offline drafts expose recovery and retain exact text"
                 <| fun _ ->
                     let state =
@@ -147,7 +133,7 @@ let tests =
 
                     let shown = footer 40 state
                     Expect.equal shown.action (Some FooterAction.Reconnect) "recovery stays actionable"
-                    Expect.equal shown.text "Offline" "the footer reports the connection state"
+                    Expect.equal shown.context "Offline" "the footer reports the connection state"
                     Expect.equal (ClientState.composerEditor state).Text "中文 draft" "presentation is read-only"
 
                     let focused =
@@ -164,15 +150,15 @@ let tests =
                 <| fun _ ->
                     let state = draft ""
 
-                    let text = (footer 80 state).text
+                    let text = (footer 80 state).hints
                     Expect.isFalse (text.Contains("Left Sessions")) "hints omit Left Sessions"
                     Expect.isFalse (text.Contains("← Sessions")) "hints omit ← Sessions"
                 testCase "complete hints fit narrow windows without partial key labels"
                 <| fun _ ->
                     for width in [ 20; 28; 40; 60; 80 ] do
                         let shown = footer width (draft "text")
-                        Expect.stringStarts shown.text "Enter Send" "the primary action fits the minimum window"
-                        Expect.isLessThanOrEqual (TextWidth.measure shown.text) (width - 2) "hints respect cell width"
+                        Expect.stringStarts shown.hints "Enter send" "the primary action fits the minimum window"
+                        Expect.isLessThanOrEqual (TextWidth.measure shown.hints) (width - 2) "hints respect cell width"
                 testCase "composer wrapping uses its actual two-cell prompt width"
                 <| fun _ ->
                     let state = draft (String.replicate 37 "x")
@@ -195,27 +181,23 @@ let tests =
                         "focus-only changes keep the footer geometry"
                 testCase "compact layouts preserve controls and reclaim decoration first"
                 <| fun _ ->
-                    let crowded = TerminalLayout.calculate 12 6 true true true
+                    let crowded = TerminalLayout.calculate 12 6
 
                     Expect.isGreaterThanOrEqual crowded.workRows 4 "reading remains usable with shell and jump"
 
                     Expect.equal crowded.composerGapRows 1 "the horizon fits beside shell and jump rows"
 
                     for rows in [ 6..40 ] do
-                        for shell, jump in [ false, false; true, true; false, true ] do
-                            let layout = TerminalLayout.calculate rows 6 true shell jump
+                        let layout = TerminalLayout.calculate rows 6
 
-                            if rows >= layout.minimumRows then
-                                let allocated =
-                                    layout.workRows
-                                    + layout.composerRows
-                                    + layout.composerGapRows
-                                    + layout.bottomPaddingRows
-                                    + layout.supportingRows
-                                    + layout.headerRows
-                                    + (if shell then 1 else 0)
-                                    + (if jump then 1 else 0)
+                        if rows >= layout.minimumRows then
+                            let allocated =
+                                layout.workRows
+                                + layout.composerRows
+                                + layout.composerGapRows
+                                + layout.supportingRows
+                                + layout.headerRows
 
-                                Expect.equal allocated rows "usable layouts never clip required controls"
-                                Expect.isGreaterThanOrEqual layout.workRows 1 "at least one work row remains"
-                                Expect.isGreaterThanOrEqual layout.composerRows 1 "input remains editable" ] ]
+                            Expect.equal allocated rows "usable layouts never clip required controls"
+                            Expect.isGreaterThanOrEqual layout.workRows 1 "at least one work row remains"
+                            Expect.isGreaterThanOrEqual layout.composerRows 1 "input remains editable" ] ]

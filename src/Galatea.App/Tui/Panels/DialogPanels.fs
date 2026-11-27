@@ -65,13 +65,6 @@ module internal NoticePanel =
 
           yield (renderMenuHint frame "Esc back") ]
 
-module internal HelpPanel =
-    let view (frame: PanelRenderFrame) =
-        let display = renderDisplay frame
-
-        [ yield (display ReaderSlot.Help "" TerminalHelp.content)
-          yield (renderMenuHint frame "↑↓ scroll · Esc close") ]
-
 module internal RenamePanel =
     let view (frame: PanelRenderFrame) =
         let state = frame.state

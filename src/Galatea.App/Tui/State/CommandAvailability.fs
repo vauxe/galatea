@@ -63,7 +63,6 @@ module CommandAvailability =
             controlsSession || action = ClientAction.OpenPanel PanelKind.Rewind
 
         match action with
-        | ClientAction.AskSideQuestion "" -> Some "Type /btw followed by your question."
         | ClientAction.AskSideQuestion question when
             System.Text.Encoding.UTF8.GetByteCount question > ClientLimits.maxQuestionUtf8Bytes
             ->

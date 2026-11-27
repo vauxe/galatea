@@ -1120,7 +1120,13 @@ let tests =
                     Expect.equal (ClientState.composerEditor quoted).Text "> excerpt\n" "the action inserts the excerpt"
 
                     let typed = step (ClientAction.TypeComposerText "!") quoted
-                    Expect.equal (ClientState.composerEditor typed).Text "> excerpt\n" "typing respects the active page"
+
+                    Expect.equal
+                        (ClientState.composerEditor typed).Text
+                        "> excerpt\n!"
+                        "typing dismisses inline help and preserves the editing key"
+
+                    Expect.isNone typed.panel "the inline tray closes on editing"
 
                 testCase "reference completion searches locally and inserts the chosen path as text"
                 <| fun () ->

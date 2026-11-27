@@ -81,6 +81,7 @@
     <Compile Include="ClientRenderingTests.fs" />
     <Compile Include="AgentBackendTests.fs" />
     <Compile Include="CollaborationTests.fs" />
+    <Compile Include="MilestoneOneTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

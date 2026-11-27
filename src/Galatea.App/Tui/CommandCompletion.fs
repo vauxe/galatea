@@ -110,12 +110,23 @@ module CommandCompletion =
 
     let private rankChoices query choices =
         choices
-        |> List.indexed
-        |> List.choose (fun (idx, item) -> scoreMatch query item |> Option.map (fun score -> (score, idx), item))
-        |> List.sortBy fst
+        |> List.choose (fun item -> scoreMatch query item |> Option.map (fun score -> score, item))
+        |> List.sortWith (fun (a, x) (b, y) ->
+            let score = compare a b
+
+            if score <> 0 then
+                score
+            else
+                StringComparer.OrdinalIgnoreCase.Compare(x.name, y.name))
         |> List.map snd
 
     let filterChoices (query: string) choices = rankChoices (query.Trim()) choices
+
+    let prioritize predicate completion =
+        let urgent, rest = completion.matches |> List.partition predicate
+
+        { completion with
+            matches = urgent @ rest }
 
     let updateQuery (rawQuery: string) choices completion =
         let normalized = rawQuery.Trim()

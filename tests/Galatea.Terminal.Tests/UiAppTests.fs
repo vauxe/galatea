@@ -82,6 +82,7 @@ let private view (sample: Sample) () =
                     Placeholder = "Type here"
                     Wrap = true
                     Multiline = true
+                    MinimumRows = 1
                     MaximumRows = 3 }
               |> Ui.key "editor"
               |> Ui.region "composer"
@@ -900,6 +901,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 3 }
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 3
@@ -961,6 +963,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 4 }
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 4
@@ -1086,7 +1089,7 @@ let tests =
                         do! waitUntil "activation" (fun () -> sample.Activated.Contains "ok")
                         device.Push "\t\u001b[B\u001b[B"
                         do! waitUntil "list movement" (fun () -> sample.Selected = 2)
-                        do! waitScreen device "▍ third"
+                        do! waitScreen device "❯ third"
                         device.Push "\r"
                         do! waitUntil "list activation" (fun () -> sample.Activated.Contains "item 2")
                         device.Push "\u001b[Z\u001b[Z"
@@ -1112,6 +1115,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key key
                             |> Ui.fixedHeight 1
@@ -1172,6 +1176,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key "editor"
                             |> Ui.bind (fun bindings ->
@@ -1231,6 +1236,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 2 }
                             |> Ui.key "editor"
 
@@ -1362,6 +1368,7 @@ let tests =
                                   Placeholder = "ready"
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key "input"
                             |> Ui.bind (fun bindings ->
@@ -2459,6 +2466,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = true
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 2 }
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 2
@@ -2515,6 +2523,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = false
                                   Multiline = false
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key "editor"
                             |> Ui.bind (fun bindings ->
@@ -2559,6 +2568,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = false
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 1
@@ -2627,6 +2637,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = false
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 1
@@ -3295,6 +3306,7 @@ let tests =
                                   Placeholder = ""
                                   Wrap = false
                                   Multiline = true
+                                  MinimumRows = 1
                                   MaximumRows = 1 }
                             |> Ui.key "editor"
                             |> Ui.fixedHeight 1
@@ -3490,16 +3502,16 @@ let tests =
 
                                         do!
                                             waitUntil "hover leaves button and enters list" (fun () ->
-                                                not (hovered 0 2) && hovered 0 4)
+                                                not (hovered 0 2) && hovered 2 4)
 
                                         move 0 5
 
                                         do!
                                             waitUntil "hover moves within list" (fun () ->
-                                                not (hovered 0 4) && hovered 0 5)
+                                                not (hovered 2 4) && hovered 2 5)
 
                                         move 0 0
-                                        do! waitUntil "hover leaves list" (fun () -> not (hovered 0 5))
+                                        do! waitUntil "hover leaves list" (fun () -> not (hovered 2 5))
                                         Expect.equal (Volatile.Read(&activity)) 0 "hover never reports activity"
 
                                         let inputs =

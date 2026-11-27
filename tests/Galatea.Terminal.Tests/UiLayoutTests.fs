@@ -64,6 +64,29 @@ let tests =
                     let selectedRow = render Theme.Plain 16 1 "list" list |> List.head
                     Expect.stringEnds (selectedRow.TrimEnd()) "› … literal" "only the marker precedes user text"
 
+                testCase "empty multiline editors reserve their minimum rows and align placeholders"
+                <| fun () ->
+                    let editor minimum text =
+                        Ui.editor
+                            { Editor = TextEditor text
+                              OnChange = ignore
+                              Prompt = "❯ "
+                              PromptStyle = Style.Default
+                              Placeholder = "Write here"
+                              Wrap = true
+                              Multiline = true
+                              MinimumRows = minimum
+                              MaximumRows = 6 }
+
+                    Expect.equal (UiMeasure.height (editor 5 "") 30) 5 "empty form text well reserves five rows"
+                    Expect.equal (UiMeasure.height (editor 1 "") 30) 1 "ordinary inputs reserve one row"
+                    Expect.equal (UiMeasure.height (editor 5 "a\nb\nc\nd\ne\nf\ng") 30) 6 "growth is bounded"
+
+                    Expect.stringStarts
+                        (firstRow Theme.Plain 30 5 "" (editor 5 ""))
+                        "❯ Write here"
+                        "placeholder shares the real input origin"
+
                 testCase "pages sharing a list control retain independent selection and scroll"
                 <| fun () ->
                     let spec page =
@@ -147,10 +170,10 @@ let tests =
 
                     Expect.equal
                         buffer[2, 3].Style
-                        (theme.Accent
+                        (theme.Muted
                          |> Style.withBackground inherited.Background
-                         |> Style.withAttributes TextAttributes.Bold)
-                        "the heading keeps its bold accent"
+                         |> Style.withAttributes (theme.Muted.Attributes ||| TextAttributes.Bold))
+                        "headings stay muted and bold"
 
                 testCase "scrolling up reveals headings before the selection and stops at a divider"
                 <| fun () ->
@@ -212,10 +235,20 @@ let tests =
                               Placeholder = "e\u0301👍🏽Z"
                               Wrap = false
                               Multiline = false
+                              MinimumRows = 1
                               MaximumRows = 1 }
 
-                    Expect.equal (firstRow Theme.Plain 4 1 "" editor) "> e\u0301 " "a wide cluster cannot fit"
-                    Expect.equal (firstRow Theme.Plain 5 1 "" editor) "> e\u0301👍🏽" "the full wide cluster fits"
+                    Expect.equal (firstRow Theme.Plain 3 1 "" editor) ">e\u0301 " "a wide cluster cannot fit"
+
+                    Expect.equal
+                        (firstRow Theme.Plain 4 1 "" editor)
+                        ">e\u0301👍🏽"
+                        "the full wide cluster fits at the real input origin"
+
+                    Expect.equal
+                        (firstRow Theme.Plain 5 1 "" editor)
+                        ">e\u0301👍🏽Z"
+                        "the next grapheme uses the reclaimed cell"
 
                 testCase "a long border title keeps the right border and whole graphemes"
                 <| fun () ->

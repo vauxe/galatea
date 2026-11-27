@@ -5,14 +5,15 @@ type PanelSurface =
     | DockedGate
     | BottomSheet
     | ReferencePopup
+    | InlineShortcuts
 
 type TerminalLayout =
     { headerRows: int
       composerRows: int
       composerGapRows: int
       attachmentRows: int
+      shortcutRows: int
       supportingRows: int
-      bottomPaddingRows: int
       minimumRows: int
       workRows: int }
 
@@ -25,6 +26,7 @@ module TerminalLayout =
         | PanelKind.Close
         | PanelKind.Leave -> PanelSurface.DockedGate
         | PanelKind.Reference -> PanelSurface.ReferencePopup
+        | PanelKind.Help -> PanelSurface.InlineShortcuts
         | PanelKind.Call
         | PanelKind.Item
         | PanelKind.Diagnostics
@@ -43,7 +45,6 @@ module TerminalLayout =
         | PanelKind.Context
         | PanelKind.Tools
         | PanelKind.Btw
-        | PanelKind.Help
         | PanelKind.Notice -> PanelSurface.BottomSheet
 
     let isDockedGate name =
@@ -64,18 +65,19 @@ module TerminalLayout =
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
-    let calculate rows draftRows supporting shell jump =
-        let supportingRows = if rows >= 8 || supporting then 1 else 0
+    let shortcutColumns columns rows =
+        if columns < 52 || rows < 14 then 1
+        elif columns < 80 then 2
+        else 3
 
-        let essentialRows =
-            1 + supportingRows + (if shell then 1 else 0) + (if jump then 1 else 0)
+    let shortcutRows columns rows =
+        let columns = shortcutColumns columns rows
+        min (12 / columns) (max 1 (rows - 7))
 
-        // Reclaim decoration before reducing the four-row reading area.
-        let spare = rows - essentialRows - 5
-        let composerGapRows = 1
-        let bottomPaddingRows = if rows >= 12 && spare >= 3 then 1 else 0
-
-        let available = max 0 (rows - essentialRows - bottomPaddingRows)
+    let calculate rows draftRows =
+        let supportingRows = if rows >= 7 then 1 else 0
+        let composerGapRows = if rows >= 6 then 1 else 0
+        let available = max 0 (rows - supportingRows - composerGapRows)
 
         let composerRows = max 1 (min (min 6 draftRows) (available - 4))
         let workRows = max 0 (available - composerRows)
@@ -84,7 +86,7 @@ module TerminalLayout =
           composerRows = composerRows
           composerGapRows = composerGapRows
           attachmentRows = 0
+          shortcutRows = 0
           supportingRows = supportingRows
-          bottomPaddingRows = bottomPaddingRows
-          minimumRows = max 6 (essentialRows + 2)
+          minimumRows = 5
           workRows = workRows }

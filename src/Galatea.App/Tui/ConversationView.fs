@@ -479,6 +479,7 @@ module ConversationView =
         shifted Key.Down (fun () -> change (fun value -> value.MoveCursor(1, true)))
         key Key.PageUp (fun () -> scroll -(max 1 (state ()).VisibleRows.Length))
         key Key.PageDown (fun () -> scroll (max 1 (state ()).VisibleRows.Length))
+        key Key.End (fun () -> change _.JumpToLatest())
         key Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, false)))
         key Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, false)))
         shifted Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, true)))

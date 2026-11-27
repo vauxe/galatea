@@ -189,6 +189,7 @@ module internal PromptHistoryPanel =
                   Placeholder = "Filter history…"
                   Wrap = false
                   Multiline = false
+                  MinimumRows = 1
                   MaximumRows = 1 }
             |> Ui.key (PanelControlKey.entry panel.name field)
             |> Ui.fixedHeight 1

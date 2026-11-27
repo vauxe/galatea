@@ -25,7 +25,7 @@ let tests =
 
                     Expect.equal
                         (CommandCompletion.matches initial |> List.map _.name)
-                        [ "copy"; "compact"; "continue" ]
+                        [ "compact"; "continue"; "copy" ]
                         "prefix matches rank in order"
 
                     let narrowed = initial |> update "cm"
@@ -52,7 +52,7 @@ let tests =
 
                     Expect.equal
                         (CommandCompletion.selected moved |> Option.map _.name)
-                        (Some "compact")
+                        (Some "continue")
                         "moving shifts selection"
 
                     Expect.equal
@@ -66,14 +66,14 @@ let tests =
 
                     Expect.equal
                         (CommandCompletion.selected reordered |> Option.map _.name)
-                        (Some "compact")
+                        (Some "continue")
                         "empty re-query retains selected identity across reorder"
 
                     let removed =
                         reordered
-                        |> CommandCompletion.updateQuery "" [ choice "continue"; choice "copy" ]
+                        |> CommandCompletion.updateQuery "" [ choice "copy"; choice "compact" ]
 
                     Expect.equal
                         (CommandCompletion.selected removed |> Option.map _.name)
-                        (Some "continue")
+                        (Some "compact")
                         "removing selected choice resets selection to top" ] ]

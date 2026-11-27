@@ -33,12 +33,10 @@ module internal ClientSettings =
 
         let providerModels =
             saved.providers
-            |> Map.map (fun name definition ->
-                [ yield!
-                      configured
-                      |> List.filter (fun model -> model.provider = name)
-                      |> List.map _.model
-                  yield! ModelCapabilities.modelChoices definition.kind ]
+            |> Map.map (fun name _ ->
+                configured
+                |> List.filter (fun model -> model.provider = name)
+                |> List.map _.model
                 |> List.distinct)
 
         { version = version

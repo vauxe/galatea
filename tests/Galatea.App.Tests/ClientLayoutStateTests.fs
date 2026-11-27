@@ -418,11 +418,11 @@ let tests =
                         "saved data survives failure"
                 testCase "composer keeps work area readable as rows disappear"
                 <| fun _ ->
-                    let ordinary = TerminalLayout.calculate 30 6 false false false
-                    let contextual = TerminalLayout.calculate 30 6 true false false
-                    let shortIdle = TerminalLayout.calculate 12 1 false false false
-                    let short = TerminalLayout.calculate 12 6 true true false
-                    let compact = TerminalLayout.calculate 7 6 false false false
+                    let ordinary = TerminalLayout.calculate 30 6
+                    let contextual = TerminalLayout.calculate 30 6
+                    let shortIdle = TerminalLayout.calculate 12 1
+                    let short = TerminalLayout.calculate 12 6
+                    let compact = TerminalLayout.calculate 7 6
 
                     Expect.equal ordinary.headerRows 0 "conversation starts at row zero"
                     Expect.equal ordinary.composerRows 6 "ordinary editor stops at six rows"
@@ -433,11 +433,8 @@ let tests =
                     Expect.equal contextual.supportingRows 1 "a contextual footer reuses the reserved row"
                     Expect.equal shortIdle.supportingRows 1 "the 12-row idle footer keeps its geometry"
                     Expect.equal short.supportingRows 1 "12-row context keeps the footer row"
-                    Expect.equal ordinary.bottomPaddingRows 1 "ordinary footer leaves one blank outer row"
-                    Expect.equal shortIdle.bottomPaddingRows 1 "12-row footer keeps the outer blank row"
                     Expect.isTrue (short.workRows >= 4) "shell mode and notice leave four work rows"
-                    Expect.equal compact.supportingRows 0 "compact layout omits routine hints"
-                    Expect.equal compact.bottomPaddingRows 0 "compact layout reclaims outer padding"
+                    Expect.equal compact.supportingRows 1 "compact layout omits routine hints"
                     Expect.isTrue (compact.workRows >= 4) "compact editor leaves four work rows"
                 testCase "omni-palette registry entries have unique names and match via CommandCompletion"
                 <| fun _ ->

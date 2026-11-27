@@ -11,6 +11,64 @@ open Markdig.Syntax
 open Markdig.Syntax.Inlines
 
 module internal TranscriptMarkdown =
+    let private lineNumberGutter =
+        System.Text.RegularExpressions.Regex(@"^\s*([0-9]+)(\t|\s*│\s?|\s*\|\s)")
+
+    let private gutterPrefixes (lines: string array) =
+        let gutters = lines |> Array.map lineNumberGutter.Match
+
+        let numbered =
+            gutters
+            |> Array.choose (fun gutter ->
+                if gutter.Success then
+                    match Int64.TryParse gutter.Groups[1].Value with
+                    | true, number -> Some(number, gutter.Groups[2].Value.Trim())
+                    | _ -> None
+                else
+                    None)
+
+        let consistent =
+            numbered.Length = (lines |> Array.filter (String.IsNullOrWhiteSpace >> not) |> Array.length)
+            && match Array.tryHead numbered with
+               | Some(_, separator) ->
+                   (separator <> "|" || numbered.Length > 1)
+                   && numbered |> Array.forall (fun (_, next) -> next = separator)
+                   && numbered
+                      |> Array.pairwise
+                      |> Array.forall (fun ((first, _), (next, _)) -> first < next)
+               | None -> false
+
+        gutters |> Array.map (fun gutter -> if consistent then gutter.Length else 0)
+
+    let private codeCopyPrefix start diff (line: string) =
+        if diff && start < line.Length then
+            let content = line.Substring start
+
+            if
+                (content.StartsWith('+')
+                 && not (content.StartsWith("+++", StringComparison.Ordinal)))
+                || (content.StartsWith('-')
+                    && not (content.StartsWith("---", StringComparison.Ordinal)))
+                || content.StartsWith(' ')
+            then
+                start + 1
+            else
+                start
+        else
+            start
+
+    let private codeCopyPrefixes diff lines =
+        gutterPrefixes lines
+        |> Array.mapi (fun index start -> codeCopyPrefix start diff lines[index])
+
+    let cleanCodeCopy diff (text: string) =
+        let lines = text.Split('\n')
+        let prefixes = codeCopyPrefixes diff lines
+
+        lines
+        |> Array.mapi (fun index line -> line.Substring prefixes[index])
+        |> String.concat "\n"
+
     let private inlineOwnerKey = obj ()
 
     let private unescapedCloser (line: string) (closer: string) =
@@ -880,6 +938,7 @@ module internal TranscriptMarkdown =
         let code = Array.create lines.Length false
         let skipped = Array.create lines.Length false
         let tokens: TokenKind array option array = Array.create lines.Length None
+        let copyPrefixes = Array.create lines.Length 0
         let codeHeaders = Dictionary<int, string>()
         let mathBodies = Dictionary<int, struct (int * int)>()
         let alertHeaders = Dictionary<int, TranscriptCell array>()
@@ -985,8 +1044,16 @@ module internal TranscriptMarkdown =
 
                     let language = fence.Info |> Option.ofObj |> Option.bind CodeHighlight.language
                     let mutable highlight = CodeHighlight.Normal
+                    let lastBody = if fence.ClosingFencedCharCount > 0 then last - 1 else last
 
-                    for index = first + 1 to (if fence.ClosingFencedCharCount > 0 then last - 1 else last) do
+                    lines[first + 1 .. lastBody]
+                    |> Array.map (fun (line, _, _) -> line)
+                    |> codeCopyPrefixes (
+                        language |> Option.exists (fun language -> language.Family = CodeHighlight.Diff)
+                    )
+                    |> Array.iteri (fun index prefix -> copyPrefixes[first + 1 + index] <- prefix)
+
+                    for index = first + 1 to lastBody do
                         match language with
                         | Some lexer ->
                             let line, _, _ = lines[index]
@@ -997,6 +1064,11 @@ module internal TranscriptMarkdown =
             | :? CodeBlock ->
                 let first, last = lineRange block
                 setCodeRange first last
+
+                lines[first..last]
+                |> Array.map (fun (line, _, _) -> line)
+                |> codeCopyPrefixes false
+                |> Array.iteri (fun index prefix -> copyPrefixes[first + index] <- prefix)
             | :? ThematicBreakBlock -> styles[lineAt block.Span.Start] <- Rule
             | :? HeadingBlock as heading ->
                 let first, last = lineRange heading
@@ -1209,9 +1281,17 @@ module internal TranscriptMarkdown =
                                       breaks = breaks })
                 | TableDivider -> emitPhysical (tableDividerCells tableDividers[index])
                 | Code ->
-                    match tokens[index] with
-                    | Some kinds -> emitPhysical (codeCells line offset kinds)
-                    | None -> emitPhysical (clusters line offset)
+                    let prefix = copyPrefixes[index]
+
+                    (match tokens[index] with
+                     | Some kinds -> codeCells line offset kinds
+                     | None -> clusters line offset)
+                    |> Array.map (fun cell ->
+                        if cell.sourceStart < offset + prefix then
+                            { cell with copyText = "" }
+                        else
+                            cell)
+                    |> emitPhysical
                 | _ -> emitPhysical (lineCells line offset markup)
 
         lines |> Array.iteri render

@@ -372,7 +372,7 @@ let tests =
                                                 presentation.Push("\u0010")
                                                 do! presentation.WaitForFocusedRegion("omni", cancellation.Token)
                                                 presentation.Push("reconnect")
-                                                do! waitFor presentation "▍ Reconnect" cancellation.Token
+                                                do! waitFor presentation "❯ Reconnect" cancellation.Token
                                                 presentation.Push("\r")
                                                 let secondReader = secondPeer
                                                 let secondWriter = secondPeer

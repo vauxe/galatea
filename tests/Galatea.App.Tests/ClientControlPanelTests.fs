@@ -173,13 +173,14 @@ let tests =
                     let slash =
                         CommandSuggestions.slash slashed |> Option.get |> CommandCompletion.matches
 
-                    for root in [ omni "" state; slash ] do
+                    Expect.isFalse
+                        (slash |> List.exists (fun choice -> choice.name = "Hide UI"))
+                        "slash excludes quick actions"
+
+                    for root in [ omni "" state ] do
                         let overlay = root |> List.find (fun choice -> choice.name = "Hide UI")
 
-                        Expect.stringContains
-                            overlay.description
-                            "Alt+V"
-                            "both command menus advertise the overlay shortcut"
+                        Expect.stringContains overlay.description "Alt+V" "omni advertises the overlay shortcut"
 
                         Expect.equal
                             overlay.action
@@ -1175,7 +1176,7 @@ let tests =
                             |> List.map _.Text
                             |> String.concat ""
 
-                        Expect.stringContains horizon "600/1.0k tok" "the horizon shows the inherited limit"
+                        Expect.stringContains horizon "   600/  1.0k tok" "the horizon shows the inherited limit"
 
                         do!
                             inspect state (fun presentation token _ replace _ ->

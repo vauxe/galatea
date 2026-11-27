@@ -80,6 +80,30 @@ module ClientPresentation =
                 | Some tool -> TranscriptPresentation.toolSummary tool item.summary item.state
                 | None -> TranscriptPresentation.label item.label item.state
 
+            let label =
+                match item.diff with
+                | None -> label
+                | Some diff ->
+                    let text = item.fullText.TryFind RecordField.Diff |> Option.defaultValue diff.text
+                    let lines = text.Split '\n'
+
+                    let added =
+                        lines
+                        |> Array.filter (fun line ->
+                            line.StartsWith('+') && not (line.StartsWith("+++", StringComparison.Ordinal)))
+                        |> Array.length
+
+                    let removed =
+                        lines
+                        |> Array.filter (fun line ->
+                            line.StartsWith('-') && not (line.StartsWith("---", StringComparison.Ordinal)))
+                        |> Array.length
+
+                    { parts =
+                        (label.parts |> List.filter (fun (role, _) -> role <> OutcomePart))
+                        @ [ OutcomePart,
+                            sprintf "+%4d −%4d%s" added removed (if diff.complete then "" else " (partial)") ] }
+
             TranscriptPresentation.withApproval (awaitingApproval item) label
         elif kind = TranscriptKind.Compacted then
             match item.recordPosition with
@@ -117,6 +141,8 @@ module ClientPresentation =
 
                   if not outcomes.IsEmpty then
                       yield OutcomePart, String.concat " · " outcomes ] }
+        elif item.kind = ItemKind.Assistant && item.state = ItemState.Interrupted then
+            TranscriptSummary.plain item.label
         elif item.kind = ItemKind.User || item.kind = ItemKind.Assistant then
             TranscriptSummary.plain ""
         else
@@ -197,25 +223,90 @@ module ClientPresentation =
 
     let private orderedItems conversation = ConversationItems.ordered conversation
 
-    let private projectLabelEntries conversation =
-        orderedItems conversation
-        |> List.map (fun item ->
-            let kind = projectKind item
-            let label = projectLabel item kind
+    let private projectItems selected (project: ClientItem -> TranscriptEntry) (conversation: Conversation) =
+        let revealed = revealEntry conversation
 
-            { id = item.id
-              kind = kind
-              summary = label.mapText safe
-              text = ""
-              state = item.state
-              complete = not (TranscriptPresentation.statePolicy item.state).active
-              expanded = conversation.expanded.Contains item.id })
+        let exploration (item: ClientItem) =
+            item.kind = ItemKind.Tool
+            && (item.tool = Some "read" || item.tool = Some "skill")
+            && (item.state = ItemState.Complete || item.state = ItemState.Returned)
+            && not (conversation.expanded.Contains item.id)
+            && not (Set.contains item.id selected)
+            && (revealed <> Some item.id)
 
-    let private projectEntries conversation =
-        orderedItems conversation |> List.map (projectEntry conversation)
+        let rec collect collected =
+            function
+            | first :: rest when exploration first ->
+                let group = rest |> List.takeWhile exploration
+                let remaining = rest |> List.skip group.Length
 
-    let private projectEntryById (conversation: Conversation) id =
-        conversation.items.TryFind id |> Option.map (projectEntry conversation)
+                if group.IsEmpty then
+                    collect (project first :: collected) rest
+                else
+                    let items = first :: group
+                    let entries = items |> List.map project
+                    let reads = items |> List.filter (fun item -> item.tool = Some "read")
+
+                    let files =
+                        reads
+                        |> List.distinctBy (fun item ->
+                            item.summary |> Option.bind _.subject |> Option.defaultValue item.id)
+                        |> List.length
+
+                    let skills = items.Length - reads.Length
+
+                    let subject =
+                        first.summary |> Option.bind _.subject |> Option.defaultValue first.label
+
+                    let basename = System.IO.Path.GetFileName subject |> nonNull |> safe
+                    let id = "exploration:" + first.id
+
+                    let action =
+                        [ if not reads.IsEmpty then
+                              sprintf "read %d %s" files (if files = 1 then "file" else "files")
+                          if skills > 0 then
+                              sprintf "load %d %s" skills (if skills = 1 then "skill" else "skills") ]
+                        |> String.concat " · "
+
+                    let groupEntry =
+                        { id = id
+                          kind = TranscriptKind.Tool
+                          summary =
+                            { parts =
+                                [ StatusPart, "✓"
+                                  ActionPart, action
+                                  SubjectPart, sprintf "(%s, +%d)" basename group.Length ] }
+                          text =
+                            entries
+                            |> List.map (fun entry -> entry.label + "\n\n" + entry.text)
+                            |> String.concat "\n\n"
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = conversation.expanded.Contains id }
+
+                    collect (groupEntry :: collected) remaining
+            | item :: rest -> collect (project item :: collected) rest
+            | [] -> List.rev collected
+
+        orderedItems conversation |> collect []
+
+    let private projectLabelEntries selected (conversation: Conversation) =
+        projectItems
+            selected
+            (fun item ->
+                let kind = projectKind item
+
+                { id = item.id
+                  kind = kind
+                  summary = (projectLabel item kind).mapText safe
+                  text = ""
+                  state = item.state
+                  complete = not (TranscriptPresentation.statePolicy item.state).active
+                  expanded = conversation.expanded.Contains item.id })
+            conversation
+
+    let private projectEntries selected conversation =
+        projectItems selected (projectEntry conversation) conversation
 
     let private plainBody (item: ClientItem) =
         (item.kind = ItemKind.User
@@ -248,11 +339,12 @@ module ClientPresentation =
     let private projectReader (prior: Conversation option) (conversation: Conversation) (before: TranscriptState) =
         // Capture only projection inputs, not the client snapshot
         // containing the previous reader and its pending projection.
-        let entries = lazy (projectEntries conversation)
+        let selected = before.SelectedEntryIds
+        let entries = lazy (projectEntries selected conversation)
 
         let projectedSummaries =
             lazy
-                (projectLabelEntries conversation
+                (projectLabelEntries selected conversation
                  |> List.map (fun entry -> entry.id, entry)
                  |> Map.ofList)
 
@@ -265,7 +357,11 @@ module ClientPresentation =
             match lookedUp.TryGetValue id with
             | true, entry -> entry
             | _ ->
-                let entry = projectEntryById conversation id
+                let entry =
+                    match conversation.items.TryFind id with
+                    | Some item -> Some(projectEntry conversation item)
+                    | None -> entries.Value |> List.tryFind (fun entry -> entry.id = id)
+
                 lookedUp.Add(id, entry)
                 entry
 

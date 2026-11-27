@@ -2,184 +2,170 @@ namespace Galatea.Tui
 
 open Galatea.Terminal
 
-module internal CommandCard =
-    let render
-        (palette: TerminalPalette)
-        (surface: (Element -> Element) option)
-        dispatch
-        (boundCols, boundLines)
-        topForHeight
-        (paletteEditorOpt: TextEditor option)
-        (activeCompletion: CommandCompletion<ClientAction>)
-        (onAccept: ClientAction -> unit)
-        (onMove: int -> unit)
-        =
-        let isRootModal = paletteEditorOpt.IsSome
-        let matches = CommandCompletion.matches activeCompletion
-        let count = List.length matches
-        let selectedIndex = CommandCompletion.index activeCompletion
-        let compactSlash = not isRootModal && boundLines < 5
-        let cardWidth = min (boundCols - 2) 88
-        let innerWidth = cardWidth - (if compactSlash then 2 else 4)
+module private CommandResults =
+    let category =
+        function
+        | ClientAction.SelectSession _ -> "Session"
+        | ClientAction.SetBinding _
+        | ClientAction.OpenModelSettings -> "Model"
+        | ClientAction.OpenAvatarSettings _
+        | ClientAction.Avatar _ -> "Avatar"
+        | ClientAction.RestoreRecovered _
+        | ClientAction.CopyRecovered _
+        | ClientAction.RetryPending _
+        | ClientAction.Reconnect -> "Recovery"
+        | ClientAction.OpenPanel PanelKind.Channels -> "Channel"
+        | ClientAction.OpenPanel PanelKind.Profiles -> "Profile"
+        | _ -> "Command"
 
-        let commandName (choice: CommandSuggestion<ClientAction>) =
-            if isRootModal then choice.name else "/" + choice.name
+    let canvas (palette: TerminalPalette) slash width rows completion onAccept onMove =
+        let matches = CommandCompletion.matches completion |> List.toArray
+        let selected = CommandCompletion.index completion
+        let first = max 0 (selected - rows + 1)
 
         let nameWidth =
             matches
-            |> List.fold (fun width choice -> max width (TextWidth.measure (commandName choice) + 2)) 2
-            |> min (innerWidth * 2 / 5)
+            |> Array.fold (fun n choice -> max n (TextWidth.measure choice.name + (if slash then 3 else 2))) 2
+            |> min (width * 2 / 5)
 
-        let chromeRows =
-            if isRootModal then 5
-            elif compactSlash then 0
-            else 4
+        Ui.canvas
+            { Measure = fun _ -> rows
+              Focusable = false
+              Draw =
+                fun painter ->
+                    painter.FillAll Style.Default
 
-        let margin = if isRootModal then 2 else 0
-        let listRows = max 1 (min (boundLines - chromeRows - margin) (min 10 count))
-        let height = listRows + chromeRows
-        let first = max 0 (selectedIndex - listRows + 1)
+                    for y in 0 .. rows - 1 do
+                        let index = first + y
 
-        let left = max 0 ((boundCols - cardWidth) / 2)
+                        if matches.Length = 0 && y = 0 then
+                            painter.Write(0, y, "  No matching commands", TerminalTheme.foreground palette.Muted)
+                            |> ignore
+                        elif index < matches.Length then
+                            let choice = matches[index]
+                            let active = index = selected
 
-        let top = topForHeight height
+                            let textStyle =
+                                TerminalTheme.foreground palette.Foreground
+                                |> Style.withAttributes (if active then TextAttributes.Bold else TextAttributes.None)
 
-        let drawResults (painter: Painter) =
-            for y = 0 to painter.Height - 1 do
-                let index = first + y
-                let selected = index = selectedIndex && count > 0
+                            painter.Write(
+                                0,
+                                y,
+                                (if active then "❯ " else "  "),
+                                TerminalTheme.foreground palette.Accent
+                            )
+                            |> ignore
 
-                let fg =
-                    if selected then
-                        if palette.Accent <> Color.Default then
-                            palette.Accent
-                        else
-                            palette.SelectedText
-                    else
-                        palette.Foreground
+                            let name = (if slash then "/" else "") + choice.name
 
-                let style =
-                    { Style.Default with
-                        Foreground = fg
-                        Background = Color.Default
-                        Attributes =
-                            if not selected then TextAttributes.None
-                            elif surface.IsSome then TextAttributes.Bold
-                            else TextAttributes.Bold ||| TextAttributes.Reverse }
+                            painter.Write(2, y, ClientChrome.abbreviate (max 0 (nameWidth - 2)) name, textStyle)
+                            |> ignore
 
-                painter.Fill(0, y, painter.Width, 1, style)
+                            let badge = if slash then "" else category choice.action
+                            let badgeWidth = if badge = "" then 0 else TextWidth.measure badge + 2
+                            let description = defaultArg choice.disabledReason choice.description
 
-                if count = 0 && y = 0 then
-                    painter.Write(0, y, "  No matching commands", style) |> ignore
-                elif index < count then
-                    let choice = matches[index]
-                    let marker = if selected then "▍ " else "  "
+                            painter.Write(
+                                nameWidth + 2,
+                                y,
+                                ClientChrome.abbreviate (max 0 (width - nameWidth - 2 - badgeWidth)) description,
+                                TerminalTheme.foreground palette.Muted
+                            )
+                            |> ignore
 
-                    let description, color =
-                        match choice.disabledReason with
-                        | Some reason -> "Unavailable: " + reason, palette.Attention
-                        | None -> choice.description, palette.Muted
+                            if badge <> "" then
+                                painter.Write(
+                                    width - TextWidth.measure badge,
+                                    y,
+                                    badge,
+                                    TerminalTheme.foreground palette.Muted
+                                )
+                                |> ignore }
+        |> Ui.fixedHeight rows
+        |> Ui.bind (fun bindings ->
+            bindings.Click <-
+                Some(fun args ->
+                    let index = first + args.LocalRow
 
-                    let title = ClientChrome.abbreviate nameWidth (marker + commandName choice)
-                    let descriptionStart = nameWidth + 2
+                    if args.LocalRow >= 0 && args.LocalRow < rows && index < matches.Length then
+                        onAccept matches[index].action)
 
-                    let description =
-                        ClientChrome.abbreviate (max 0 (painter.Width - descriptionStart)) description
+            bindings.Wheel <- Some(fun delta _ -> onMove (if delta < 0 then -1 else 1)))
 
-                    painter.Write(0, y, title, style) |> ignore
+module internal InlineTray =
+    let render (palette: TerminalPalette) surface columns available top completion onAccept onMove =
+        let width = max 1 (min columns 88)
 
-                    painter.Write(
-                        descriptionStart,
-                        y,
-                        description,
-                        { style with
-                            Foreground = if selected then style.Foreground else color
-                            Attributes = style.Attributes &&& ~~~TextAttributes.Bold }
-                    )
-                    |> ignore
+        let rows =
+            max 1 (min available (min 8 (max 1 (CommandCompletion.matches completion).Length)))
 
-        let headerBarOpt =
-            paletteEditorOpt
-            |> Option.map (fun paletteEditor ->
-                let setPaletteEditor nextEditor =
-                    dispatch (ClientAction.SetOmniEditor nextEditor)
+        CommandResults.canvas palette true width rows completion onAccept onMove
+        |> Ui.key "slash.tray"
+        |> Ui.fixedWidth width
+        |> defaultArg surface id
+        |> Ui.placed 0 (max 0 (top - rows))
 
-                Ui.editor
-                    { Editor = paletteEditor
-                      OnChange = setPaletteEditor
-                      Prompt = "◇ "
-                      PromptStyle =
-                        TerminalTheme.foreground palette.Accent
-                        |> Style.withAttributes TextAttributes.Bold
-                      Placeholder = "Search…"
-                      Wrap = false
-                      Multiline = false
-                      MaximumRows = 1 }
-                |> Ui.key OmniControl.Editor.key
-                |> Ui.inRegion FocusRegion.Omni
-                |> Ui.bind (fun bindings ->
-                    TerminalKeys.configureEditing
-                        paletteEditor
-                        setPaletteEditor
-                        (fun () -> dispatch ClientAction.CloseOmniPalette)
-                        ignore
-                        (fun () -> dispatch ClientAction.CloseOmniPalette)
-                        bindings
+module internal OmniModal =
+    let render (palette: TerminalPalette) surface dispatch (columns, lines) editor completion onAccept onMove =
+        let width = max 1 (min (columns - 2) 88)
+        let innerWidth = max 1 (width - 4)
 
-                    TerminalKeys.configureEditorAccept (fun () -> dispatch (ClientAction.AcceptOmni None)) bindings
+        let rows =
+            max 1 (min (lines - 7) (min 10 (max 1 (CommandCompletion.matches completion).Length)))
 
-                    bindings.Bind(KeyPress.Of Key.Up, fun () -> onMove -1)
-                    bindings.Bind(KeyPress.Of Key.Down, fun () -> onMove 1)
+        let height = rows + 5
+        let setEditor = ClientAction.SetOmniEditor >> dispatch
 
-                    TerminalKeys.bindAction bindings KeyActionId.OmniPalette (fun () ->
-                        dispatch ClientAction.CloseOmniPalette))
-                |> Ui.fixedHeight 1)
-
-        let divider =
-            Ui.spans Clip [ [ Ui.span (String.replicate innerWidth "─") (TerminalTheme.foreground palette.Hairline) ] ]
+        let header =
+            Ui.editor
+                { Editor = editor
+                  OnChange = setEditor
+                  Prompt = "◇ "
+                  PromptStyle =
+                    TerminalTheme.foreground palette.Accent
+                    |> Style.withAttributes TextAttributes.Bold
+                  Placeholder = "Search…"
+                  Wrap = false
+                  Multiline = false
+                  MinimumRows = 1
+                  MaximumRows = 1 }
+            |> Ui.key OmniControl.Editor.key
+            |> Ui.inRegion FocusRegion.Omni
             |> Ui.fixedHeight 1
-
-        let resultsCanvas =
-            Ui.canvas
-                { Draw = drawResults
-                  Measure = fun _ -> listRows
-                  Focusable = false }
-            |> Ui.fixedHeight listRows
             |> Ui.bind (fun bindings ->
-                bindings.Click <-
-                    Some(fun args ->
-                        let row = args.LocalRow
+                TerminalKeys.configureEditing
+                    editor
+                    setEditor
+                    (fun () -> dispatch ClientAction.CloseOmniPalette)
+                    ignore
+                    (fun () -> dispatch ClientAction.CloseOmniPalette)
+                    bindings
 
-                        if row >= 0 && row < listRows && first + row < count then
-                            onAccept matches[first + row].action)
+                TerminalKeys.configureEditorAccept (fun () -> dispatch (ClientAction.AcceptOmni None)) bindings
+                bindings.Bind(KeyPress.Of Key.Up, fun () -> onMove -1)
+                bindings.Bind(KeyPress.Of Key.Down, fun () -> onMove 1)
 
-                bindings.Wheel <- Some(fun delta _ -> onMove (if delta < 0 then -1 else 1)))
+                TerminalKeys.bindAction bindings KeyActionId.OmniPalette (fun () ->
+                    dispatch ClientAction.CloseOmniPalette))
 
-        let footerHint =
-            Ui.spans Clip [ [ Ui.span "Enter run · Esc close" (TerminalTheme.foreground palette.Muted) ] ]
-            |> Ui.fixedHeight 1
-
-        let cardRows =
-            match headerBarOpt with
-            | Some headerBar -> [ headerBar; divider; resultsCanvas; footerHint ]
-            | None -> [ resultsCanvas; divider; footerHint ]
-
-        let card =
-            (if compactSlash then
-                 Ui.pad 1 1 0 0 resultsCanvas
-             else
-                 Ui.vertical cardRows
-                 |> Ui.pad 1 1 0 0
-                 |> Ui.border
-                     { Style = TerminalTheme.foreground palette.Hairline
-                       FocusedStyle = None
-                       Title = "" })
-            |> Ui.paint
-                { Style.Default with
-                    Background = Color.Default }
-            |> Ui.key OmniControl.Card.key
-            |> Ui.fixedWidth cardWidth
-            |> Ui.fixedHeight height
-            |> defaultArg surface id
-
-        Ui.placed left top card
+        Ui.vertical
+            [ header
+              Ui.spans
+                  Clip
+                  [ [ Ui.span (String.replicate innerWidth "─") (TerminalTheme.foreground palette.Hairline) ] ]
+              |> Ui.fixedHeight 1
+              CommandResults.canvas palette false innerWidth rows completion onAccept onMove
+              Ui.spans Clip [ [ Ui.span "Enter run · Esc close" (TerminalTheme.foreground palette.Muted) ] ]
+              |> Ui.fixedHeight 1 ]
+        |> Ui.pad 1 1 0 0
+        |> Ui.border
+            { Style = TerminalTheme.foreground palette.Hairline
+              FocusedStyle = None
+              Title = "" }
+        |> Ui.paint Style.Default
+        |> Ui.key OmniControl.Card.key
+        |> Ui.fixedWidth width
+        |> Ui.fixedHeight height
+        |> defaultArg surface id
+        |> Ui.placed (max 0 ((columns - width) / 2)) (max 0 ((lines - height) / 2))

@@ -141,17 +141,33 @@ module internal TerminalClientView =
             |> Ui.fixedWidth width
             |> Ui.fillHeight
 
-    let private composerWidget (palette: TerminalPalette) dispatch (snapshot: ClientSnapshot) =
+    let private composerWidget (palette: TerminalPalette) pulse dispatch (snapshot: ClientSnapshot) =
         let shell = ClientState.shellMode snapshot
         let editor = ClientState.composerEditor snapshot
 
         let setEditor value =
+            if snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help) then
+                dispatch ClientAction.ClosePanel
+
             dispatch (ClientAction.SetEditor(ClientState.composerKey snapshot, value))
 
         let prompt =
-            if shell then "┃! "
-            elif ClientState.executionActive snapshot then "┃· "
-            else "┃ "
+            if shell then
+                "! "
+            elif ClientState.executionActive snapshot then
+                ClientChrome.pulseGlyph pulse + " "
+            else
+                "❯ "
+
+        let promptColor =
+            if shell then
+                palette.Attention
+            else
+                match ClientState.permissionMode None snapshot with
+                | SessionPermissionMode.Auto -> palette.Accent
+                | SessionPermissionMode.Ask -> palette.SecondaryAccent
+                | SessionPermissionMode.Plan -> palette.Attention
+                | SessionPermissionMode.Bypass -> palette.Error
 
         let configureComposer (bindings: Bindings) =
             TerminalKeys.configureEditing
@@ -175,6 +191,9 @@ module internal TerminalClientView =
                 bindings.Bind(KeyPress.Of key, fun () -> dispatch (ClientAction.ComposerVertical(delta, textColumns)))
 
             bindings.Bind(KeyPress.Of Key.Tab, fun () -> dispatch ClientAction.ComposerTab)
+
+            if not (snapshot.interaction.reader snapshot.readerKey).Follow then
+                bindings.Bind(KeyPress.Of Key.End, fun () -> dispatch ClientAction.JumpToLatest)
 
             if ClientState.panelFree snapshot && snapshot.activeChannel.IsNone && not shell then
                 bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
@@ -248,14 +267,7 @@ module internal TerminalClientView =
               OnChange = setEditor
               Prompt = prompt
               PromptStyle =
-                TerminalTheme.foreground (
-                    if shell then
-                        palette.Attention
-                    elif ClientState.composerFocused snapshot then
-                        palette.Accent
-                    else
-                        palette.Foreground
-                )
+                TerminalTheme.foreground promptColor
                 |> Style.withAttributes (
                     if ClientState.composerFocused snapshot then
                         TextAttributes.Bold
@@ -275,6 +287,7 @@ module internal TerminalClientView =
                     | None -> "Message Galatea"
               Wrap = true
               Multiline = true
+              MinimumRows = 1
               MaximumRows = 6 }
         |> Ui.composerKey ComposerControl.Editor
         |> Ui.bind configureComposer
@@ -295,7 +308,9 @@ module internal TerminalClientView =
         let emptySigil =
             if
                 not backdropActive
-                && snapshot.panel.IsNone
+                && (snapshot.panel
+                    |> Option.forall (fun panel ->
+                        TerminalLayout.panelSurface panel.name = PanelSurface.InlineShortcuts))
                 && snapshot.activeChannel.IsNone
                 && conversation.session.IsNone
                 && reader.Entries.IsEmpty
@@ -623,13 +638,12 @@ module internal TerminalClientView =
                 | Some slashComp ->
                     [ Ui.layer screen
                       Ui.layer (
-                          CommandCard.render
+                          InlineTray.render
                               inputs.palette
                               cardSurface
-                              dispatch
-                              (columns, layout.workRows)
-                              (fun height -> max 0 (layout.workRows - height))
-                              None
+                              columns
+                              layout.workRows
+                              layout.workRows
                               slashComp
                               (ClientAction.AcceptSlash >> dispatch)
                               (ClientAction.MoveSlash >> dispatch)
@@ -662,13 +676,12 @@ module internal TerminalClientView =
               yield
                   Ui.scrimModal
                       (Some(fun () -> dispatch ClientAction.CloseOmniPalette))
-                      (CommandCard.render
+                      (OmniModal.render
                           inputs.palette
                           cardSurface
                           dispatch
                           (columns, lines)
-                          (fun height -> max 0 ((lines - height) / 2))
-                          (Some omni.editor)
+                          omni.editor
                           (CommandSuggestions.omni omni snapshot)
                           (Some >> ClientAction.AcceptOmni >> dispatch)
                           (ClientAction.MoveOmni >> dispatch))
@@ -685,7 +698,8 @@ module internal TerminalClientView =
         let emptyLanding =
             snapshot.activeChannel.IsNone
             && reader.Entries.IsEmpty
-            && snapshot.panel.IsNone
+            && (snapshot.panel
+                |> Option.forall (fun panel -> TerminalLayout.panelSurface panel.name = PanelSurface.InlineShortcuts))
             && frameOmni.IsNone
             && frameSlashCompletion.IsNone
             && not (ClientState.hasQuestions snapshot)
@@ -708,7 +722,7 @@ module internal TerminalClientView =
             else
                 conversationWidget inputs snapshot backdropActive
 
-        let editorWidget = composerWidget inputs.palette dispatch snapshot
+        let editorWidget = composerWidget inputs.palette inputs.pulse dispatch snapshot
 
         let effectiveWorkRows = max 1 layout.workRows
 
@@ -737,12 +751,14 @@ module internal TerminalClientView =
                 | PanelSurface.DockedGate -> columns
                 | PanelSurface.BottomSheet -> drawerWidth
                 | PanelSurface.ReferencePopup -> max 1 (columns - 6)
+                | PanelSurface.InlineShortcuts -> columns
 
             let height =
                 match TerminalLayout.panelSurface panel.name with
                 | PanelSurface.DockedGate -> dockedGateRows
                 | PanelSurface.BottomSheet -> drawerLimit
                 | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
+                | PanelSurface.InlineShortcuts -> layout.shortcutRows
 
             TerminalPanels.render
                 dispatch
@@ -806,6 +822,10 @@ module internal TerminalClientView =
                 inputs.pulse
                 content
                 editorWidget
+                (snapshot.panel
+                 |> Option.filter (fun panel -> panel.name = PanelKind.Help)
+                 |> Option.map (fun panel ->
+                     ShortcutTray.render inputs.palette columns lines layout.shortcutRows snapshot panel dispatch))
                 (if backdropActive then Some chrome else None)
                 { dispatch = dispatch
                   reconnect = (fun () -> dispatch ClientAction.Reconnect)

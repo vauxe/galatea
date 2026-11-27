@@ -668,7 +668,7 @@ module private TranscriptSnapshot =
 
         { snapshot with
             top = top
-            follow = top + snapshot.height >= snapshot.rows.Length
+            follow = delta >= 0 && top + snapshot.height >= snapshot.rows.Length
             anchor = rowAnchor snapshot top }
 
     let jumpToLatest snapshot =
@@ -1281,8 +1281,16 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
     member this.Top = this.Read.top
     member this.Follow = this.Basis.follow
 
+    member this.LinesBelow =
+        max 0 (this.Read.rows.Length - this.Read.top - this.Read.height)
+
     member this.Selection =
         this.Read.selection |> Option.map (fun saved -> saved.anchor, saved.active)
+
+    member internal this.SelectedEntryIds =
+        this.Basis.selection
+        |> Option.map (fun selection -> selection.spans |> List.map _.entryId |> Set.ofList)
+        |> Option.defaultValue Set.empty
 
     member this.SelectionRegionRanges = TranscriptSnapshot.selectionRegionRanges this.Read
     member this.Cursor = this.Read.cursor
@@ -1312,7 +1320,19 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
                             |> Seq.exists (fun line ->
                                 position.offset >= line.Position && position.offset <= line.Slice.End + 1)
 
-                        if containsCursor then Some(code.Lines.ToString()) else None
+                        if containsCursor then
+                            let diff =
+                                match code with
+                                | :? FencedCodeBlock as fence ->
+                                    fence.Info
+                                    |> Option.ofObj
+                                    |> Option.bind CodeHighlight.language
+                                    |> Option.exists (fun language -> language.Family = CodeHighlight.Diff)
+                                | _ -> false
+
+                            Some(TranscriptMarkdown.cleanCodeCopy diff (code.Lines.ToString()))
+                        else
+                            None
                     | :? ContainerBlock as container -> container |> Seq.tryPick find
                     | _ -> None
 

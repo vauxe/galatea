@@ -11,8 +11,16 @@ type FooterAction =
     | Status
     | Question
 
+[<RequireQualifiedAccess>]
+type FooterTone =
+    | Quiet
+    | Confirmation
+    | Attention
+
 type ComposerFooter =
-    { text: string
+    { context: string
+      hints: string
+      noticeTone: FooterTone
       action: FooterAction option }
 
 type BottomPaneActions =
@@ -24,17 +32,11 @@ type BottomPaneActions =
 module ClientBottomPane =
     let private singleLine = ClientChrome.singleLine
 
-    let private hint action label =
-        ClientKeys.keysFor action
-        |> List.tryHead
-        |> Option.map (fun key -> key + " " + label)
-
-    let private fitText columns separator parts =
+    let private fitText columns parts =
         parts
-        |> List.choose id
         |> List.fold
             (fun text part ->
-                let candidate = if text = "" then part else text + separator + part
+                let candidate = if text = "" then part else text + " · " + part
 
                 if TextWidth.measure candidate <= max 0 columns then
                     candidate
@@ -45,170 +47,162 @@ module ClientBottomPane =
     let supporting columns (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let editor = ClientState.composerEditor state
-        let origin = ClientNavigation.origin state
-        let region = origin.region
-        let dismissesView = state.panel.IsSome
-
-        let gateDocked =
-            state.panel
-            |> Option.exists (fun panel -> TerminalLayout.isDockedGate panel.name)
-
-        let questionPending = ClientState.hasQuestions state && not gateDocked
-        let defaultAction = if questionPending then Some FooterAction.Question else None
-
-        let hasDraft =
-            editor.Length > 0
-            || (state.activeChannel.IsNone
-                && not conversation.shellMode
-                && not conversation.attachments.IsEmpty)
-
-        let modeHint =
-            if
-                ClientState.panelFree state
-                && (CommandAvailability.reason state ClientAction.CyclePermissionMode).IsNone
-            then
-                hint KeyActionId.PanelPreviousControl "mode"
-            else
-                None
-
         let shell = ClientState.shellMode state
 
-        let sendRestriction =
-            if (hasDraft || state.activeChannel.IsSome) && not shell then
-                CommandAvailability.messageReason state
-            else
-                None
+        let typing =
+            editor.Length > 0 || (not shell && not conversation.attachments.IsEmpty)
 
-
-        let separator = " · "
-
-        let fit action parts =
-            let label =
-                match action with
-                | Some FooterAction.Details -> "Details"
-                | Some FooterAction.Reconnect -> "Reconnect"
-                | Some FooterAction.Status -> "Status"
-                | Some FooterAction.Question -> "Answer question"
-                | None -> ""
-
-            let width =
-                max 0 (columns - 2 - (if label = "" then 0 else TextWidth.measure label + 3))
-
-            let text = fitText width separator parts
-
-            { text = text; action = action }
-
-        let activeProblem =
+        let problem =
             state.feedback.current
             |> Option.bind state.feedback.conditions.TryFind
-            |> Option.filter (fun c -> not c.dismissed)
-            |> Option.map _.text
+            |> Option.exists (fun condition -> not condition.dismissed)
 
-        let idleHints () =
-            [ Some(ClientChrome.permissionLabel state)
-              Some(ClientChrome.workspaceLabel columns state) |> Option.filter ((<>) "")
-              Some "/ commands"
-              if not dismissesView && not (ClientState.omniPaletteVisible state) then
-                  Some "? shortcuts"
-              if state.interaction.avatar.IsSome then
-                  hint KeyActionId.ToggleUiOverlay "Hide UI"
-              modeHint
-              if ClientState.canBrowseInput 1 state && not (ClientState.executionActive state) then
-                  hint KeyActionId.PromptHistory "history" ]
+        let question =
+            ClientState.hasQuestions state
+            && not (
+                state.panel
+                |> Option.exists (fun panel -> TerminalLayout.isDockedGate panel.name)
+            )
 
-        match state.notice, activeProblem, sendRestriction with
-        | _ when state.interaction.exiting && state.feedback.transient.IsSome -> fit None [ state.feedback.transient ]
-        | _ when state.interaction.backtrackPrimed && ClientState.canBacktrack state ->
-            fit None [ Some "Esc Esc rewind" ]
-        | Some _, Some problemText, _ ->
-            { text = singleLine problemText
-              action = Some FooterAction.Details }
-        | _ when
-            ClientState.composerFocused state
-            && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
-            ->
-            if (ClientComposer.referenceCandidates state).IsEmpty then
-                fit
-                    None
-                    [ hint KeyActionId.ComposerSend "refresh"
-                      hint KeyActionId.PanelDismiss "back" ]
+        let notice =
+            if state.interaction.backtrackPrimed && ClientState.canBacktrack state then
+                None
+            elif state.interaction.exiting then
+                state.feedback.transient |> Option.orElse state.notice
             else
-                fit
-                    None
-                    [ hint KeyActionId.ComposerSend "insert"
-                      Some "Tab insert"
-                      hint KeyActionId.PanelDismiss "back" ]
-        | _ when not shell && not state.connected -> fit (Some FooterAction.Reconnect) [ Some "Offline" ]
-        | _, _, Some restriction ->
-            { text = "Cannot send: " + singleLine restriction
-              action = defaultAction |> Option.orElse (Some FooterAction.Status) }
-        | Some notice, _, _ when notice = ClientFeedback.unconfiguredModelHint && state.activeChannel.IsSome ->
-            fit defaultAction [ hint KeyActionId.ComposerSend "Send" ]
-        | Some notice, _, _ when
-            notice = ClientFeedback.unconfiguredModelHint
-            && not hasDraft
-            && not conversation.shellMode
-            && ClientState.composerFocused state
-            ->
-            fit (Some FooterAction.Details) (Some notice :: idleHints ())
-        | Some notice, None, _ when state.feedback.progress |> Option.exists (fun progress -> not progress.details) ->
-            { text = singleLine notice
-              action = defaultAction }
-        | Some notice, _, _ ->
-            { text = singleLine notice
-              action = Some FooterAction.Details }
-        | None, _, _ when state.interaction.terminal.FocusedKey = AvatarControl.Stage.key ->
-            fit
-                defaultAction
-                [ Some "Arrows orbit"
-                  Some "Shift+Arrows pan"
-                  Some "+/- zoom"
-                  Some "Tab framing"
-                  Some "Space pause"
-                  hint KeyActionId.PanelDismiss "Chat" ]
-        | None, _, _ when region <> FocusRegion.Composer -> fit defaultAction [ hint KeyActionId.PanelDismiss "Back" ]
-        | None, _, _ when origin.composerControl = Some ComposerControl.Sharing ->
-            let label =
-                if conversation.shareShell then
-                    "keep output local"
-                else
-                    "share output"
+                state.notice
 
-            fit defaultAction [ hint KeyActionId.PanelAccept label ]
-        | None, _, _ when not (ClientState.composerFocused state) ->
-            fit
-                defaultAction
-                [ hint KeyActionId.PanelAccept "Activate"
-                  hint KeyActionId.PanelDismiss "Back" ]
-        | None, _, _ when state.activeChannel.IsSome ->
-            fit
-                defaultAction
-                [ if hasDraft then
-                      hint KeyActionId.ComposerSend "Send"
-                  if not hasDraft && ClientState.executionActive state then
-                      hint KeyActionId.PanelDismiss "Interrupt"
-                  Some "/channels" ]
-        | None, _, _ when shell ->
-            fit
-                defaultAction
-                [ if editor.Length > 0 && not (ClientState.executionActive state) then
-                      hint KeyActionId.ComposerSend "Run" ]
-        | None, _, _ ->
-            fit
-                defaultAction
-                [ if hasDraft then
-                      hint
-                          KeyActionId.ComposerSend
-                          (if ClientState.executionActive state then
-                               "Send later"
-                           else
-                               "Send")
-                  if ClientState.executionActive state then
-                      hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Interrupt")
-                  if hasDraft then
-                      modeHint
-                  if not hasDraft then
-                      yield! idleHints () ]
+        let context, tone, action =
+            match notice with
+            | Some notice ->
+                singleLine notice,
+                (if state.interaction.exiting then
+                     FooterTone.Quiet
+                 elif problem || notice = ClientFeedback.unconfiguredModelHint then
+                     FooterTone.Attention
+                 else
+                     FooterTone.Confirmation),
+                (if state.interaction.exiting then
+                     None
+                 elif
+                     problem
+                     || notice = ClientFeedback.unconfiguredModelHint
+                     || (state.feedback.progress |> Option.exists _.details)
+                 then
+                     Some FooterAction.Details
+                 elif question then
+                     Some FooterAction.Question
+                 else
+                     None)
+            | None when not shell && not state.connected -> "Offline", FooterTone.Attention, Some FooterAction.Reconnect
+            | None when state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help) ->
+                "shortcuts", FooterTone.Quiet, None
+            | None ->
+                match
+                    (if typing && not shell then
+                         CommandAvailability.messageReason state
+                     else
+                         None)
+                with
+                | Some reason -> "Cannot send: " + singleLine reason, FooterTone.Attention, Some FooterAction.Status
+                | None ->
+                    let context =
+                        [ ClientChrome.permissionLabel state
+                          ClientChrome.workspaceLabel columns state ]
+                        |> List.filter ((<>) "")
+                        |> String.concat " · "
+
+                    context, FooterTone.Quiet, (if question then Some FooterAction.Question else None)
+
+        let hints =
+            if state.interaction.exiting then
+                []
+            elif not state.connected && not shell then
+                [ "Ctrl+P reconnect" ]
+            elif state.interaction.backtrackPrimed then
+                [ "Esc Esc rewind" ]
+            elif state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help) then
+                [ "Esc close" ]
+            elif state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
+                [ "Enter insert"; "Tab insert"; "Esc back" ]
+            elif state.focusOrigin.key = Some ComposerControl.Sharing.key then
+                [ if conversation.shareShell then
+                      "Enter keep output local"
+                  else
+                      "Enter share output" ]
+            elif state.panel.IsSome || state.focusOrigin.region <> FocusRegion.Composer then
+                [ "Esc Back" ]
+            elif not (ClientState.composerFocused state) then
+                [ "Enter Activate"; "Esc Back" ]
+            elif shell then
+                if ClientState.executionActive state then
+                    [ "Esc interrupt" ]
+                elif typing then
+                    [ "Enter run"; "Esc exit" ]
+                else
+                    [ "Esc exit" ]
+            elif ClientState.executionActive state then
+                if columns < 35 then
+                    [ "Esc interrupt"; "Enter queue" ]
+                else
+                    [ "Enter queue"; "Esc interrupt" ]
+            elif typing then
+                [ "Enter send"; "Shift+Enter newline" ]
+            elif columns < 60 then
+                [ "/ commands"; "? keys" ]
+            else
+                [ "Shift+Tab mode"
+                  "? keys"
+                  if state.interaction.avatar.IsSome then
+                      "Alt+V Hide UI" ]
+
+        let hintWidth =
+            if
+                state.focusOrigin.key = Some ComposerControl.Sharing.key
+                || ClientState.executionActive state
+            then
+                max 0 (columns - 6)
+            elif columns < 35 then
+                max 0 (columns - 6)
+            elif columns < 60 then
+                columns / 2
+            else
+                max 0 (columns - 10)
+
+        { context = context
+          hints = fitText hintWidth hints
+          noticeTone = tone
+          action = action }
+
+    let datumSpans (palette: TerminalPalette) columns (snapshot: ClientSnapshot) =
+        let footer = supporting columns snapshot
+
+        let left, color =
+            match footer.noticeTone with
+            | FooterTone.Quiet -> footer.context, palette.Muted
+            | FooterTone.Confirmation -> "✓ " + footer.context, palette.Accent
+            | FooterTone.Attention -> "! " + footer.context, palette.Attention
+
+        let right =
+            if
+                footer.noticeTone <> FooterTone.Quiet
+                && TextWidth.measure (left + footer.hints) + 10 > columns
+            then
+                ""
+            else
+                footer.hints
+
+        let rightWidth = if right = "" then 0 else TextWidth.measure right + 4
+        let left = ClientChrome.abbreviate (max 0 (columns - rightWidth - 5)) left
+        let used = 3 + TextWidth.measure left + (if left = "" then 0 else 1) + rightWidth
+
+        [ Ui.span "── " (TerminalTheme.foreground palette.Hairline)
+          Ui.span left (TerminalTheme.foreground color)
+          if left <> "" then
+              Ui.span " " Style.Default
+          Ui.span (String.replicate (max 0 (columns - used)) "─") (TerminalTheme.foreground palette.Hairline)
+          if right <> "" then
+              Ui.span (" " + right + " ──") (TerminalTheme.foreground palette.Muted) ]
 
     let render
         (palette: TerminalPalette)
@@ -219,232 +213,209 @@ module ClientBottomPane =
         (pulseFrame: int)
         content
         editorWidget
+        shortcutWidget
         (avatarChrome: (Element -> Element) option)
         (actions: BottomPaneActions)
         =
         let conversation = ClientState.conversation snapshot
-        let jump = ClientComposer.jumpVisible snapshot
+        let chrome = defaultArg avatarChrome id
+        let composerSurface = defaultArg avatarChrome TerminalTheme.composer
 
         let button key label action =
-            Ui.button label action |> Ui.key key |> Ui.bind (TerminalKeys.configureControl)
-
-        let chrome = defaultArg avatarChrome id
-        let composerSurface = defaultArg avatarChrome (TerminalTheme.composer palette)
-
-        let drawerOpen = TerminalLayout.hasDrawer (snapshot.panel |> Option.map _.name)
-
-        let mainActivityVisible = reader.Follow
-
-        let attentionLabel = "!" + string<int> snapshot.attention.Count
-
-        let attentionRoom =
-            if snapshot.attention.IsEmpty then
-                0
-            else
-                TextWidth.measure attentionLabel + 2
+            Ui.button label action |> Ui.key key |> Ui.bind TerminalKeys.configureControl
 
         let supporting = supporting columns snapshot
-        let supportingText = supporting.text
 
-        let supportingAction =
-            supporting.action
-            |> Option.map (function
-                | FooterAction.Details ->
-                    "footer.details", "Details", (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Notice))
-                | FooterAction.Reconnect -> "footer.reconnect", "Reconnect", actions.reconnect
-                | FooterAction.Status ->
-                    "footer.status", "Status", (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Status))
-                | FooterAction.Question ->
-                    "question.answer",
-                    "Answer question",
-                    (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Question)))
-
-        let abbreviateTitle = singleLine >> ClientChrome.abbreviate (max 8 (columns / 3))
+        let datumAction =
+            match supporting.action with
+            | Some FooterAction.Details -> Some(fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Notice))
+            | Some FooterAction.Reconnect -> Some actions.reconnect
+            | Some FooterAction.Status -> Some(fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Status))
+            | Some FooterAction.Question -> Some(fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Question))
+            | None -> None
 
         let horizon =
-            let spans =
-                match snapshot.activeChannel with
-                | Some view ->
-                    [ TerminalTheme.strong palette ("#" + singleLine view.snapshot.title)
-                      TerminalTheme.secondary
-                          palette
-                          (" · "
-                           + ClientChannelDetails.modeText view.snapshot
-                           + (if view.snapshot.archived then " · archived" else "")) ]
-                | None ->
-                    ClientChrome.horizonSpans
-                        palette
-                        (columns - attentionRoom)
-                        pulseFrame
-                        (not mainActivityVisible)
-                        snapshot
-                    |> fun spans ->
-                        if ClientState.permissionMode None snapshot = SessionPermissionMode.Plan then
-                            let style =
-                                TerminalTheme.foreground palette.Attention
-                                |> Style.withAttributes TextAttributes.Bold
+            let alert = "!" + string<int> snapshot.attention.Count
 
-                            Ui.span "Plan · read-only" style
-                            :: TerminalTheme.secondary palette " · "
-                            :: spans
-                        else
-                            spans
+            let alertWidth =
+                if snapshot.attention.IsEmpty then
+                    0
+                else
+                    TextWidth.measure alert + 2
+
+            let back =
+                snapshot.channelReturn
+                |> Option.bind (fun returning -> snapshot.channels.TryFind returning.channelId)
+                |> Option.map (fun channel ->
+                    "Back to #"
+                    + ClientChrome.abbreviate (max 1 (columns / 4)) (singleLine channel.snapshot.title))
+
+            let backWidth =
+                back |> Option.map (TextWidth.measure >> (+) 2) |> Option.defaultValue 0
+
+            let sharing =
+                if conversation.shareShell then
+                    "Share output: on"
+                else
+                    "Share output: off"
+
+            let sharingWidth =
+                if ClientState.shellMode snapshot then
+                    TextWidth.measure sharing + 1
+                else
+                    0
+
+            let ruleColumns = columns - alertWidth - backWidth - sharingWidth
+
+            let spans =
+                if ClientState.shellMode snapshot then
+                    let left =
+                        "! Shell · "
+                        + ClientChrome.directory (max 1 (min 28 (ruleColumns - 10))) conversation.workdir
+
+                    let left = ClientChrome.abbreviate (max 0 (ruleColumns - 2)) left
+
+                    [ Ui.span (left + " ") (TerminalTheme.foreground palette.Attention)
+                      Ui.span
+                          (String.replicate (max 0 (ruleColumns - TextWidth.measure left - 1)) "─")
+                          (TerminalTheme.foreground palette.Attention) ]
+                elif snapshot.activeChannel.IsSome then
+                    let view = snapshot.activeChannel.Value
+
+                    let label =
+                        "#"
+                        + singleLine view.snapshot.title
+                        + " · "
+                        + ClientChannelDetails.modeText view.snapshot
+
+                    let label = ClientChrome.abbreviate (max 0 (ruleColumns - 2)) label
+
+                    [ TerminalTheme.strong palette (label + " ")
+                      Ui.span
+                          (String.replicate (max 0 (ruleColumns - TextWidth.measure label - 1)) "─")
+                          (TerminalTheme.foreground palette.Hairline) ]
+                else
+                    ClientChrome.horizonSpans palette ruleColumns pulseFrame true snapshot
 
             Ui.horizontal
-                [ yield Ui.spans Clip [ spans ] |> Ui.fillWidth
-                  for returning in Option.toList snapshot.channelReturn do
-                      match snapshot.channels.TryFind returning.channelId with
-                      | Some channel ->
-                          yield
-                              button "channel:back" ("Back to #" + abbreviateTitle channel.snapshot.title) (fun () ->
-                                  actions.dispatch ClientAction.ReturnToChannel)
-                      | None -> ()
-                  if snapshot.activeChannel.IsNone && not snapshot.attention.IsEmpty then
-                      yield
-                          Ui.styledButton (TerminalTheme.foreground palette.Attention) attentionLabel (fun () ->
-                              actions.dispatch ClientAction.OpenAttention)
-                          |> Ui.key "status.attention"
-                          |> Ui.bind (TerminalKeys.configureControl) ]
+                [ Ui.spans Clip [ spans ]
+                  |> Ui.fillWidth
+                  |> Ui.bind (fun bindings ->
+                      if not reader.Follow then
+                          bindings.Click <- Some(fun _ -> actions.jumpToLatest ()))
+                  if sharingWidth > 0 then
+                      Ui.canvas
+                          { Focusable = true
+                            Measure = fun _ -> 1
+                            Draw =
+                              fun painter ->
+                                  painter.Write(1, 0, sharing, TerminalTheme.foreground palette.Attention)
+                                  |> ignore }
+                      |> Ui.key ComposerControl.Sharing.key
+                      |> Ui.fixedWidth sharingWidth
+                      |> Ui.bind (fun bindings ->
+                          let toggle () =
+                              actions.dispatch (ClientAction.SetShellSharing(not conversation.shareShell))
+
+                          TerminalKeys.configureControl bindings
+                          bindings.Bind(KeyPress.Of Key.Enter, toggle)
+                          bindings.Bind(KeyPress.Of Key.Space, toggle)
+                          bindings.Click <- Some(fun _ -> toggle ()))
+                  for label in Option.toList back do
+                      button "channel:back" label (fun () -> actions.dispatch ClientAction.ReturnToChannel)
+                      |> Ui.fixedWidth backWidth
+                  if alertWidth > 0 then
+                      Ui.styledButton (TerminalTheme.foreground palette.Attention) alert (fun () ->
+                          actions.dispatch ClientAction.OpenAttention)
+                      |> Ui.key "status.attention"
+                      |> Ui.fixedWidth alertWidth
+                      |> Ui.bind TerminalKeys.configureControl ]
             |> Ui.key "composer:horizon"
             |> Ui.fixedHeight layout.composerGapRows
 
-        let composerContent =
+        if TerminalLayout.hasDrawer (snapshot.panel |> Option.map _.name) then
+            Ui.vertical [ content |> Ui.fillHeight ]
+        else
             Ui.vertical
-                [ horizon
-                  if layout.attachmentRows > 0 then
-                      ClientComposer.attachments columns snapshot
-                      |> List.map (fun images ->
-                          let labelWidth = max 1 (columns / images.Length - 11)
-
-                          [ for image in images do
-                                let label = ClientChrome.abbreviate labelWidth (singleLine image.label)
-
-                                yield
-                                    button ("composer:attachment:" + image.id) ("Image: " + label + " ×") (fun () ->
-                                        actions.dispatch (ClientAction.RemoveAttachment image.id)) ]
-                          |> Ui.horizontal)
-                      |> Ui.vertical
-                      |> Ui.scroll
-                      |> Ui.key "composer:attachments"
-                      |> Ui.fixedHeight layout.attachmentRows
-                  editorWidget |> Ui.fixedHeight layout.composerRows ]
-
-        let rows =
-            if drawerOpen then
-                [ content |> Ui.fillHeight ]
-            else
                 [ content |> Ui.fillHeight
-                  if jump then
-                      Ui.horizontal
-                          [ Ui.empty |> Ui.fillWidth
-                            Ui.styledButton
-                                (TerminalTheme.foreground palette.Accent
-                                 |> Style.withAttributes TextAttributes.Bold)
-                                "↓ Latest"
-                                (fun () -> actions.jumpToLatest ())
-                            |> Ui.key "conversation.latest"
-                            |> Ui.bind (TerminalKeys.configureControl)
-                            Ui.empty |> Ui.fillWidth ]
-                      |> Ui.inRegion FocusRegion.Conversation
-                      |> Ui.fixedHeight 1
-                  if ClientState.shellMode snapshot then
-                      let compactShell = columns < 60
+                  Ui.vertical
+                      [ if layout.composerGapRows > 0 then
+                            horizon |> Ui.inRegion FocusRegion.Composer
+                        if layout.attachmentRows > 0 then
+                            ClientComposer.attachments columns snapshot
+                            |> List.map (fun images ->
+                                images
+                                |> List.map (fun image ->
+                                    let label =
+                                        ClientChrome.abbreviate
+                                            (max 1 (columns / images.Length - 11))
+                                            (singleLine image.label)
 
-                      let sharingLabel =
-                          if compactShell then
-                              if conversation.shareShell then "Shared" else "Local"
-                          elif conversation.shareShell then
-                              "Share output: on"
-                          else
-                              "Share output: off"
+                                    button ("composer:attachment:" + image.id) ("Image: " + label + " ×") (fun () ->
+                                        actions.dispatch (ClientAction.RemoveAttachment image.id)))
+                                |> Ui.horizontal)
+                            |> Ui.vertical
+                            |> Ui.scroll
+                            |> Ui.key "composer:attachments"
+                            |> Ui.fixedHeight layout.attachmentRows
+                            |> Ui.inRegion FocusRegion.Composer
+                        editorWidget
+                        |> Ui.fixedHeight layout.composerRows
+                        |> Ui.inRegion FocusRegion.Composer
+                        if layout.supportingRows > 0 then
+                            let action =
+                                match supporting.action with
+                                | Some FooterAction.Details -> Some("footer.details", "Details")
+                                | Some FooterAction.Reconnect -> Some("footer.reconnect", "Reconnect")
+                                | Some FooterAction.Status -> Some("footer.status", "Status")
+                                | Some FooterAction.Question -> Some("question.answer", "Answer question")
+                                | None -> None
 
-                      let shellHint =
-                          if snapshot.panel.IsSome || not (ClientState.composerFocused snapshot) then
-                              ""
-                          elif ClientState.executionActive snapshot then
-                              "  Esc stop"
-                          else
-                              "  Esc exit"
+                            let sender =
+                                snapshot.activeChannel
+                                |> Option.bind (fun view ->
+                                    let handles = ClientChannels.humans view
 
-                      let shellLabel =
-                          let label = "! Shell"
+                                    ClientChannels.sender view
+                                    |> Option.bind (fun handle ->
+                                        if handles.Length <= 1 then
+                                            None
+                                        else
+                                            let index = handles |> List.findIndex ((=) handle)
+                                            Some(handle, handles[(index + 1) % handles.Length])))
 
-                          if compactShell || conversation.workdir = "" then
-                              label
-                          else
-                              let prefix = label + " · "
-                              let pathWidth = columns - TextWidth.measure (prefix + sharingLabel + shellHint) - 5
+                            let controlsWidth =
+                                (action
+                                 |> Option.map (snd >> TextWidth.measure >> (+) 2)
+                                 |> Option.defaultValue 0)
+                                + (sender
+                                   |> Option.map (fun (handle, _) -> TextWidth.measure ("As @" + handle) + 2)
+                                   |> Option.defaultValue 0)
 
-                              prefix + ClientChrome.directory (min 24 pathWidth) conversation.workdir
+                            let controlsWidth = controlsWidth + (if controlsWidth > 0 then 4 else 0)
 
-                      Ui.horizontal
-                          [ Ui.text shellLabel |> Ui.fillWidth
-                            button ComposerControl.Sharing.key sharingLabel (fun () ->
-                                actions.dispatch (ClientAction.SetShellSharing(not conversation.shareShell)))
-                            if shellHint <> "" then
-                                Ui.spans Clip [ [ Ui.span shellHint (TerminalTheme.foreground palette.Muted) ] ]
-                                |> Ui.fixedWidth (TextWidth.measure shellHint) ]
-                      |> Ui.inRegion FocusRegion.Composer
-                      |> Ui.fixedHeight 1
-                      |> chrome
-                  composerContent
-                  |> Ui.fixedHeight (layout.composerRows + layout.composerGapRows + layout.attachmentRows)
-                  |> composerSurface
-                  |> Ui.inRegion FocusRegion.Composer
-                  if layout.supportingRows > 0 then
-                      let supportingColor =
-                          if
-                              snapshot.feedback.current
-                              |> Option.bind snapshot.feedback.conditions.TryFind
-                              |> Option.exists (fun c -> not c.dismissed)
-                          then
-                              palette.Attention
-                          elif
-                              supporting.action = Some FooterAction.Details
-                              && (ClientFeedback.actionTransient snapshot.feedback).IsSome
-                          then
-                              palette.Accent
-                          else
-                              palette.Muted
-
-                      let supportingLine =
-                          Ui.spans Ellipsis [ [ Ui.span supportingText (TerminalTheme.foreground supportingColor) ] ]
-
-                      let senderControl =
-                          snapshot.activeChannel
-                          |> Option.bind (fun view ->
-                              let handles = ClientChannels.humans view
-
-                              match ClientChannels.sender view with
-                              | Some handle when handles.Length > 1 ->
-                                  let index = handles |> List.findIndex ((=) handle)
-                                  let next = handles[(index + 1) % handles.Length]
-
-                                  Some(
+                            Ui.horizontal
+                                [ Ui.spans Clip [ datumSpans palette (max 0 (columns - controlsWidth)) snapshot ]
+                                  |> Ui.fillWidth
+                                  if controlsWidth > 0 then
+                                      Ui.text " " |> Ui.fixedWidth 1
+                                  for key, label in Option.toList action do
+                                      button key label (fun () -> datumAction |> Option.iter (fun action -> action ()))
+                                  for handle, next in Option.toList sender do
                                       button "channel:sender" ("As @" + handle) (fun () ->
                                           actions.dispatch (ClientAction.ChannelSender next))
-                                  )
-                              | _ -> None)
-
-                      (match supportingAction, senderControl with
-                       | None, None -> supportingLine
-                       | _ ->
-                           Ui.horizontal
-                               [ for key, label, action in Option.toList supportingAction do
-                                     yield button key label action
-                                     yield Ui.text " " |> Ui.fixedWidth 1
-                                 for sender in Option.toList senderControl do
-                                     yield sender
-                                     yield Ui.text " " |> Ui.fixedWidth 1
-                                 yield supportingLine |> Ui.fillWidth ])
-                      |> Ui.pad 1 1 0 0
-                      |> Ui.key "footer.supporting"
-                      |> Ui.fixedHeight 1
-                      |> chrome
-                  if layout.bottomPaddingRows > 0 then
-                      Ui.text ""
-                      |> Ui.key "footer.padding"
-                      |> Ui.fixedHeight layout.bottomPaddingRows
-                      |> chrome ]
-
-        Ui.vertical rows |> Ui.fill
+                                  if controlsWidth > 0 then
+                                      Ui.spans Clip [ [ Ui.span " ──" (TerminalTheme.foreground palette.Hairline) ] ]
+                                      |> Ui.fixedWidth 3 ]
+                            |> Ui.key "footer.supporting"
+                            |> Ui.fixedHeight 1
+                            |> Ui.bind (fun bindings ->
+                                bindings.Click <- datumAction |> Option.map (fun action _ -> action ())) ]
+                  |> Ui.fixedHeight (
+                      layout.composerRows
+                      + layout.composerGapRows
+                      + layout.attachmentRows
+                      + layout.supportingRows
+                  )
+                  |> composerSurface
+                  yield! shortcutWidget |> Option.map chrome |> Option.toList ]

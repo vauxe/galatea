@@ -3,7 +3,7 @@ namespace Galatea.App.Providers
 open Galatea.App.Common
 open System.Text.Json
 
-/// Model choices and image capability resolution from the bundled OpenAI model catalog.
+/// Image capability resolution from the bundled OpenAI model catalog.
 module internal ModelCapabilities =
     let private catalog =
         lazy
@@ -30,12 +30,6 @@ module internal ModelCapabilities =
         | ProviderKind.ChatGpt
         | ProviderKind.OpenAiCompat -> true
         | _ -> false
-
-    let modelChoices kind =
-        if usesCatalog kind then
-            catalog.Value |> Map.keys |> List.ofSeq
-        else
-            []
 
     let image (configuration: ProviderConfiguration) model =
         let acceptsImages, supportsOriginal =

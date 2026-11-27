@@ -26,7 +26,7 @@ module internal TerminalPanels =
               palette = palette }
 
         let header =
-            if panel.name = PanelKind.PromptHistory then
+            if panel.name = PanelKind.PromptHistory || panel.name = PanelKind.Help then
                 []
             else
                 renderHeading frame @ renderMissingMetadata frame
@@ -43,7 +43,15 @@ module internal TerminalPanels =
             | PanelState.Btw(question, answer) ->
                 [ yield Ui.wrapped (DisplayText.sanitize true None question)
                   for text in Option.toList answer -> Ui.wrapped (DisplayText.sanitize true None text) ]
-            | PanelState.Help -> HelpPanel.view frame
+            | PanelState.Help ->
+                [ ShortcutTray.render
+                      palette
+                      width
+                      height
+                      (TerminalLayout.shortcutRows width height)
+                      state
+                      panel
+                      dispatch ]
             | PanelState.Rename -> RenamePanel.view frame
             | PanelState.Sessions browser -> SessionsPanel.view frame header browser
             | PanelState.Search page -> HistorySearchPanel.view frame page

@@ -44,7 +44,39 @@ let tests =
         "transcript"
         [ testList
               "unit"
-              [ testCase "summary punctuation stays inside its semantic part"
+              [ testCase "code copies strip only consistent increasing line-number gutters"
+                <| fun () ->
+                    for body, expected in
+                        [ "    12\tlet x = 1\n    13\tlet y = 2", "let x = 1\nlet y = 2"
+                          "    12\tlet x = 1", "let x = 1"
+                          "12 │ let x = 1\n\n14 │ let y = 2", "let x = 1\n\nlet y = 2"
+                          "12 | let x = 1\n13 | let y = 2", "let x = 1\nlet y = 2"
+                          "42 | flags", "42 | flags"
+                          "42 | flags\nlet x = 1", "42 | flags\nlet x = 1"
+                          "12 | first\n12 | second", "12 | first\n12 | second"
+                          "13 | first\n12 | second", "13 | first\n12 | second"
+                          "12\tfirst\n13 │ second", "12\tfirst\n13 │ second"
+                          "12 │ first\n13 | second", "12 │ first\n13 | second"
+                          "12\tfirst\nplain", "12\tfirst\nplain"
+                          "99999999999999999999 | first", "99999999999999999999 | first" ] do
+                        let text = "```fs\n" + body + "\n```"
+                        let start = text.IndexOf('\n') + 1
+                        let view = state 80 20 [ entry "code" text ]
+
+                        let selected =
+                            select view (position "code" start) (position "code" (start + body.Length))
+
+                        Expect.equal
+                            selected.SelectedText
+                            expected
+                            "selection preserves source unless the block has a gutter"
+
+                        Expect.equal
+                            selected.CodeBlockAtCursor
+                            (Some expected)
+                            "copy-code follows the same block contract"
+
+                testCase "summary punctuation stays inside its semantic part"
                 <| fun () ->
                     let summary =
                         TranscriptPresentation.toolSummary
@@ -1263,7 +1295,10 @@ let tests =
                             (position "changes" fence.Length)
                             (position "changes" (fence.Length + diffText.Length))
 
-                    Expect.equal selected.SelectedText diffText "diff selection copies signs and real newlines"
+                    Expect.equal
+                        selected.SelectedText
+                        "diff --git a/a b/a\n@@ -1 +1 @@\nold\nnew"
+                        "copy strips diff prefixes while preserving content and real newlines"
                 testCase "block and inline spans render setext headings and reference links"
                 <| fun _ ->
                     let text = "Title\n=====\n\nSee [site][id].\n\n[id]: https://example.org"

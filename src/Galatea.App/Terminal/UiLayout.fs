@@ -637,7 +637,7 @@ module internal UiLayout =
             | Edit spec ->
                 let columns = width - TextWidth.measure spec.Prompt
                 let count = (EditorLayout.geometry spec.Editor.Text columns spec.Wrap).Rows.Length
-                max 1 (min (max 1 spec.MaximumRows) count)
+                max 1 (min (max spec.MinimumRows spec.MaximumRows) (max spec.MinimumRows count))
 
     let rec translate dy (arranged: Arranged) =
         { arranged with
@@ -1191,29 +1191,8 @@ module internal UiDraw =
                 let style = resolve inherited theme.Hover
                 painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
             elif theme.Accent.Foreground <> Default then
-                let bg =
-                    match spec.Style with
-                    | Some explicitStyle when explicitStyle.Background <> Default -> explicitStyle.Background
-                    | _ when inherited.Background = theme.Surface && theme.FloatingSurface <> Default ->
-                        theme.FloatingSurface
-                    | _ when inherited.Background = Default -> theme.Surface
-                    | _ -> inherited.Background
-
-                let labelStyle =
-                    match spec.Style with
-                    | Some explicitStyle ->
-                        { (resolve inherited explicitStyle) with
-                            Background = bg }
-                    | None ->
-                        { (resolve inherited theme.Accent) with
-                            Background = bg }
-
-                let bracketStyle =
-                    match spec.Style with
-                    | Some explicitStyle when explicitStyle.Attributes.HasFlag TextAttributes.Bold -> labelStyle
-                    | _ ->
-                        { (resolve inherited theme.Border) with
-                            Background = bg }
+                let labelStyle = defaultArg spec.Style theme.Text |> resolve inherited
+                let bracketStyle = resolve inherited theme.Muted
 
                 let col1 = painter.Write(0, 0, "[", bracketStyle)
                 let col2 = painter.Write(col1, 0, spec.Label, labelStyle)
@@ -1251,29 +1230,37 @@ module internal UiDraw =
 
                     let style =
                         if header then
-                            Style.withAttributes TextAttributes.Bold theme.Accent
+                            { theme.Muted with
+                                Attributes = theme.Muted.Attributes ||| TextAttributes.Bold }
                         elif selected && isFocused then
-                            theme.Selected
+                            theme.ListSelected
                         elif rowHovered then
                             theme.Hover
                         elif selected then
-                            theme.Accent
+                            Style.withAttributes TextAttributes.Bold theme.Text
                         else
                             theme.Text
                         |> resolve inherited
 
-                    if
-                        (selected && isFocused || rowHovered)
-                        && (style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse)
-                    then
+                    if (selected && isFocused || rowHovered) && style.Background <> Default then
                         painter.Fill(0, y, painter.Width, 1, style)
 
                     let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
 
                     let marker =
                         if not selected then "  "
-                        elif showActiveBeam then "▍ "
+                        elif showActiveBeam then "❯ "
                         else "• "
+
+                    painter.Write(
+                        0,
+                        y,
+                        marker,
+                        { style with
+                            Foreground = theme.Accent.Foreground
+                            Attributes = style.Attributes &&& ~~~TextAttributes.Reverse }
+                    )
+                    |> ignore
 
                     let itemText = spec.Items[index]
 
@@ -1283,7 +1270,7 @@ module internal UiDraw =
                     | Some(valStart, tone) when
                         valStart > 0 && valStart < itemText.Length && theme.Accent.Foreground <> Default
                         ->
-                        let leftPart = marker + itemText.Substring(0, valStart)
+                        let leftPart = itemText.Substring(0, valStart)
                         let valPart = itemText.Substring valStart
 
                         let valStyle =
@@ -1308,9 +1295,9 @@ module internal UiDraw =
                                     resolve inherited theme.SecondaryAccent
                                 | _ -> resolve inherited theme.Accent
 
-                        let x1 = painter.Write(0, y, leftPart, style)
+                        let x1 = painter.Write(2, y, leftPart, style)
                         painter.Write(x1, y, valPart, valStyle) |> ignore
-                    | _ -> painter.Write(0, y, marker + itemText, style) |> ignore
+                    | _ -> painter.Write(2, y, itemText, style) |> ignore
 
             ValueNone
         | Edit spec ->
@@ -1367,10 +1354,10 @@ module internal UiDraw =
                         position <- position + length
 
             if text = "" && spec.Placeholder <> "" && columns > 1 then
-                let struct (finish, _) = fittingPrefix spec.Placeholder (columns - 1)
+                let struct (finish, _) = fittingPrefix spec.Placeholder columns
                 let hint = spec.Placeholder.Substring(0, finish)
 
-                painter.Write(promptWidth + 1, 0, hint, resolve inherited theme.Placeholder)
+                painter.Write(promptWidth, 0, hint, resolve inherited theme.Placeholder)
                 |> ignore
 
             if isFocused && cursorRow >= top && cursorRow < top + height then

@@ -221,10 +221,17 @@ module internal TerminalClientRuntime =
         let framePalette () =
             let struct (columns, lines) = device.Size
 
-            if TerminalLayout.avatarBackdropActive columns lines state.interaction.avatar.IsSome then
-                TerminalTheme.avatarPalette
+            let current =
+                if TerminalLayout.avatarBackdropActive columns lines state.interaction.avatar.IsSome then
+                    TerminalTheme.avatarPalette
+                else
+                    palette
+
+            if palette.SelectionTint = Color.Default then
+                { current with
+                    SelectionTint = Color.Default }
             else
-                palette
+                current
 
         let pulseWake = new SemaphoreSlim(0, 1)
         let mutable pulseTick = 0
@@ -813,6 +820,8 @@ module internal TerminalClientRuntime =
                         (fun id target -> channelSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
+            apply (ClientEvent.ClockAdvanced Environment.TickCount64) |> ignore
+
             for id, reply in Option.toList shutdownReply do
                 match event with
                 | ClientEvent.Received(Notification.Quitting confirmed) when confirmed = id ->
@@ -1030,6 +1039,7 @@ module internal TerminalClientRuntime =
 
                     if Interlocked.Exchange(&pulsePending, 0) = 1 then
                         pulseTick <- pulseTick + 1
+                        apply (ClientEvent.ClockAdvanced Environment.TickCount64) |> ignore
 
                     publishAvatar ()
 

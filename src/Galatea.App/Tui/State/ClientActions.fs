@@ -596,9 +596,9 @@ module internal ClientActions =
         let text =
             if reader.SelectedText <> "" then
                 reader.SelectedText
-            elif item |> Option.exists (fun entry -> entry.kind = ItemKind.Tool) then
+            else
                 match reader.Entries |> List.tryFind (fun entry -> entry.id = id) with
-                | Some entry ->
+                | Some entry when entry.kind = TranscriptKind.Tool ->
                     let displayed =
                         TranscriptState()
                             .SetEntries([ { entry with expanded = true } ])
@@ -609,9 +609,7 @@ module internal ClientActions =
                             )
 
                     displayed.SelectedText
-                | None -> ""
-            else
-                item |> Option.map _.text |> Option.defaultValue ""
+                | _ -> item |> Option.map _.text |> Option.defaultValue ""
 
         let previous =
             state.panel

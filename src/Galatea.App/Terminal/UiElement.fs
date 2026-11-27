@@ -47,11 +47,11 @@ type Theme =
       Attention: Style
       Error: Style
       Selected: Style
+      ListSelected: Style
       Hover: Style
       Border: Style
       FocusedBorder: Style
       Surface: Color
-      FloatingSurface: Color
       Scrim: Color
       Placeholder: Style }
 
@@ -63,11 +63,13 @@ type Theme =
           Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
           Error = Style.Default |> Style.withAttributes TextAttributes.Bold
           Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
+          ListSelected =
+            Style.Default
+            |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Reverse)
           Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
           Border = Style.Default |> Style.withAttributes TextAttributes.Dim
           FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
           Surface = Default
-          FloatingSurface = Default
           Scrim = Default
           Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim }
 
@@ -322,7 +324,7 @@ type ListSpec =
         ActivateOnClick: bool
         /// Optional `(valueStartIndex, tone)` per item for right-aligned value coloring.
         ValueColumns: (int * ListValueTone) option list
-        /// Draw the active selection marker (`▍ ` / `> `) even while focus is elsewhere.
+        /// Draw the active selection marker even while focus is elsewhere.
         ActiveWhenUnfocused: bool
         /// Optional owner identity for retained view state, independent of the focus key.
         ViewKey: string option
@@ -354,6 +356,8 @@ type EditSpec =
         Wrap: bool
         /// Accept line breaks from Enter and paste.
         Multiline: bool
+        /// The least rows reserved by the editor. Use 1 for ordinary input.
+        MinimumRows: int
         /// The most rows the editor grows to before it scrolls.
         MaximumRows: int
     }

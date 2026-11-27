@@ -199,7 +199,12 @@ module TerminalTheme =
               Hunk = accent }
 
     let createForCapabilities (capabilities: TerminalCapabilities) =
-        createPalette capabilities.Background capabilities.Foreground
+        let palette = createPalette capabilities.Background capabilities.Foreground
+
+        if capabilities.Output.ColorDepth = Palette16 then
+            { palette with SelectionTint = Default }
+        else
+            palette
 
     let createForBackground reportedBackground = createPalette reportedBackground None
 
@@ -284,6 +289,16 @@ module TerminalTheme =
                         TextAttributes.Reverse
                     else
                         TextAttributes.Bold }
+          ListSelected =
+            { Style.Default with
+                Foreground = palette.Foreground
+                Background = palette.SelectionTint
+                Attributes =
+                    TextAttributes.Bold
+                    ||| (if palette.SelectionTint = Default then
+                             TextAttributes.Reverse
+                         else
+                             TextAttributes.None) }
           Hover =
             { Style.Default with
                 Foreground = palette.Foreground
@@ -302,7 +317,6 @@ module TerminalTheme =
             foreground palette.Accent
             |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
           Surface = palette.Surface
-          FloatingSurface = palette.FloatingSurface
           Scrim = palette.Scrim
           Placeholder =
             if noColor then
@@ -331,4 +345,4 @@ module TerminalTheme =
         Ui.paint (Style.Default |> Style.withBackground palette.FloatingSurface) child
 
     /// The editor occupies the same footprint with or without focus.
-    let composer palette child = raised palette child
+    let composer child = Ui.paint Style.Default child

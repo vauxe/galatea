@@ -186,14 +186,14 @@ let tests =
                                     task {
                                         do! waitFor presentation "Message Galatea" cancellation.Token
                                         presentation.Push "!printf hello"
-                                        do! waitFor presentation "Enter Run" cancellation.Token
+                                        do! waitFor presentation "Enter run" cancellation.Token
 
                                         do! presentation.TabToMetric("composer:sharing", cancellation.Token)
 
                                         do! waitFor presentation "Enter keep output local" cancellation.Token
 
                                         Expect.isFalse
-                                            (presentation.ScreenContains "Enter Run")
+                                            (presentation.ScreenContains "Enter run")
                                             "activation hint follows the button"
 
                                         presentation.Push "\r"
@@ -251,7 +251,7 @@ let tests =
                                     task {
                                         do! waitFor presentation "Message Galatea" cancellation.Token
                                         presentation.Push(String.replicate 37 "x")
-                                        do! waitFor presentation "Enter Send" cancellation.Token
+                                        do! waitFor presentation "Enter send" cancellation.Token
 
                                         do!
                                             waitUntil
@@ -275,7 +275,7 @@ let tests =
                                                 cancellation.Token
 
                                         presentation.Push "\u0010help"
-                                        do! waitFor presentation "▍ help" cancellation.Token
+                                        do! waitFor presentation "❯ help" cancellation.Token
                                         presentation.Push "\r"
 
                                         do!
@@ -304,7 +304,7 @@ let tests =
                                                     && presentation.Bounds "panel:scroll" |> Option.isNone)
                                                 cancellation.Token
 
-                                        do! waitFor presentation "Enter Send" cancellation.Token
+                                        do! waitFor presentation "Enter send" cancellation.Token
 
                                         do! presentation.TabToMetric("conversation", cancellation.Token)
                                         presentation.Push "\u001b"

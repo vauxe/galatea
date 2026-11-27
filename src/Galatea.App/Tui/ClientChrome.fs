@@ -320,7 +320,7 @@ module ClientChrome =
             | Some r when r >= 0.70 -> StatusRole.Accent
             | _ -> StatusRole.Secondary
 
-        let pctText = ratioOpt |> Option.map (fun r -> sprintf "%.0f%%" (r * 100.0))
+        let pctText = ratioOpt |> Option.map (fun r -> sprintf "%3.0f%%" (r * 100.0))
 
         let tokText =
             match session with
@@ -331,8 +331,8 @@ module ClientChrome =
                         root.budget_limit |> Option.map (fun limit -> root.tokens_charged, limit))
 
                 match budget with
-                | Some(spent, limit) -> Some(sprintf "%s/%s tok" (formatTokens spent) (formatTokens limit))
-                | None when value.tokens_charged > 0L -> Some(sprintf "%s tok" (formatTokens value.tokens_charged))
+                | Some(spent, limit) -> Some(sprintf "%6s/%6s tok" (formatTokens spent) (formatTokens limit))
+                | None when value.tokens_charged > 0L -> Some(sprintf "%6s tok" (formatTokens value.tokens_charged))
                 | None -> None
             | None -> None
 
@@ -347,7 +347,7 @@ module ClientChrome =
             match session with
             | Some value -> value.binding.reasoning_effort
             | None -> conversation.effort
-            |> Option.map (fun value -> abbreviate 16 ("effort " + singleLine value))
+            |> Option.map (fun value -> abbreviate 16 (singleLine value))
 
         let sessionBadge =
             match session with
@@ -368,15 +368,19 @@ module ClientChrome =
             |> Option.map (abbreviate 16)
 
         let badgeParts =
-            [ if not state.connected then
+            [ if ClientState.permissionMode None state = SessionPermissionMode.Plan then
+                  StatusRole.Attention, "Plan · read-only"
+              if not state.connected then
                   StatusRole.Attention, "Offline"
               if
                   ClientState.hasQuestions state
                   || (session |> Option.exists (fun s -> s.state = SessionRunState.Waiting))
               then
                   StatusRole.Attention, "Waiting for you"
-              yield! Option.toList sessionBadge
-              if activeChildren > 0 then
+              yield! Option.toList sessionBadge ]
+
+        let supportingParts =
+            [ if activeChildren > 0 then
                   StatusRole.Accent,
                   sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
               match historyProgress state with
@@ -397,6 +401,37 @@ module ClientChrome =
               yield! pctText |> Option.map (fun text -> gaugeRole, text) |> Option.toList
               yield! tokText |> Option.map (fun text -> gaugeRole, text) |> Option.toList ]
 
+        let reader = state.interaction.reader state.readerKey
+
+        let landmark =
+            if not reader.Follow then
+                Some(sprintf "↓ %d new lines · End" reader.LinesBelow)
+            elif showActivity && state.connected then
+                let timing = conversation.session |> Option.bind state.turnTimings.TryFind
+
+                match activity state, timing with
+                | Some(_, description), Some timing when state.nowMs - timing.startedMs >= 2000L ->
+                    let seconds = (state.nowMs - timing.startedMs) / 1000L
+
+                    let provider =
+                        session
+                        |> Option.bind _.binding.provider
+                        |> Option.orElse conversation.provider
+                        |> Option.defaultValue "provider"
+
+                    let label =
+                        if not timing.firstByteReceived && seconds >= 12L then
+                            "waiting on " + singleLine provider
+                        elif description = "Working" || description = "Waiting for model" then
+                            "thinking"
+                        else
+                            description
+
+                    Some(sprintf "%s %s · %ds" (pulseGlyph pulseFrame) label seconds)
+                | _ -> None
+            else
+                None
+
         let suffixSegments, suffixWidth =
             let candidates =
                 // Keep status and usage visible first when the labels compete for space.
@@ -404,15 +439,28 @@ module ClientChrome =
                   yield!
                       metricParts
                       |> List.mapi (fun index (role, text) -> index, role, text)
-                      |> List.rev
-                  yield! title |> Option.map (fun text -> 10, StatusRole.Primary, text) |> Option.toList ]
+                      |> List.sortBy (fun (index, _, _) ->
+                          match index with
+                          | 0 -> 0
+                          | 2 -> 1
+                          | 1 -> 2
+                          | _ -> 3)
+                  yield! supportingParts |> List.mapi (fun index (role, text) -> index + 8, role, text)
+                  if columns >= 60 then
+                      yield! title |> Option.map (fun text -> 10, StatusRole.Primary, text) |> Option.toList ]
 
             let fitted, width =
                 (([], 0), candidates)
                 ||> List.fold (fun (parts, used) (index, role, text) ->
                     let added = TextWidth.measure text + (if used = 0 then 2 else TextWidth.measure sep)
 
-                    if used + added <= columns then
+                    if
+                        used + added
+                        <= columns
+                           - (landmark
+                              |> Option.map (fun label -> min (TextWidth.measure label + 2) (max 0 (columns - 12)))
+                              |> Option.defaultValue 0)
+                    then
                         (index, (role, text)) :: parts, used + added
                     else
                         parts, used)
@@ -431,26 +479,11 @@ module ClientChrome =
                   yield StatusRole.Secondary, " " ],
                 width
 
-        let liveActivity =
-            if conversation.shellRunning.IsSome then
-                Some(execution state)
-            else
-                activity state |> Option.map snd
-
         let prefixSpans, prefixWidth =
-            match liveActivity with
-            | Some desc when showActivity && state.connected && columns - suffixWidth >= 12 ->
-                let glyph = pulseGlyph pulseFrame
-                let maxDesc = min 24 (columns - suffixWidth - 8)
-
-                if maxDesc >= 4 then
-                    let prefixPad = if columns >= 12 then " " else ""
-
-                    let label = prefixPad + glyph + " " + abbreviate maxDesc desc + " "
-
-                    [ Ui.span label (TerminalTheme.foreground palette.Accent) ], TextWidth.measure label
-                else
-                    [], 0
+            match landmark with
+            | Some label when columns - suffixWidth >= 8 ->
+                let label = " " + abbreviate (columns - suffixWidth - 2) label + " "
+                [ Ui.span label (TerminalTheme.foreground palette.Accent) ], TextWidth.measure label
             | _ -> [], 0
 
         let trackWidth = max 0 (columns - prefixWidth - suffixWidth)
@@ -490,7 +523,7 @@ module ClientChrome =
                     |> Seq.map (fun (color, sb) -> Ui.span (sb.ToString()) (TerminalTheme.foreground color))
                     |> Seq.toList
             elif trackWidth > 0 then
-                [ Ui.span (String(' ', trackWidth)) (TerminalTheme.foreground palette.Hairline) ]
+                [ Ui.span (String.replicate trackWidth "─") (TerminalTheme.foreground palette.Hairline) ]
             else
                 []
 

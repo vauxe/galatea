@@ -63,6 +63,8 @@ module ClientTransition =
         let acceptSlash suggestion =
             match suggestion.disabledReason with
             | Some reason -> act (ClientAction.Notice reason) state
+            | None when suggestion.action = ClientAction.AskSideQuestion "" ->
+                setComposer ((TextEditor "/btw ").MoveDocumentEnd())
             | None -> setComposer (TextEditor()) |> thenAct suggestion.action
 
 
@@ -92,6 +94,19 @@ module ClientTransition =
 
         match event with
         | Unavailable reason -> finish (actNotice reason)
+        | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.ComposerBackspace | ClientAction.ComposerDelete | ClientAction.ComposerVertical _ as action) when
+            state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help)
+            ->
+            let dismissed = act ClientAction.ClosePanel state
+
+            if state.coveredPanels.IsEmpty then
+                dismissed |> thenAct action
+            else
+                dismissed
+        | ClientEvent.Act(ClientAction.ComposerEnter | ClientAction.ComposerTab) when
+            state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help)
+            ->
+            act ClientAction.ClosePanel state
         | ClientEvent.Act ClientAction.Escape when state.interaction.avatar |> Option.exists _.uiHidden ->
             act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
         | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.PasteComposerText _ as action) when
@@ -510,6 +525,7 @@ module ClientTransition =
             finish (fun state -> change state.selected (fun v -> { v with shareShell = enabled }) state, [])
         | ClientEvent.Act(ClientAction.CompactContext focus) ->
             finish (actSessionControl (fun id -> ControlRequest.Compact(id, focus)))
+        | ClientEvent.Act(ClientAction.AskSideQuestion "") -> setComposer ((TextEditor "/btw ").MoveDocumentEnd())
         | ClientEvent.Act(ClientAction.AskSideQuestion question) -> finish (actSideQuestion question)
         | ClientEvent.Act ClientAction.CyclePermissionMode -> finish actCyclePermissionMode
         | ClientEvent.Act ClientAction.TogglePlanMode -> finish actTogglePlanMode
@@ -550,6 +566,11 @@ module ClientTransition =
             finish (fun state -> requestSessionMetadata false state.selected state.selected state)
         | ClientEvent.TerminalFocusChanged focused ->
             finish (fun current -> { current with windowFocused = focused }, [])
+        | ClientEvent.ClockAdvanced now ->
+            finish (fun current ->
+                { current with
+                    nowMs = max current.nowMs now },
+                [])
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)
         | ClientEvent.ClipboardBusy target ->

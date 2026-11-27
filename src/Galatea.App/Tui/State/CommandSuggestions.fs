@@ -174,6 +174,12 @@ module internal CommandSuggestions =
 
         let completion =
             CommandCompletion.updateQuery query (choicesForQuery query state) CommandCompletion.empty
+            |> CommandCompletion.prioritize (fun choice ->
+                choice.disabledReason.IsNone
+                && (match choice.action with
+                    | ClientAction.Reconnect
+                    | ClientAction.RetryPending _ -> true
+                    | _ -> false))
 
         palette.selectedAction
         |> Option.bind (fun action ->
@@ -203,11 +209,24 @@ module internal CommandSuggestions =
                 None
             else
                 let query, choices =
+                    let registry =
+                        ClientCommands.registry
+                        |> List.map (fun command ->
+                            { name = command.name
+                              description = command.purpose
+                              disabledReason = CommandAvailability.reason state command.action
+                              action = command.action })
+
                     match parsed with
-                    | None -> after, choicesForQuery after state
+                    | None ->
+                        after,
+                        (if String.IsNullOrWhiteSpace after then
+                             registry |> List.filter (fun choice -> choice.disabledReason.IsNone)
+                         else
+                             registry)
                     | Some(name, argument) ->
                         let choices =
-                            choicesForQuery name state
+                            registry
                             |> List.filter (fun choice -> choice.name = name)
                             |> List.map (fun choice ->
                                 let action =
