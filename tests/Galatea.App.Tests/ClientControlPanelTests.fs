@@ -744,8 +744,8 @@ let tests =
                             let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
                             do! presentation.TabToMetric(settingsKey, token)
                             presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\r"
-                            do! shown presentation token "Allowed tools · 1 selected"
-                            do! shown presentation token "Search tools…"
+                            do! shown presentation token "Allowed tools"
+                            do! shown presentation token "/ filter"
                             do! absent presentation token "Filter…"
                             do! presentation.TabToMetric(toolsKey, token)
                             presentation.Push "\r\u001b[B "
@@ -764,7 +764,7 @@ let tests =
                                 "a rapid second toggle uses the pending allowlist"
 
                             presentation.Push "\u001b"
-                            do! shown presentation token "/ filter"
+                            do! presentation.WaitForFocusedMetric(settingsKey, token)
                             let returned, _ = snapshot ()
 
                             Expect.equal
@@ -789,9 +789,8 @@ let tests =
 
                     let state = initial PanelKind.Tools |> ClientPanels.showConversation
                     let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) state
-                    let search = PanelControlKey.entry PanelKind.Tools PanelField.CapabilityQuery
                     let tools = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
-                    Expect.equal opened.focusOrigin.key (Some search) "search gets focus while loading"
+                    Expect.equal opened.focusOrigin.key (Some tools) "list gets focus while loading"
 
                     let id =
                         effects
@@ -1058,9 +1057,8 @@ let tests =
                                 task {
                                     return!
                                         task {
-                                            do! shown presentation token "View alert"
-
-                                            do! click presentation token "sessions:button:open-attention-reason"
+                                            do! presentation.TabToMetric("sessions:list", token)
+                                            presentation.Push "a"
 
                                             do! shown presentation token "Session details are loading"
                                             let opened, effects = snapshot ()

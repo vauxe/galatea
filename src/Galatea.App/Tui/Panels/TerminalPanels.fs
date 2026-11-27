@@ -54,7 +54,65 @@ module internal TerminalPanels =
                 []
             else
                 match panel.state with
+                | PanelState.Sessions _ ->
+                    let count =
+                        panel.sessionPage
+                        |> Option.map (fun page -> page.entries.Length)
+                        |> Option.defaultValue 0
+
+                    [ renderFilterHeading
+                          chrome
+                          "Sessions"
+                          (Some(sprintf "%d items" count))
+                          PanelField.SessionQuery
+                          "/ search"
+                          (fun () ->
+                              renderDispatchMany
+                                  frame
+                                  [ ClientAction.SearchSessions None
+                                    ClientAction.FocusPanelList PanelListSlot.Main ])
+                          PanelListSlot.Main ]
+                | PanelState.Tools ->
+                    [ renderFilterHeading
+                          chrome
+                          "Allowed tools"
+                          None
+                          PanelField.CapabilityQuery
+                          "/ filter"
+                          (fun () ->
+                              renderDispatchMany
+                                  frame
+                                  [ ClientAction.SearchCapabilities
+                                    ClientAction.FocusPanelList PanelListSlot.Capabilities ])
+                          PanelListSlot.Capabilities ]
+                | PanelState.PathPicker picker ->
+                    [ renderFilterHeading
+                          chrome
+                          ("Choose " + picker.target.label)
+                          None
+                          PanelField.PathFilter
+                          "/ filter/path"
+                          (fun () -> renderDispatch frame (ClientAction.PathPicker PathPickerAction.SubmitInput))
+                          PanelListSlot.Main ]
                 | PanelState.Settings settings -> [ SettingsPanel.heading chrome settings ]
+                | PanelState.Profiles names ->
+                    [ renderFilterHeading
+                          chrome
+                          "Profiles"
+                          (Some(sprintf "%d items" names.Length))
+                          PanelField.ProfileFilter
+                          "/ filter"
+                          (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main))
+                          PanelListSlot.Main ]
+                | PanelState.Channels browser ->
+                    [ renderFilterHeading
+                          chrome
+                          "Channels"
+                          (Some(sprintf "%d items" browser.ids.Length))
+                          PanelField.ChannelFilter
+                          "/ filter"
+                          (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main))
+                          PanelListSlot.Main ]
                 | _ -> renderHeading chrome
 
         let body =
@@ -207,6 +265,12 @@ module internal TerminalPanels =
                     renderDispatch frame ClientAction.Escape)
 
                 match panel.state with
+                | PanelState.Rename ->
+                    TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                        renderDispatch frame ClientAction.SubmitSessionTitle)
+                | PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _) ->
+                    TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                        renderDispatch frame (ClientAction.Channel ChannelAction.Save))
                 | PanelState.QuickSetup _ ->
                     TerminalKeys.bind bindings "Ctrl+S" (fun () -> renderDispatch frame ClientAction.SaveQuickSetup)
                 | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) -> ()

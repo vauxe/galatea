@@ -245,19 +245,55 @@ module internal PanelControls =
 
         let listHeight =
             match panel.name with
-            | PanelKind.Sessions -> max 1 (height - 9)
+            | PanelKind.Sessions -> max 1 height
             | PanelKind.Search -> max 1 (height - 6)
-            | PanelKind.PathPicker -> max 2 (height - 8)
+            | PanelKind.PathPicker -> max 1 (height - 3)
             | PanelKind.Settings -> max 1 height
             | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 4 else 1)))
-            | PanelKind.Tools -> max 1 (min 10 (height - 8))
+            | PanelKind.Tools -> max 1 (height - 2)
             | _ -> max 1 (min 10 (height - 6))
 
         let listSelections = panel.listSelections
         let rows = max 1 (min listHeight values.Length)
 
         if values.IsEmpty then
-            (mutedNote frame "No matching items.").FixedHeight(rows)
+            let message =
+                match panel.state with
+                | PanelState.Profiles _ ->
+                    if panel.request.IsSome then
+                        "Loading profiles…"
+                    elif ClientEditors.pageText panel PanelField.ProfileFilter "" = "" then
+                        "No profiles saved yet."
+                    else
+                        "No matching profiles."
+                | PanelState.Channels _ ->
+                    if panel.request.IsSome then
+                        "Loading channels…"
+                    elif ClientEditors.pageText panel PanelField.ChannelFilter "" = "" then
+                        "No channels yet."
+                    else
+                        "No matching channels."
+                | PanelState.ChannelDetail(ChannelDetail.Create _) -> "No members added yet."
+                | _ -> "No matching items."
+
+            let note = mutedNote frame message |> Ui.fixedHeight rows
+
+            if
+                List.contains
+                    panel.name
+                    [ PanelKind.Tools
+                      PanelKind.Profiles
+                      PanelKind.Channels
+                      PanelKind.ChannelDetail
+                      PanelKind.PathPicker
+                      PanelKind.Rewind ]
+            then
+                note
+                |> Ui.focusable
+                |> Ui.key (PanelControlKey.list panel.name slot)
+                |> Ui.bind TerminalKeys.configureControl
+            else
+                note
         else
             let key = { panel = panel.name; slot = slot }
 
@@ -485,7 +521,9 @@ module internal PanelControls =
                 Ui.span
                     left
                     (TerminalTheme.foreground (
-                        if left.StartsWith("◇", StringComparison.Ordinal) then
+                        if left.StartsWith("✦", StringComparison.Ordinal) then
+                            frame.palette.Attention
+                        elif left.StartsWith("◇", StringComparison.Ordinal) then
                             frame.palette.Accent
                         else
                             frame.palette.Muted
@@ -495,6 +533,89 @@ module internal PanelControls =
                     Ui.span (" " + right + " ") (TerminalTheme.foreground frame.palette.Muted)
                     Ui.span "──" (TerminalTheme.foreground frame.palette.Hairline) ] ]
         |> Ui.fixedHeight 1
+
+    let renderFilterHeading (frame: PanelRenderFrame) title summary field hint submit slot =
+        let editor = ClientEditors.pageEditor frame.panel field ""
+
+        let count =
+            match frame.panel.state with
+            | PanelState.Profiles names -> Some((ClientState.filteredProfiles frame.panel names).Length, names.Length)
+            | PanelState.Channels browser ->
+                let channels =
+                    browser.ids
+                    |> List.choose (fun id -> frame.state.channels.TryFind id |> Option.map _.snapshot)
+
+                Some((ClientState.filteredChannels frame.panel channels).Length, channels.Length)
+            | _ -> None
+
+        let count =
+            count
+            |> Option.map (fun (shown, total) -> sprintf " (%d/%d)" shown total)
+            |> Option.defaultValue ""
+
+        let editing =
+            frame.state.focusOrigin.key = Some(PanelControlKey.entry frame.panel.name field)
+
+        let list () =
+            renderDispatch frame (ClientAction.FocusPanelList slot)
+
+        if not editing then
+            let title =
+                "◇ "
+                + title
+                + (if editor.Text = "" then
+                       summary |> Option.map ((+) " · ") |> Option.defaultValue ""
+                   else
+                       " · ⌕ " + editor.Text + count)
+
+            renderRule frame title (if editor.Text = "" then hint else "Esc clear")
+        else
+            let suffix = count + " ── Esc clear ──"
+
+            let prefix =
+                ClientChrome.abbreviate (max 1 (frame.width - TextWidth.measure suffix - 8)) ("── ◇ " + title + " · ")
+
+            let change next =
+                renderChangePage frame (PanelAction.SetField(field, next))
+
+            Ui.horizontal
+                [ text prefix |> Ui.fixedWidth (TextWidth.measure prefix)
+                  Ui.editor
+                      { Editor = editor
+                        OnChange = change
+                        Prompt = "⌕ "
+                        PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                        Placeholder = ""
+                        Wrap = false
+                        Multiline = false
+                        MinimumRows = 1
+                        MaximumRows = 1 }
+                  |> Ui.key (PanelControlKey.entry frame.panel.name field)
+                  |> Ui.fillWidth
+                  |> Ui.bind (fun bindings ->
+                      renderConfigurePanelEditor frame editor change bindings
+
+                      TerminalKeys.configureEditorAccept submit bindings
+
+                      bindings.Bind(KeyPress.Of Key.Down, list))
+                  text suffix |> Ui.fixedWidth (TextWidth.measure suffix) ]
+            |> Ui.fixedHeight 1
+
+    let bindListFilter (frame: PanelRenderFrame) field (bindings: Bindings) =
+        let activate () =
+            renderDispatch frame (ClientAction.FocusPanelFilter field)
+
+        bindings.Bind("/", activate)
+        let up = bindings.TryFind(KeyPress.Of Key.Up)
+
+        bindings.Bind(
+            KeyPress.Of Key.Up,
+            fun () ->
+                if bindings.SelectedListIndex() |> Option.forall ((=) 0) then
+                    activate ()
+                else
+                    up |> Option.iter (fun run -> run ())
+        )
 
     let questionIsApproval question (snapshot: ClientSnapshot) =
         let visible =
@@ -574,7 +695,7 @@ module internal PanelControls =
                       | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit name | ProfileDetail.ConfirmDelete name) ->
                           name
                       | _ -> "Profile"
-                  | PanelKind.Sessions -> "Resume chat"
+                  | PanelKind.Sessions -> "Sessions"
                   | PanelKind.Tools ->
                       let count =
                           ClientState.selectedSession state
@@ -619,6 +740,40 @@ module internal PanelControls =
                           + string<int64> usable
                           + " usable)"
                       | _ -> "Context"
+                  | PanelKind.Question ->
+                      let question =
+                          match panel.state with
+                          | PanelState.Question question -> question
+                          | _ -> None
+
+                      let visible =
+                          if state.activeChannel.IsSome then
+                              ClientChannels.currentQuestion state |> Option.map (fun (_, _, q) -> q)
+                          else
+                              question
+
+                      match visible with
+                      | Some question when QuestionSnapshot.isApproval question ->
+                          let call =
+                              match state.active with
+                              | ActiveSurface.Channel _ ->
+                                  ClientChannels.currentQuestion state
+                                  |> Option.bind (fun (sid, _, _) ->
+                                      ClientState.blockedCalls sid state
+                                      |> List.tryFind (fun call -> call.call = question.id))
+                              | ActiveSurface.Session _ -> ClientState.userApprovalCall question.id state
+
+                          "Approval required"
+                          + (call
+                             |> Option.map (fun c ->
+                                 " · "
+                                 + c.target.name
+                                 + (c.summary
+                                    |> Option.bind _.subject
+                                    |> Option.map ((+) " · ")
+                                    |> Option.defaultValue ""))
+                             |> Option.defaultValue "")
+                      | _ -> "Question"
                   | PanelKind.Notice -> "Alerts"
                   | PanelKind.Btw -> "Side question"
                   | PanelKind.Help -> "Shortcuts"
@@ -692,7 +847,22 @@ module internal PanelControls =
                   | _ -> frame
 
               yield
-                  renderRule frame ("◇ " + title + status) right
+                  renderRule
+                      frame
+                      ((if
+                            panel.name = PanelKind.Question
+                            && questionIsApproval
+                                (match panel.state with
+                                 | PanelState.Question q -> q
+                                 | _ -> None)
+                                state
+                        then
+                            "✦ "
+                        else
+                            "◇ ")
+                       + title
+                       + status)
+                      right
                   |> Ui.key (panel.name.key + ":heading") ]
 
 

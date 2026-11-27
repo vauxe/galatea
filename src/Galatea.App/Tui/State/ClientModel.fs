@@ -157,7 +157,9 @@ type DetailAction =
     | NewProfile
     | OpenProfile of string
     | ConfirmProfileDelete
+    | ConfirmProfileDeleteNamed of name: string
     | DeleteProfile
+    | StartProfileNamed of name: string * chooseDirectory: bool
     | StartProfile of browse: bool
     | ConfirmSessionDelete of string
     | DeleteSession
@@ -841,7 +843,8 @@ type ClientAction =
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
     | OpenModelPicker of ModelPickerDestination
-    | FocusSettingsFilter
+    | FocusPanelFilter of PanelField
+    | FocusPanelList of PanelListSlot
     | StepSetupDialect of int
     | SaveQuickSetup
     | ReloadSettings

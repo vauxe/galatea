@@ -112,16 +112,6 @@ module internal PathPickerPanel =
                        + ClientChrome.abbreviate (max 1 (frame.width - 3)) (safeDisplay listing.directory))
                    |> Option.defaultValue "⌂  Local filesystem")
 
-          yield
-              renderEditorRowWith
-                  frame
-                  (Some(fun () -> dispatch PathPickerAction.SubmitInput))
-                  PanelField.PathFilter
-                  "Filter / Path"
-                  "Filter names or paste an absolute path / ~/…"
-                  (ClientEditors.pageEditor panel PanelField.PathFilter "")
-                  (fun editor -> renderChangePage frame (PanelAction.SetField(PanelField.PathFilter, editor)))
-
           yield bar
 
           yield
@@ -146,6 +136,8 @@ module internal PathPickerPanel =
                   |> Array.toList
                   |> renderList frame
                   |> Ui.bind (fun bindings ->
+                      bindListFilter frame PanelField.PathFilter bindings
+
                       let current () =
                           bindings.SelectedListIndex()
                           |> Option.bind (fun index -> Array.tryItem index rows)
@@ -169,4 +161,7 @@ module internal PathPickerPanel =
                       TerminalKeys.bindPress bindings (KeyPress.Of Key.Backspace) (fun () ->
                           dispatch PathPickerAction.Parent))
 
-          yield renderMenuHint frame "Enter open/choose · .. or Backspace parent · ←→ expand · Esc cancel" ]
+          else
+              yield renderList frame [] |> Ui.bind (bindListFilter frame PanelField.PathFilter)
+
+          yield renderMenuHint frame "↑↓ move · Enter open/choose · ←→ expand · / filter/path · Esc cancel" ]

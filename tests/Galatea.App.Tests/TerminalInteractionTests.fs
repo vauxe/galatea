@@ -2736,8 +2736,9 @@ let tests =
 
                             do! sendQuery writer "sessions" (Request.id sessions) "{\"entries\":[]}" cancellation.Token
 
-                            do! presentation.WaitFor("Resume chat", cancellation.Token)
-                            do! presentation.WaitFor("Search…", cancellation.Token)
+                            do! presentation.WaitFor("◇ Sessions", cancellation.Token)
+                            do! waitName "sessions:list"
+                            presentation.Push "/"
                             do! waitName "sessions:entry:session-query"
 
                             for hidden in [ "Directory (exact)"; "Alerts only"; "State: all"; "New session" ] do
@@ -2753,9 +2754,11 @@ let tests =
 
                             do! sendQuery writer "sessions" (Request.id filtered) "{\"entries\":[]}" cancellation.Token
 
-                            do! waitName "sessions:entry:session-query"
+                            do! waitName "sessions:list"
+                            do! presentation.WaitFor("⌕ src/project", cancellation.Token)
                             presentation.Push("\u001b")
-                            do! presentation.WaitForEditorCursor(0, cancellation.Token)
+                            do! presentation.WaitForAbsent("⌕ src/project", cancellation.Token)
+                            do! waitName "sessions:list"
                             presentation.Push("\u001b")
                             do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
@@ -3142,16 +3145,16 @@ let tests =
 
                                 do! sendQuery writer "sessions" (Request.id sessionList) sessionsBody cancellation.Token
 
-                                do! presentation.WaitFor("Search…", cancellation.Token)
+                                do! presentation.WaitFor("◇ Sessions", cancellation.Token)
 
                                 Expect.isFalse
                                     (presentation.ScreenContains "⌕ review"
                                      || presentation.ScreenContains "⌕  review")
                                     "conversation search does not filter the Sessions list"
 
-                                do! presentation.WaitFor("Show children", cancellation.Token)
-                                do! focusByKeyboard "sessions:button:toggle-children" "\t"
-                                presentation.Push("\r")
+                                do! presentation.WaitFor("▸ New session · Idle", cancellation.Token)
+                                do! focusByKeyboard "sessions:list" "\t"
+                                presentation.Push("\u001b[C")
                                 do! presentation.WaitFor("Child analysis · Idle", cancellation.Token)
                                 do! focusByKeyboard "sessions:list" "\t"
                                 presentation.Push("\u001b[B")

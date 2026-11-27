@@ -2925,7 +2925,7 @@ let private terminalTests =
                                               "reasoning stays in the member Session"
 
                                           continueTurn.TrySetResult() |> ignore
-                                          do! terminal.WaitFor("@reviewer · Approval required", token)
+                                          do! terminal.WaitFor("✦ Approval required", token)
                                           do! terminal.WaitFor("review document", token)
                                           Expect.isEmpty toolRuns "permission prompt does not run the adapter"
 

@@ -209,31 +209,33 @@ module internal ClientDetails =
                 submitSetup (fun setup -> { setup with profile = name }) state
             | DetailAction.CancelSessionDelete, PanelState.Sessions _ when panel.request.IsNone ->
                 setDeletion None state, []
+            | DetailAction.NewProfile, PanelState.Profiles _ ->
+                ClientPanels.openPanel (PanelState.ProfileDetail ProfileDetail.New) state
+                |> ClientPanels.update (DetailForms.seedValues (DetailForms.profileValues None)),
+                []
             | _ when panel.request.IsSome -> state, []
             | DetailAction.Save, _ -> save panel state
             | DetailAction.ClearModel, PanelState.SettingsDetail(SettingsDetail.Model classifier, Some settings) ->
                 saveSettings SettingsSaveDestination.Parent settings [ ConfigForms.modelSection classifier None ] state
             | _, PanelState.SettingsDetail(SettingsDetail.Collection collection, Some settings) ->
                 changeCollection action collection settings state
-            | DetailAction.NewProfile, PanelState.Profiles _ ->
-                ClientPanels.openPanel (PanelState.ProfileDetail ProfileDetail.New) state
-                |> ClientPanels.update (DetailForms.seedValues (DetailForms.profileValues None)),
-                []
             | DetailAction.OpenProfile name, PanelState.Profiles names when List.contains name names ->
                 ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Loading name)) state
                 |> profile (ProfileRequest.Get name)
+            | DetailAction.StartProfileNamed(name, browse), PanelState.Profiles names when List.contains name names ->
+                if browse then
+                    ClientPathPicker.openSetting (PanelField.ProfileDirectory name) state
+                else
+                    startProfile name (conversation state).workdir state
+            | DetailAction.ConfirmProfileDeleteNamed name, PanelState.Profiles names when List.contains name names ->
+                ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name)) state, []
             | DetailAction.ConfirmProfileDelete, PanelState.ProfileDetail(ProfileDetail.Edit name) ->
-                ClientPanels.update
-                    (fun panel ->
-                        { panel with
-                            state = PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name) })
-                    state,
-                []
+                ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name)) state, []
             | DetailAction.DeleteProfile, PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name) ->
                 profile (ProfileRequest.Delete name) state
             | DetailAction.StartProfile browse, PanelState.ProfileDetail(ProfileDetail.Edit name) ->
                 if browse then
-                    ClientPathPicker.openSetting PanelField.ProfileDirectory state
+                    ClientPathPicker.openSetting (PanelField.ProfileDirectory name) state
                 else
                     startProfile name (conversation state).workdir state
             | DetailAction.ConfirmSessionDelete id, PanelState.Sessions _ ->

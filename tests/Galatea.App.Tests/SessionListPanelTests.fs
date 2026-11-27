@@ -594,20 +594,8 @@ let tests =
                             withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        let! button =
-                                            presentation.WaitForBounds(
-                                                "sessions:button:follow-up-parent",
-                                                cancellation.Token
-                                            )
-
-                                        presentation.Push(
-                                            sprintf
-                                                "\u001b[<0;%d;%dM\u001b[<0;%d;%dm"
-                                                (button.X + 1)
-                                                (button.Y + 1)
-                                                (button.X + 1)
-                                                (button.Y + 1)
-                                        )
+                                        do! focusSessionList presentation cancellation.Token
+                                        presentation.Push "f"
 
                                         do!
                                             presentation.WaitFor(
@@ -734,6 +722,8 @@ let tests =
                                 task {
                                     do! presentation.WaitFor("investigate startup timing", cancellation)
                                     do! presentation.WaitFor("compare retry behavior", cancellation)
+                                    do! focusSessionList presentation cancellation
+                                    presentation.Push "/"
                                     do! presentation.TabToMetric("sessions:entry:session-query", cancellation)
 
                                     for query in [ "shared"; "PROJECT"; "second"; "retry" ] do
@@ -838,7 +828,7 @@ let tests =
                                 })
 
                     }
-                testCaseTask "Session disclosure is separate from Enter and Right opening"
+                testCaseTask "Session arrows disclose children and Enter opens the selected Session"
                 <| fun () ->
                     task {
                         let entries =
@@ -854,10 +844,11 @@ let tests =
 
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\u001b[C"
-                                    do! waitForSelection selected cancellation
-
-                                    return
-                                        Expect.equal (selected.ToArray()) [| "root" |] "Right opens the root Session"
+                                    do! presentation.WaitFor("Inspect", cancellation)
+                                    Expect.isEmpty (selected.ToArray()) "Right only expands children"
+                                    presentation.Push "\u001b[D"
+                                    do! presentation.WaitForAbsent("Inspect", cancellation)
+                                    Expect.isEmpty (selected.ToArray()) "Left only collapses children"
                                 })
 
 
@@ -877,9 +868,7 @@ let tests =
                             withSessionPanel entries (fun presentation selected _ _ cancellation ->
                                 task {
                                     do! focusSessionList presentation cancellation
-                                    do! presentation.TabToMetric("sessions:button:toggle-children", cancellation)
-
-                                    presentation.Push "\r"
+                                    presentation.Push "\u001b[C"
                                     do! presentation.WaitFor("Inspect", cancellation)
 
                                     return

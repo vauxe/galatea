@@ -63,7 +63,7 @@ module internal NoticePanel =
                           yield (button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
                   | _ -> ()
 
-          yield (renderMenuHint frame "Esc back") ]
+          yield (renderMenuHint frame "Tab actions · Enter run · Esc close") ]
 
 module internal RenamePanel =
     let view (frame: PanelRenderFrame) =
@@ -84,7 +84,8 @@ module internal RenamePanel =
               ))
 
           yield (renderEntryAccept frame "Title" PanelField.SessionTitle draft renameSession)
-          yield (button PanelButton.Rename "Rename" renameSession) ]
+          yield (button PanelButton.Rename "Rename" renameSession)
+          yield renderMenuHint frame "Enter rename · Esc cancel" ]
 
 module internal ClosePanel =
     let view (frame: PanelRenderFrame) =

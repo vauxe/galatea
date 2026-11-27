@@ -35,11 +35,10 @@ module internal RewindPanel =
         let panel = frame.panel
         let dispatch = renderDispatch frame
         let view = ClientState.conversation state
-        let button = renderButton frame
         let list = renderList frame
-        let display = renderDisplay frame
 
         let pending = ClientState.pendingRewind state
+        let busy = ClientState.rewindBusy state
 
         let candidates =
             match pending with
@@ -95,28 +94,27 @@ module internal RewindPanel =
 
                       input, marker + text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
               ))
+              |> Ui.bind (fun bindings ->
+                  if not busy then
+                      bindings.Bind(
+                          "F",
+                          fun () ->
+                              bindings.SelectedListIndex()
+                              |> Option.bind (fun index -> List.tryItem index candidates)
+                              |> Option.iter (fun (input, _) ->
+                                  renderDispatchMany
+                                      frame
+                                      [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ])
+                      )
 
-          let actionsRow =
-              [ if pending.IsNone then
-                    for (input, _) in Option.toList selectedCandidate do
-                        yield
-                            button PanelButton.RewindConversation "Rewind conversation" (fun () ->
-                                dispatch (ClientAction.RewindPrompt input))
+                      for cursor in Option.toList view.cursor do
+                          bindings.Bind("L", fun () -> dispatch (ClientAction.LoadHistory(Some cursor, None))))
 
-                        yield
-                            button PanelButton.ForkBeforePrompt "Fork before prompt" (fun () ->
-                                renderDispatchMany
-                                    frame
-                                    [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ])
-                match view.cursor with
-                | Some cursor when pending.IsNone ->
-                    yield
-                        button PanelButton.LoadOlderTurns "Load older turns" (fun () ->
-                            dispatch (ClientAction.LoadHistory(Some cursor, None)))
-                | _ -> () ]
-
-          if not actionsRow.IsEmpty then
-              yield (buttons actionsRow)
-
-          for (_, text) in selectedCandidate |> Option.toList do
-              yield (display ReaderSlot.Help "Selected prompt" text) ]
+          yield
+              renderMenuHint
+                  frame
+                  (if busy then
+                       "Enter rewind · Esc cancel"
+                   else
+                       "↑↓ prompt · Enter rewind · f fork · Esc cancel"
+                       + (if view.cursor.IsSome then " · l older" else "")) ]

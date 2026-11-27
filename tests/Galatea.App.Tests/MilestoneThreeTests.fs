@@ -321,7 +321,9 @@ let private configTests =
               Expect.isNone (apply ClientAction.Escape cleared).panel "next Escape closes Config"
 
               let empty =
-                  config () |> apply ClientAction.FocusSettingsFilter |> apply ClientAction.Escape
+                  config ()
+                  |> apply (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                  |> apply ClientAction.Escape
 
               Expect.equal empty.focusOrigin.key (Some listKey) "empty active filter also exits"
           testCase "returning to an empty filter still focuses SettingsFields"
@@ -341,7 +343,7 @@ let private configTests =
 
               Expect.contains
                   (actions |> Seq.toList |> List.collect actionsOnly)
-                  ClientAction.FocusSettingsFilter
+                  (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
                   "filter remains reachable"
           testCase "Up at the first selectable row activates filter"
           <| fun () ->
@@ -351,7 +353,7 @@ let private configTests =
 
               Expect.contains
                   (actions |> Seq.toList |> List.collect actionsOnly)
-                  ClientAction.FocusSettingsFilter
+                  (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
                   "Up reaches filter"
           for key, expected in [ "Left", "bypass"; "Right", "ask"; "Space", "ask"; "Enter", "ask" ] do
               testCase ("default permission choice " + key)

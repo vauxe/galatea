@@ -187,7 +187,10 @@ let tests =
                         (Some "Unreadable folder.")
                         "read failure shown in picker"
 
-                    let cancelled, _ = act ClientAction.Escape (fst direct)
+                    let cleared, _ = act ClientAction.Escape (fst direct)
+                    Expect.equal cleared.panel.Value.name PanelKind.PathPicker "first Escape clears path input"
+                    Expect.isNone (stateOf cleared).reading "clearing cancels the pending path jump"
+                    let cancelled, _ = act ClientAction.Escape cleared
                     Expect.equal cancelled.panel.Value.name PanelKind.Settings "Esc restores originating tab"
 
                     let stale, effects =
@@ -239,7 +242,8 @@ let tests =
                         |> input path
                         |> browse PathPickerAction.SubmitInput
 
-                    let cancelled, _ = act ClientAction.Escape (fst select)
+                    let cleared, _ = act ClientAction.Escape (fst select)
+                    let cancelled, _ = act ClientAction.Escape cleared
 
                     Expect.equal
                         (ClientEditors.pageText cancelled.panel.Value PanelField.SettingsFilter "")

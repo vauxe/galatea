@@ -132,9 +132,11 @@ module internal ClientChannelDetails =
 
     let act action (state: ClientSnapshot) =
         match state.panel with
-        | Some { state = PanelState.Channels browser
-                 request = None } ->
+        | Some({ state = PanelState.Channels browser } as panel) ->
             match action with
+            | ChannelAction.Create kind ->
+                openDetail (ChannelDetail.Create(kind, [], None)) (DetailForms.channelSeed None) state, []
+            | _ when panel.request.IsSome -> state, []
             | ChannelAction.ListMore cursor when browser.next = Some cursor -> ClientChannels.list (Some cursor) state
             | ChannelAction.Open cid when List.contains cid browser.ids -> ClientChannels.openChannel cid state
             | ChannelAction.Manage cid when List.contains cid browser.ids ->
@@ -143,8 +145,6 @@ module internal ClientChannelDetails =
                     openDetail (ChannelDetail.Manage view.snapshot) (DetailForms.channelSeed (Some view.snapshot)) state
                     |> ClientChannels.manage (ChannelRequest.Get cid)
                 | None -> state, []
-            | ChannelAction.Create kind ->
-                openDetail (ChannelDetail.Create(kind, [], None)) (DetailForms.channelSeed None) state, []
             | _ -> state, []
         | Some({ state = PanelState.ChannelDetail detail
                  request = None } as panel) ->

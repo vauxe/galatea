@@ -467,7 +467,12 @@ module internal SettingsPanel =
                   bindings.Bind(KeyPress.Of Key.Left, step -1)
                   bindings.Bind(KeyPress.Of Key.Right, step 1)
                   bindings.Bind(KeyPress.Of Key.Space, fun () -> selected () |> Option.iter activate)
-                  bindings.Bind("/", fun () -> renderDispatch frame ClientAction.FocusSettingsFilter)
+
+                  bindings.Bind(
+                      "/",
+                      fun () -> renderDispatch frame (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                  )
+
                   let up = bindings.TryFind(KeyPress.Of Key.Up)
 
                   bindings.Bind(
@@ -476,7 +481,7 @@ module internal SettingsPanel =
                           let first = rows |> List.tryFindIndex (tryRow >> Option.isSome)
 
                           if bindings.SelectedListIndex() = first then
-                              renderDispatch frame ClientAction.FocusSettingsFilter
+                              renderDispatch frame (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
                           else
                               up |> Option.iter (fun run -> run ())
                   ))

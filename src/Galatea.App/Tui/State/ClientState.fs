@@ -404,6 +404,31 @@ module internal ClientState =
             | Request.Control(_, ControlRequest.Fork(source, _, _)) when source = session -> Some pending
             | _ -> None)
 
+    let rewindBusy (state: ClientSnapshot) =
+        (pendingRewind state).IsSome
+        || state.pending
+           |> Map.exists (fun _ pending ->
+               pending.current
+               && pending.target = state.selected
+               && match pending.request, pending.context with
+                  | Request.ReadHistory(_, { view = HistoryReadView.InputDraft _ }), RequestContext.PrepareRewind _ ->
+                      true
+                  | _ -> false)
+
+    let filteredProfiles panel (names: string list) =
+        let query = (ClientEditors.pageText panel PanelField.ProfileFilter "").Trim()
+
+        names
+        |> List.filter (fun name -> name.Contains(query, StringComparison.OrdinalIgnoreCase))
+
+    let filteredChannels panel (channels: ChannelSnapshot list) =
+        let query = (ClientEditors.pageText panel PanelField.ChannelFilter "").Trim()
+
+        channels
+        |> List.filter (fun channel ->
+            channel.title.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || channel.channel_id.Contains(query, StringComparison.OrdinalIgnoreCase))
+
     let rewindCandidates (state: ClientSnapshot) =
         let view = conversation state
 

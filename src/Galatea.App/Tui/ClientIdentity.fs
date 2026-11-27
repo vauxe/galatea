@@ -411,7 +411,7 @@ type PanelField =
     | SessionTitle
     | Detail of DetailFieldId
     | SettingsRow of SettingsRowId
-    | ProfileDirectory
+    | ProfileDirectory of name: string
     | TokenBudget
 
     | Query
@@ -419,6 +419,8 @@ type PanelField =
     | SettingsFilter
     | SessionQuery
     | PathFilter
+    | ProfileFilter
+    | ChannelFilter
 
     member this.key =
         match this with
@@ -432,13 +434,15 @@ type PanelField =
         | PanelField.SessionTitle -> "title"
         | PanelField.Detail field -> "detail:" + field.key
         | PanelField.SettingsRow row -> "settings-row:" + row.key
-        | PanelField.ProfileDirectory -> "profile-directory"
+        | PanelField.ProfileDirectory name -> "profile-directory:" + name
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
         | PanelField.PromptHistoryQuery -> "prompt-history-query"
         | PanelField.SettingsFilter -> "settings-filter"
         | PanelField.SessionQuery -> "session-query"
         | PanelField.PathFilter -> "path-filter"
+        | PanelField.ProfileFilter -> "profile-filter"
+        | PanelField.ChannelFilter -> "channel-filter"
 
     member this.isClosedChoice =
         match this with
@@ -455,6 +459,8 @@ type PanelField =
         | PanelField.CapabilityQuery
         | PanelField.SettingsFilter
         | PanelField.SessionQuery
+        | PanelField.ProfileFilter
+        | PanelField.ChannelFilter
         | PanelField.PathFilter -> true
         | _ -> false
 
@@ -578,14 +584,6 @@ type OmniControl =
         | OmniControl.Card -> "omni:card"
 
 [<RequireQualifiedAccess>]
-type ChannelMemberOperation =
-    | Coordinator
-    | Mute
-    | Trigger
-    | Remove
-
-
-[<RequireQualifiedAccess>]
 type PanelButton =
     | Save
     | EditExternal
@@ -603,15 +601,10 @@ type PanelButton =
     | MoveHook of direction: int
     | NewProfile
     | StartProfile of chooseDirectory: bool
-    | ManageChannel
     | NewChannel of Galatea.Protocol.ChannelKind
-    | MoreChannels
     | AddMember
-    | RemoveDraftMember of index: int
-    | DraftCoordinator of index: int
     | MemberSource of ChannelMemberSource
     | OpenChannel
-    | MemberOp of ChannelMemberOperation * handle: string
     | StepWaitingMember of direction: int
     | OpenMemberSession
     | CancelMemberTurn
@@ -630,18 +623,10 @@ type PanelButton =
     | Reconnect
     | NextQuestion
     | Rename
-    | RewindConversation
-    | ForkBeforePrompt
-    | LoadOlderTurns
-    | OpenAttentionReason
-    | FollowUpParent
-    | MoreSessions
     | OpenParent
-    | MoreCapabilities
     | RefreshCapabilities
     | KeepWork
     | StopWork
-    | ToggleChildren
     | PathHome
     | PathHidden
     | PathAllFiles
@@ -677,23 +662,10 @@ type PanelButton =
                 "detail:start-directory"
             else
                 "detail:start"
-        | PanelButton.ManageChannel -> "detail:manage"
         | PanelButton.NewChannel kind -> "detail:new-" + kind.key
-        | PanelButton.MoreChannels -> "detail:more"
         | PanelButton.AddMember -> "detail:add-member"
-        | PanelButton.DraftCoordinator index -> "detail:coordinator-draft:" + string<int> index
-        | PanelButton.RemoveDraftMember index -> "detail:remove-draft:" + string<int> index
         | PanelButton.MemberSource source -> "detail:source:" + source.key
         | PanelButton.OpenChannel -> "detail:open-channel"
-        | PanelButton.MemberOp(operation, handle) ->
-            let key =
-                match operation with
-                | ChannelMemberOperation.Coordinator -> "coordinator"
-                | ChannelMemberOperation.Mute -> "mute"
-                | ChannelMemberOperation.Trigger -> "trigger"
-                | ChannelMemberOperation.Remove -> "remove"
-
-            "detail:member:" + key + ":" + handle
         | PanelButton.StepWaitingMember direction ->
             if direction < 0 then
                 "detail:previous-member"
@@ -716,18 +688,10 @@ type PanelButton =
         | PanelButton.Reconnect -> "reconnect"
         | PanelButton.NextQuestion -> "next-question"
         | PanelButton.Rename -> "rename"
-        | PanelButton.RewindConversation -> "rewind-conversation"
-        | PanelButton.ForkBeforePrompt -> "fork-before-prompt"
-        | PanelButton.LoadOlderTurns -> "load-older-turns"
-        | PanelButton.OpenAttentionReason -> "open-attention-reason"
-        | PanelButton.FollowUpParent -> "follow-up-parent"
-        | PanelButton.MoreSessions -> "more-sessions"
         | PanelButton.OpenParent -> "open-parent"
-        | PanelButton.MoreCapabilities -> "more-capabilities"
         | PanelButton.RefreshCapabilities -> "refresh-capabilities"
         | PanelButton.KeepWork -> "keep-work"
         | PanelButton.StopWork -> "stop-work"
-        | PanelButton.ToggleChildren -> "toggle-children"
         | PanelButton.PathHome -> "path-home"
         | PanelButton.PathHidden -> "path-hidden"
         | PanelButton.PathAllFiles -> "path-all-files"

@@ -100,18 +100,11 @@ module ClientNavigation =
                     |> List.tryHead
                     |> Option.map (fun field -> entry field.id)
                 | _ -> None)
-        | PanelKind.Channels ->
-            match state.panel |> Option.map _.state with
-            | Some(PanelState.Channels browser) when not browser.ids.IsEmpty ->
-                Some(PanelControlKey.list PanelKind.Channels PanelListSlot.Main)
-            | _ -> Some(PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel ChannelKind.Group))
+        | PanelKind.Channels -> Some(PanelControlKey.list PanelKind.Channels PanelListSlot.Main)
         | PanelKind.ChannelDetail ->
-            let entry field =
-                PanelControlKey.entry PanelKind.ChannelDetail (PanelField.Detail field)
-
             match state.panel |> Option.map _.state with
             | Some(PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _)) ->
-                Some(entry (DetailFieldId.Channel ChannelField.Title))
+                Some(PanelControlKey.list PanelKind.ChannelDetail PanelListSlot.Main)
             | Some(PanelState.ChannelDetail(ChannelDetail.Add _)) ->
                 Some(
                     PanelControlKey.button PanelKind.ChannelDetail (PanelButton.MemberSource ChannelMemberSource.Human)
@@ -159,13 +152,9 @@ module ClientNavigation =
             | None -> Some(PanelControlKey.scroll PanelKind.Question PanelScroll.Content)
         | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
         | PanelKind.PromptHistory -> Some(PanelControlKey.entry PanelKind.PromptHistory PanelField.PromptHistoryQuery)
-        | PanelKind.Sessions -> Some(PanelControlKey.entry PanelKind.Sessions PanelField.SessionQuery)
-        | PanelKind.Tools ->
-            let entries =
-                (ClientState.conversation state).capabilities
-                |> Option.exists (fun view -> not view.entries.IsEmpty)
-
-            Some(if entries then toolsListKey else toolsSearchKey)
+        | PanelKind.Sessions -> Some(PanelControlKey.list PanelKind.Sessions PanelListSlot.Main)
+        | PanelKind.PathPicker -> Some PathPicker.listKey.terminalKey
+        | PanelKind.Tools -> Some toolsListKey
         | _ -> None
 
     let private focusOpenedPanel name state =
@@ -320,27 +309,6 @@ module ClientNavigation =
                 && (origin before).key = Some(PanelControlKey.scroll PanelKind.Status PanelScroll.Content)
                 ->
                 focusOpenedPanel PanelKind.Status result
-            | ClientEvent.Received(Galatea.Protocol.Notification.Channel(id, Galatea.Protocol.ChannelReply.Listed _)),
-              Some { state = PanelState.Channels previous
-                     scope = previousScope
-                     request = Some request },
-              Some { state = PanelState.Channels browser
-                     scope = currentScope
-                     request = None } when
-                previousScope = currentScope
-                && request = id
-                && previous.ids.IsEmpty
-                && not browser.ids.IsEmpty
-                && ((origin before).key = Some(
-                        PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel ChannelKind.Group)
-                    )
-                    || (origin before).key = Some(PanelControlKey.scroll PanelKind.Channels PanelScroll.Content))
-                ->
-                focusOpenedPanel PanelKind.Channels result
-            | ClientEvent.Received(Galatea.Protocol.Notification.ChannelDeleted _),
-              Some { state = PanelState.Channels previous },
-              Some { state = PanelState.Channels current } when not previous.ids.IsEmpty && current.ids.IsEmpty ->
-                focusOpenedPanel PanelKind.Channels result
             | ClientEvent.Received(Galatea.Protocol.Notification.Channel _),
               _,
               Some { state = PanelState.ChannelDetail _ }
@@ -375,16 +343,6 @@ module ClientNavigation =
                     { key = Some PathPicker.listKey.terminalKey
                       region = FocusRegion.Panel }
                     result
-            | ClientEvent.Received(Galatea.Protocol.Notification.Capabilities(id, _)), Some previous, Some panel when
-                panel.name = PanelKind.Tools
-                && previous.request = Some id
-                && (origin before).key = Some toolsSearchKey
-                ->
-                let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
-
-                match (ClientState.conversation next).capabilities with
-                | Some view when view.query = query && not view.entries.IsEmpty -> panelFocus toolsListKey result
-                | _ -> result
             | ClientEvent.Received(Galatea.Protocol.Notification.Settings(id, _)), Some previous, Some panel when
                 previous.scope = panel.scope
                 && previous.request = Some id
@@ -396,22 +354,6 @@ module ClientNavigation =
                          context = RequestContext.DetailSettingsSave(SettingsSaveDestination.Collection(Some _)) } ->
                     setFocus true (origin result) result
                 | _ -> result
-            | ClientEvent.Received(Galatea.Protocol.Notification.Profile(id, _)),
-              Some({ state = PanelState.Profiles _ } as previous),
-              Some({ state = PanelState.Profiles names } as panel) when
-                previous.scope = panel.scope
-                && previous.request = Some id
-                && panel.request.IsNone
-                && ((origin before).key = Some(PanelControlKey.button PanelKind.Profiles PanelButton.NewProfile)
-                    || (origin before).key = Some(PanelControlKey.scroll PanelKind.Profiles PanelScroll.Content))
-                ->
-                let target =
-                    if names.IsEmpty then
-                        PanelControlKey.button PanelKind.Profiles PanelButton.NewProfile
-                    else
-                        PanelControlKey.list PanelKind.Profiles PanelListSlot.Main
-
-                panelFocus target result
             | _ -> result
 
         let wasHidden = before.interaction.avatar |> Option.exists _.uiHidden
@@ -463,7 +405,7 @@ module ClientNavigation =
                 panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | Some(ClientAction.Detail(DetailAction.ConfirmSessionDelete _)) ->
                 panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
-            | Some(ClientAction.Detail DetailAction.ConfirmProfileDelete) ->
+            | Some(ClientAction.Detail(DetailAction.ConfirmProfileDelete | DetailAction.ConfirmProfileDeleteNamed _)) ->
                 panelFocus (PanelControlKey.button PanelKind.ProfileDetail PanelButton.CancelDelete) result
             | Some(ClientAction.OpenPanel name) when newPanel = Some name && (initialPanelKey result name).IsSome ->
                 focusOpenedPanel name result
@@ -480,10 +422,29 @@ module ClientNavigation =
                     { key = Some PathPicker.listKey.terminalKey
                       region = FocusRegion.Panel }
                     result
-            | Some ClientAction.FocusSettingsFilter ->
-                panelFocus (PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter) result
-            | Some ClientAction.Escape when oldPanel = Some PanelKind.Settings && newPanel = oldPanel ->
-                panelFocus (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields) result
+            | Some(ClientAction.FocusPanelFilter field) ->
+                next.panel
+                |> Option.map (fun panel -> panelFocus (PanelControlKey.entry panel.name field) result)
+                |> Option.defaultValue result
+            | Some(ClientAction.FocusPanelList slot) ->
+                next.panel
+                |> Option.map (fun panel -> panelFocus (PanelControlKey.list panel.name slot) result)
+                |> Option.defaultValue result
+            | Some ClientAction.Escape when newPanel = oldPanel && newPanel.IsSome ->
+                let slot =
+                    match newPanel.Value with
+                    | PanelKind.Settings -> PanelListSlot.SettingsFields
+                    | PanelKind.Tools -> PanelListSlot.Capabilities
+                    | _ -> PanelListSlot.Main
+
+                match newPanel.Value with
+                | PanelKind.Settings
+                | PanelKind.Sessions
+                | PanelKind.Tools
+                | PanelKind.Profiles
+                | PanelKind.Channels
+                | PanelKind.PathPicker -> panelFocus (PanelControlKey.list newPanel.Value slot) result
+                | _ -> result
             | Some ClientAction.JumpToLatest -> result |> clearOrigin |> region FocusRegion.Conversation
             | Some(ClientAction.AppendToComposer _) -> region FocusRegion.Composer result
             | Some ClientAction.Escape when
@@ -555,19 +516,8 @@ module ClientNavigation =
                          && target.Key
                             <> PanelControlKey.scroll PanelKind.SettingsDetail PanelScroll.Content))
              | Some PanelKind.Sessions ->
-                 let hasSessions =
-                     state.panel
-                     |> Option.bind _.sessionPage
-                     |> Option.exists (fun page -> not page.entries.IsEmpty)
-
                  let listKey = PanelControlKey.list PanelKind.Sessions PanelListSlot.Main
-                 let searchKey = PanelControlKey.entry PanelKind.Sessions PanelField.SessionQuery
-                 let primaryKey = if hasSessions then listKey else searchKey
-
-                 targets
-                 |> List.tryFind (fun target -> target.Key = primaryKey)
-                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = listKey))
-                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = searchKey))
+                 targets |> List.tryFind (fun target -> target.Key = listKey)
              | Some PanelKind.Rewind ->
                  let listKey = PanelControlKey.list PanelKind.Rewind PanelListSlot.Main
                  targets |> List.tryFind (fun target -> target.Key = listKey)

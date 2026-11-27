@@ -162,16 +162,9 @@ module internal DetailForms =
           system_prompt = read (pf ProfileField.SystemPrompt) }
         |> Profile.validate
 
-    let channelFields managing defaultTtl =
+    let channelFields managing =
         [ text (cf ChannelField.Title) "Title"
-          let range = "Relay budget (1–" + string<int> ChannelLimits.maximumTtl
-
-          let label =
-              defaultTtl
-              |> Option.map (fun value -> range + ", default " + string<int> value)
-              |> Option.defaultValue range
-
-          text (cf ChannelField.Ttl) (label + ")")
+          text (cf ChannelField.Ttl) ("Relay budget (1–" + string<int> ChannelLimits.maximumTtl + ")")
 
           if managing then
               toggle (cf ChannelField.Archived) "Archived" ]

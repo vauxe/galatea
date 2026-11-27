@@ -25,6 +25,8 @@ This page records compatibility baselines, known limits, and verification bounda
 
 ## Client
 
+TUI redesign Milestones 1–4 are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets and Quick Setup, Config and model-picker forms, panel external editing, and unified browsers and Compact Docks. [Terminal client](terminal-client.md) defines the interaction contract. Milestone 5 remains upcoming on this branch: release-downloadable 2D companion packs and `AvatarDirector` UI wiring. Existing 3D avatar support remains separate from that qualification.
+
 - Pending channel wakes and reply scopes live in memory and do not replay after a host restart; startup also discards unattached isolated input.
 - Session snapshots include the profile name but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
 - The HTTP transport and Web UI are not yet implemented, and `@path` completion assumes the client runs on the same machine as the host.

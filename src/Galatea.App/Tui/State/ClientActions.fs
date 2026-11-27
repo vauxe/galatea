@@ -382,6 +382,7 @@ module internal ClientActions =
         let view = conversation state
 
         match around, view.historyRequest with
+        | _ when rewindBusy state -> state, []
         | Some target, Some(_, activeAround) when view.session.IsSome && state.connected ->
             change
                 state.selected
@@ -455,17 +456,8 @@ module internal ClientActions =
                         state },
             []
         | None ->
-            let pending =
-                state.pending
-                |> Map.exists (fun _ request ->
-                    request.target = state.selected
-                    && match request.request with
-                       | Request.ReadHistory(_, { view = HistoryReadView.InputDraft _ })
-                       | Request.Control(_, ControlRequest.Rewind _) -> true
-                       | _ -> false)
-
             match (conversation state).session with
-            | Some session when not pending ->
+            | Some session when not (rewindBusy state) ->
                 let id, next = requestId state
 
                 let version =
@@ -487,6 +479,7 @@ module internal ClientActions =
 
     let actForkConversation (state: ClientSnapshot) =
         match (conversation state).session with
+        | _ when rewindBusy state -> state, []
         | None ->
             let notice = "Send a message before creating a fork."
             actNotice notice state
@@ -497,8 +490,11 @@ module internal ClientActions =
                 sendControl (fun _ -> ControlRequest.Fork(session, "fork-" + (requestId state |> fst), None)) state
 
     let actForkBeforePrompt input state =
-        let selector = "fork-" + (requestId state |> fst)
-        sendControl (fun session -> ControlRequest.Fork(session, selector, Some input)) state
+        if rewindBusy state then
+            state, []
+        else
+            let selector = "fork-" + (requestId state |> fst)
+            sendControl (fun session -> ControlRequest.Fork(session, selector, Some input)) state
 
     let actBacktrackEscape (state: ClientSnapshot) =
         if not (canBacktrack state) || state.panel.IsSome then
@@ -1086,17 +1082,8 @@ module internal ClientActions =
           Some { state = PanelState.Sessions { deletion = Some _ }
                  request = None } -> Some(ClientDetails.act DetailAction.CancelSessionDelete state)
         | None,
-          Some { state = PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name)
-                 request = None } ->
-            Some(
-                ClientPanels.update
-                    (fun panel ->
-                        { panel with
-                            state = PanelState.ProfileDetail(ProfileDetail.Edit name)
-                            notice = None })
-                    state,
-                []
-            )
+          Some { state = PanelState.ProfileDetail(ProfileDetail.ConfirmDelete _)
+                 request = None } -> Some(closePanel state)
         | None, Some currentPanel ->
             let clearFilter field =
                 ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(field, "")) state
@@ -1108,18 +1095,24 @@ module internal ClientActions =
                 | PanelKind.Search -> [ PanelField.Query ]
                 | PanelKind.PromptHistory -> [ PanelField.PromptHistoryQuery ]
                 | PanelKind.Sessions -> [ PanelField.SessionQuery ]
+                | PanelKind.PathPicker -> [ PanelField.PathFilter ]
+                | PanelKind.Profiles -> [ PanelField.ProfileFilter ]
+                | PanelKind.Channels -> [ PanelField.ChannelFilter ]
                 | _ -> []
 
             let focusedFilter =
                 filter
                 |> List.tryFind (fun field ->
-                    (ClientEditors.pageText currentPanel field "" <> ""
-                     || (field = PanelField.SettingsFilter
-                         && state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)))
-                    && (state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)
-                        || field = PanelField.SettingsFilter
-                        || field = PanelField.CapabilityQuery
-                        || field = PanelField.PromptHistoryQuery))
+                    ClientEditors.pageText currentPanel field "" <> ""
+                    || (List.contains
+                            field
+                            [ PanelField.SettingsFilter
+                              PanelField.SessionQuery
+                              PanelField.CapabilityQuery
+                              PanelField.ProfileFilter
+                              PanelField.ChannelFilter
+                              PanelField.PathFilter ]
+                        && state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)))
 
             match focusedFilter with
             | Some field ->
@@ -1130,6 +1123,16 @@ module internal ClientActions =
                     | PanelKind.Sessions -> actSearchSessions None cleared
                     | PanelKind.Search -> actSearchHistory None cleared
                     | PanelKind.Tools -> actRefreshCapabilities "" None cleared
+                    | PanelKind.PathPicker ->
+                        ClientPanels.update
+                            (fun panel ->
+                                match panel.state with
+                                | PanelState.PathPicker({ reading = Some(_, PathTravel.Submit, _) } as picker) ->
+                                    { panel with
+                                        state = PanelState.PathPicker { picker with reading = None } }
+                                | _ -> panel)
+                            cleared,
+                        []
                     | _ -> cleared, []
                 )
             | None when currentPanel.settingField.IsSome ->

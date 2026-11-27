@@ -297,10 +297,14 @@ Send `{"kind":"settings","id":"read","operation":"get"}` to retrieve a snapshot.
 | `version` | An opaque content version of the saved file. Pass this value back as `expected_version`. |
 | `saved` | Resolved default model and provider details when a default is configured. Credentials appear as reference names or paths. |
 | `project` | Resolved model and provider defaults for the optional `workdir`. |
-| `provider_models` | Available model suggestions by configured provider name. Clients can also accept a model ID from the user. |
+| `provider_models` | Explicitly configured model suggestions by provider name, independent of the bundled image-capability catalog. Clients can also accept a model ID from the user. |
+| `provider_readiness` | Map from configured provider names to `ProviderReadiness` objects with required `credential_present` (boolean) and `status` (display text). Presence checks use the host environment or registration-file existence. |
+| `preset_env_present` | Present starter credential references: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `CHATGPT_AUTH_FILE` for the default `chatgpt/default.json` registration. Contains names only. |
 | `model_choices`, `reasoning_choices` | Available suggestions across the configuration. |
 | `restart_required` | `true` if the saved MCP configuration differs from the last successfully loaded configuration. |
 | `notices` | Optional messages from the reload, including a failure to activate newly saved MCP settings. The host may summarize omitted notices to fit the reply byte limit. |
+
+`SettingsSnapshot` includes the additive `provider_readiness` and `preset_env_present` fields as required by the [protocol schema](../src/Galatea.App/Protocol/protocol.schema.json). They reveal no secret values and do not test remote authentication. See [Quick setup](configuration.md#quick-setup) for host restart and setup behavior.
 
 An update replaces each supplied top-level section in one transaction from the client's perspective. Omitted sections retain their saved values. A `null` section removes it and restores its default. Send dependent changes together, for example when introducing a provider and selecting it.
 

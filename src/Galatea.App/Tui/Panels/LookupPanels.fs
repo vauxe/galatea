@@ -121,15 +121,13 @@ module internal HistorySearchPanel =
           match page with
           | None ->
               yield
-                  (renderMenuHint
+                  (mutedNote
                       frame
                       (if panel.request.IsSome then
                            "Searching conversation…"
                        else
-                           "Type a keyword and press Enter to search · Esc back"))
-          | Some _ when entries.IsEmpty ->
-              yield (mutedNote frame "No matching messages.")
-              yield (renderMenuHint frame "Enter search · Esc back")
+                           "Type a keyword and press Enter to search."))
+          | Some _ when entries.IsEmpty -> yield (mutedNote frame "No matching messages.")
           | Some _ ->
               yield
                   (list (
@@ -156,7 +154,7 @@ module internal HistorySearchPanel =
               for cursor in page |> Option.bind _.cursor |> Option.toList do
                   yield (button PanelButton.MoreResults "More results" (fun () -> search (Some cursor)))
 
-              yield (renderMenuHint frame "Up/Down select · Enter jump to message · Esc back") ]
+          yield renderMenuHint frame "↑↓ select · Enter open · Esc close" ]
 
 module internal PromptHistoryPanel =
     let view (frame: PanelRenderFrame) =
@@ -263,7 +261,16 @@ module internal ToolsPanel =
         let refresh () =
             dispatch ClientAction.SearchCapabilities
 
-        [ yield renderPageEntryAccept frame "Search tools…" PanelField.CapabilityQuery "" refresh
+        let configureList (bindings: Bindings) =
+            bindListFilter frame PanelField.CapabilityQuery bindings
+            bindings.Bind("R", refresh)
+
+            for view in Option.toList capabilities do
+                if view.query = query && view.status = CapabilityStatus.Ready then
+                    for cursor in Option.toList view.cursor do
+                        bindings.Bind("M", fun () -> dispatch (ClientAction.RefreshCapabilities(query, Some cursor)))
+
+        [
 
           if entries.IsEmpty then
               let notice =
@@ -286,6 +293,8 @@ module internal ToolsPanel =
                               dispatch (ClientAction.ToggleTool item.name))
                   |> renderListNamed frame PanelListSlot.Capabilities
                   |> Ui.bind (fun bindings ->
+                      configureList bindings
+
                       bindings.TryFind(KeyPress.Of Key.Enter)
                       |> Option.iter (TerminalKeys.bindPress bindings (KeyPress.Of Key.Space)))
 
@@ -296,20 +305,9 @@ module internal ToolsPanel =
                   for notice in Option.toList view.notice do
                       yield renderMenuHint frame notice
 
-          if session.IsSome && state.connected then
-              yield
-                  buttons
-                      [ renderButton frame PanelButton.RefreshCapabilities "Refresh" refresh
-                        for view in Option.toList capabilities do
-                            if view.query = query && view.status = CapabilityStatus.Ready then
-                                for cursor in Option.toList view.cursor do
-                                    renderButton frame PanelButton.MoreCapabilities "Load more" (fun () ->
-                                        dispatch (ClientAction.RefreshCapabilities(query, Some cursor))) ]
+          if entries.IsEmpty then
+              yield renderListNamed frame PanelListSlot.Capabilities [] |> Ui.bind configureList
 
-          let hint =
-              if canToggle then
-                  "↑↓ choose · Enter/Space toggle · Esc back"
-              else
-                  "Enter search · Esc back"
+              yield renderButton frame PanelButton.RefreshCapabilities "Refresh" refresh
 
-          yield renderMenuHint frame hint ]
+          yield renderMenuHint frame "↑↓ choose · Space/Enter toggle · / filter · r refresh · Esc close" ]

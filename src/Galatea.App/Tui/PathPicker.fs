@@ -27,7 +27,7 @@ module internal PathPickerTarget =
                   clearable = clearable }
 
         match field with
-        | PanelField.ProfileDirectory -> target "Session directory" folder false
+        | PanelField.ProfileDirectory _ -> target "Session directory" folder false
         | PanelField.Detail(DetailFieldId.ChannelMember ChannelMemberField.Workdir) ->
             target "Working directory" folder false
         | PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile) -> target "Auth file" (file [ ".json" ]) true
@@ -81,6 +81,7 @@ type PathPickerReadResult =
 [<RequireQualifiedAccess>]
 type PathTravel =
     | Open of highlighted: string option
+    | Submit
     | Back
     | Forward
     | Expand of directory: string

@@ -118,7 +118,7 @@ Diagnostics write to stderr. A selected Session that is already running a turn o
 
 ### External editor and clipboard helpers
 
-The terminal client resolves its external editor from the launch environment in order: `VISUAL`, `EDITOR`, then `vi`. A bare executable name runs directly, whereas a command with arguments runs through `/bin/sh` with the draft path as a positional argument. The editor inherits the live terminal and receives a private temporary UTF-8 file ending in `.md` (or `.sh` in Shell mode).
+The terminal client resolves its external editor from the launch environment in order: `VISUAL`, `EDITOR`, then `vi`. A bare executable name runs directly, whereas a command with arguments runs through `/bin/sh` with the draft path as a positional argument. The editor inherits the live terminal and receives a private temporary UTF-8 file ending in `.md` (or `.sh` in Shell mode). Panel prose uses `.md`, while rule, argument, and environment lists use `.txt`. See [External editor](terminal-client.md#external-editor) for panel recovery and revision guards.
 
 Text copy reads the terminal client's environment. A nonblank `SSH_TTY`, `SSH_CONNECTION`, `SSH_CLIENT`, or `MOSH_IP` sends text exclusively through OSC 52 to the originating terminal. In a local session, Galatea uses `pbcopy` on macOS. Elsewhere it tries `wl-copy` for Wayland, `xclip` for X11, then `powershell.exe` for WSL when those environments are present. If a local session has no candidate or none of the candidate executables are installed, Galatea falls back to OSC 52. If any installed candidate fails, the footer reports the helper errors.
 
@@ -161,7 +161,15 @@ The host refuses excess live connections. When a peer has closed, the host finis
 {}
 ```
 
-With no `model` configured, the terminal client opens with a setup hint. Edit defaults in `/config` or `config.json` and open a new Session.
+With no `model` configured, the Landing Canvas offers Quick Setup. Press `Enter` on the empty composer or run `/setup`.
+
+### Quick setup
+
+Quick Setup edits provider dialect, provider name, model ID, credential reference, and base URL in one form. It saves `providers` and `model` together with a versioned settings update. An empty `/model` picker and the Setup section of `/config` also open this form.
+
+Host credential indicators report presence only. `provider_readiness` reports whether each configured provider's referenced environment variable is nonblank or its registration file exists. `preset_env_present` lists present standard credential references for setup. Neither field contains secret values or verifies remote authentication. Custom references show **Checked on save** before saving, then use the host's returned readiness. Export missing variables before restarting the host with `/stop-host` and relaunching.
+
+Config orders its sections as Setup, Session, Defaults & providers, Permissions & extensions, and Client. Setup appears only without an effective model binding. [Terminal client](terminal-client.md#panels-and-drawers) owns list navigation, covered forms, and model-picker behavior.
 
 ### Model providers
 
@@ -175,6 +183,8 @@ With no `model` configured, the terminal client opens with a setup hint. Edit de
   "classifier_model": {"provider": "review", "model": "your-review-model-id", "max_tokens": 1024}
 }
 ```
+
+`provider_models` suggestions come from explicitly configured default, classifier, and project model bindings. Custom model IDs stay verbatim. The bundled `models.json` catalog serves image-capability lookup only and does not supply picker suggestions. Quick Setup supplies small dialect-specific starter suggestions. `openai-compat` does not inherit OpenAI model IDs.
 
 Provider names use 1 to 64 ASCII letters, digits, underscores, or hyphens. Each provider defines its dialect, endpoint, and credential reference. Multiple names can use the same dialect.
 
@@ -267,7 +277,7 @@ Project configuration has only these three fields. The host gets endpoint and cr
 
 ## Terminal client preferences
 
-`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display`) and the optional `notifications` mode (`desktop` by default, `bell`, or `off`). Edit these under **Client preferences** and **Avatar** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
+`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display`) and the optional `notifications` mode (`desktop` by default, `bell`, or `off`). Edit these under **Client** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
 
 ## ChatGPT plan
 

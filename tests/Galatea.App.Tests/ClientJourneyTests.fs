@@ -235,7 +235,8 @@ let tests =
 
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
 
-                            do! presentation.WaitForFocusedMetric("profiles:button:detail:new", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
+                            do! presentation.TabToMetric("profiles:button:detail:new", cancellation)
                             presentation.Push "\r"
 
                             do!
@@ -1510,7 +1511,7 @@ let tests =
                                 })
 
                     }
-                testCaseTask "a populated Profiles reply moves focus from the empty view to the list"
+                testCaseTask "a populated Profiles reply preserves initial list focus"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         task {
@@ -1522,8 +1523,9 @@ let tests =
                                 | Request.Profile(id, ProfileRequest.List) -> id
                                 | other -> failtestf "Expected profile list, got %A" other
 
-                            do! presentation.WaitForFocusedMetric("profiles:scroll:content", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [ "reviewer" ])) cancellation
+                            do! presentation.WaitFor("reviewer", cancellation)
                             do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
 
                             Expect.equal
@@ -1532,7 +1534,7 @@ let tests =
                                 "the loaded profile is selected"
                         })
 
-                testCaseTask "an empty Profiles reply moves focus from the empty view to New profile"
+                testCaseTask "an empty Profiles reply preserves list focus and n opens New profile"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         task {
@@ -1544,10 +1546,11 @@ let tests =
                                 | Request.Profile(id, ProfileRequest.List) -> id
                                 | other -> failtestf "Expected profile list, got %A" other
 
-                            do! presentation.WaitForFocusedMetric("profiles:scroll:content", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
-                            do! presentation.WaitForFocusedMetric("profiles:button:detail:new", cancellation)
-                            presentation.Push "\r"
+                            do! presentation.WaitFor("No profiles saved yet.", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
+                            presentation.Push "n"
 
                             do!
                                 presentation.WaitForFocusedMetric(
@@ -1682,7 +1685,8 @@ let tests =
 
                             let session =
                                 { QueryResponseFixtures.snapshot "archive" with
-                                    state = SessionRunState.Closed }
+                                    state = SessionRunState.Closed
+                                    title = Some "Archived session" }
 
                             let entry =
                                 { snapshot = session
@@ -1699,10 +1703,13 @@ let tests =
                                         cancellation
                             | other -> failtestf "Expected Sessions query, got %A" other
 
-                            do! presentation.TabToMetric("sessions:button:detail:delete", cancellation)
-                            presentation.Push "\r"
+                            do! presentation.WaitFor("Archived session", cancellation)
+                            do! presentation.WaitForFocusedMetric("sessions:list", cancellation)
+                            presentation.Push "d"
                             do! presentation.WaitForFocusedMetric("sessions:button:detail:cancel-delete", cancellation)
-                            do! presentation.TabToMetric("sessions:entry:session-query", cancellation)
+                            do! presentation.TabToMetric("sessions:list", cancellation)
+                            presentation.Push "/"
+                            do! presentation.WaitForFocusedMetric("sessions:entry:session-query", cancellation)
                             presentation.Push "no matching sessions"
                             do! presentation.WaitForEditorCursor("no matching sessions".Length, cancellation)
 
@@ -1716,7 +1723,7 @@ let tests =
                         })
 
                 testCaseTask
-                    "user-mode approval rejects bare digits and confirms via Down+Enter while ordinary questions support single-hand choice"
+                    "approval digits confirm only on the choice list while ordinary questions support Down+Enter"
                 <| fun () ->
                     task {
                         do!
@@ -1791,12 +1798,12 @@ let tests =
                                     do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
                                     do! presentation.WaitForFocusedMetric("question:list", cancellation)
 
-                                    // Bare digit must NOT auto-approve a user-mode approval interlock.
-                                    presentation.Push("2")
+                                    do! presentation.TabToMetric("question:entry:answer:a1/call-approve", cancellation)
+                                    presentation.Push "2"
+                                    do! presentation.WaitForEditorCursor(1, cancellation)
                                     do! expectNoUserRequest reader writer cancellation
-
-                                    // Down + Enter selects and submits Approve once without modifier chords.
-                                    presentation.Push("\u001b[B\r")
+                                    do! presentation.TabToMetric("question:list", cancellation)
+                                    presentation.Push "2"
                                     let! approvedReq = nextUserRequest reader writer cancellation
 
                                     match approvedReq with
@@ -2044,8 +2051,9 @@ let tests =
                                         "Ctrl+C stepped back 1 level to Config"
 
                                     presentation.Push("\u001b[B\u001b[B\u001b[B\u001b[B\r")
+                                    do! presentation.WaitForFocusedMetric("tools:list:capabilities", cancellation)
+                                    presentation.Push "/"
                                     do! presentation.WaitForFocusedMetric("tools:entry:capability-query", cancellation)
-                                    do! presentation.WaitFor("Search tools…", cancellation) |> waitUnit
 
                                     Expect.isFalse
                                         (presentation.Bounds "settings:entry:settings-filter").IsSome
@@ -2054,7 +2062,7 @@ let tests =
                                     presentation.Push("read")
                                     do! presentation.WaitForEditorCursor(4, cancellation)
                                     presentation.Push("\u001b")
-                                    do! presentation.WaitForEditorCursor(0, cancellation)
+                                    do! presentation.WaitForFocusedMetric("tools:list:capabilities", cancellation)
 
                                     Expect.equal
                                         presentation.FocusedRegion
@@ -2169,8 +2177,8 @@ let tests =
                                         (presentation.ScreenContains "first answer")
                                         "in-place Rewind keeps conversation timeline visible"
 
-                                    do! presentation.TabToMetric("rewind:button:fork-before-prompt", cancellation)
-                                    presentation.Push "\r"
+                                    do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+                                    presentation.Push "f"
                                     let! forkReq = read reader cancellation
 
                                     match forkReq with

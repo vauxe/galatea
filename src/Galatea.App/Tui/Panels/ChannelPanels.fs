@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open Galatea.Protocol
+open Galatea.Terminal
 
 open PanelControls
 
@@ -12,18 +13,10 @@ module internal ChannelPanels =
         renderButton frame key label (fun () -> dispatch frame action)
 
     let browser (frame: PanelRenderFrame) (browser: ChannelBrowser) =
-        let key =
-            { panel = PanelKind.Channels
-              slot = PanelListSlot.Main }
-
         let channels =
             browser.ids
             |> List.choose (fun id -> frame.state.channels.TryFind id |> Option.map _.snapshot)
-
-        let selected =
-            frame.panel.listSelections.TryFind key
-            |> Option.bind (fun id -> channels |> List.tryFind (fun channel -> channel.channel_id = id))
-            |> Option.orElseWith (fun () -> List.tryHead channels)
+            |> ClientState.filteredChannels frame.panel
 
         [ yield
               renderList
@@ -34,24 +27,35 @@ module internal ChannelPanels =
                         channel.channel_id,
                         channel.title + " · " + ClientChannelDetails.modeText channel + suffix,
                         fun () -> dispatch frame (ChannelAction.Open channel.channel_id) ]
+              |> Ui.bind (fun bindings ->
+                  bindListFilter frame PanelField.ChannelFilter bindings
+
+                  bindings.Bind(
+                      "M",
+                      fun () ->
+                          bindings.SelectedListIndex()
+                          |> Option.bind (fun index -> List.tryItem index channels)
+                          |> Option.iter (fun channel -> dispatch frame (ChannelAction.Manage channel.channel_id))
+                  )
+
+                  bindings.Bind("G", fun () -> dispatch frame (ChannelAction.Create ChannelKind.Group))
+                  bindings.Bind("D", fun () -> dispatch frame (ChannelAction.Create ChannelKind.Dm))
+
+                  for cursor in Option.toList browser.next do
+                      bindings.Bind("L", fun () -> dispatch frame (ChannelAction.ListMore cursor)))
           yield
               buttons
-                  [ for channel in Option.toList selected do
-                        yield command frame PanelButton.ManageChannel "Manage" (ChannelAction.Manage channel.channel_id)
-                    yield
-                        command
-                            frame
-                            (PanelButton.NewChannel ChannelKind.Group)
-                            "New group"
-                            (ChannelAction.Create ChannelKind.Group)
-                    yield
-                        command
-                            frame
-                            (PanelButton.NewChannel ChannelKind.Dm)
-                            "New DM"
-                            (ChannelAction.Create ChannelKind.Dm)
-                    for cursor in Option.toList browser.next do
-                        yield command frame PanelButton.MoreChannels "Load more" (ChannelAction.ListMore cursor) ] ]
+                  [ command
+                        frame
+                        (PanelButton.NewChannel ChannelKind.Group)
+                        "New group"
+                        (ChannelAction.Create ChannelKind.Group)
+                    command frame (PanelButton.NewChannel ChannelKind.Dm) "New DM" (ChannelAction.Create ChannelKind.Dm) ]
+          yield
+              renderMenuHint
+                  frame
+                  ("↑↓ select · Enter open · m manage · g group · d DM · / filter · Esc close"
+                   + (if browser.next.IsSome then " · l more" else "")) ]
 
     let private fieldView frame =
         DetailPanels.fieldView frame (fun _ -> dispatch frame ChannelAction.ChooseDirectory)
@@ -120,112 +124,99 @@ module internal ChannelPanels =
           yield command frame PanelButton.SaveMember "Add member" ChannelAction.Save ]
 
     let memberText snapshot (member_: ChannelMember) =
-        (if ClientChannelDetails.isCoordinator snapshot member_ then
-             "[coord] @"
-         else
-             "@")
+        "@"
         + member_.handle
         + (member_.state
            |> Option.map (fun state -> " · " + state.key)
            |> Option.defaultValue "")
+        + (if ClientChannelDetails.isCoordinator snapshot member_ then
+               " · [coord]"
+           else
+               "")
         + (if member_.muted then " · muted" else "")
         + (if member_.question.IsSome then " · !" else "")
 
     let detail (frame: PanelRenderFrame) detail =
         match detail with
         | ChannelDetail.Create(kind, members, coordinator) ->
-            [ yield!
-                  DetailForms.channelFields false (Some(ChannelLimits.initialTtl coordinator.IsSome))
-                  |> List.map (fieldView frame)
-              for index, member_ in List.indexed members do
-                  let selected = coordinator = Some index
-                  let label = (if selected then "[coord] " else "") + memberLabel member_
+            [ yield! DetailForms.channelFields false |> List.map (fieldView frame)
+              yield
+                  renderList
+                      frame
+                      [ for index, member_ in List.indexed members ->
+                            string<int> index,
+                            memberLabel member_ + (if coordinator = Some index then " · [coord]" else ""),
+                            ignore ]
+                  |> Ui.bind (fun bindings ->
+                      let selected action () =
+                          bindings.SelectedListIndex()
+                          |> Option.bind (fun index ->
+                              List.tryItem index members |> Option.map (fun member_ -> index, member_))
+                          |> Option.iter (action >> dispatch frame)
 
-                  yield
-                      buttons
-                          [ yield
-                                command
-                                    frame
-                                    (PanelButton.RemoveDraftMember index)
-                                    ("Remove " + label)
-                                    (ChannelAction.RemoveDraftMember(index, member_))
-                            if
-                                kind = ChannelKind.Group
-                                && (selected || (ClientChannelDetails.draftHandle frame.state member_).IsSome)
-                            then
-                                yield
-                                    command
-                                        frame
-                                        (PanelButton.DraftCoordinator index)
-                                        (if selected then "Clear coordinator" else "Set coordinator")
-                                        (ChannelAction.ToggleDraftCoordinator(index, member_)) ]
+                      bindings.Bind("C", selected ChannelAction.ToggleDraftCoordinator)
+                      bindings.Bind("X", selected ChannelAction.RemoveDraftMember)
+
+                      if ClientChannelDetails.hasRoom kind members.Length then
+                          bindings.Bind("A", fun () -> dispatch frame ChannelAction.Add))
               yield
                   buttons
                       [ if ClientChannelDetails.hasRoom kind members.Length then
                             yield command frame PanelButton.AddMember "Add member…" ChannelAction.Add
-                        yield command frame PanelButton.Save "Create channel" ChannelAction.Save ] ]
+                        yield command frame PanelButton.Save "Create channel" ChannelAction.Save ]
+                  |> Ui.key (frame.panel.name.key + ":actions")
+              yield renderMenuHint frame "↑↓ member · c coord · x remove · a add · Ctrl+S create · Esc back" ]
         | ChannelDetail.Manage baseline ->
             let cid = baseline.channel_id
 
-            [ for channel in frame.state.channels.TryFind cid |> Option.toList do
-                  yield! DetailForms.channelFields true None |> List.map (fieldView frame)
+            [ match frame.state.channels.TryFind cid with
+              | Some channel ->
+                  yield
+                      renderList
+                          frame
+                          [ for member_ in channel.snapshot.members ->
+                                member_.handle, memberText channel.snapshot member_, ignore ]
+                      |> Ui.bind (fun bindings ->
+                          let selected action () =
+                              bindings.SelectedListIndex()
+                              |> Option.bind (fun index -> List.tryItem index channel.snapshot.members)
+                              |> Option.iter (fun member_ ->
+                                  dispatch frame (action (member_.actor_id, member_.handle)))
+
+                          bindings.Bind("C", selected ChannelAction.ToggleCoordinator)
+                          bindings.Bind("M", selected ChannelAction.ToggleMuted)
+                          bindings.Bind("T", selected ChannelAction.TriggerMember)
+                          bindings.Bind("X", selected ChannelAction.RemoveMember)
+
+                          if ClientChannelDetails.hasRoom channel.snapshot.kind channel.snapshot.members.Length then
+                              bindings.Bind("A", fun () -> dispatch frame ChannelAction.Add))
 
                   yield
-                      buttons
-                          [ yield command frame PanelButton.Save "Save" ChannelAction.Save
-                            yield command frame PanelButton.OpenChannel "Open channel" (ChannelAction.Open cid)
-                            if ClientChannelDetails.hasRoom channel.snapshot.kind channel.snapshot.members.Length then
-                                yield command frame PanelButton.AddMember "Add member…" ChannelAction.Add ]
-
-                  for member_ in channel.snapshot.members do
-                      let sid, handle = member_.actor_id, member_.handle
-                      let coordinator = ClientChannelDetails.isCoordinator channel.snapshot member_
-                      yield mutedNote frame (memberText channel.snapshot member_)
-
-                      yield
-                          buttons
-                              [ if member_.actor_kind = ChannelActorKind.Session then
-                                    if
-                                        channel.snapshot.kind = ChannelKind.Group
-                                        && (coordinator
-                                            || (not member_.muted && member_.state <> Some SessionRunState.Closed))
-                                    then
-                                        yield
-                                            command
-                                                frame
-                                                (PanelButton.MemberOp(ChannelMemberOperation.Coordinator, handle))
-                                                (if coordinator then
-                                                     "Clear coordinator"
-                                                 else
-                                                     "Set coordinator")
-                                                (ChannelAction.ToggleCoordinator(sid, handle))
-
-                                    if not coordinator then
-                                        yield
-                                            command
-                                                frame
-                                                (PanelButton.MemberOp(ChannelMemberOperation.Mute, handle))
-                                                (if member_.muted then "Unmute" else "Mute")
-                                                (ChannelAction.ToggleMuted(sid, handle))
-
-                                    if ClientChannelDetails.canTrigger channel.snapshot member_ then
-                                        yield
-                                            command
-                                                frame
-                                                (PanelButton.MemberOp(ChannelMemberOperation.Trigger, handle))
-                                                "Trigger"
-                                                (ChannelAction.TriggerMember(sid, handle))
-                                if not coordinator then
-                                    yield
-                                        command
-                                            frame
-                                            (PanelButton.MemberOp(ChannelMemberOperation.Remove, handle))
-                                            "Remove"
-                                            (ChannelAction.RemoveMember(sid, handle)) ]
-
-                  yield command frame PanelButton.Delete "Delete channel…" (ChannelAction.ConfirmDelete cid)
-              if not (frame.state.channels.ContainsKey cid) then
-                  yield mutedNote frame "This channel was deleted." ]
+                      Ui.vertical
+                          [ yield! DetailForms.channelFields true |> List.map (fieldView frame)
+                            yield
+                                buttons
+                                    [ yield command frame PanelButton.Save "Save" ChannelAction.Save
+                                      yield
+                                          command frame PanelButton.OpenChannel "Open channel" (ChannelAction.Open cid)
+                                      if
+                                          ClientChannelDetails.hasRoom
+                                              channel.snapshot.kind
+                                              channel.snapshot.members.Length
+                                      then
+                                          yield command frame PanelButton.AddMember "Add member…" ChannelAction.Add
+                                      yield
+                                          command
+                                              frame
+                                              PanelButton.Delete
+                                              "Delete channel…"
+                                              (ChannelAction.ConfirmDelete cid) ] ]
+                      |> Ui.key (frame.panel.name.key + ":actions")
+              | None -> yield mutedNote frame "This channel was deleted."
+              yield
+                  renderMenuHint
+                      frame
+                      "↑↓ member · c coord · m mute · t trigger · x remove · a add · Ctrl+S save · Esc back" ]
         | ChannelDetail.Add(Some cid, _) when not (frame.state.channels.ContainsKey cid) ->
             [ mutedNote frame "This channel was deleted." ]
         | ChannelDetail.Add(_, source) -> add frame source

@@ -1061,20 +1061,6 @@ let private runKeyboardWorkflow remoteClipboard () =
                 let written = Linux.write (master, bytes, nativeint bytes.Length)
                 Expect.equal written (nativeint bytes.Length) "PTY accepted keyboard input"
 
-            let buttonStyle (label: string) =
-                let token = "[" + label + "]"
-                let rows = screen.Rows
-
-                let row =
-                    rows
-                    |> Array.tryFindIndex (fun line -> line.Contains(token, StringComparison.Ordinal))
-                    |> Option.defaultWith (fun () ->
-                        failtestf "Missing %s. Screen:\n%s" token (String.Join("\n", rows)))
-
-                let column = rows[row].IndexOf(token, StringComparison.Ordinal) + 1
-                let cell = screen.Cell(column, row)
-                cell.Foreground, cell.Background, cell.Attributes
-
             let mutable cursorSearch = 0
 
             let pump allowExit =
@@ -1471,24 +1457,10 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             sessionsResponse <- sessionsBody
             do! respond "sessions" (text "id" sessionList) sessionsBody
-            until (fun () -> screen.Contains "Show children") "collapsed child conversation"
-
-            let disclosureFocused () =
-                let target = buttonStyle "Show children"
-                target <> buttonStyle "Delete"
-
-            let mutable steps = 0
-
-            while not (disclosureFocused ()) && steps < 20 do
-                write "\t"
-                settle ()
-                steps <- steps + 1
-
-            Expect.isTrue (disclosureFocused ()) "keyboard focus reaches the child disclosure"
-            write "\r"
-            until (fun () -> screen.Contains "╰─") "explicitly revealed child conversation"
-            write "\u001b[Z"
-            settle ()
+            until (fun () -> screen.Contains "▸ New session · Idle") "collapsed child conversation"
+            Expect.isFalse (screen.Contains "╰─") "children start collapsed"
+            write "\u001b[C"
+            until (fun () -> screen.Contains "╰─") "Right reveals child conversation"
             write "\u001b[B"
             pump false
             write "\r"

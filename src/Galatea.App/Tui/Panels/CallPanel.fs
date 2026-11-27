@@ -87,4 +87,6 @@ module internal CallPanel =
               yield (text "Waiting for task details.")
 
           if blocked then
-              yield (text "The task outcome is unknown. Tell the agent what you observed or ask it to check again.") ]
+              yield (text "The task outcome is unknown. Tell the agent what you observed or ask it to check again.")
+
+          yield renderMenuHint frame "↑↓ scroll · Esc back" ]

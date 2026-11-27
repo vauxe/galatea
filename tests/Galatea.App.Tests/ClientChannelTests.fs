@@ -256,15 +256,12 @@ let private unitTests =
               Expect.equal (emit member_.actor_id) [ false; false; true ] "focus controls member notifications"
               Expect.equal (emit human_.actor_id) [ false; false; true ] "focus gating applies across surfaces"
 
-          testCase "initial list reply moves focus and pagination keeps the current control"
+          testCase "channel browser opens on its list and replies keep the current control"
           <| fun () ->
               let snapshot = room [ human "me" ]
               let drawer, effects = act (ClientAction.OpenPanel PanelKind.Channels) (baseState ())
               let id = channelRequest (ChannelRequest.List(None, 16)) effects
               let back = PanelControlKey.scroll PanelKind.Channels PanelScroll.Content
-
-              let newGroup =
-                  PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel ChannelKind.Group)
 
               let list = PanelControlKey.list PanelKind.Channels PanelListSlot.Main
 
@@ -277,13 +274,13 @@ let private unitTests =
                                       FocusedKey = key
                                       FocusedRegion = FocusRegion.Panel.key } } }
 
-              Expect.equal drawer.focusOrigin.key (Some newGroup) "initial empty list focuses New group"
+              Expect.equal drawer.focusOrigin.key (Some list) "initial empty list receives focus"
 
               for initial in [ drawer; focus back drawer ] do
                   let browser =
                       note (Notification.Channel(id, ChannelReply.Listed([ snapshot ], Some "room"))) initial
 
-                  Expect.equal browser.focusOrigin.key (Some list) "first nonempty page focuses the list"
+                  Expect.equal browser.focusOrigin initial.focusOrigin "first page preserves focus"
 
                   let loading, effects =
                       browser |> focus back |> channel (ChannelAction.ListMore "room")
@@ -1709,8 +1706,8 @@ let private exitJourney =
                                               )
 
                                           do! terminal.WaitFor("Review · group", token)
-                                          do! terminal.TabToMetric("channels:button:detail:manage", token)
-                                          terminal.Push "\r"
+                                          do! terminal.TabToMetric("channels:list", token)
+                                          terminal.Push "m"
 
                                           let! getId =
                                               read "channel details" (function
@@ -1964,15 +1961,15 @@ let private interactions =
                                                 waiting "beta" (question "review" "Choose a direction" [ "North" ]) ] }
 
                                   do! first.Notify(Notification.ChannelUpdated pending, token)
-                                  do! view.WaitFor("@reviewer · Approval required", token)
+                                  do! view.WaitFor("Authorize shell?", token)
                                   do! view.WaitFor("echo review", token)
                                   do! view.TabToMetric("question:list", token)
                                   view.Push "\u001b[C"
-                                  do! view.WaitFor("@beta · Question", token)
+                                  do! view.WaitFor("Choose a direction", token)
                                   do! click view token "question:button:detail:previous-member"
-                                  do! view.WaitFor("@reviewer · Approval required", token)
+                                  do! view.WaitFor("Authorize shell?", token)
                                   do! click view token "question:button:detail:next-member"
-                                  do! view.WaitFor("@beta · Question", token)
+                                  do! view.WaitFor("Choose a direction", token)
                                   do! view.WaitFor("Choose a direction", token)
                                   do! click view token "question:button:detail:previous-member"
                                   do! view.TabToMetric("question:list", token)
@@ -1984,7 +1981,7 @@ let private interactions =
                                               Some id
                                           | _ -> None)
 
-                                  do! view.WaitFor("@beta · Question", token)
+                                  do! view.WaitFor("Choose a direction", token)
                                   do! view.TabToMetric("question:list", token)
                                   view.Push "\r"
 
@@ -2006,7 +2003,7 @@ let private interactions =
                                           token
                                       )
 
-                                  do! view.WaitFor("@reviewer · Approval required", token)
+                                  do! view.WaitFor("Authorize shell?", token)
                                   do! view.WaitFor("! Approval could not be recorded.", token)
                                   do! click view token "question:button:detail:open-member-session"
                                   let! _ = readUntil first token (sessionSubscription (Some reviewer.actor_id))
@@ -2020,7 +2017,7 @@ let private interactions =
 
                                   view.Push "\u001b[1;3D"
                                   do! view.WaitFor("retained during private view", token)
-                                  do! view.WaitFor("@reviewer · Approval required", token)
+                                  do! view.WaitFor("Authorize shell?", token)
                                   do! click view token "question:button:detail:open-member-session"
                                   do! view.WaitFor("Back to #Review", token)
 
@@ -2155,13 +2152,14 @@ let private managementJourney =
                                       let! id = request (ChannelRequest.List(None, 16))
                                       do! respond id (ChannelReply.Listed([ snapshot ], None))
                                       do! terminal.WaitFor("Review · group", token)
-                                      do! activate "channels:button:detail:manage"
+                                      do! terminal.WaitForFocusedMetric("channels:list", token)
+                                      terminal.Push "m"
                                       let! id = request (ChannelRequest.Get "room")
                                       do! respond id (ChannelReply.Found snapshot)
                                       do! terminal.WaitFor("Manage channel", token)
-                                      let trigger = "channel-detail:button:detail:member:trigger:reviewer"
+                                      let memberList = "channel-detail:list"
                                       let add = "channel-detail:button:detail:add-member"
-                                      let! _ = terminal.WaitForBounds(trigger, token)
+                                      do! terminal.WaitForFocusedMetric(memberList, token)
                                       let! _ = terminal.WaitForBounds(add, token)
 
                                       do!
@@ -2170,7 +2168,7 @@ let private managementJourney =
                                               token
                                           )
 
-                                      do! terminal.WaitForNoBounds(trigger, token)
+                                      do! terminal.WaitForFocusedMetric(memberList, token)
 
                                       do!
                                           peer.Notify(
@@ -2182,8 +2180,8 @@ let private managementJourney =
                                       do! peer.Notify(Notification.ChannelUpdated snapshot, token)
                                       let! _ = terminal.WaitForBounds(add, token)
 
-                                      let coordinator = "channel-detail:button:detail:member:coordinator:reviewer"
-                                      do! activate coordinator
+                                      do! terminal.TabToMetric(memberList, token)
+                                      terminal.Push "\u001b[Bc"
 
                                       let! id =
                                           request (
@@ -2195,27 +2193,19 @@ let private managementJourney =
                                               coordinator = Some "reviewer" }
 
                                       do! respond id (ChannelReply.Updated coordinated)
-                                      do! terminal.WaitFor("[coord] @reviewer", token)
-                                      do! terminal.WaitFor("Clear coordinator", token)
-
-                                      do!
-                                          terminal.WaitForNoBounds(
-                                              "channel-detail:button:detail:member:remove:reviewer",
-                                              token
-                                          )
-
-                                      do!
-                                          terminal.WaitForNoBounds(
-                                              "channel-detail:button:detail:member:mute:reviewer",
-                                              token
-                                          )
-
-                                      do! activate coordinator
+                                      do! terminal.WaitFor("@reviewer · idle · [coord]", token)
+                                      terminal.Push "c"
                                       let! id = request (ChannelRequest.Update("room", None, None, None, Some None))
                                       do! respond id (ChannelReply.Updated snapshot)
-                                      do! terminal.WaitFor("Set coordinator", token)
 
-                                      do! activate "channel-detail:button:detail:member:remove:reviewer"
+                                      let! cleared =
+                                          TestWait.Until(
+                                              (fun () -> not (terminal.Screen.Contains "[coord]")),
+                                              TimeSpan.FromSeconds 3.
+                                          )
+
+                                      Expect.isTrue cleared "coordinator badge clears"
+                                      terminal.Push "x"
                                       let! id = request (ChannelRequest.RemoveMember("room", "reviewer"))
 
                                       let removed =
@@ -2224,11 +2214,13 @@ let private managementJourney =
 
                                       do! respond id (ChannelReply.MemberRemoved removed)
 
-                                      do!
-                                          terminal.WaitForNoBounds(
-                                              "channel-detail:button:detail:member:remove:reviewer",
-                                              token
+                                      let! removed =
+                                          TestWait.Until(
+                                              (fun () -> not (terminal.Screen.Contains "@reviewer")),
+                                              TimeSpan.FromSeconds 3.
                                           )
+
+                                      Expect.isTrue removed "removed member leaves the list"
 
                                       Expect.notEqual
                                           (terminal.FocusedNode |> Option.map _.MetricName)
@@ -2257,12 +2249,8 @@ let private managementJourney =
 
                                       do! activate "channels:button:detail:new-dm"
 
-                                      do!
-                                          terminal.WaitForFocusedMetric(
-                                              "channel-detail:entry:detail:channel:title",
-                                              token
-                                          )
-
+                                      do! terminal.WaitForFocusedMetric("channel-detail:list", token)
+                                      do! terminal.TabToMetric("channel-detail:entry:detail:channel:title", token)
                                       terminal.Push "Review privately"
                                       do! activate "channel-detail:button:detail:add-member"
 

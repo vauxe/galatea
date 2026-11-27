@@ -526,7 +526,8 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
         | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
         | ClientEvent.Act(ClientAction.OpenModelPicker destination) -> finish (actOpenModelPicker destination)
-        | ClientEvent.Act ClientAction.FocusSettingsFilter -> finish (fun state -> state, [])
+        | ClientEvent.Act(ClientAction.FocusPanelFilter _)
+        | ClientEvent.Act(ClientAction.FocusPanelList _) -> finish (fun state -> state, [])
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act(ClientAction.BrowseSetting field) -> finish (ClientPathPicker.openSetting field)

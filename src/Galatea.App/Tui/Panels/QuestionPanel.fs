@@ -54,22 +54,16 @@ module internal QuestionPanel =
 
           match target with
           | Some target ->
-              let session, question, active, approvalCall, channelHandle =
+              let session, question, active, channelHandle =
                   match target with
-                  | ChannelQuestion(session, handle, question) -> session, question, true, None, Some handle
+                  | ChannelQuestion(session, handle, question) -> session, question, true, Some handle
                   | SessionQuestion(session, question) ->
                       let active =
                           ClientState.selectedSession state
                           |> Option.bind _.question
                           |> Option.exists (fun current -> current.id = question.id)
 
-                      let call =
-                          if QuestionSnapshot.isApproval question then
-                              ClientState.userApprovalCall question.id state
-                          else
-                              None
-
-                      session, question, active, call, None
+                      session, question, active, None
 
               let approval = QuestionSnapshot.isApproval question
 
@@ -85,8 +79,7 @@ module internal QuestionPanel =
                                 button (PanelButton.StepWaitingMember 1) "›" (fun () ->
                                     dispatch (ClientAction.ChannelQuestion 1)) ]
 
-                  let label =
-                      "@" + name + (if approval then " · Approval required" else " · Question")
+                  let label = "@" + name
 
                   yield renderSectionHeader frame label
 
@@ -112,26 +105,6 @@ module internal QuestionPanel =
                   else
                       question.text
 
-              match approvalCall with
-              | Some call ->
-                  let detail =
-                      call.summary
-                      |> Option.bind _.subject
-                      |> Option.map (fun d -> " · " + safeDisplay d)
-                      |> Option.defaultValue ""
-
-                  yield
-                      (Ui.spans
-                          Ellipsis
-                          [ [ Ui.span
-                                  ("✦ Approval required · " + safeDisplay call.target.name)
-                                  (TerminalTheme.foreground frame.palette.SecondaryAccent
-                                   |> Style.withAttributes TextAttributes.Bold)
-                              if detail <> "" then
-                                  Ui.span detail (TerminalTheme.foreground frame.palette.Foreground) ] ]
-                       |> Ui.fixedHeight 1)
-              | None -> ()
-
               yield (display ReaderSlot.Body ("Question " + question.id) bodyText)
 
               let submit answer =
@@ -150,16 +123,6 @@ module internal QuestionPanel =
                           (button PanelButton.NextQuestion "Next question" (fun () ->
                               dispatch (ClientAction.OpenPanel PanelKind.Question)))
               else
-                  let hintText =
-                      if approval then
-                          "↑↓ select · Enter confirm"
-                      elif question.options.IsEmpty then
-                          "Enter submit · Esc close"
-                      else
-                          "↑↓ + Enter choose · or type custom answer below"
-
-                  yield (Ui.spans Wrap [ [ Ui.span hintText (TerminalTheme.foreground frame.palette.Muted) ] ])
-
                   if not state.connected then
                       yield (text "Reconnect to send. Your answer was kept.")
 
@@ -178,6 +141,12 @@ module internal QuestionPanel =
                                    option,
                                    (fun () -> question.options |> List.tryItem index |> Option.iter submit)))
                           |> Ui.bind (fun bindings ->
+                              if approval then
+                                  question.options
+                                  |> List.truncate 9
+                                  |> List.iteri (fun index option ->
+                                      bindings.Bind(string<int> (index + 1), fun () -> submit option))
+
                               if not approval then
                                   bindings.Text <-
                                       Some(fun part ->
@@ -214,4 +183,21 @@ module internal QuestionPanel =
                       else
                           "There is no unanswered question in this Session."
                   ))
-          | _ -> () ]
+          | _ -> ()
+          let visible =
+              match target with
+              | Some(SessionQuestion(_, q) | ChannelQuestion(_, _, q)) -> Some q
+              | None -> None
+
+          let hint =
+              match visible with
+              | Some q when QuestionSnapshot.isApproval q && not q.options.IsEmpty ->
+                  let digits =
+                      match min 9 q.options.Length with
+                      | 1 -> "1 choose"
+                      | count -> sprintf "1–%d choose" count
+
+                  "↑↓ select · " + digits + " · Enter confirm · Esc dismiss"
+              | _ -> "↑↓ select · Enter submit · Esc dismiss"
+
+          yield renderMenuHint frame hint ]

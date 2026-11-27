@@ -4258,7 +4258,8 @@ let tests =
                                     let directPath extension path =
                                         task {
                                             do! shown ("Files · " + extension)
-                                            do! click pathEntry
+                                            do! presentation.TabToMetric("path-picker:list", cancellation.Token)
+                                            presentation.Push "/"
                                             do! presentation.WaitForFocusedMetric(pathEntry, cancellation.Token)
                                             presentation.Push("\u001b[200~" + path + "\u001b[201~\r")
                                         }

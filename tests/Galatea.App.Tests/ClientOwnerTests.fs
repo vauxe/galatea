@@ -345,8 +345,8 @@ let tests =
                       for key in [ "\u001b"; "\u0003" ] do
                           do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel kind))
 
-                          if kind = PanelKind.Settings then
-                              do! client.Invoke(fun run -> run.Act ClientAction.FocusSettingsFilter)
+                          if kind <> PanelKind.Search then
+                              do! client.Invoke(fun run -> run.Act(ClientAction.FocusPanelFilter field))
 
                           do! client.Focus(PanelControlKey.entry kind field)
                           client.Push "test filter"

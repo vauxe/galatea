@@ -45,19 +45,6 @@ let rec private findList key (element: Element) =
         | Placed(_, _, child) -> findList key child
         | _ -> None
 
-let rec private findButton label (element: Element) =
-    match element.Node with
-    | Button spec when spec.Label = label -> Some spec.Activate
-    | Stack(_, children)
-    | Flow children -> children |> List.tryPick (findButton label)
-    | Layers layers -> layers |> List.tryPick (fun layer -> findButton label layer.Content)
-    | Padded(_, _, _, _, child)
-    | Bordered(_, child)
-    | Painted(_, child)
-    | Scroll child
-    | Placed(_, _, child) -> findButton label child
-    | _ -> None
-
 let rec private visibleText (element: Element) =
     match element.Node with
     | Label(lines, _) -> lines |> List.collect id |> List.map _.Text |> String.concat " "
@@ -270,7 +257,7 @@ let tests =
                             Expect.equal unchanged current "old callbacks preserve the current page and conversation"
                             Expect.isEmpty effects "old callbacks issue no effects"
 
-                testCase "page buttons retain their owner through covering dismissal reopening and queued dispatch"
+                testCase "list shortcuts retain their owner through covering dismissal reopening and queued dispatch"
                 <| fun () ->
                     let mutable state =
                         ClientState.create (absolutePath "/project") "draft"
@@ -304,8 +291,36 @@ let tests =
                             18
                             (fun key -> state.interaction.reader key)
                             (fun _ _ -> ())
-                        |> findButton "Load more"
-                        |> Option.get
+                        |> fun element ->
+                            let bounds =
+                                { X = 0
+                                  Y = 0
+                                  Width = 68
+                                  Height = 18 }
+
+                            let tree =
+                                UiLayout.arrange
+                                    state.interaction.terminal.View
+                                    state.interaction.terminal.FocusedKey
+                                    element
+                                    bounds
+                                    bounds
+
+                            let node =
+                                UiLayout.tryFind (fun node -> node.Element.Key = "sessions:list") tree
+                                |> Option.get
+
+                            let focus =
+                                { new IFocusControl with
+                                    member _.FocusNext() = ()
+                                    member _.FocusPrevious() = ()
+                                    member _.FocusVertical _ = ()
+                                    member _.FocusHorizontal _ = ()
+                                    member _.Focus _ = () }
+
+                            let bindings = Bindings(focus, node.Bounds)
+                            node.Element.Configure |> List.iter (fun configure -> configure bindings)
+                            bindings.TryFind(KeyPress.Of(Key.Character "M")) |> Option.get
 
                     loadMore ()
                     let queuedActions = List.ofSeq queued

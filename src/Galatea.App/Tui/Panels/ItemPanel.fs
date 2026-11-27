@@ -385,4 +385,12 @@ module internal ItemPanel =
 
           yield! renderItemParts frame retained toolItem
 
-          yield! renderItemLinks frame links ]
+          yield! renderItemLinks frame links
+
+          yield
+              renderMenuHint
+                  frame
+                  (if diagnostics then
+                       "↑↓ scroll · Esc back"
+                   else
+                       "↑↓ action · Enter run · Esc close") ]

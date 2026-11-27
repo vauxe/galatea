@@ -44,7 +44,11 @@ module internal ClientPathPicker =
             request (PathTravel.Open None) read picker next
 
         match state.panel, PathPickerTarget.tryCreate field, field with
-        | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) }, Some target, PanelField.ProfileDirectory ->
+        | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) }, Some target, PanelField.ProfileDirectory _ ->
+            openPicker target workdir "" state
+        | Some { state = PanelState.Profiles names }, Some target, PanelField.ProfileDirectory name when
+            List.contains name names
+            ->
             openPicker target workdir "" state
         | Some({ state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add(_,
                                                                                                   ChannelAddSource.Profile _))
@@ -89,7 +93,7 @@ module internal ClientPathPicker =
         let next, effects = ClientState.closePanel state
 
         match picker.target.field, next.panel with
-        | PanelField.ProfileDirectory, Some { state = PanelState.ProfileDetail(ProfileDetail.Edit name) } ->
+        | PanelField.ProfileDirectory name, Some { state = PanelState.ProfileDetail _ | PanelState.Profiles _ } ->
             let next, configured = ClientState.startProfile name value next
             next, effects @ configured
         | PanelField.Detail _,
@@ -138,7 +142,7 @@ module internal ClientPathPicker =
                 let input = (editor panel).Trim()
 
                 if PathPicker.isPath input then
-                    request (PathTravel.Open None) (PathPickerRead.Resolve(input, picker.target.kind)) picker state
+                    request PathTravel.Submit (PathPickerRead.Resolve(input, picker.target.kind)) picker state
                 else
                     unchanged
             | PathPickerAction.Back ->
@@ -228,8 +232,11 @@ module internal ClientPathPicker =
                 match intent, picker.back, picker.forward with
                 | PathTravel.Back, previous :: rest, _ -> rest, push picker.forward, previous.highlighted
                 | PathTravel.Forward, _, next :: rest -> push picker.back, rest, next.highlighted
-                | PathTravel.Open focus, _, _ ->
-                    let highlight = Option.orElse highlighted focus
+                | (PathTravel.Open _ | PathTravel.Submit), _, _ ->
+                    let highlight =
+                        match intent with
+                        | PathTravel.Open focus -> Option.orElse highlighted focus
+                        | _ -> highlighted
 
                     if prior |> Option.exists (fun location -> location.directory <> listing.directory) then
                         push picker.back, [], highlight

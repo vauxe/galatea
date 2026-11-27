@@ -69,18 +69,24 @@ module internal ClientManagementReplies =
 
                 changed, []
             | ProfileReply.Deleted name ->
-                let closing = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+                let removed (panel: ClientPanel) =
+                    match panel.state with
+                    | PanelState.ProfileDetail(ProfileDetail.Edit original | ProfileDetail.ConfirmDelete original) ->
+                        original = name
+                    | _ -> false
 
                 let changed =
-                    complete
-                        (fun panel ->
-                            { panel with
-                                state = PanelState.ProfileDetail ProfileDetail.New }
-                            |> DetailForms.seedValues (DetailForms.profileValues None))
-                        next
-                    |> updateList (List.filter ((<>) name))
+                    ClientPanels.complete pending id next |> updateList (List.filter ((<>) name))
 
-                if closing then closePanel changed else changed, [])
+                let changed =
+                    { changed with
+                        coveredPanels = changed.coveredPanels |> List.filter (fst >> removed >> not) }
+                    |> ClientPanels.evictClosedReaders
+
+                if changed.panel |> Option.exists removed then
+                    closePanel changed
+                else
+                    changed, [])
 
     let hostStatus id status =
         finish id (fun pending next ->

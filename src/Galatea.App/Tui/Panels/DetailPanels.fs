@@ -279,16 +279,36 @@ module internal DetailPanels =
                 (ConfigForms.fieldsFor detail)
                 actions
 
-    let profiles frame names =
-        if frame.panel.request.IsSome then
-            []
-        else
-            [ yield
-                  renderList
-                      frame
-                      [ for name in names do
-                            name, name, fun () -> action frame (DetailAction.OpenProfile name) ]
-              yield command frame PanelButton.NewProfile "New profile" DetailAction.NewProfile ]
+    let profiles frame (names: string list) =
+        let names = ClientState.filteredProfiles frame.panel names
+
+        [ yield
+              renderList
+                  frame
+                  [ for name in names -> name, name, fun () -> action frame (DetailAction.OpenProfile name) ]
+              |> Ui.bind (fun bindings ->
+                  bindListFilter frame PanelField.ProfileFilter bindings
+
+                  let selected action () =
+                      bindings.SelectedListIndex()
+                      |> Option.bind (fun index -> List.tryItem index names)
+                      |> Option.iter (action >> PanelControls.renderDispatch frame)
+
+                  bindings.Bind("N", fun () -> action frame DetailAction.NewProfile)
+
+                  bindings.Bind(
+                      "S",
+                      selected (fun name -> ClientAction.Detail(DetailAction.StartProfileNamed(name, false)))
+                  )
+
+                  bindings.Bind(
+                      "W",
+                      selected (fun name -> ClientAction.Detail(DetailAction.StartProfileNamed(name, true)))
+                  )
+
+                  bindings.Bind("D", selected (DetailAction.ConfirmProfileDeleteNamed >> ClientAction.Detail)))
+          yield buttons [ command frame PanelButton.NewProfile "New profile" DetailAction.NewProfile ]
+          yield renderMenuHint frame "↑↓ · Enter edit · n new · s start · w folder · d del · / filter · Esc close" ]
 
     let profile frame detail =
         match detail with
@@ -298,7 +318,8 @@ module internal DetailPanels =
               buttons
                   [ command frame PanelButton.ConfirmDelete "Delete profile" DetailAction.DeleteProfile
                     renderButton frame PanelButton.CancelDelete "Cancel" (fun () ->
-                        renderDispatch frame ClientAction.Escape) ] ]
+                        renderDispatch frame ClientAction.Escape) ]
+              renderMenuHint frame "Tab switch · Enter confirm focused · Esc cancel" ]
         | (ProfileDetail.New | ProfileDetail.Edit _) ->
             let isNew = detail = ProfileDetail.New
 
