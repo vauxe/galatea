@@ -195,7 +195,7 @@ type LatestFrame<'T when 'T :> IDisposable>() =
 
 module FrameAcceptance =
     /// Viewport, playback mode, and discrete intent must match. All continuous
-    /// camera inputs (including pan) and gaze may lead the displayed frame.
+    /// camera inputs (including pan), gaze, and fatigue may lead the displayed frame.
     let accepts (current: FrameRequest) (completed: FrameRequest) =
         let a, b = current.State, completed.State
 
