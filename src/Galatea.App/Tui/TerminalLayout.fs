@@ -60,22 +60,14 @@ module TerminalLayout =
         let available = max 0 available
         min available (max 12 (available * 3 / 4))
 
-    let avatarBackdropActive columns rows avatarEnabled =
-        avatarEnabled && columns >= 20 && rows >= 8
-
-    let companionBackdropActive columns rows companionEnabled =
-        companionEnabled && Galatea.Avatar.CompanionRenderer.shouldRender columns rows
+    let pmxBackdropActive columns rows =
+        columns >= 20
+        && rows >= 6
+        && Galatea.Avatar.WorkerProtocol.validDimensions columns rows
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
-    let shortcutColumns columns rows =
-        if columns < 52 || rows < 14 then 1
-        elif columns < 80 then 2
-        else 3
-
-    let shortcutRows columns rows =
-        let columns = shortcutColumns columns rows
-        min (12 / columns) (max 1 (rows - 7))
+    let shortcutRows rows = min 13 (max 1 (rows - 7))
 
     let calculate rows draftRows =
         let supportingRows = if rows >= 7 then 1 else 0

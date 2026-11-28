@@ -103,11 +103,8 @@ module ClientKeys =
     let pressesFor id = actionsById[id].presses
     let keysFor id = actionsById[id].keys
 
-    let avatarDisplayText = "M"
-
-    let avatarDisplayHint =
-        KeyChord.format (KeyPress.Of(Key.Character avatarDisplayText, Modifiers.Shift))
-        + " display"
+    let avatarDisplayHint = "m display"
+    let stageColorHint = "c color"
 
     let composerPresses =
         actions
@@ -119,6 +116,9 @@ module ClientKeys =
 /// Shared key bindings for the composer and panel controls. Controls install
 /// their defaults before these configurators run.
 module TerminalKeys =
+    let configurePointerCopy copy (bindings: Bindings) =
+        bindings.OnEditorPointerSelection <- Some copy
+
     /// Bind a key press. A legacy alias such as Ctrl+M also binds the named key
     /// those terminals send, while enhanced keyboards report the press itself.
     let bindPress (bindings: Bindings) (press: KeyPress) action =
@@ -140,6 +140,32 @@ module TerminalKeys =
     let bindAction bindings id action =
         for press in ClientKeys.pressesFor id do
             bindPress bindings press action
+
+    let private bindStageKey (bindings: Bindings) (letter: string) action =
+        let key = Key.Character(KeyChord.character letter)
+        bindings.Bind(KeyPress.Of key, action)
+        bindings.Bind(KeyPress.Of(key, Modifiers.Shift), action)
+
+    let configureStage (bindings: Bindings) display color reset =
+        let actions =
+            [ yield "m", display
+              yield "c", color
+              for action in Option.toList reset do
+                  yield "r", action ]
+
+        for letter, action in actions do
+            bindStageKey bindings letter action
+
+        bindings.Text <-
+            Some(fun text ->
+                actions
+                |> List.tryFind (fun (letter, _) ->
+                    System.String.Equals(letter, text, System.StringComparison.OrdinalIgnoreCase))
+                |> Option.iter (fun (_, action) -> action ())
+
+                true)
+
+        bindings.Paste <- Some(fun _ -> true)
 
     /// Install focus traversal on any panel container or focusable control.
     /// Interrupt stays with the root handler; Tab and Shift+Tab move focus.

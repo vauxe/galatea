@@ -444,7 +444,7 @@ let tests =
 
                     inspect start (fun presentation token _ replace snapshot ->
                         task {
-                            do! shown presentation token "←/→ switch"
+                            do! shown presentation token "[‹]"
                             do! shown presentation token "openai"
 
                             let field = PanelField.Detail(DetailFieldId.Provider ProviderField.Kind)

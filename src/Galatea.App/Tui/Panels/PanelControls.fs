@@ -68,14 +68,20 @@ module internal PanelControls =
         | PanelTone.Accent
         | PanelTone.Foreground -> ListValueTone.Accent
 
+    let private menuLabelWidth width =
+        let rowColumns = max 1 (width - 2)
+        min 36 (max 28 (rowColumns / 3)) |> min (max 1 (rowColumns / 2))
+
+    let menuValueWidth width =
+        max 1 (width - 2 - menuLabelWidth width)
+
     let private formatListRow width =
         function
         | PanelRowText.Plain label -> safeDisplay label, None
         | PanelRowText.WithValue(label, value) ->
-            let rowCols = max 1 (width - 2)
-            let labelWidth = min 36 (max 28 (rowCols / 3)) |> min (max 1 (rowCols / 2))
+            let labelWidth = menuLabelWidth width
             let label = ClientChrome.abbreviate (max 1 (labelWidth - 2)) (safeDisplay label)
-            let maxValCols = max 1 (rowCols - labelWidth)
+            let maxValCols = menuValueWidth width
             let text = ClientChrome.abbreviate maxValCols (safeDisplay value.text)
             let gap = max 2 (labelWidth - TextWidth.measure label)
             label + String.replicate gap " " + text, Some(label.Length + gap, listTone value.tone)
@@ -91,6 +97,8 @@ module internal PanelControls =
             (fun () -> onChange (editor.DeleteForward()))
             stepBack
             bindings
+
+        TerminalKeys.configurePointerCopy (ClientAction.Copy >> renderDispatch frame) bindings
 
     let renderReplaceReader (frame: PanelRenderFrame) key reader =
         let dispatch = renderDispatch frame
@@ -128,6 +136,33 @@ module internal PanelControls =
         |> Ui.bind TerminalKeys.configureControl
 
     let buttons values = Ui.flow values
+
+    let renderActions (frame: PanelRenderFrame) controls =
+        buttons controls |> Ui.key (frame.panel.name.key + ":actions")
+
+    let renderHintButton = ClientChrome.hintControl
+
+    let renderEscape (frame: PanelRenderFrame) =
+        renderHintButton
+            frame.palette
+            (frame.panel.name.key + ":escape")
+            (ClientActions.panelEscapeLabel frame.state frame.panel)
+            (fun () -> renderDispatch frame ClientAction.Escape)
+
+    let renderFilterRule (frame: PanelRenderFrame) field hint rule =
+        let control =
+            renderHintButton frame.palette (frame.panel.name.key + ":filter-hint") hint (fun () ->
+                renderDispatch frame (ClientAction.FocusPanelFilter field))
+
+        let width = frame.width - UiMeasure.width control
+        Ui.horizontal [ rule width |> Ui.fillWidth; control ] |> Ui.fixedHeight 1
+
+    let selectedListItem (frame: PanelRenderFrame) slot (id: 'item -> string) (values: 'item list) =
+        frame.panel.listSelections.TryFind
+            { panel = frame.panel.name
+              slot = slot }
+        |> Option.bind (fun key -> values |> List.tryFind (id >> (=) key))
+        |> Option.orElseWith (fun () -> List.tryHead values)
 
     let renderEditorRowWith
         (frame: PanelRenderFrame)
@@ -351,6 +386,7 @@ module internal PanelControls =
                             List.tryItem index actions
                             |> Option.flatten
                             |> Option.iter (fun (_, activate) -> activate ()) }
+                |> Ui.pointerRows (actions |> List.map (Option.map fst))
                 |> Ui.key key.terminalKey
                 |> Ui.bind (fun bindings ->
                     TerminalKeys.configureControl bindings
@@ -437,7 +473,6 @@ module internal PanelControls =
             reader
             (replaceReader key)
             (ClientAction.Copy >> dispatch)
-            (fun () -> dispatch (ClientAction.CopySelection key))
             ignore
             ignore
             (ClientAction.OpenLink >> dispatch)
@@ -517,7 +552,7 @@ module internal PanelControls =
 
         Ui.spans
             Clip
-            [ [ Ui.span "── " (TerminalTheme.foreground frame.palette.Hairline)
+            [ [ Ui.decoration "── " (TerminalTheme.foreground frame.palette.Hairline)
                 Ui.span
                     left
                     (TerminalTheme.foreground (
@@ -528,10 +563,10 @@ module internal PanelControls =
                         else
                             frame.palette.Muted
                     ))
-                Ui.span (" " + String.replicate gap "─") (TerminalTheme.foreground frame.palette.Hairline)
+                Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground frame.palette.Hairline)
                 if right <> "" then
                     Ui.span (" " + right + " ") (TerminalTheme.foreground frame.palette.Muted)
-                    Ui.span "──" (TerminalTheme.foreground frame.palette.Hairline) ] ]
+                    Ui.decoration "──" (TerminalTheme.foreground frame.palette.Hairline) ] ]
         |> Ui.fixedHeight 1
 
     let renderFilterHeading (frame: PanelRenderFrame) title summary field hint submit slot =
@@ -568,18 +603,20 @@ module internal PanelControls =
                    else
                        " · ⌕ " + editor.Text + count)
 
-            renderRule frame title (if editor.Text = "" then hint else "Esc clear")
+            renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } title "")
         else
-            let suffix = count + " ── Esc clear ──"
+            let hairline = TerminalTheme.foreground frame.palette.Hairline
+            let suffix = count + " ──"
 
             let prefix =
-                ClientChrome.abbreviate (max 1 (frame.width - TextWidth.measure suffix - 8)) ("── ◇ " + title + " · ")
+                ClientChrome.abbreviate (max 1 (frame.width - TextWidth.measure suffix - 11)) ("◇ " + title + " · ")
 
             let change next =
                 renderChangePage frame (PanelAction.SetField(field, next))
 
             Ui.horizontal
-                [ text prefix |> Ui.fixedWidth (TextWidth.measure prefix)
+                [ Ui.spans Clip [ [ Ui.decoration "── " hairline; Ui.span prefix Style.Default ] ]
+                  |> Ui.fixedWidth (3 + TextWidth.measure prefix)
                   Ui.editor
                       { Editor = editor
                         OnChange = change
@@ -598,7 +635,8 @@ module internal PanelControls =
                       TerminalKeys.configureEditorAccept submit bindings
 
                       bindings.Bind(KeyPress.Of Key.Down, list))
-                  text suffix |> Ui.fixedWidth (TextWidth.measure suffix) ]
+                  Ui.spans Clip [ [ Ui.span count Style.Default; Ui.decoration " ──" hairline ] ]
+                  |> Ui.fixedWidth (TextWidth.measure suffix) ]
             |> Ui.fixedHeight 1
 
     let bindListFilter (frame: PanelRenderFrame) field (bindings: Bindings) =
@@ -879,7 +917,7 @@ module internal PanelControls =
                     (TerminalTheme.foreground palette.Accent
                      |> Style.withAttributes TextAttributes.Bold)
                 if gap > 0 then
-                    Ui.span (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline) ] ]
+                    Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline) ] ]
         |> Ui.fixedHeight 1
 
     let private valueColor (palette: TerminalPalette) =
@@ -924,7 +962,7 @@ module internal PanelControls =
         Ui.vertical
             [ Ui.spans
                   Clip
-                  [ [ Ui.span barChar (TerminalTheme.foreground palette.Attention)
+                  [ [ Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
                       Ui.span
                           (safeDisplay headline)
                           (TerminalTheme.foreground palette.Attention
@@ -932,5 +970,5 @@ module internal PanelControls =
               if detail <> "" then
                   Ui.spans
                       Clip
-                      [ [ Ui.span barChar (TerminalTheme.foreground palette.Attention)
+                      [ [ Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
                           Ui.span (safeDisplay detail) (TerminalTheme.foreground palette.Muted) ] ] ]

@@ -26,8 +26,7 @@ type Expression =
 
 [<RequireQualifiedAccess>]
 type AvatarRenderMode =
-    | Full
-    | Braille
+    | Cell of CellDisplay
     | Graphics
     | Sixel
 
@@ -52,7 +51,13 @@ type SceneState =
       SpeakingUntil: float
       Gaze: Vector2
       Fatigue: float32
-      Mode: AvatarRenderMode }
+      Mode: AvatarRenderMode
+      Color: StageColor
+      BackdropColor: uint32
+      ForegroundColor: uint32 }
+
+    member this.Visual =
+        struct (this.Mode, this.Color, this.BackdropColor, this.ForegroundColor)
 
 module SceneState =
     let private nodDuration = 2.5
@@ -82,17 +87,8 @@ module SceneState =
         | Action.Nod -> envelope (float32 nodDuration) |> smoothStep
 
 module AvatarPresence =
+    let internal sleepSettlesAfter = 2.4f
     let internal wakeSettlesAfter = 1.25
-
-    let internal atTime time sleepAt (state: SceneState) =
-        if state.Presence = AvatarPresence.Awake && time >= sleepAt then
-            { state with
-                Time = time
-                Presence = AvatarPresence.Sleeping
-                PresenceStart = sleepAt
-                PresenceFrom = 0.f }
-        else
-            { state with Time = time }
 
     let internal elapsed (state: SceneState) =
         float32 (max 0. (state.Time - state.PresenceStart))
@@ -103,10 +99,30 @@ module AvatarPresence =
         match state.Presence with
         | AvatarPresence.Sleeping ->
             state.PresenceFrom
-            + (1.f - state.PresenceFrom) * SceneState.smoothStep (seconds / 2.4f)
+            + (1.f - state.PresenceFrom) * SceneState.smoothStep (seconds / sleepSettlesAfter)
         | AvatarPresence.Awake ->
             let remaining = 1.f - min 1.f (seconds / 1.15f)
             state.PresenceFrom * remaining * remaining * remaining
+
+    let internal isSettledSleep state =
+        state.Presence = AvatarPresence.Sleeping && elapsed state >= sleepSettlesAfter
+
+    let internal atTime time sleepAt (state: SceneState) =
+        let state =
+            if state.Presence = AvatarPresence.Awake && time >= sleepAt then
+                { state with
+                    Time = time
+                    Presence = AvatarPresence.Sleeping
+                    PresenceStart = sleepAt
+                    PresenceFrom = sleepWeight { state with Time = sleepAt } }
+            else
+                { state with Time = time }
+
+        if isSettledSleep state then
+            { state with
+                Time = state.PresenceStart + float sleepSettlesAfter }
+        else
+            state
 
 module CameraInput =
     let private pitchLimit = 89.f * MathF.PI / 180.f

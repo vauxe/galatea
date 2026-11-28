@@ -716,6 +716,7 @@ let tests =
                         TerminalPanels.render
                             panels.dispatch
                             panels.palette
+                            None
                             current
                             current.panel.Value
                             80

@@ -8,6 +8,21 @@ open Galatea.Protocol
 
 /// Shared context for the conversation and fullscreen browsers.
 module ClientChrome =
+    let internal hintControl (palette: TerminalPalette) key label action =
+        let label = "[" + label + "]"
+
+        Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground palette.Accent) ] ]
+        |> Ui.fixedWidth (TextWidth.measure label)
+        |> Ui.fixedHeight 1
+        |> Ui.key key
+        |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ()))
+
+    let internal frameCopyRetry palette (snapshot: ClientSnapshot) dispatch =
+        match snapshot.interaction.frameCopyRetry with
+        | Some(target, _) when target = snapshot.active.target ->
+            Some(hintControl palette "copy.frame.retry" "Retry copy" (fun () -> dispatch ClientAction.RetryFrameCopy))
+        | _ -> None
+
     let internal singleLine = DisplayText.sanitize false (Some ' ')
 
     let private prefix columns (text: string) =
@@ -279,7 +294,7 @@ module ClientChrome =
             |> List.sortBy (fun s -> s.selector, s.session)
         | None -> []
 
-    let workspaceLabel columns (state: ClientSnapshot) =
+    let workspaceParts columns (state: ClientSnapshot) =
         let path = singleLine (ClientState.conversation state).workdir
         let trimmed = path.TrimEnd('/', '\\')
         let index = trimmed.LastIndexOfAny [| '/'; '\\' |]
@@ -289,17 +304,27 @@ module ClientChrome =
             ClientState.gitBranch state
             |> Option.map (singleLine >> abbreviate (min 16 (max 5 (columns / 6))) >> (+) "⌥ ")
 
-        [ if folder <> "" then
-              abbreviate (min 18 (max 6 (columns / 5))) folder
-          yield! Option.toList branch ]
-        |> String.concat " · "
+        abbreviate (min 18 (max 6 (columns / 5))) folder, branch
+
+    let workspaceLabel columns state =
+        let folder, branch = workspaceParts columns state
+        folder :: Option.toList branch |> List.filter ((<>) "") |> String.concat " · "
 
     let permissionLabel state =
         match ClientState.permissionMode None state with
         | SessionPermissionMode.Bypass -> "bypass permissions"
         | mode -> mode.key
 
-    let horizonSpans (palette: TerminalPalette) columns (pulseFrame: int) (showActivity: bool) (state: ClientSnapshot) =
+    let newLinesLabel (reader: TranscriptState) =
+        sprintf "↓ %d new lines · End" reader.LinesBelow
+
+    let internal horizonSegments
+        (palette: TerminalPalette)
+        columns
+        (pulseFrame: int)
+        (showActivity: bool)
+        (state: ClientSnapshot)
+        =
         let columns = max 0 columns
         let sep = " · "
         let conversation = ClientState.conversation state
@@ -392,20 +417,24 @@ module ClientChrome =
                   label
               | None -> () ]
 
+        let model = Some("horizon.model", ClientAction.OpenModelSettings)
+        let context = Some("horizon.context", ClientAction.OpenPanel PanelKind.Context)
+
         let metricParts =
-            [ yield! modelText |> Option.map (fun text -> StatusRole.Accent, text) |> Option.toList
-              yield!
-                  effortText
-                  |> Option.map (fun text -> StatusRole.Secondary, text)
-                  |> Option.toList
-              yield! pctText |> Option.map (fun text -> gaugeRole, text) |> Option.toList
-              yield! tokText |> Option.map (fun text -> gaugeRole, text) |> Option.toList ]
+            [ for text in Option.toList modelText do
+                  0, StatusRole.Accent, text, model
+              for text in Option.toList effortText do
+                  1, StatusRole.Secondary, text, None
+              for text in Option.toList pctText do
+                  2, gaugeRole, text, Some("horizon.usage", ClientAction.OpenPanel PanelKind.Context)
+              for text in Option.toList tokText do
+                  3, gaugeRole, text, Some("horizon.tokens", ClientAction.OpenPanel PanelKind.Context) ]
 
         let reader = state.interaction.reader state.readerKey
 
         let landmark =
             if not reader.Follow then
-                Some(sprintf "↓ %d new lines · End" reader.LinesBelow)
+                Some(newLinesLabel reader)
             elif showActivity && state.connected then
                 let timing = conversation.session |> Option.bind state.turnTimings.TryFind
 
@@ -435,23 +464,27 @@ module ClientChrome =
         let suffixSegments, suffixWidth =
             let candidates =
                 // Keep status and usage visible first when the labels compete for space.
-                [ yield! badgeParts |> List.mapi (fun index (role, text) -> index + 4, role, text)
+                [ yield! badgeParts |> List.mapi (fun index (role, text) -> index + 4, role, text, None)
                   yield!
                       metricParts
-                      |> List.mapi (fun index (role, text) -> index, role, text)
-                      |> List.sortBy (fun (index, _, _) ->
+                      |> List.sortBy (fun (index, _, _, _) ->
                           match index with
                           | 0 -> 0
                           | 2 -> 1
                           | 1 -> 2
                           | _ -> 3)
-                  yield! supportingParts |> List.mapi (fun index (role, text) -> index + 8, role, text)
+                  yield!
+                      supportingParts
+                      |> List.mapi (fun index (role, text) -> index + 8, role, text, None)
                   if columns >= 60 then
-                      yield! title |> Option.map (fun text -> 10, StatusRole.Primary, text) |> Option.toList ]
+                      yield!
+                          title
+                          |> Option.map (fun text -> 10, StatusRole.Primary, text, None)
+                          |> Option.toList ]
 
             let fitted, width =
                 (([], 0), candidates)
-                ||> List.fold (fun (parts, used) (index, role, text) ->
+                ||> List.fold (fun (parts, used) (index, role, text, action) ->
                     let added = TextWidth.measure text + (if used = 0 then 2 else TextWidth.measure sep)
 
                     if
@@ -461,7 +494,7 @@ module ClientChrome =
                               |> Option.map (fun label -> min (TextWidth.measure label + 2) (max 0 (columns - 12)))
                               |> Option.defaultValue 0)
                     then
-                        (index, (role, text)) :: parts, used + added
+                        (index, (role, text, action)) :: parts, used + added
                     else
                         parts, used)
 
@@ -470,13 +503,13 @@ module ClientChrome =
             else
                 let ordered = fitted |> List.sortBy fst |> List.map snd
 
-                [ yield StatusRole.Secondary, " "
+                [ yield StatusRole.Secondary, " ", None
                   for index, part in List.indexed ordered do
                       if index > 0 then
-                          yield StatusRole.Secondary, sep
+                          yield StatusRole.Secondary, sep, None
 
                       yield part
-                  yield StatusRole.Secondary, " " ],
+                  yield StatusRole.Secondary, " ", None ],
                 width
 
         let prefixSpans, prefixWidth =
@@ -494,7 +527,7 @@ module ClientChrome =
 
                 match ratioOpt with
                 | None ->
-                    [ Ui.span (String.replicate trackWidth emptyChar) (TerminalTheme.foreground palette.Hairline) ]
+                    [ Ui.decoration (String.replicate trackWidth emptyChar) (TerminalTheme.foreground palette.Hairline) ]
                 | Some r ->
                     let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
                     let fillChar = "▰"
@@ -520,15 +553,28 @@ module ClientChrome =
                             appendCell palette.Hairline emptyChar
 
                     acc
-                    |> Seq.map (fun (color, sb) -> Ui.span (sb.ToString()) (TerminalTheme.foreground color))
+                    |> Seq.map (fun (color, sb) -> Ui.decoration (sb.ToString()) (TerminalTheme.foreground color))
                     |> Seq.toList
             elif trackWidth > 0 then
-                [ Ui.span (String.replicate trackWidth "─") (TerminalTheme.foreground palette.Hairline) ]
+                [ Ui.decoration (String.replicate trackWidth "─") (TerminalTheme.foreground palette.Hairline) ]
             else
                 []
 
         let suffixSpans =
             suffixSegments
-            |> List.map (fun (role, text) -> Ui.span text (TerminalTheme.foreground (roleColor palette role)))
+            |> List.map (fun (role, text, action) ->
+                [ Ui.span text (TerminalTheme.foreground (roleColor palette role)) ], action)
 
-        prefixSpans @ trackSpans @ suffixSpans
+        [ if not prefixSpans.IsEmpty then
+              prefixSpans,
+              (if reader.Follow then
+                   None
+               else
+                   Some("horizon.latest", ClientAction.JumpToLatest))
+          if not trackSpans.IsEmpty then
+              trackSpans, (if ratioOpt.IsSome && trackWidth >= 4 then context else None)
+          yield! suffixSpans ]
+
+    let horizonSpans palette columns pulseFrame showActivity state =
+        horizonSegments palette columns pulseFrame showActivity state
+        |> List.collect fst

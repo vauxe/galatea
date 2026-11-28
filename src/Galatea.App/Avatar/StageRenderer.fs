@@ -5,7 +5,7 @@ open System.Numerics
 open System.Threading
 open Galatea.Terminal
 
-/// Adaptive rendering requires a hardware GPU. Errors propagate to the terminal lifecycle.
+/// Renderer errors propagate to the terminal lifecycle.
 module StageRenderer =
     let internal createAnimator model (motionProfile: string option) =
         let vmd, motion =
@@ -26,7 +26,6 @@ module StageRenderer =
             ?materialProfile: string,
             ?motionProfile: string,
             ?fontPath: string,
-            ?glyphMode: AvatarGlyphMode,
             ?bounds: Vector3 array
         ) =
         do
@@ -46,7 +45,6 @@ module StageRenderer =
                 ?gpu = gpu,
                 ?materialProfile = materialProfile,
                 ?fontPath = fontPath,
-                ?glyphMode = glyphMode,
                 ?bounds = bounds
             )
 
@@ -77,7 +75,7 @@ module StageRenderer =
             match previous with
             | Some old when
                 old.Composition <> state.Composition
-                || old.Mode <> state.Mode
+                || old.Visual <> state.Visual
                 || old.Time > state.Time
                 || isCameraJump old state
                 ->
@@ -88,6 +86,7 @@ module StageRenderer =
             animator.Evaluate state
 
         member _.Description = gpu.Description
+        member _.IsSoftware = gpu.IsSoftware
         member _.Anisotropy = gpu.Anisotropy
 
         member _.Reset() =
@@ -96,11 +95,6 @@ module StageRenderer =
                 previous <- None
                 animator.Reset()
                 gpu.Reset())
-
-        member _.SetGlyphMode(mode: AvatarGlyphMode) =
-            lock gate (fun () ->
-                check ()
-                gpu.SetGlyphMode mode)
 
         /// Transfers ownership to the caller, which must dispose the frame.
         member _.RenderFrame(state, columns, rows, ?cancellationToken: CancellationToken) =

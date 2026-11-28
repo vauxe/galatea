@@ -232,13 +232,14 @@ let private filter text =
     act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.SettingsFilter, text)))
     >> fst
 
-let private tryRenderedList (state: ClientSnapshot) dispatch =
+let private settingsLayout terminalLink (state: ClientSnapshot) dispatch =
     let panel = state.panel.Value
 
     let content =
         TerminalPanels.render
             dispatch
             (TerminalTheme.createForBackground None)
+            terminalLink
             state
             panel
             100
@@ -252,8 +253,22 @@ let private tryRenderedList (state: ClientSnapshot) dispatch =
           Width = 100
           Height = 35 }
 
-    let layout = UiLayout.arrange UiViewState.Empty "" content bounds bounds
-    let key = PanelControlKey.list panel.name PanelListSlot.SettingsFields
+    UiLayout.arrange UiViewState.Empty "" content bounds bounds
+
+let private settingsFooter link state =
+    let layout = settingsLayout link state ignore
+    let cells = CellBuffer(layout.Bounds.Width, layout.Bounds.Height)
+    let theme = TerminalTheme.theme (TerminalTheme.createForBackground None)
+    let path = System.Collections.Generic.HashSet<Arranged>(HashIdentity.Reference)
+
+    UiDraw.draw theme UiViewState.Empty "" path ValueNone theme.Text cells layout
+    |> ignore
+
+    cells.RowText(cells.Height - 1)
+
+let private tryRenderedList (state: ClientSnapshot) dispatch =
+    let layout = settingsLayout None state dispatch
+    let key = PanelControlKey.list state.panel.Value.name PanelListSlot.SettingsFields
 
     match UiLayout.tryFind (fun node -> node.Element.Key = key) layout with
     | Some { Element = { Node = ListBox spec } } -> Some spec
@@ -382,6 +397,299 @@ let private unitTests =
                   Expect.stringStarts spec.Items[0] title "the heading belongs to the matching group"
                   Expect.isEmpty spec.Dividers "a single group needs no dividers"
 
+          testCase "Config footer warns for automatic and explicit PMX images on remote or multiplexed terminals"
+          <| fun () ->
+              let state = configurationTab None
+              let choice = "↑↓ move · ←→/Enter change · / filter"
+              let subpage = "↑↓ move · Enter open · / filter"
+
+              let footer field display link =
+                  let prefs = state.preferences
+
+                  let options =
+                      { prefs.avatar.Value with
+                          Display = display }
+
+                  let selected, _ =
+                      act
+                          (ClientAction.OpenAvatarSettings field)
+                          { state with
+                              preferences = { prefs with avatar = Some options } }
+
+                  settingsFooter link selected
+
+              for link in [ "over SSH/Mosh"; "in tmux/screen" ] do
+                  for display, expected in
+                      [ AvatarDisplay.Auto, $"Auto uses chars %s{link}. Images may lag or fail to appear."
+                        AvatarDisplay.Kitty, $"Use chars %s{link}. Images may lag or fail to appear."
+                        AvatarDisplay.Sixel, $"Use chars %s{link}. Images may lag or fail to appear."
+                        (AvatarDisplay.Cell CellDisplay.Chars), choice
+                        (AvatarDisplay.Cell CellDisplay.Pixel), choice
+                        (AvatarDisplay.Cell CellDisplay.Braille), choice ] do
+                      Expect.stringContains
+                          (footer AvatarSettingField.Display display (Some link))
+                          expected
+                          "selected Display footer"
+
+                      Expect.stringContains
+                          (footer AvatarSettingField.Model display (Some link))
+                          subpage
+                          "moving to Model shows the subpage hint"
+
+                      Expect.stringContains
+                          (footer AvatarSettingField.Display display None)
+                          choice
+                          "local terminal shows the choice hint"
+
+              Expect.stringContains (settingsFooter None (filter "no matching setting" state)) subpage "empty list hint"
+
+          testCase "Config puts Companion color immediately after display"
+          <| fun () ->
+              let initial = configurationTab None
+
+              for color in StageColor.Ordered do
+                  let snapshot =
+                      { initial with
+                          preferences =
+                              { initial.preferences with
+                                  avatar = None
+                                  companion =
+                                      { CompanionOptions.defaults with
+                                          Display = CellDisplay.Pixel
+                                          Color = color } } }
+
+                  let spec = renderedList (filter "Companion" snapshot) ignore
+
+                  let display =
+                      spec.Items |> List.findIndex (fun row -> row.StartsWith("Companion display  "))
+
+                  let colorIndex = display + 1
+                  let displayColumn, _ = spec.ValueColumns[display] |> Option.get
+                  let colorColumn, _ = spec.ValueColumns[colorIndex] |> Option.get
+                  Expect.equal (spec.Items[display].Substring displayColumn) "‹ pixel ›" "display label"
+                  Expect.stringStarts spec.Items[colorIndex] "Companion color  " "row order"
+                  Expect.equal (spec.Items[colorIndex].Substring colorColumn) $"‹ %s{color.Key} ›" "color label"
+
+          testCase "Config shows Companion as inactive while a PMX model is set and restores its choices after Clear"
+          <| fun () ->
+              let state = configurationTab None
+
+              let companion =
+                  { Mode = CompanionMode.Character "deepseek"
+                    Display = CellDisplay.Braille
+                    Color = StageColor.Mono
+                    Emotes = false }
+
+              let configured =
+                  { state with
+                      preferences =
+                          { state.preferences with
+                              companion = companion }
+                      companionPacks = [ "deepseek" ] }
+
+              let character = PanelField.Companion CompanionSettingField.Character
+              let filtered = filter "Companion" configured
+              let events = ResizeArray<ClientAction>()
+              let spec = renderedList filtered events.Add
+              Expect.hasLength spec.Items 2 "only the Client heading and Companion remain"
+              let index = 1
+              let column, tone = spec.ValueColumns[index] |> Option.get
+
+              Expect.equal
+                  (spec.Items[index].Substring column)
+                  "inactive (3D set)"
+                  "inactive status is shown as the value"
+
+              Expect.equal tone ListValueTone.Muted "inactive status is muted"
+
+              spec.OnFocus index
+
+              let selected =
+                  events |> Seq.fold (fun current action -> act action current |> fst) filtered
+
+              let key =
+                  { panel = PanelKind.Settings
+                    slot = PanelListSlot.SettingsFields }
+
+              Expect.equal (selected.panel.Value.listSelections.TryFind key) (Some character.key) "Companion row key"
+
+              Expect.stringContains
+                  (settingsFooter None selected)
+                  "↑↓ move · Read only · / filter"
+                  "paused row has a read-only hint"
+
+              events.Clear()
+              spec.OnActivate index
+              Expect.isEmpty events "activating the paused row dispatches nothing"
+
+              let picker, _ = activateRow "Avatar model" (filter "Avatar model" configured)
+              let pending, effects = act (ClientAction.PathPicker PathPickerAction.Clear) picker
+
+              let restored =
+                  match effects with
+                  | [ ClientEffect.SavePreferences(operation, saved) ] ->
+                      Expect.isNone saved.avatar "Clear removes PMX"
+                      Expect.equal saved.companion companion "Clear preserves the companion preferences"
+
+                      ClientTransition.update (ClientEvent.PreferencesSaved(operation, Ok())) pending
+                      |> fst
+                  | _ -> failtestf "Expected a preference save, got %A" effects
+
+              let restored = filter "Companion" restored
+              let spec = renderedList restored ignore
+
+              for label, value in
+                  [ "Companion", "‹ deepseek ›"
+                    "Companion display", "‹ braille ›"
+                    "Companion color", "‹ mono ›"
+                    "Companion emotes", "‹ off ›" ] do
+                  let index = spec.Items |> List.findIndex (fun row -> row.StartsWith(label + "  "))
+                  let column, tone = spec.ValueColumns[index] |> Option.get
+                  Expect.equal (spec.Items[index].Substring column) value label
+                  Expect.equal tone ListValueTone.SecondaryAccent "restored row is editable"
+
+              let off =
+                  { restored with
+                      preferences =
+                          { restored.preferences with
+                              companion =
+                                  { companion with
+                                      Mode = CompanionMode.Off } } }
+
+              Expect.hasLength (renderedList off ignore).Items 2 "Off also hides the dependent choices"
+
+              let expectBlocked field snapshot =
+                  let next, effects =
+                      act (ClientAction.StepSetting(PanelField.Companion field, 1)) snapshot
+
+                  Expect.isEmpty effects "hidden or read-only rows cannot save"
+                  Expect.equal next.preferences snapshot.preferences "blocked edit preserves preferences"
+
+              expectBlocked CompanionSettingField.Character configured
+
+              for field in
+                  [ CompanionSettingField.Display
+                    CompanionSettingField.Color
+                    CompanionSettingField.Emotes ] do
+                  expectBlocked field configured
+                  expectBlocked field off
+
+              let pending, effects = act (ClientAction.StepSetting(character, 1)) off
+
+              let restoredFromOff =
+                  match effects with
+                  | [ ClientEffect.SavePreferences(id, _) ] ->
+                      ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) pending |> fst
+                  | _ -> failtestf "Expected an Off-to-Auto save, got %A" effects
+
+              let spec = renderedList restoredFromOff ignore
+              Expect.hasLength spec.Items 5 "Auto makes all companion rows editable again"
+              Expect.equal restoredFromOff.preferences.companion.Color StageColor.Mono "Off preserves color"
+
+          testCase "hidden stage preference edits share admission and merge only on the matching successful reply"
+          <| fun () ->
+              let initial =
+                  ClientState.create (Galatea.App.TestPaths.absolutePath "/project") "first"
+
+              let edit change =
+                  act (ClientAction.EditStagePreferences change)
+
+              let display = StagePreferenceEdit.SetCompanionDisplay CellDisplay.Pixel
+              let color = StagePreferenceEdit.ToggleColor
+
+              let stage =
+                  act (ClientAction.EnableCompanion initial.preferences.companion) initial |> fst
+
+              let hidden = act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) stage |> fst
+
+              let start change snapshot =
+                  match edit change snapshot with
+                  | pending, [ ClientEffect.SavePreferences(id, preferences) ] -> pending, id, preferences
+                  | _, effects -> failtestf "Expected one save, got %A" effects
+
+              for snapshot, change in [ stage, color; hidden, StagePreferenceEdit.CyclePmxDisplay ] do
+                  let _, effects = edit change snapshot
+                  Expect.isEmpty effects "only the active hidden stage admits its own shortcuts"
+
+              let saving, id, requested = start display hidden
+              Expect.equal saving.preferences hidden.preferences "preferences wait for disk"
+              Expect.equal saving.interaction.avatar hidden.interaction.avatar "stage waits for disk"
+              Expect.equal requested.companion.Display CellDisplay.Pixel "effect contains the selected geometry"
+
+              let loaded, effects =
+                  ClientTransition.update (ClientEvent.PreferencesLoaded(Ok requested)) hidden
+
+              Expect.equal effects [ ClientEffect.ReloadCompanionPacks ] "loading preferences rediscovers packs"
+              Expect.equal loaded.preferences requested "loading commits persisted options"
+
+              Expect.equal
+                  (loaded.interaction.avatar |> Option.map _.display)
+                  (Some(StageDisplay.Companion CellDisplay.Pixel))
+                  "loading synchronizes an already active companion"
+
+
+              let blocked, effects = edit color saving
+              Expect.isEmpty effects "color shortcut is consumed during display save"
+              Expect.equal blocked.preferencesPending saving.preferencesPending "same pending operation"
+
+              let _, effects = act (ClientAction.StepSetting(PanelField.Notifications, 1)) blocked
+              Expect.isEmpty effects "Config also waits for the shortcut"
+
+              let failed, effects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(id, Error "disk full")) blocked
+
+              Expect.isEmpty effects "failure never applies preferences"
+              Expect.isNone failed.preferencesPending "failure releases admission"
+              Expect.equal failed.interaction.avatar hidden.interaction.avatar "failure preserves live display"
+              Expect.equal failed.notice (Some "disk full") "existing preference notice is visible"
+
+              let retrying, retry, _ = start display failed
+
+              let stale, effects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) retrying
+
+              Expect.isEmpty effects "stale success has no effects"
+              Expect.equal stale.preferencesPending retrying.preferencesPending "stale success cannot settle a retry"
+
+              let intervening =
+                  stale
+                  |> (act (ClientAction.Avatar(AvatarAction.Orbit(0.2f, 0.1f))) >> fst)
+                  |> (act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) >> fst)
+
+              let applied, effects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(retry, Ok())) intervening
+
+              Expect.isEmpty effects "shortcut applies without rediscovering companion packs"
+              Expect.equal applied.preferences requested "matching success commits requested preferences"
+
+              Expect.equal
+                  applied.interaction.avatar
+                  (intervening.interaction.avatar
+                   |> Option.map (fun stage ->
+                       { stage with
+                           display = StageDisplay.Companion CellDisplay.Pixel }))
+                  "success merges only display into the live stage"
+
+              let duplicate, effects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(retry, Error "duplicate")) applied
+
+              Expect.isEmpty effects "duplicate reply has no effects"
+              Expect.equal duplicate.feedback applied.feedback "duplicate failure reports nothing"
+
+              let visibleConfig, _ =
+                  hidden
+                  |> act ClientAction.Escape
+                  |> fst
+                  |> act (ClientAction.StepSetting(PanelField.Notifications, 1))
+
+              let pending =
+                  visibleConfig |> act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) |> fst
+
+              let blocked, effects = edit color pending
+              Expect.isEmpty effects "shortcut waits for Config"
+              Expect.equal blocked.preferencesPending visibleConfig.preferencesPending "Config retains the save"
+
+
           testCase "Config filters all visible scopes and hides fields that do not apply"
           <| fun () ->
               let state = configurationTab (Some ProviderKind.ChatGpt)
@@ -398,8 +706,21 @@ let private unitTests =
               Expect.isEmpty (rows state "motion") "Motion does not appear in Config"
 
               let avatarRows = renderedList (filter "Avatar" state) ignore
-              Expect.equal avatarRows.Items.Length 3 "the Avatar heading has two settings"
-              Expect.isTrue (contains "Avatar display" avatarRows.Items) "a configured avatar exposes Display"
+              Expect.equal avatarRows.Items.Length 4 "the Avatar heading has three settings"
+
+              let displayIndex =
+                  avatarRows.Items |> List.findIndex (fun row -> row.Contains "Avatar display")
+
+              Expect.stringContains avatarRows.Items[displayIndex + 1] "Avatar color" "color is directly below display"
+              Expect.stringContains avatarRows.Items[displayIndex + 1] "‹ color ›" "default color choice"
+
+              let _, effects = activateRow "Avatar color" (filter "Avatar color" state)
+
+              match effects with
+              | [ ClientEffect.SavePreferences(_, saved) ] ->
+                  Expect.equal saved.avatar.Value.Color StageColor.Mono "color steps to Mono"
+                  Expect.equal saved.companion state.preferences.companion "PMX preserves Companion options"
+              | _ -> failtestf "Expected a preference save, got %A" effects
 
               let models = rows state "MoDeL"
 
@@ -432,6 +753,7 @@ let private unitTests =
               Expect.isTrue (contains "Avatar model" avatarRows) "model remains available"
 
               Expect.isFalse (contains "Avatar display" avatarRows) "Display requires an avatar model"
+              Expect.isFalse (contains "Avatar color" avatarRows) "Color requires an avatar model"
 
           testCase "activating closed choices cycles forward without opening an editor"
           <| fun () ->
@@ -446,7 +768,10 @@ let private unitTests =
 
               match preferences with
               | [ ClientEffect.SavePreferences(_, saved) ] ->
-                  Expect.equal saved.avatar.Value.Display AvatarDisplay.Chars "Display steps from Auto to Chars"
+                  Expect.equal
+                      saved.avatar.Value.Display
+                      (AvatarDisplay.Cell CellDisplay.Chars)
+                      "Display steps from Auto to Chars"
               | _ -> failtestf "Expected a preference save, got %A" preferences
 
               match sent effects |> snd with

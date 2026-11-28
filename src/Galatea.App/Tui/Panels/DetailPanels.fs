@@ -6,6 +6,13 @@ open Galatea.Terminal
 open PanelControls
 
 module internal DetailPanels =
+    let private choiceStep frame field direction step =
+        renderButton
+            frame
+            (PanelButton.StepChoice(field, direction))
+            (if direction < 0 then "‹" else "›")
+            (step direction)
+
     let quickSetup (frame: PanelRenderFrame) settings (dialect: Galatea.App.Common.ProviderKind) =
         let dispatch = renderDispatch frame
         let panel = frame.panel
@@ -59,34 +66,50 @@ module internal DetailPanels =
 
         let status, ready = QuickSetup.credentialStatus panel dialect settings
 
-        [ row "Dialect" dialectControl
-          entry SettingField.Provider "Provider name" ""
-          entry SettingField.Model "Model ID" "Enter a model ID"
+        [ let field = DetailFieldId.Provider ProviderField.Kind
+
+          yield
+              row
+                  "Dialect"
+                  (Ui.horizontal
+                      [ choiceStep frame field -1 step
+                        dialectControl
+                        choiceStep frame field 1 step ])
+
+          yield entry SettingField.Provider "Provider name" ""
+          yield entry SettingField.Model "Model ID" "Enter a model ID"
+
           if dialect = Galatea.App.Common.ProviderKind.ChatGpt then
-              entry SettingField.AuthFile "Auth file" "Default ChatGPT registration"
+              yield entry SettingField.AuthFile "Auth file" "Default ChatGPT registration"
           else
-              entry SettingField.KeyEnvironment "API key variable" "Environment variable name"
-          Ui.spans
-              Wrap
-              [ [ Ui.span
-                      status
-                      (TerminalTheme.foreground (
-                          if ready then
-                              frame.palette.Muted
-                          else
-                              frame.palette.Attention
-                      )) ] ]
+              yield entry SettingField.KeyEnvironment "API key variable" "Environment variable name"
+
+          yield
+              Ui.spans
+                  Wrap
+                  [ [ Ui.span
+                          status
+                          (TerminalTheme.foreground (
+                              if ready then
+                                  frame.palette.Muted
+                              else
+                                  frame.palette.Attention
+                          )) ] ]
+
           if dialect <> Galatea.App.Common.ProviderKind.ChatGpt then
-              entry
-                  SettingField.BaseUrl
-                  "Base URL"
-                  (if dialect = Galatea.App.Common.ProviderKind.OpenAiCompat then
-                       "Required endpoint URL"
-                   else
-                       "Provider default")
-          buttons
-              [ renderButton frame PanelButton.Save "Save & use model" save
-                renderButton frame PanelButton.Cancel "Cancel" (renderClose frame) ] ]
+              yield
+                  entry
+                      SettingField.BaseUrl
+                      "Base URL"
+                      (if dialect = Galatea.App.Common.ProviderKind.OpenAiCompat then
+                           "Required endpoint URL"
+                       else
+                           "Provider default")
+
+          yield
+              buttons
+                  [ renderButton frame PanelButton.Save "Save & use model" save
+                    renderButton frame PanelButton.Cancel "Cancel" (renderClose frame) ] ]
 
     let private action frame value =
         renderDispatch frame (ClientAction.Detail value)
@@ -123,10 +146,20 @@ module internal DetailPanels =
                 let next, _ = choices[(selected + delta + choices.Length) % choices.Length]
                 renderChangePage frame (PanelAction.SetFieldText(key, next))
 
+            let previous = choiceStep frame field.id -1 step
+            let following = choiceStep frame field.id 1 step
+
+            let available =
+                max 0 (frame.width - UiMeasure.width previous - UiMeasure.width following)
+
+            let labelWidth = min (min 28 (max 14 (frame.width / 3))) (max 0 (available - 5))
+            let valueWidth = min (max 5 (TextWidth.measure label)) (available - labelWidth)
+
             Ui.horizontal
-                [ text field.label |> Ui.fixedWidth (min 28 (max 14 (frame.width / 3)))
+                [ text field.label |> Ui.fixedWidth labelWidth
+                  previous
                   Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground frame.palette.SecondaryAccent) ] ]
-                  |> Ui.fixedWidth (max 5 (TextWidth.measure label))
+                  |> Ui.fixedWidth valueWidth
                   |> Ui.focusable
                   |> Ui.key (PanelControlKey.button frame.panel.name (PanelButton.CycleChoice field.id))
                   |> Ui.bind (fun bindings ->
@@ -139,7 +172,8 @@ module internal DetailPanels =
 
                       bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
                       bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
-                  text "  ←/→ switch" |> Ui.fillWidth ]
+                  following
+                  Ui.empty |> Ui.fillWidth ]
             |> Ui.fixedHeight 1
 
     let private form (frame: PanelRenderFrame) visible (fields: DetailFieldSpec list) actions =

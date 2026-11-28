@@ -215,12 +215,43 @@ let private withClientPreferences preferences check =
 
 let private withClient check = withClientPreferences None check
 
+let private landingClickTest name startingFocus draft =
+    testCaseTask name
+    <| fun () ->
+        withClientAtWithSettings SettingsFixtures.unconfigured (Path.GetTempPath()) None (fun view _ _ _ _ token ->
+            task {
+                do! view.WaitFor("Press Enter or /setup", token)
+                do! view.TabToMetric(startingFocus, token)
+                let! bounds = view.WaitForBounds("conversation", token)
+                let x, y = bounds.X + 1, bounds.Y + 1
+                view.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                do! view.WaitForFocusedMetric(ComposerControl.Editor.key, token)
+
+                if draft <> "" then
+                    view.Push draft
+                    do! view.WaitForEditorCursor(draft.Length, token)
+
+                    Expect.equal
+                        (view.FocusedEditor |> Option.map fst)
+                        (Some draft)
+                        "click routes typing to the composer"
+
+                view.Push "\r"
+                do! view.WaitFor("◇ Quick setup", token)
+            })
+
 let tests =
     testList
         "client journeys"
         [ testList
               "integration"
-              [ testCaseTask
+              [ landingClickTest
+                    "landing click from the composer keeps Enter on Quick Setup"
+                    ComposerControl.Editor.key
+                    ""
+                landingClickTest "landing click from Details returns Enter to the composer" "footer.details" ""
+                landingClickTest "landing click accepts the typed /setup command" "footer.details" "/setup"
+                testCaseTask
                     "Profiles opens from slash commands and saves a multiline prompt with standard terminal keys"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
@@ -367,9 +398,7 @@ let tests =
 
                             do! presentation.WaitFor("Filter history…", cancellation) |> waitUnit
 
-                            do!
-                                presentation.WaitFor("↑↓ select · Enter use · Esc cancel", cancellation)
-                                |> waitUnit
+                            do! presentation.WaitFor("↑↓ select · Enter use", cancellation) |> waitUnit
 
                             let! sheet = presentation.WaitForBounds("compact.dock", cancellation)
                             let! editor = presentation.WaitForBounds(ComposerControl.Editor.key, cancellation)
@@ -916,7 +945,8 @@ let tests =
                                     do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
                                     let helpKey = PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)
                                     let! wide = presentation.WaitForBounds(helpKey, cancellation)
-                                    Expect.equal wide.Height 4 "wide shortcuts use three columns"
+                                    Expect.equal wide.Height 12 "wide shortcuts use a single list"
+                                    do! presentation.WaitFor("[Esc Close]", cancellation) |> waitUnit
 
                                     Expect.isSome
                                         (presentation.Bounds ComposerControl.Editor.key)
@@ -925,9 +955,13 @@ let tests =
                                     presentation.Resize(60, 24)
 
                                     do!
-                                        eventually presentation cancellation "two-column shortcut tray" (fun () ->
-                                            presentation.Bounds helpKey
-                                            |> Option.exists (fun bounds -> bounds.Height = 6))
+                                        eventually
+                                            presentation
+                                            cancellation
+                                            "single-column shortcut tray after resize"
+                                            (fun () ->
+                                                presentation.Bounds helpKey
+                                                |> Option.exists (fun bounds -> bounds.Height = 12))
 
                                     presentation.Resize(40, 12)
 
@@ -938,7 +972,7 @@ let tests =
                                             "compact scrollable shortcut tray"
                                             (fun () ->
                                                 presentation.Bounds helpKey
-                                                |> Option.exists (fun bounds -> bounds.Height = 5))
+                                                |> Option.exists (fun bounds -> bounds.Height = 4))
 
                                     presentation.Push(String.replicate 8 "\u001b[B")
                                     do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit

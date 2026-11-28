@@ -181,7 +181,8 @@ let private integration =
 
                   let configured: AvatarOptions =
                       { Model = Path.Combine(root, "character.pmx")
-                        Display = AvatarDisplay.Kitty }
+                        Display = AvatarDisplay.Kitty
+                        Color = StageColor.Color }
 
                   let prefs: ClientPreferences =
                       { ClientPreferences.defaults with

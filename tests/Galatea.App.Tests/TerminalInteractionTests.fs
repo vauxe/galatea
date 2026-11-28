@@ -51,11 +51,15 @@ type TestFocus = { MetricName: string; Bounds: Rect }
 
 /// A terminal in memory for the real client: input is pushed as text and
 /// output is applied to a virtual screen, as a terminal would draw it.
-type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte) =
+type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte, ?kitty: bool, ?sixel: bool) =
     let device =
-        match background with
-        | Some color -> TestTerminalDevice(defaultArg width 80, defaultArg height 24, background = color)
-        | None -> TestTerminalDevice(defaultArg width 80, defaultArg height 24)
+        TestTerminalDevice(
+            defaultArg width 80,
+            defaultArg height 24,
+            ?background = background,
+            ?kitty = kitty,
+            ?sixel = sixel
+        )
 
     let mutable app: UiApp option = None
 
@@ -1536,6 +1540,8 @@ let tests =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         ui.FocusChanged <- fun focused -> (if focused then gained else lost).TrySetResult() |> ignore
+                        let mutable activity = 0
+                        ui.UserActivity <- fun () -> Interlocked.Increment(&activity) |> ignore
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                         let running = ui.RunAsync deadline.Token
 
@@ -1572,7 +1578,9 @@ let tests =
 
                                         Expect.isTrue
                                             ui.WindowFocused
-                                            "input wakes the UI during the attention cooldown"
+                                            "focus-in reaches the UI during the attention cooldown"
+
+                                        Expect.equal (Volatile.Read(&activity)) 0 "focus reports are not user activity"
 
                                         do!
                                             waitUntil

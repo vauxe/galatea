@@ -1301,12 +1301,10 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
 
     /// Parse only when a code-copy action is requested. Cursor positions are
     /// source offsets, so display decoration and wrapping do not affect lookup.
-    member this.CodeBlockAtCursor =
-        let current = this.Current
-
-        match current.cursor with
+    member private this.CodeBlockAt(position) =
+        match position with
         | Some(TranscriptPosition.Text position) ->
-            TranscriptSnapshot.findEntry current position.entryId
+            this.Entry position.entryId
             |> Option.filter (fun entry -> entry.kind <> UserMessage && entry.kind <> Shell)
             |> Option.bind (fun entry ->
                 let parsed = TranscriptMarkdown.parse entry.text
@@ -1338,6 +1336,24 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
 
                 parsed |> Seq.tryPick find)
         | _ -> None
+
+    member this.CodeBlockAtCursor = this.CodeBlockAt(this.Cursor)
+
+    member internal this.CodeHeaderSource(line) =
+        let current = this.Read
+        let index = current.top + line
+
+        match Array.tryItem index current.rows, Array.tryItem (index + 1) current.rows with
+        | Some header, Some code when header.style = CodeHeader && code.style = Code && code.entryId = header.entryId ->
+            Some
+                { entryId = code.entryId
+                  offset = code.sourceStart }
+        | _ -> None
+
+    member internal this.CopyCodeAtHeader(line) =
+        this.CodeHeaderSource(line)
+        |> Option.map TranscriptPosition.Text
+        |> this.CodeBlockAt
 
     member this.Bookmark() = TranscriptSnapshot.bookmark this.Read
 

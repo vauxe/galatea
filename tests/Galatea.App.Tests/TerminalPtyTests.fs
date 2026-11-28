@@ -535,6 +535,7 @@ let private run setupOnly () =
                 Path.GetFileName(repository.TrimEnd(Path.DirectorySeparatorChar))
                 |> Option.ofObj
                 |> Option.defaultWith (fun () -> failtest "Repository path has no directory name.")
+                |> ClientChrome.abbreviate 18
 
             Expect.isGreaterThan backgroundSearch 0 "the real console adapter queried its host background"
             Expect.isFalse (screen.Contains "New session") "the draft has no placeholder session title"
@@ -771,6 +772,7 @@ let private run setupOnly () =
 
                         let ready =
                             rows.Length >= 18
+                            && rows[17].Contains "Enter queue"
                             && (composerY |> Option.exists (fun y -> y > 0 && rows[y - 1].Contains "fake"))
                             && not (rows |> Array.exists isComposerBorder)
 
@@ -1409,7 +1411,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     (fun () -> screen.Clipboard = [ "reply selection marker"; "reply " ] && sent ())
                     "drag release copies selected text"
 
-                mouse 2 1 'M'
+                clickTextButton 0 "Copy selection"
 
                 until
                     (fun () ->
@@ -1552,10 +1554,10 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let top = configTop ()
             write "/model"
-            until (fun () -> screen.Contains "Esc clear") "inline Config filter"
+            until (fun () -> screen.Contains "[Esc Clear filter]") "inline Config filter"
             Expect.equal (configTop ()) top "filter preserves sheet geometry"
-            write "\u001b"
-            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "Escape restores list"
+            clickTextButton 0 "Esc Clear filter"
+            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "Escape button restores list"
             write "\r"
             until (fun () -> screen.Contains "Enter apply to chat") "SessionOnly model picker"
 
@@ -1596,7 +1598,11 @@ let private runKeyboardWorkflow remoteClipboard () =
                 "budget returns to Config"
 
             write "\u001b"
-            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "clear retained filter"
+
+            until
+                (fun () -> screen.Contains "◇ Config" && not (screen.Contains "[Esc Clear filter]"))
+                "clear retained filter"
+
             write "\u001b"
 
             until
@@ -1606,7 +1612,11 @@ let private runKeyboardWorkflow remoteClipboard () =
                 "root Config restores the child's filter"
 
             write "\u001b"
-            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "clear child filter"
+
+            until
+                (fun () -> screen.Contains "◇ Config" && not (screen.Contains "[Esc Clear filter]"))
+                "clear child filter"
+
             write "\u001b"
             until (fun () -> not (screen.Contains "◇ Config")) "Config closes"
             write "/status\r"
@@ -1631,13 +1641,22 @@ let private runKeyboardWorkflow remoteClipboard () =
                     do! send (Notification.History(text "id" query, HistoryReply.Context breakdown))
 
                     until
-                        (fun () -> screen.Contains "◇ Context" && screen.Contains "42%" && screen.Contains "25%")
-                        "context tab displays input usage and cache hit rate"
+                        (fun () -> screen.Contains "◇ Context · 42%" && screen.Contains "Session spend")
+                        "context tab displays input usage and stacked session spend"
+
+                    write "\u001b[6~"
+
+                    until
+                        (fun () -> screen.Contains "Cache hit" && screen.Contains "25%")
+                        "scroll to total cache hit rate"
 
                     Expect.equal
                         (screen.Contains "Estimated prior-input shortfall")
                         audit.IsSome
                         "audit appears only with recorded usage"
+
+                    write "\u001b[5~"
+                    until (fun () -> screen.Contains "reserved output") "scroll back to the context meter"
                 }
 
             write "\u001b"
@@ -1672,14 +1691,14 @@ let private runKeyboardWorkflow remoteClipboard () =
                 )
 
             Expect.isTrue (screen.Contains "cache 75%") "latest turn hit fraction"
-            write "c"
+            clickTextButton 0 "Compact"
 
             let! compact =
                 expectRequest "compact from Context" (fun request ->
                     text "kind" request = "control" && text "control" request = "compact")
 
             do! send (Notification.Accepted(text "id" compact, "main-session", "compact", 0L))
-            write "t"
+            clickTextButton 0 "Tools"
 
             let! capabilities =
                 expectRequest "manage tools from Context" (fun request ->

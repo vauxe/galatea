@@ -254,3 +254,18 @@ module internal CommandSuggestions =
                     None
                 else
                     Some completion
+
+    let setupEnterEligible state =
+        let conversation = ClientState.conversation state
+
+        ClientState.modelUnconfigured state
+        && state.activeChannel.IsNone
+        && conversation.session.IsNone
+        && (ClientState.composerEditor state).Length = 0
+        && conversation.attachments.IsEmpty
+        && (state.interaction.attachmentRead
+            |> Option.forall (fun read -> read.target <> state.selected || read.discard))
+        && not (ClientState.shellMode state)
+        && state.panel.IsNone
+        && not (ClientState.omniPaletteVisible state)
+        && (slash state).IsNone

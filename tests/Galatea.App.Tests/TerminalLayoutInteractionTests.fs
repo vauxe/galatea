@@ -250,7 +250,7 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! waitFor presentation "Message Galatea" cancellation.Token
-                                        presentation.Push(String.replicate 37 "x")
+                                        presentation.Push(String.replicate 31 "x")
                                         do! waitFor presentation "Enter send" cancellation.Token
 
                                         do!
@@ -336,7 +336,7 @@ let tests =
 
                                             Expect.equal
                                                 (presentation.FocusedEditor |> Option.map fst)
-                                                (Some(String.replicate 38 "x"))
+                                                (Some(String.replicate 32 "x"))
                                                 "navigation and resizing preserve the unsent draft"
 
                                         return ()

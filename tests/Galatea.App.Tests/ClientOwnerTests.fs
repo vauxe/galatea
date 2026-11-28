@@ -6,6 +6,7 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -13,7 +14,7 @@ open Galatea.Tui.TerminalClientRuntime
 open Galatea.TestSupport
 
 /// Exercise resource admission through the same event loop that owns input and frames.
-type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
+type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
     let peer = new ClientConnectionFixture()
     let lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
     let reconnect = new SemaphoreSlim(0, 1)
@@ -23,7 +24,8 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
     let owner =
         ClientRun(
             terminal.Device,
-            (fun _ text _ -> Task.FromResult(copy text |> Result.map (fun () -> ClipboardDelivery.Native))),
+            (fun _ text _ ->
+                Task.FromResult(copy text |> Result.map (fun () -> defaultArg delivery ClipboardDelivery.Native))),
             preferencesPath,
             "/private/tmp",
             "source",
@@ -102,9 +104,9 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
 let private completion () =
     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-let tests =
+let private integrationTests =
     testList
-        "client owner/integration"
+        "integration"
         [ testCaseTask "clipboard output pipe IOException cannot replace the helper result"
           <| fun () ->
               task {
@@ -268,6 +270,43 @@ let tests =
                   do! shown "Avatar model"
               }
 
+          testCase "the owner transition preserves a hidden PMX stage on a failed color save"
+          <| fun () ->
+              let options =
+                  AvatarSettingFields.defaultsForModel (Path.Combine(Path.GetTempPath(), "avatar.pmx"))
+
+              let initial =
+                  { ClientState.create (Path.GetTempPath()) "source" with
+                      preferences =
+                          { ClientPreferences.defaults with
+                              avatar = Some options } }
+
+              let act action state =
+                  ClientTransition.update (ClientEvent.Act action) state |> fst
+
+              let stage =
+                  initial
+                  |> act (ClientAction.EnableAvatar options)
+                  |> act (ClientAction.Avatar(AvatarAction.SetUiHidden true))
+                  |> act (ClientAction.Avatar(AvatarAction.Orbit(0.2f, 0.1f)))
+
+              match
+                  ClientTransition.update
+                      (ClientEvent.Act(ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor))
+                      stage
+              with
+              | pending, [ ClientEffect.SavePreferences(id, saved) ] ->
+                  Expect.equal saved.avatar.Value.Color StageColor.Mono "requested color"
+
+                  let failed, effects =
+                      ClientTransition.update (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
+
+                  Expect.isEmpty effects "render worker remains in place"
+                  Expect.equal failed.interaction.avatar stage.interaction.avatar "stage state is untouched"
+                  Expect.equal failed.preferences stage.preferences "preference changes require a successful write"
+                  Expect.equal failed.notice (Some "disk full") "error reaches the hidden stage"
+              | _, effects -> failtestf "Expected a preference save, got %A" effects
+
           testCaseTask "unexpected preference save failures release the pending edit and allow retry"
           <| fun () ->
               task {
@@ -298,7 +337,16 @@ let tests =
                       let! id =
                           client.Invoke(fun run ->
                               run.Act(ClientAction.StepSetting(PanelField.Notifications, 1))
-                              run.State.preferencesPending.Value.operation)
+                              let pending = run.State.preferencesPending.Value
+
+                              run.Act(ClientAction.StepSetting(PanelField.Notifications, -1))
+
+                              Expect.equal
+                                  run.State.preferencesPending
+                                  (Some pending)
+                                  "only the admitted save owns settlement"
+
+                              pending.operation)
 
                       do!
                           waitUntil
@@ -560,3 +608,210 @@ let tests =
                       (recovered.feedback.conditions.ContainsKey(FeedbackOwner.Local(target, ClientOperation.Copy)))
                       "retry clears only its own failure"
               } ]
+
+
+let private copyTests =
+    let input final button x y =
+        sprintf "\u001b[<%d;%d;%d%c" button (x + 1) (y + 1) final
+
+    let click (terminal: TerminalInteractionTests.TestPresentation) (bounds: Rect) =
+        terminal.Push(input 'M' 0 bounds.X bounds.Y + input 'm' 0 bounds.X bounds.Y)
+
+    let failFrameCopy (terminal: TerminalInteractionTests.TestPresentation) token =
+        task {
+            let source = "Galatea"
+            do! terminal.WaitFor("◇ Galatea", token)
+
+            let x, y =
+                terminal.Screen.Split('\n')
+                |> Array.mapi (fun y row -> row.IndexOf(source, StringComparison.Ordinal), y)
+                |> Array.find (fun (x, _) -> x >= 0)
+
+            terminal.Push(input 'M' 0 x y + input 'm' 0 (x + source.Length - 1) y)
+            let! _ = terminal.WaitForBounds("copy.frame.retry", token)
+            return source
+        }
+
+    testList
+        "unit"
+        [ testCaseTask "the hidden-stage Retry copy sends the captured text and keeps the UI hidden"
+          <| fun () ->
+              task {
+                  let copies = ConcurrentQueue<string>()
+
+                  use client =
+                      new ClientOwner(
+                          (fun text ->
+                              copies.Enqueue text
+
+                              if copies.Count = 1 then
+                                  Error "Test clipboard failed."
+                              else
+                                  Ok()),
+                          delivery = ClipboardDelivery.Terminal
+                      )
+
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let terminal = client.Terminal
+                  let! source = failFrameCopy terminal deadline.Token
+                  let! failed = client.Snapshot()
+
+                  Expect.equal
+                      (failed.interaction.frameCopyRetry |> Option.map snd)
+                      (Some source)
+                      "exact text survives failure"
+
+                  do!
+                      client.Invoke(fun run ->
+                          run.Act(ClientAction.EnableCompanion CompanionOptions.defaults)
+                          run.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
+
+                  do! terminal.WaitFor("[Esc show UI]", deadline.Token)
+                  let! retry = terminal.WaitForBounds("copy.frame.retry", deadline.Token)
+                  click terminal retry
+                  do! terminal.WaitForNoBounds("copy.frame.retry", deadline.Token)
+                  let! settled = client.Snapshot()
+                  Expect.isTrue settled.interaction.avatar.Value.uiHidden "retry preserves the hidden stage"
+                  Expect.equal (copies.ToArray()) [| source; source |] "the retry sends the same text once"
+              }
+
+          testCaseTask "Escape, selection copy, and retry stay clickable on a twenty-column panel"
+          <| fun () ->
+              task {
+                  let copies = ConcurrentQueue<string>()
+
+                  use client =
+                      new ClientOwner(fun text ->
+                          copies.Enqueue text
+
+                          if copies.Count = 1 then
+                              Error "Test clipboard failed."
+                          else
+                              Ok())
+
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let token = deadline.Token
+                  let terminal = client.Terminal
+                  let! source = failFrameCopy terminal token
+                  terminal.Resize(20, 24)
+                  do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel PanelKind.Rename))
+
+                  let editor = PanelControlKey.entry PanelKind.Rename PanelField.SessionTitle
+                  do! terminal.WaitForFocusedMetric(editor, token)
+                  terminal.Push("sample\u001b[1;2H")
+                  let! selection = terminal.WaitForBounds(editor + ":copy-selection", token)
+                  let! retry = terminal.WaitForBounds("copy.frame.retry", token)
+                  let! escape = terminal.WaitForBounds("rename:escape", token)
+
+                  for label, bounds in [ "[Esc Close]", escape; "[Copy selection]", selection; "[Retry copy]", retry ] do
+                      let row = terminal.Screen.Split('\n')[bounds.Y]
+                      Expect.equal (row.Substring(bounds.X, label.Length)) label "the whole control fits on screen"
+
+                  click terminal retry
+                  do! terminal.WaitForNoBounds("copy.frame.retry", token)
+                  let! selection = terminal.WaitForBounds(editor + ":copy-selection", token)
+                  click terminal selection
+
+                  do!
+                      waitUntil
+                          (TimeSpan.FromSeconds 3.)
+                          (fun _ -> Task.FromResult(copies.Count = 3))
+                          "selection copy reaches the clipboard"
+
+                  let! escape = terminal.WaitForBounds("rename:escape", token)
+                  click terminal escape
+                  do! terminal.WaitForNoBounds("rename:escape", token)
+
+                  Expect.sequenceEqual
+                      copies
+                      [ source; source; "sample" ]
+                      "both copy controls work from their visible cells"
+              }
+
+          testCaseTask
+              "panel editor drag and double click copy, and the selection button works after keyboard selection"
+          <| fun () ->
+              task {
+                  let copies = ConcurrentQueue<string>()
+
+                  use client =
+                      new ClientOwner(fun text ->
+                          copies.Enqueue text
+
+                          if copies.Count = 1 then
+                              Error "Test clipboard failed."
+                          else
+                              Ok())
+
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let terminal = client.Terminal
+                  let key = PanelControlKey.entry PanelKind.Rename PanelField.SessionTitle
+                  let copyKey = key + ":copy-selection"
+
+                  do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel PanelKind.Rename))
+                  do! terminal.WaitForFocusedMetric(key, deadline.Token)
+                  terminal.Push "alpha beta"
+                  do! terminal.WaitForEditorCursor(10, deadline.Token)
+                  let! entry = terminal.WaitForBounds(key, deadline.Token)
+                  let x, y = entry.X + 3, entry.Y
+
+                  terminal.Push(input 'M' 0 x y + input 'm' 0 (x + 5) y)
+                  let! selected = terminal.WaitForBounds(copyKey, deadline.Token)
+                  Expect.equal terminal.FocusedSelection (Some("alpha", 5)) "mouse selection remains in the editor"
+
+                  do!
+                      waitUntil
+                          (TimeSpan.FromSeconds 5.)
+                          (fun token ->
+                              task {
+                                  let! snapshot = client.Snapshot(token)
+
+                                  return
+                                      snapshot.feedback.conditions.ContainsKey(
+                                          FeedbackOwner.Local(snapshot.active.target, ClientOperation.Copy)
+                                      )
+                              })
+                          "panel auto-copy failure reaches the client state"
+
+                  click terminal selected
+
+                  let waitForCopy count =
+                      waitUntil
+                          (TimeSpan.FromSeconds 5.)
+                          (fun token ->
+                              task {
+                                  let! snapshot = client.Snapshot(token)
+                                  return copies.Count = count && snapshot.interaction.clipboardPending.IsNone
+                              })
+                          "clipboard write settles"
+
+                  do! waitForCopy 2
+
+                  Expect.equal
+                      terminal.FocusedSelection
+                      (Some("alpha", 5))
+                      "retry leaves editor text and selection intact"
+
+                  let! keyboard = terminal.WaitForBounds(copyKey, deadline.Token)
+                  let keySelection = "\u001b[F" + String.replicate 4 "\u001b[1;2D"
+                  let button = input 'M' 0 keyboard.X keyboard.Y + input 'm' 0 keyboard.X keyboard.Y
+                  terminal.Push(keySelection + button)
+                  do! waitForCopy 3
+
+                  Expect.isTrue
+                      (terminal.FocusedSelection |> Option.exists (fst >> (=) "beta"))
+                      "the editor keeps the keyboard selection"
+
+                  let word = input 'M' 0 (x + 1) y + input 'm' 0 (x + 1) y
+                  terminal.Push(word + word)
+                  do! waitForCopy 4
+
+                  Expect.equal
+                      (copies.ToArray())
+                      [| "alpha"; "alpha"; "beta"; "alpha" |]
+                      "each gesture uses the selected text"
+
+                  Expect.equal (terminal.FocusedEditor |> Option.map fst) (Some "alpha beta") "input stays unchanged"
+              } ]
+
+let tests = testList "client owner" [ integrationTests; copyTests ]

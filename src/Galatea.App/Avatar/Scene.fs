@@ -22,7 +22,10 @@ module Scene =
           SpeakingUntil = 0.
           Gaze = Vector2.Zero
           Fatigue = 0.f
-          Mode = AvatarRenderMode.Full }
+          Mode = AvatarRenderMode.Cell CellDisplay.Chars
+          Color = StageColor.Color
+          BackdropColor = 0x070B10u
+          ForegroundColor = 0xE8F6F5u }
 
     let fullView (state: SceneState) =
         { state with

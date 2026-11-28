@@ -284,6 +284,7 @@ let tests =
                         TerminalPanels.render
                             actions.dispatch
                             actions.palette
+                            None
                             state
                             { state.panel.Value with
                                 notice = Some "Snapshot copy" }
@@ -509,6 +510,7 @@ let tests =
                     let frame =
                         { state = opened
                           panel = opened.panel.Value
+                          terminalLink = None
                           width = 76
                           height = 24
                           prepareReader = fun _ _ -> ()

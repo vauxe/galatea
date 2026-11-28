@@ -120,9 +120,9 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
 
             if newWidth = 2 && oldWidth = 1 && lead + 1 < width then
                 buffer[index (lead + 1) row] <-
-                    { Text = ""
-                      Width = 0
-                      Style = buffer[index lead row].Style }
+                    { Cell.space buffer[index lead row].Style with
+                        Text = ""
+                        Width = 0 }
 
                 if not wrapPending then
                     column <- lead + 2
@@ -148,12 +148,15 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                 breakWide (column + 1) row
 
             buffer[index column row] <-
-                { Text = text
-                  Width = columns
-                  Style = shown }
+                { Cell.space shown with
+                    Text = text
+                    Width = columns }
 
             if columns = 2 then
-                buffer[index (column + 1) row] <- { Text = ""; Width = 0; Style = shown }
+                buffer[index (column + 1) row] <-
+                    { Cell.space shown with
+                        Text = ""
+                        Width = 0 }
 
             if column + columns >= width then
                 column <- width - 1

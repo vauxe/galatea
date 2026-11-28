@@ -26,7 +26,9 @@ module internal ClientActions =
     let actDisableAvatar problem (state: ClientSnapshot) =
         let next =
             { state with
-                interaction = { state.interaction with avatar = None } }
+                interaction =
+                    { state.interaction with
+                        avatar = state.interaction.avatar |> Option.filter _.uiHidden } }
 
         { next with
             feedback = localFeedback ClientOperation.Avatar problem next },
@@ -1056,10 +1058,17 @@ module internal ClientActions =
         else
             actSessionControl ControlRequest.Cancel state
 
+    let canInterruptChannel state = (composerEditor state).Length = 0
+
     let actInterrupt (state: ClientSnapshot) =
         let view = conversation state
 
-        if shellMode state then
+        if state.activeChannel.IsSome then
+            if canInterruptChannel state then
+                ClientChannels.cancelRunning state
+            else
+                state, []
+        elif shellMode state then
             match view.shellRunning with
             | Some id when not view.shellPending ->
                 change state.selected (fun v -> { v with shellPending = true }) state,
@@ -1067,6 +1076,38 @@ module internal ClientActions =
             | _ -> state, []
         else
             actStopAgent state
+
+    let private panelDismissFilter (state: ClientSnapshot) (panel: ClientPanel) =
+        let filter, clearOnFocus =
+            match panel.name with
+            | PanelKind.Settings when panel.settingField.IsNone -> Some PanelField.SettingsFilter, true
+            | PanelKind.Tools -> Some PanelField.CapabilityQuery, true
+            | PanelKind.Search -> Some PanelField.Query, false
+            | PanelKind.PromptHistory -> Some PanelField.PromptHistoryQuery, false
+            | PanelKind.Sessions -> Some PanelField.SessionQuery, true
+            | PanelKind.PathPicker -> Some PanelField.PathFilter, true
+            | PanelKind.Profiles -> Some PanelField.ProfileFilter, true
+            | PanelKind.Channels -> Some PanelField.ChannelFilter, true
+            | _ -> None, false
+
+        filter
+        |> Option.filter (fun field ->
+            ClientEditors.pageText panel field "" <> ""
+            || (clearOnFocus
+                && state.focusOrigin.key = Some(PanelControlKey.entry panel.name field)))
+
+    let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
+        match panel.state with
+        | PanelState.Sessions { deletion = Some _ } when panel.request.IsNone -> "Esc Back"
+        | PanelState.ProfileDetail(ProfileDetail.ConfirmDelete _) when panel.request.IsNone -> "Esc Back"
+        | _ when (panelDismissFilter state panel).IsSome -> "Esc Clear filter"
+        | _ when
+            panel.settingField.IsSome
+            || not state.coveredPanels.IsEmpty
+            || panel.name = PanelKind.Reference
+            ->
+            "Esc Back"
+        | _ -> "Esc Close"
 
     let private tryDismissInteraction (state: ClientSnapshot) =
         match state.interaction.omniPalette, state.panel with
@@ -1088,33 +1129,7 @@ module internal ClientActions =
             let clearFilter field =
                 ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(field, "")) state
 
-            let filter =
-                match currentPanel.name with
-                | PanelKind.Settings when currentPanel.settingField.IsNone -> [ PanelField.SettingsFilter ]
-                | PanelKind.Tools -> [ PanelField.CapabilityQuery ]
-                | PanelKind.Search -> [ PanelField.Query ]
-                | PanelKind.PromptHistory -> [ PanelField.PromptHistoryQuery ]
-                | PanelKind.Sessions -> [ PanelField.SessionQuery ]
-                | PanelKind.PathPicker -> [ PanelField.PathFilter ]
-                | PanelKind.Profiles -> [ PanelField.ProfileFilter ]
-                | PanelKind.Channels -> [ PanelField.ChannelFilter ]
-                | _ -> []
-
-            let focusedFilter =
-                filter
-                |> List.tryFind (fun field ->
-                    ClientEditors.pageText currentPanel field "" <> ""
-                    || (List.contains
-                            field
-                            [ PanelField.SettingsFilter
-                              PanelField.SessionQuery
-                              PanelField.CapabilityQuery
-                              PanelField.ProfileFilter
-                              PanelField.ChannelFilter
-                              PanelField.PathFilter ]
-                        && state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)))
-
-            match focusedFilter with
+            match panelDismissFilter state currentPanel with
             | Some field ->
                 let cleared = clearFilter field
 
@@ -1185,12 +1200,6 @@ module internal ClientActions =
         else
             state, []
 
-    let private cancelChannelWithEmptyComposer state =
-        if (composerEditor state).Length = 0 then
-            ClientChannels.cancelRunning state
-        else
-            state, []
-
     let actEscape (state: ClientSnapshot) =
         let unprimed =
             { state with
@@ -1230,9 +1239,7 @@ module internal ClientActions =
                     actReturnToSearch unprimed
                 elif not (composerFocused unprimed) then
                     unprimed, []
-                elif unprimed.activeChannel.IsSome then
-                    cancelChannelWithEmptyComposer unprimed
-                elif executionActive unprimed then
+                elif unprimed.activeChannel.IsSome || executionActive unprimed then
                     actInterrupt unprimed
                 elif shellMode unprimed then
                     actSetShellMode false unprimed
@@ -1244,7 +1251,6 @@ module internal ClientActions =
     let actHandleInterrupt (state: ClientSnapshot) =
         match tryDismissInteraction state with
         | Some result -> result
-        | None when state.activeChannel.IsSome && executionActive state -> cancelChannelWithEmptyComposer state
         | None when executionActive state -> actInterrupt state
         | None ->
             let key = composerKey state
@@ -1266,7 +1272,6 @@ module internal ClientActions =
     let actDismissOrInterrupt (state: ClientSnapshot) =
         match tryDismissInteraction state with
         | Some result -> result
-        | None when state.activeChannel.IsSome && executionActive state -> cancelChannelWithEmptyComposer state
         | None when executionActive state -> actInterrupt state
         | None -> state, []
 

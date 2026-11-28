@@ -118,7 +118,6 @@ let private withConversationActionsWithPalette palette width height entries visi
                     current
                     update
                     copies.Enqueue
-                    (fun () -> copies.Enqueue((current ()).SelectedText))
                     expand
                     ignore
                     onLink
@@ -202,10 +201,93 @@ let private findText (presentation: TestPresentation) (text: string) =
     |> Option.defaultWith (fun () -> failtestf "Expected %s on screen: %s" text presentation.Screen)
     |> fun (x, y) -> x + 1, y + 1
 
+let private holdAcrossRepaint (presentation: TestPresentation) x y repaint =
+    let app = presentation.App.Value
+
+    app.UserActivity <-
+        fun () ->
+            app.UserActivity <- ignore
+            app.Post repaint
+
+    presentation.Push(sgr 0 x y 'M')
+
+let private releaseThenClick (presentation: TestPresentation) x y =
+    presentation.Push(sgr 0 x y 'm' + sgr 0 x y 'M' + sgr 0 x y 'm')
+
 let tests =
     testList
         "conversation interaction"
         [ testList
+              "unit"
+              [ testCaseTask "a stale disclosure release leaves the next click at the same cell fresh"
+                <| fun () ->
+                    let tool id label =
+                        { entry id Tool label (label + " output") true with
+                            expanded = false }
+
+                    let alpha, bravo = tool "alpha" "Alpha", tool "bravo" "Bravo"
+
+                    withConversation 42 12 [ alpha; bravo ] "▸ Alpha" (fun _ terminal _ expansions setEntries token ->
+                        task {
+                            let x, y = findText terminal "▸ Alpha"
+                            holdAcrossRepaint terminal x y (fun () -> setEntries [ bravo; alpha ])
+
+                            do!
+                                waitUntil terminal token "Bravo at the held disclosure" (fun () ->
+                                    findText terminal "▸ Bravo" = (x, y))
+
+                            releaseThenClick terminal x y
+                            do! waitUntil terminal token "fresh disclosure click" (fun () -> expansions.Count > 0)
+                            Expect.sequenceEqual expansions [ "bravo" ] "only the fresh click expands an entry"
+                        })
+
+                testCaseTask "a stale code-copy release leaves the next click at the same cell fresh"
+                <| fun () ->
+                    let code id =
+                        entry id Message "" ("```" + id + "\n" + id + " body\n```") true
+
+                    let alpha, bravo = code "alpha", code "bravo"
+                    let width = 42
+
+                    withConversation width 12 [ alpha; bravo ] "[Copy]" (fun _ terminal copies _ setEntries token ->
+                        task {
+                            let x, y = width - 5, snd (findText terminal "─ alpha")
+                            holdAcrossRepaint terminal x y (fun () -> setEntries [ bravo; alpha ])
+
+                            do!
+                                waitUntil terminal token "Bravo at the held code header" (fun () ->
+                                    snd (findText terminal "─ bravo") = y)
+
+                            releaseThenClick terminal x y
+                            do! waitUntil terminal token "fresh code-copy click" (fun () -> copies.Count > 0)
+                            Expect.sequenceEqual copies [ "bravo body" ] "only the fresh click copies a block"
+                        })
+
+                testCaseTask "a transcript drag copies through the unprocessed release coordinate"
+                <| fun () ->
+                    withConversation
+                        42
+                        8
+                        [ entry "message" Message "" "hello world" true ]
+                        "hello world"
+                        (fun view terminal copies _ _ token ->
+                            task {
+                                let x, y = findText terminal "hello world"
+                                terminal.Push(sgr 0 x y 'M' + sgr 32 (x + 2) y 'M' + sgr 0 (x + 7) y 'm')
+                                do! waitUntil terminal token "copy through offset eight" (fun () -> copies.Count = 1)
+
+                                Expect.sequenceEqual
+                                    copies
+                                    [ "hello wo" ]
+                                    "release extends the selection past the last move"
+
+                                Expect.equal
+                                    (view ()).Cursor.Value.Offset
+                                    8
+                                    "the exclusive source endpoint includes the release cell"
+                            }) ]
+
+          testList
               "integration"
               [ testCaseTask "a stationary link click opens its target only on release and drag still copies"
                 <| fun () ->
@@ -258,7 +340,7 @@ let tests =
                                                 presentation
                                                 cancellation
                                                 "mismatched release processed"
-                                                (fun () -> (view ()).Selection.IsNone)
+                                                (fun () -> copies.Count = 2)
 
 
                                         Expect.equal
@@ -483,7 +565,7 @@ let tests =
                                     })
 
                     }
-                testCaseTask "right-click requests the existing selection without clearing it before confirmation"
+                testCaseTask "right-click leaves the semantic selection and clipboard alone"
                 <| fun () ->
                     task {
                         do!
@@ -492,9 +574,9 @@ let tests =
                                 5
                                 [ entry "first" Message "" "alpha" true; entry "second" Message "" "beta" true ]
                                 "beta"
-                                false
+                                true
                                 ignore
-                                (fun view presentation copies _ _ _ _ cancellation ->
+                                (fun view presentation copies _ clicks _ _ cancellation ->
                                     task {
                                         let firstX, firstY = findText presentation "alpha"
                                         let secondX, secondY = findText presentation "beta"
@@ -522,17 +604,23 @@ let tests =
                                         let top = before.Top
                                         let horizontal = before.HorizontalOffset
                                         let follow = before.Follow
-                                        presentation.Push(sgr 2 secondX secondY 'M')
+                                        let buttonX, buttonY = findText presentation "Action"
+
+                                        presentation.Push(
+                                            sgr 2 secondX secondY 'M'
+                                            + sgr 0 buttonX buttonY 'M'
+                                            + sgr 0 buttonX buttonY 'm'
+                                        )
 
                                         do!
-                                            waitUntil presentation cancellation "explicit right-click copy" (fun () ->
-                                                copies.Count = 2)
+                                            waitUntil presentation cancellation "input after right click" (fun () ->
+                                                clicks.Count = 1)
 
 
                                         Expect.equal
                                             (copies.ToArray())
-                                            [| "alp"; "alp" |]
-                                            "right click copies only the existing selection"
+                                            [| "alp" |]
+                                            "right click leaves the clipboard alone"
 
                                         Expect.equal
                                             (view ()).Selection

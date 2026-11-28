@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open System
 open Galatea.App.Common
+open Galatea.Avatar
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -29,6 +30,7 @@ module internal SettingsPanel =
             "HTTPS address for the provider. Leave blank for its default."
         | Some(PanelField.Avatar AvatarSettingField.Model) -> "Choose a PMX model or clear it to turn off the avatar."
         | Some(PanelField.Avatar AvatarSettingField.Display) -> "Choose how your terminal draws the avatar."
+        | Some(PanelField.Avatar AvatarSettingField.Color) -> "Choose full color or theme monochrome."
         | Some PanelField.Notifications -> "Notify when a background session finishes or needs input."
         | Some(PanelField.SettingsRow SettingsRowId.Providers) -> "Manage named model providers and their credentials."
         | Some(PanelField.SettingsRow SettingsRowId.DefaultModel) -> "Set the model and token limits for new chats."
@@ -307,6 +309,9 @@ module internal SettingsPanel =
                 (AvatarSettingFields.displayValue AvatarSettingField.Model state.preferences.avatar)
                 (path model)
 
+            let companion = state.preferences.companion
+            let character = PanelField.Companion CompanionSettingField.Character
+
             if state.preferences.avatar.IsSome then
                 let display = PanelField.Avatar AvatarSettingField.Display
 
@@ -316,33 +321,39 @@ module internal SettingsPanel =
                     (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
                     (step display)
 
-            let companion = state.preferences.companion
-            let field = PanelField.Companion CompanionSettingField.Character
-
-            row
-                field
-                "Companion"
-                (match companion.Mode with
-                 | Galatea.Avatar.CompanionMode.Auto ->
-                     if state.companionPacks.IsEmpty then
-                         "auto (no packs installed)"
-                     else
-                         "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
-                 | Galatea.Avatar.CompanionMode.Character id -> id
-                 | Galatea.Avatar.CompanionMode.Off -> "off")
-                (step field)
-
-            if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
-                let display = PanelField.Companion CompanionSettingField.Display
+                let color = PanelField.Avatar AvatarSettingField.Color
 
                 row
-                    display
-                    "Companion display"
-                    (Galatea.Avatar.AvatarOptions.displayKey companion.Display)
-                    (step display)
+                    color
+                    "Avatar color"
+                    (AvatarSettingFields.displayValue AvatarSettingField.Color state.preferences.avatar)
+                    (step color)
 
-                let emotes = PanelField.Companion CompanionSettingField.Emotes
-                row emotes "Companion emotes" (if companion.Emotes then "on" else "off") (step emotes) ] ]
+                row character "Companion" "inactive (3D set)" RowMode.ReadOnly
+            else
+                row
+                    character
+                    "Companion"
+                    (match companion.Mode with
+                     | Galatea.Avatar.CompanionMode.Auto ->
+                         if state.companionPacks.IsEmpty then
+                             "auto (no packs installed)"
+                         else
+                             "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
+                     | Galatea.Avatar.CompanionMode.Character id -> id
+                     | Galatea.Avatar.CompanionMode.Off -> "off")
+                    (step character)
+
+                if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
+                    let display = PanelField.Companion CompanionSettingField.Display
+
+                    row display "Companion display" companion.Display.Key (step display)
+
+                    let color = PanelField.Companion CompanionSettingField.Color
+                    row color "Companion color" companion.Color.Key (step color)
+
+                    let emotes = PanelField.Companion CompanionSettingField.Emotes
+                    row emotes "Companion emotes" (if companion.Emotes then "on" else "off") (step emotes) ] ]
 
     let private filtered frame settings =
         let query = (ClientEditors.pageText frame.panel PanelField.SettingsFilter "").Trim()
@@ -377,28 +388,31 @@ module internal SettingsPanel =
 
             let title = title + (if frame.panel.request.IsSome then " · Loading…" else "")
 
-            renderRule frame title (if editor.Text = "" then "/ filter" else "Esc clear")
+            renderFilterRule frame field "/ filter" (fun width -> renderRule { frame with width = width } title "")
             |> Ui.key "settings:heading"
         else
-            let prefix = "── ◇ Config · "
+            let prefix = "◇ Config · "
+            let prefixWidth = 3 + TextWidth.measure prefix
+            let hairline = TerminalTheme.foreground frame.palette.Hairline
             let suffix = sprintf " (%d/%d) " matched all
-            let hint = " Esc clear ──"
+            let hint = " ──"
 
             let inputWidth =
                 max
                     1
                     (min
                         (TextWidth.measure editor.Text + 3)
-                        (frame.width - TextWidth.measure (prefix + suffix + hint) - 1))
+                        (frame.width - (prefixWidth + TextWidth.measure (suffix + hint)) - 1))
 
             let gap =
-                max 0 (frame.width - TextWidth.measure (prefix + suffix + hint) - inputWidth)
+                max 0 (frame.width - (prefixWidth + TextWidth.measure (suffix + hint)) - inputWidth)
 
             let change next =
                 renderChangePage frame (PanelAction.SetField(field, next))
 
             Ui.horizontal
-                [ text prefix |> Ui.fixedWidth (TextWidth.measure prefix)
+                [ Ui.spans Clip [ [ Ui.decoration "── " hairline; Ui.span prefix Style.Default ] ]
+                  |> Ui.fixedWidth prefixWidth
                   Ui.editor
                       { Editor = editor
                         OnChange = change
@@ -422,9 +436,7 @@ module internal SettingsPanel =
                       ))
                   |> Ui.fixedWidth inputWidth
                   text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
-                  Ui.spans
-                      Clip
-                      [ [ Ui.span (String.replicate gap "─" + hint) (TerminalTheme.foreground frame.palette.Hairline) ] ]
+                  Ui.spans Clip [ [ Ui.decoration (String.replicate gap "─" + hint) hairline ] ]
                   |> Ui.fillWidth ]
             |> Ui.fixedHeight 1
 
@@ -446,7 +458,11 @@ module internal SettingsPanel =
         let describe row =
             let value =
                 match row.mode with
-                | RowMode.Choice _ -> panelValue PanelTone.SecondaryAccent row.display
+                | RowMode.Choice _ ->
+                    let display =
+                        ClientChrome.abbreviate (max 0 (menuValueWidth frame.width - 4)) (safeDisplay row.display)
+
+                    panelValue PanelTone.SecondaryAccent ("‹ " + display + " ›")
                 | RowMode.Subpage _ -> plain (row.display + " ›")
                 | RowMode.Unavailable _ -> subdued (row.display + " ›")
                 | RowMode.ReadOnly -> subdued row.display
@@ -479,6 +495,20 @@ module internal SettingsPanel =
                       |> Ui.key (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
                   else
                       element)
+              |> (fun element ->
+                  match element.Node with
+                  | ListBox spec ->
+                      element
+                      |> Ui.bind (fun bindings ->
+                          bindings.ListClick <-
+                              Some(fun index args ->
+                                  match rows[index], spec.ValueColumns[index] with
+                                  | PanelListRow.Item { mode = RowMode.Choice step }, Some(start, _) ->
+                                      let previous = 2 + TextWidth.measure (spec.Items[index].Substring(0, start))
+                                      step (if args.LocalColumn = previous then -1 else 1)
+                                      true
+                                  | _ -> false))
+                  | _ -> element)
               |> Ui.bind (fun bindings ->
                   let selected () =
                       bindings.SelectedListIndex()
@@ -523,9 +553,17 @@ module internal SettingsPanel =
               |> List.tryFind (fun row -> Some row.field.key = frame.panel.listSelections.TryFind key)
               |> Option.orElseWith (fun () -> rows |> List.tryPick tryRow)
 
-          yield
-              renderMenuHint
-                  frame
-                  (match selected with
-                   | Some { mode = RowMode.ReadOnly } -> "↑↓ move · Read only · / filter · Esc close"
-                   | _ -> "↑↓ move · Enter open · / filter · Esc close") ]
+          let hint =
+              match selected, frame.terminalLink, frame.state.preferences.avatar with
+              | Some { field = PanelField.Avatar AvatarSettingField.Display },
+                Some link,
+                Some { Display = AvatarDisplay.Auto } -> $"Auto uses chars %s{link}. Images may lag or fail to appear."
+              | Some { field = PanelField.Avatar AvatarSettingField.Display },
+                Some link,
+                Some { Display = AvatarDisplay.Kitty | AvatarDisplay.Sixel } ->
+                  $"Use chars %s{link}. Images may lag or fail to appear."
+              | Some { mode = RowMode.Choice _ }, _, _ -> "↑↓ move · ←→/Enter change · / filter · Esc close"
+              | Some { mode = RowMode.ReadOnly }, _, _ -> "↑↓ move · Read only · / filter · Esc close"
+              | _ -> "↑↓ move · Enter open · / filter · Esc close"
+
+          yield renderMenuHint frame hint ]

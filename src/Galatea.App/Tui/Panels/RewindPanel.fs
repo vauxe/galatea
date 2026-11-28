@@ -54,6 +54,12 @@ module internal RewindPanel =
             |> List.tryFind (fun (input, _) -> Some input = selected)
             |> Option.orElseWith (fun () -> List.tryHead candidates)
 
+        let fork input () =
+            renderDispatchMany frame [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ]
+
+        let older cursor () =
+            dispatch (ClientAction.LoadHistory(Some cursor, None))
+
         let laterTurns =
             candidates
             |> List.tryFindIndex (fun (input, _) -> Some input = selected)
@@ -101,14 +107,20 @@ module internal RewindPanel =
                           fun () ->
                               bindings.SelectedListIndex()
                               |> Option.bind (fun index -> List.tryItem index candidates)
-                              |> Option.iter (fun (input, _) ->
-                                  renderDispatchMany
-                                      frame
-                                      [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ])
+                              |> Option.iter (fun (input, _) -> fork input ())
                       )
 
                       for cursor in Option.toList view.cursor do
-                          bindings.Bind("L", fun () -> dispatch (ClientAction.LoadHistory(Some cursor, None))))
+                          bindings.Bind("L", older cursor))
+
+          if not busy && (selectedCandidate.IsSome || view.cursor.IsSome) then
+              yield
+                  renderActions
+                      frame
+                      [ for input, _ in Option.toList selectedCandidate do
+                            yield renderButton frame PanelButton.Fork "Fork" (fork input)
+                        for cursor in Option.toList view.cursor do
+                            yield renderButton frame PanelButton.MoreResults "Older" (older cursor) ]
 
           yield
               renderMenuHint

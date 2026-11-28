@@ -12,6 +12,9 @@
 #include "gpu-device.h"
 #include "glyph-atlas.h"
 #include "studio-format.h"
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #define API __declspec(dllexport)
@@ -26,6 +29,12 @@
     }                                                                          \
   } while (0)
 #define S(s) ((WGPUStringView){s, WGPU_STRLEN})
+
+typedef struct {
+  uint32_t columns, rows, reset, mode;
+  uint32_t color_mode, backdrop_rgb, foreground_rgb, flags;
+} StageUniform;
+_Static_assert(sizeof(StageUniform) == 32, "Stage uniform layout");
 
 typedef struct {
   WGPUTexture texture;
@@ -120,7 +129,8 @@ typedef struct {
   /* width/height: 8x16 sample grid; target_*: supersampled render targets; out_*: graphics output. */
   int texture_count, material_count, vertex_count, index_count, width, height,
       target_width, target_height, out_width, out_height, scale, bloom_levels,
-      history, output_mode, glyph_mode; /* output: 0 cells, 1 capture, 2 pixels, 3 graphics; glyph_mode: 0 full, 1 braille */
+      history, output_mode, software_adapter;
+  uint32_t mode, color_mode, backdrop_rgb, foreground_rgb;
   WGPULimits limits;
   size_t staging_size, glyph_bytes;
   Readback *readback;
@@ -234,10 +244,29 @@ static unsigned char *file_data(Renderer *r, const char *directory,
   return p;
 }
 
+static unsigned char *shader_code(Renderer *r, const char *directory,
+                                  const char *name, int stage_visuals, size_t *size) {
+  unsigned char *code = file_data(r, directory, name, size);
+  if (!code || !stage_visuals) return code;
+  size_t prefix_size;
+  unsigned char *prefix = file_data(r, directory, "stage-visuals.wgsl", &prefix_size);
+  unsigned char *joined = prefix ? realloc(prefix, prefix_size + 1 + *size + 1) : NULL;
+  if (joined) {
+    joined[prefix_size] = '\n';
+    memcpy(joined + prefix_size + 1, code, *size + 1);
+    *size += prefix_size + 1;
+  } else if (prefix) {
+    free(prefix);
+    fail(r, "Shader allocation failed.");
+  }
+  free(code);
+  return joined;
+}
+
 static WGPUShaderModule shader(Renderer *r, const char *directory,
-                               const char *name) {
+                               const char *name, int stage_visuals) {
   size_t n;
-  unsigned char *p = file_data(r, directory, name, &n);
+  unsigned char *p = shader_code(r, directory, name, stage_visuals, &n);
   if (!p)
     return NULL;
   WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
@@ -288,10 +317,12 @@ static void free_texture(Texture *t) {
 static WGPURenderPipeline pipeline_variant(Renderer *, WGPUShaderModule, int, float, WGPUCullMode, int);
 static WGPURenderPipeline pipeline(Renderer *, WGPUShaderModule, int, float);
 
-/* Enabled shadows own one 2048x2048 depth map and packed depth target. Disabled bindings use 1x1 placeholders. */
+static int shadow_size(const Renderer *r) { return r->software_adapter ? 1024 : 2048; }
+
+/* Disabled shadow bindings use 1x1 placeholders. */
 static int prepare_shadow(Renderer *r, ShadowMode mode) {
   if (r->shadow.view && r->shadow_mode == mode) return 1;
-  int size = mode == ShadowOff ? 1 : 2048;
+  int size = mode == ShadowOff ? 1 : shadow_size(r);
   Texture next = texture(r, size, size, 1, WGPUTextureFormat_Depth32Float,
       WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
   Texture raw = texture(r, size, size, 1, WGPUTextureFormat_RGBA8Unorm,
@@ -694,7 +725,8 @@ static WGPUPipelineLayout compute_layout(Renderer *r, const uint32_t *bindings, 
       int uniform = binding == 3 || binding == 11 || binding == 13;
       entries[i].buffer.type = uniform ? WGPUBufferBindingType_Uniform :
         binding == 2 ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
-      if (binding == 3 || binding == 13) entries[i].buffer.minBindingSize = 16;
+      if (binding == 3) entries[i].buffer.minBindingSize = sizeof(StageUniform);
+      if (binding == 13) entries[i].buffer.minBindingSize = 16;
       if (binding == 11) entries[i].buffer.minBindingSize = 192;
     }
   }
@@ -710,6 +742,120 @@ static WGPUPipelineLayout compute_layout(Renderer *r, const uint32_t *bindings, 
 
 API int avatar_gpu_texture(Renderer *r, int index, int width, int height,
                            const unsigned char *rgba);
+
+static int request_device(Renderer *r, WGPUAdapter adapter, double deadline) {
+  WGPULimits required = WGPU_LIMITS_INIT;
+  required.maxColorAttachmentBytesPerSample = 16;
+  required.maxStorageBuffersPerShaderStage = 4;
+  WGPUDeviceDescriptor device = WGPU_DEVICE_DESCRIPTOR_INIT;
+  device.requiredLimits = &required;
+  device.uncapturedErrorCallbackInfo = (WGPUUncapturedErrorCallbackInfo){
+      .callback = device_error, .userdata1 = (void *)r->lifecycle.token};
+  device.deviceLostCallbackInfo =
+      (WGPUDeviceLostCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous,
+                                   .callback = device_lost,
+                                   .userdata1 = (void *)r->lifecycle.token};
+  wgpuAdapterRequestDevice(
+      adapter, &device,
+      (WGPURequestDeviceCallbackInfo){.mode = WGPUCallbackMode_AllowProcessEvents,
+                                      .callback = device_requested,
+                                      .userdata1 = (void *)r->lifecycle.token});
+  double creation_deadline = fmin(deadline, monotonic_seconds() + 10.);
+  while (atomic_load(&r->lifecycle.phase) == DEVICE_CREATING) {
+    wgpuInstanceProcessEvents(r->instance);
+    if (monotonic_seconds() >= creation_deadline) {
+      fail(r, "GPU device creation timed out.");
+      break;
+    }
+    yield_readback();
+  }
+  if (atomic_load(&r->lifecycle.phase) != DEVICE_READY) return 0;
+  r->device = r->lifecycle.requested_device;
+  r->lifecycle.requested_device = NULL;
+  return 1;
+}
+
+static int adapter_score(WGPUAdapter adapter, WGPUAdapterInfo info, const char *selector,
+                         const char *wsl_name, int wsl_discrete) {
+  WGPULimits limits = WGPU_LIMITS_INIT;
+  if (wgpuAdapterGetLimits(adapter, &limits) != WGPUStatus_Success ||
+      limits.maxComputeInvocationsPerWorkgroup < 128 || limits.maxComputeWorkgroupSizeX < 128 ||
+      limits.maxComputeWorkgroupStorageSize < 12288 || limits.maxStorageBuffersPerShaderStage < 4 ||
+      limits.maxColorAttachmentBytesPerSample < 16)
+    return -1;
+  int gl = info.backendType == WGPUBackendType_OpenGL || info.backendType == WGPUBackendType_OpenGLES;
+  int discrete = info.adapterType == WGPUAdapterType_DiscreteGPU;
+  int software = info.adapterType == WGPUAdapterType_CPU;
+  int wsl_hardware = gl && !software && wsl_name[0] &&
+      gpu_name_contains(info.device.data, info.device.length, wsl_name);
+  if (wsl_hardware) discrete = wsl_discrete;
+  if (gpu_keyword(selector, "discrete") ? !discrete :
+      gpu_keyword(selector, "cpu") ? !software :
+      !gpu_keyword(selector, "auto") &&
+        !gpu_name_contains(info.device.data, info.device.length, selector))
+    return -1;
+  int score = discrete ? 35 : !software ? 25 : 5;
+  return score + (gl ? 0 : 5);
+}
+
+static int choose_device(Renderer *r, const char *selector, const char *wsl_name, int wsl_discrete) {
+  size_t count = wgpuInstanceEnumerateAdapters(r->instance, NULL, NULL);
+  WGPUAdapter *adapters = calloc(count ? count : 1, sizeof(*adapters));
+  int *scores = calloc(count ? count : 1, sizeof(*scores));
+  if (!adapters || !scores) {
+    free(adapters);
+    free(scores);
+    return fail(r, "Adapter allocation failed.");
+  }
+  wgpuInstanceEnumerateAdapters(r->instance, NULL, adapters);
+  char available[2048] = "";
+  for (size_t i = 0; i < count; i++) {
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    wgpuAdapterGetInfo(adapters[i], &info);
+    scores[i] = adapter_score(adapters[i], info, selector, wsl_name, wsl_discrete);
+    size_t used = strlen(available);
+    snprintf(available + used, sizeof(available) - used, "%s%.*s",
+             used ? "; " : "", (int)info.device.length, info.device.data);
+    wgpuAdapterInfoFreeMembers(info);
+  }
+
+  char last_error[768] = "";
+  double deadline = monotonic_seconds() + 30.;
+  for (int score = 40; score >= 5 && !r->adapter; score -= 5) {
+    for (size_t i = 0; i < count && !r->adapter; i++) {
+      if (scores[i] != score || monotonic_seconds() >= deadline) continue;
+      if (request_device(r, adapters[i], deadline)) {
+        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+        wgpuAdapterGetInfo(adapters[i], &info);
+        r->software_adapter = info.adapterType == WGPUAdapterType_CPU;
+        snprintf(r->description, sizeof(r->description), "wgpu %s | %.*s",
+                 info.backendType == WGPUBackendType_Vulkan ? "Vulkan" :
+                 info.backendType == WGPUBackendType_D3D12 ? "D3D12" :
+                 info.backendType == WGPUBackendType_Metal ? "Metal" : "GL",
+                 (int)info.device.length, info.device.data);
+        wgpuAdapterInfoFreeMembers(info);
+        r->adapter = adapters[i];
+        adapters[i] = NULL;
+      } else {
+        /* Unregister before destroying a failed device. Late callbacks cannot reach the next attempt. */
+        device_state_close(&r->lifecycle);
+        snprintf(last_error, sizeof(last_error), "%.767s", r->lifecycle.error);
+        if (r->lifecycle.requested_device) wgpuDeviceDestroy(r->lifecycle.requested_device);
+        DROP(Device, r->lifecycle.requested_device);
+        if (!device_state_init(&r->lifecycle)) score = 0;
+      }
+    }
+  }
+  for (size_t i = 0; i < count; i++) DROP(Adapter, adapters[i]);
+  free(adapters);
+  free(scores);
+  if (r->adapter) return 1;
+
+  char message[4096];
+  snprintf(message, sizeof(message), "No compatible avatar adapter for '%s'. Visible adapters: %s.%s%s",
+           selector, available[0] ? available : "none", last_error[0] ? " " : "", last_error);
+  return fail(r, message);
+}
 
 API Renderer *avatar_gpu_create(const char *directory, int textures,
                                 int materials, const char *selection,
@@ -727,10 +873,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   const char *selector = selection;
   char wsl_name[512] = "";
   int wsl_discrete = 0;
-#ifdef __linux__
-  if ((!selector || !selector[0]) && getenv("WSL_DISTRO_NAME"))
-    selector = getenv("MESA_D3D12_DEFAULT_ADAPTER_NAME");
-#endif
+  if (!selector || !selector[0]) selector = getenv("GALATEA_GPU");
   if (!selector || !selector[0]) selector = "auto";
   if (strlen(selector) >= sizeof(wsl_name)) {
     fail(r, "GPU selector is too long (maximum 511 UTF-8 bytes).");
@@ -752,18 +895,20 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
     fail(r, "Model allocation failed.");
     goto failed;
   }
+  const char *backend = getenv("GALATEA_GPU_BACKEND");
 #ifdef __linux__
-  if (getenv("WSL_DISTRO_NAME")) {
-    setenv("EGL_PLATFORM", "surfaceless", 0);
-    setenv("GALLIUM_DRIVER", "d3d12", 0);
-    int found = avatar_wsl_choose_gpu(selector, wsl_name, sizeof(wsl_name),
-                                      &wsl_discrete);
-    const char *mesa_name = found ? wsl_name :
-      (!gpu_keyword(selector, "auto") && !gpu_keyword(selector, "discrete") ? selector : NULL);
-    int env_result = mesa_name
-      ? setenv("MESA_D3D12_DEFAULT_ADAPTER_NAME", mesa_name, 1)
-      : unsetenv("MESA_D3D12_DEFAULT_ADAPTER_NAME");
-    if (env_result) {
+  if (getenv("WSL_DISTRO_NAME") && access("/dev/dxg", R_OK | W_OK) == 0 &&
+      (!backend || !strcmp(backend, "auto") || !strcmp(backend, "gl")) &&
+      !gpu_keyword(selector, "cpu")) {
+    const char *preferred = gpu_keyword(selector, "auto")
+      ? getenv("MESA_D3D12_DEFAULT_ADAPTER_NAME") : selector;
+    int found = avatar_wsl_choose_gpu(preferred && preferred[0] ? preferred : selector,
+                                      wsl_name, sizeof(wsl_name), &wsl_discrete);
+    if (!found && preferred && gpu_keyword(selector, "auto"))
+      found = avatar_wsl_choose_gpu(selector, wsl_name, sizeof(wsl_name), &wsl_discrete);
+    if (found && (setenv("EGL_PLATFORM", "surfaceless", 0) ||
+                  setenv("GALLIUM_DRIVER", "d3d12", 0) ||
+                  setenv("MESA_D3D12_DEFAULT_ADAPTER_NAME", wsl_name, 1))) {
       fail(r, "Could not configure the process-local WSL GPU selection.");
       goto failed;
     }
@@ -771,7 +916,10 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
 #endif
   WGPUInstanceExtras extras = {.chain.sType =
                                    (WGPUSType)WGPUSType_InstanceExtras};
-  const char *backend = getenv("GALATEA_GPU_BACKEND");
+#ifdef __linux__
+  if (getenv("WSL_DISTRO_NAME") && !wsl_name[0])
+    extras.backends = WGPUInstanceBackend_Vulkan;
+#endif
   if (backend && strcmp(backend, "auto")) {
     if (!strcmp(backend, "vulkan"))
       extras.backends = WGPUInstanceBackend_Vulkan;
@@ -789,101 +937,17 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   WGPUInstanceDescriptor instance = WGPU_INSTANCE_DESCRIPTOR_INIT;
   instance.nextInChain = &extras.chain;
   r->instance = wgpuCreateInstance(&instance);
-  size_t count = wgpuInstanceEnumerateAdapters(r->instance, NULL, NULL);
-  WGPUAdapter *adapters = calloc(count ? count : 1, sizeof(WGPUAdapter));
-  if (!adapters) {
-    fail(r, "Adapter allocation failed.");
+  if (!r->instance) {
+    fail(r, "WebGPU instance creation failed.");
     goto failed;
   }
-  wgpuInstanceEnumerateAdapters(r->instance, NULL, adapters);
-  int best = -1;
-  char available[2048] = "";
-  for (size_t i = 0; i < count; i++) {
-    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-    wgpuAdapterGetInfo(adapters[i], &info);
-    WGPULimits limits = WGPU_LIMITS_INIT;
-    wgpuAdapterGetLimits(adapters[i], &limits);
-    int is_gl = info.backendType == WGPUBackendType_OpenGL ||
-                info.backendType == WGPUBackendType_OpenGLES;
-    int is_discrete = info.adapterType == WGPUAdapterType_DiscreteGPU;
-    if (is_gl && wsl_name[0] &&
-        gpu_name_contains(info.device.data, info.device.length, wsl_name))
-      is_discrete = wsl_discrete;
-    int score = info.adapterType == WGPUAdapterType_CPU ? -1
-                : is_discrete ? 30 : 20;
-    if (info.backendType != WGPUBackendType_OpenGL &&
-        info.backendType != WGPUBackendType_OpenGLES)
-      score += score < 0 ? 0 : 5;
-    if (limits.maxComputeInvocationsPerWorkgroup < 128 || limits.maxComputeWorkgroupSizeX < 128 ||
-        limits.maxComputeWorkgroupStorageSize < 12288 ||
-        limits.maxStorageBuffersPerShaderStage < 4 ||
-        limits.maxColorAttachmentBytesPerSample < 16)
-      score = -1;
-    size_t used = strlen(available);
-    if (used < sizeof(available) - 1)
-      snprintf(available + used, sizeof(available) - used, "%s%.*s",
-               used ? "; " : "", (int)info.device.length, info.device.data);
-    if (gpu_keyword(selector, "discrete") ? !is_discrete :
-        (!gpu_keyword(selector, "auto") &&
-         !gpu_name_contains(info.device.data, info.device.length, selector)))
-      score = -1;
-    if (score > best) {
-      best = score;
-      DROP(Adapter, r->adapter);
-      r->adapter = adapters[i];
-      adapters[i] = NULL;
-      snprintf(r->description, sizeof(r->description), "wgpu %s | %.*s",
-               info.backendType == WGPUBackendType_Vulkan  ? "Vulkan"
-               : info.backendType == WGPUBackendType_D3D12 ? "D3D12"
-               : info.backendType == WGPUBackendType_Metal ? "Metal"
-                                                           : "GL",
-               (int)info.device.length, info.device.data);
-    }
-    wgpuAdapterInfoFreeMembers(info);
-    DROP(Adapter, adapters[i]);
-  }
-  free(adapters);
-  if (!r->adapter) {
-    char message[3072];
-    snprintf(message, sizeof(message),
-      "No compatible hardware GPU matches '%s'. Visible adapters: %s. "
-      "Check the GPU name and GALATEA_GPU_BACKEND; CPU fallback is disabled.",
-      selector, available[0] ? available : "none");
-    fail(r, message);
-    goto failed;
-  }
-  WGPULimits required = WGPU_LIMITS_INIT;
-  required.maxColorAttachmentBytesPerSample = 16;
-  required.maxStorageBuffersPerShaderStage = 4;
-  WGPUDeviceDescriptor device = WGPU_DEVICE_DESCRIPTOR_INIT;
-  device.requiredLimits = &required;
-  device.uncapturedErrorCallbackInfo = (WGPUUncapturedErrorCallbackInfo){
-      .callback = device_error, .userdata1 = (void *)r->lifecycle.token};
-  device.deviceLostCallbackInfo =
-      (WGPUDeviceLostCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous,
-                                   .callback = device_lost,
-                                   .userdata1 = (void *)r->lifecycle.token};
-  wgpuAdapterRequestDevice(
-      r->adapter, &device,
-      (WGPURequestDeviceCallbackInfo){.mode = WGPUCallbackMode_AllowProcessEvents,
-                                      .callback = device_requested,
-                                      .userdata1 = (void *)r->lifecycle.token});
-  double creation_deadline = monotonic_seconds() + 10.;
-  while (atomic_load(&r->lifecycle.phase) == DEVICE_CREATING) {
-    wgpuInstanceProcessEvents(r->instance);
-    if (monotonic_seconds() >= creation_deadline) {
-      fail(r, "GPU device creation timed out.");
-      break;
-    }
-    yield_readback();
-  }
-  if (atomic_load(&r->lifecycle.phase) != DEVICE_READY) goto failed;
-  r->device = r->lifecycle.requested_device;
-  r->lifecycle.requested_device = NULL;
+  if (!choose_device(r, selector, wsl_name, wsl_discrete)) goto failed;
+  r->backdrop_rgb = 0x070B10u;
+  r->foreground_rgb = 0xE8F6F5u;
   r->limits = (WGPULimits)WGPU_LIMITS_INIT;
   wgpuDeviceGetLimits(r->device, &r->limits);
   r->queue = wgpuDeviceGetQueue(r->device);
-  WGPUShaderModule module = shader(r, directory, "scene.wgsl");
+  WGPUShaderModule module = shader(r, directory, "scene.wgsl", 0);
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
     goto failed;
@@ -905,7 +969,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->shadow_shader = module;
   if (atomic_load(&r->lifecycle.failed))
     goto failed;
-  module = shader(r, directory, "bloom.wgsl");
+  module = shader(r, directory, "bloom.wgsl", 0);
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
     goto failed;
@@ -932,7 +996,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->glyphs = buffer(r, r->glyph_bytes,
                      WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, geometry);
   free(geometry);
-  module = shader(r, directory, "adaptive.wgsl");
+  module = shader(r, directory, "adaptive.wgsl", 1);
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
     goto failed;
@@ -946,7 +1010,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->adaptive = wgpuDeviceCreateComputePipeline(r->device, &compute);
   DROP(ShaderModule, module);
   if (atomic_load(&r->lifecycle.failed)) goto failed;
-  module = shader(r, directory, "resolve.wgsl");
+  module = shader(r, directory, "resolve.wgsl", 1);
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.compute.module=module;
   compute.layout = r->resolve_layout;
@@ -955,7 +1019,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->downsample=wgpuDeviceCreateComputePipeline(r->device,&compute);
   compute.compute.entryPoint = S("main");
   DROP(ShaderModule,module);
-  module = shader(r, directory, "skinning.wgsl");
+  module = shader(r, directory, "skinning.wgsl", 0);
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.layout = NULL;
   compute.compute.module = module;
@@ -965,7 +1029,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->uniform =
       buffer(r, 192, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   r->options =
-      buffer(r, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
+      buffer(r, sizeof(StageUniform), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   for (int i = 0; i < 2 * BLOOM_LEVELS; i++)
     r->bloom_params[i] = buffer(r, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   r->sample_params =
@@ -1039,11 +1103,22 @@ API const char *avatar_gpu_error(Renderer *r) { return r->lifecycle.error; }
 API float avatar_gpu_anisotropy(Renderer *r) { return r->anisotropy; }
 API void avatar_gpu_reset(Renderer *r) { r->history = 0; }
 
-API int avatar_gpu_glyph_mode(Renderer *r, int mode) {
+API int avatar_gpu_is_software(Renderer *r) { return r->software_adapter; }
+
+API int avatar_gpu_visuals(Renderer *r, int mode, uint32_t color_mode,
+                           uint32_t backdrop_rgb, uint32_t foreground_rgb) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (mode < 0 || mode > 1) return fail(r, "Invalid avatar glyph mode.");
-  r->glyph_mode = mode;
-  r->history = 0;
+  if (mode < 0 || mode > 2 || color_mode > 1 ||
+      backdrop_rgb > 0xFFFFFFu || foreground_rgb > 0xFFFFFFu)
+    return fail(r, "Invalid avatar visual options.");
+  if (r->mode != (uint32_t)mode || r->color_mode != color_mode ||
+      r->backdrop_rgb != backdrop_rgb || r->foreground_rgb != foreground_rgb) {
+    r->mode = (uint32_t)mode;
+    r->color_mode = color_mode;
+    r->backdrop_rgb = backdrop_rgb;
+    r->foreground_rgb = foreground_rgb;
+    r->history = 0;
+  }
   return 1;
 }
 
@@ -1800,7 +1875,7 @@ static WGPUBindGroup bind_compute(Renderer *r, WGPUComputePipeline pipeline, con
     case 0: entries[i].textureView = r->color.view; break;
     case 1: entries[i].textureView = r->picking.view; break;
     case 2: entries[i].buffer = r->glyphs; entries[i].size = r->glyph_bytes; break;
-    case 3: entries[i].buffer = r->options; entries[i].size = 16; break;
+    case 3: entries[i].buffer = r->options; entries[i].size = sizeof(StageUniform); break;
     case 4: entries[i].buffer = r->cells; entries[i].size = pixels / 128 * 20; break;
     case 5: entries[i].buffer = r->anchors; entries[i].size = pixels * 4; break;
     case 6: entries[i].buffer = destination; entries[i].size = destination_bytes; break;
@@ -1970,7 +2045,7 @@ static void compute_shadow_volume(const Renderer *r, const float *p, float out_v
   float vy = (-lz) * rx - (-lx) * rz;
   float vz = (-lx) * ry - (-ly) * rx;
 
-  float texel = (2.f * radius) / 2048.f;
+  float texel = (2.f * radius) / (float)shadow_size(r);
   float u = cx * rx + cy * ry + cz * rz;
   float v = cx * vx + cy * vy + cz * vz;
   float w = cx * (-lx) + cy * (-ly) + cz * (-lz);
@@ -1985,6 +2060,7 @@ static void compute_shadow_volume(const Renderer *r, const float *p, float out_v
 static int submit(Renderer *r, int grid_width, int grid_height, int requested_scale, int out_width,
                   int out_height, const float *p, int output_mode) {
   if (r->readback) return fail(r, "A readback is already pending.");
+  if (r->software_adapter && output_mode <= 1) requested_scale = 1;
   if (!p) return fail(r, "Missing frame parameters.");
   if (atomic_load(&r->lifecycle.failed) ||
       !resize(r, grid_width, grid_height, requested_scale, out_width, out_height, output_mode))
@@ -2012,12 +2088,13 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
   memcpy(frame + 36, p + 13, 4 * sizeof(float)); /* headWorldPos + headRadius */
   frame[40] = p[17]; frame[41] = p[18]; frame[42] = p[19]; /* headForward */
   memcpy(frame + 44, r->post, 4 * sizeof(float));
-  uint32_t options[4] = {(uint32_t)grid_width / 8, (uint32_t)grid_height / 16,
-                         (uint32_t)!r->history, (uint32_t)r->glyph_mode};
+  StageUniform options = {(uint32_t)grid_width / 8, (uint32_t)grid_height / 16,
+                         (uint32_t)!r->history, r->mode, r->color_mode, r->backdrop_rgb,
+                         r->foreground_rgb, (uint32_t)r->software_adapter};
   if (!r->skinning_group || !r->pose_ready)
     return fail(r,"A complete pose is required before rendering.");
   wgpuQueueWriteBuffer(r->queue, r->uniform, 0, frame, sizeof(frame));
-  wgpuQueueWriteBuffer(r->queue, r->options, 0, options, sizeof(options));
+  wgpuQueueWriteBuffer(r->queue, r->options, 0, &options, sizeof(options));
   int bloom_active = r->post[1] > 0.f;
 
   if (r->tex_encoded || r->tex_linear) {

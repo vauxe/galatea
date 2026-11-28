@@ -32,6 +32,18 @@ module internal ClientChannelDetails =
         |> Option.exists (fun handle ->
             System.String.Equals(handle, member_.handle, System.StringComparison.OrdinalIgnoreCase))
 
+    let canSetCoordinator (snapshot: ChannelSnapshot) (member_: ChannelMember) =
+        snapshot.kind = ChannelKind.Group
+        && member_.actor_kind = ChannelActorKind.Session
+        && (isCoordinator snapshot member_
+            || (not member_.muted && member_.state <> Some SessionRunState.Closed))
+
+    let canMute snapshot (member_: ChannelMember) =
+        member_.actor_kind = ChannelActorKind.Session
+        && not (isCoordinator snapshot member_)
+
+    let canRemove snapshot member_ = not (isCoordinator snapshot member_)
+
     let draftHandle (state: ClientSnapshot) =
         function
         | ChannelMemberSpec.Human _ -> None
@@ -130,6 +142,13 @@ module internal ClientChannelDetails =
         | Some request -> ClientChannels.manage request state
         | None -> state, []
 
+    let private manage cid (state: ClientSnapshot) =
+        match state.channels.TryFind cid with
+        | Some view ->
+            openDetail (ChannelDetail.Manage view.snapshot) (DetailForms.channelSeed (Some view.snapshot)) state
+            |> ClientChannels.manage (ChannelRequest.Get cid)
+        | None -> state, []
+
     let act action (state: ClientSnapshot) =
         match state.panel with
         | Some({ state = PanelState.Channels browser } as panel) ->
@@ -139,12 +158,7 @@ module internal ClientChannelDetails =
             | _ when panel.request.IsSome -> state, []
             | ChannelAction.ListMore cursor when browser.next = Some cursor -> ClientChannels.list (Some cursor) state
             | ChannelAction.Open cid when List.contains cid browser.ids -> ClientChannels.openChannel cid state
-            | ChannelAction.Manage cid when List.contains cid browser.ids ->
-                match state.channels.TryFind cid with
-                | Some view ->
-                    openDetail (ChannelDetail.Manage view.snapshot) (DetailForms.channelSeed (Some view.snapshot)) state
-                    |> ClientChannels.manage (ChannelRequest.Get cid)
-                | None -> state, []
+            | ChannelAction.Manage cid when List.contains cid browser.ids -> manage cid state
             | _ -> state, []
         | Some({ state = PanelState.ChannelDetail detail
                  request = None } as panel) ->
@@ -235,26 +249,22 @@ module internal ClientChannelDetails =
                 let cid = baseline.channel_id
 
                 withMember cid sid handle state (fun snapshot m ->
-                    if snapshot.kind = ChannelKind.Group && m.actor_kind = ChannelActorKind.Session then
-                        if isCoordinator snapshot m then
-                            Some(ChannelRequest.Update(cid, None, None, None, Some None))
-                        elif not m.muted && m.state <> Some SessionRunState.Closed then
-                            Some(ChannelRequest.Update(cid, None, None, None, Some(Some handle)))
-                        else
-                            None
+                    if canSetCoordinator snapshot m then
+                        let next = if isCoordinator snapshot m then None else Some handle
+                        Some(ChannelRequest.Update(cid, None, None, None, Some next))
                     else
                         None)
             | ChannelAction.RemoveMember(sid, handle), ChannelDetail.Manage baseline ->
                 withMember baseline.channel_id sid handle state (fun snapshot m ->
-                    if isCoordinator snapshot m then
-                        None
+                    if canRemove snapshot m then
+                        Some(ChannelRequest.RemoveMember(baseline.channel_id, handle))
                     else
-                        Some(ChannelRequest.RemoveMember(baseline.channel_id, handle)))
+                        None)
             | ChannelAction.ToggleMuted(sid, handle), ChannelDetail.Manage baseline ->
                 let cid = baseline.channel_id
 
                 withMember cid sid handle state (fun snapshot m ->
-                    if m.actor_kind = ChannelActorKind.Session && not (isCoordinator snapshot m) then
+                    if canMute snapshot m then
                         Some(ChannelRequest.SetMuted(cid, handle, not m.muted))
                     else
                         None)
@@ -267,4 +277,7 @@ module internal ClientChannelDetails =
                     else
                         None)
             | _ -> state, []
-        | _ -> state, []
+        | _ ->
+            match action, state.activeChannel with
+            | ChannelAction.Manage cid, Some view when view.snapshot.channel_id = cid -> manage cid state
+            | _ -> state, []

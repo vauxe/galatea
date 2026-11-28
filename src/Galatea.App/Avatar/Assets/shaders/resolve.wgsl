@@ -4,10 +4,8 @@ struct Frame {
     key: vec4<f32>, environment: vec4<f32>, shadowCenter: vec4<f32>, studio: vec4<f32>,
     head: vec4<f32>, headForward: vec4<f32>, post: vec4<f32>,
 }
-struct Options { columns: u32, rows: u32, reset: u32, reserved: u32 }
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var picking: texture_2d<u32>;
-@group(0) @binding(3) var<uniform> options: Options;
 @group(0) @binding(6) var<storage, read_write> resolved: array<vec2<u32>>;
 @group(0) @binding(7) var bloomTex: texture_2d<f32>;
 @group(0) @binding(8) var bloomSampler: sampler;
@@ -17,11 +15,6 @@ struct Options { columns: u32, rows: u32, reset: u32, reserved: u32 }
 @group(0) @binding(12) var<storage, read_write> resolvedHigh: array<vec2<u32>>;
 struct Resample { outSize: vec2<u32>, inSize: vec2<u32> }
 @group(0) @binding(13) var<uniform> resample: Resample;
-
-fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
-    let v = max(c, vec3(0.0));
-    return select(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - vec3(0.055), v > vec3(0.0031308));
-}
 
 // AgX-inspired gamut-compressing filmic curve: preserves midtone saturation and smoothly desaturates bright highlights.
 fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
@@ -51,19 +44,6 @@ fn agx_tonemap(linearRgb: vec3<f32>) -> vec3<f32> {
 
 fn display_color(c: vec3<f32>) -> vec3<f32> {
     return agx_tonemap(max(c * frame.environment.w, vec3(0.0)));
-}
-
-fn background(pos: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
-    let p = vec2<f32>(pos);
-    let dx = (p.x - f32(size.x) * 0.5) * frame.viewport.z / f32(size.y);
-    let dy = p.y / f32(size.y);
-    let halo = max(0.0, 1.0 - length(vec2(dx, dy - 0.4)));
-    let base = vec3(0.025, 0.04, 0.07) + vec3(0.035, 0.055, 0.075) * halo;
-    let shadowPos = vec2((p.x - frame.floorLight.x) * frame.viewport.z / (f32(size.y) * 0.19 * frame.viewport.w),
-                         (p.y - frame.floorLight.y) / (f32(size.y) * 0.022 * frame.viewport.w));
-    let shadow = 0.52 * exp(-2.0 * dot(shadowPos, shadowPos));
-    let color = base * (1.0 - shadow);
-    return select(color / 12.92, pow((color + vec3(0.055)) / 1.055, vec3(2.4)), color > vec3(0.04045));
 }
 
 const spiral8 = array<vec2<f32>, 8>(
@@ -296,9 +276,7 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
     if frame.post.y > 0.0 && coverage > 0.0 {
         bloomAdd = textureSampleLevel(bloomTex, bloomSampler, (vec2<f32>(pos) + vec2(0.5)) / vec2<f32>(size), 0.0).rgb * frame.post.y;
     }
-    let gradedFg = display_color(foreground + bloomAdd);
-    let bgLinear = background(pos, size);
-    var rgb = encode_srgb(gradedFg * coverage + bgLinear * (1.0 - coverage));
+    var gradedFg = display_color(foreground + bloomAdd);
 
     // Crisp internal material/depth crease ink complementing 4x MSAA inverted-hull silhouette outlines.
     // Neighbors step by the supersampling scale so lines keep one grid sample of weight after downsampling.
@@ -333,16 +311,22 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
         let luma = dot(baseSrgb, vec3(0.299, 0.587, 0.114));
         let saturated = clamp(mix(vec3(luma), baseSrgb, 1.55) * 0.36, vec3(0.03), vec3(0.65));
         let edge = mix(authoredEdge, mix(authoredEdge, saturated, 0.80), tintStrength);
-        let amount = max(0.58 * silhouette, 0.34 * internal * smoothstep(0.5, 1.0, coverage)) * strength * coverage;
-        rgb = mix(rgb, edge, amount);
+        let amount = max(0.58 * silhouette, 0.34 * internal * smoothstep(0.5, 1.0, coverage)) * strength;
+        gradedFg = srgb_to_linear(mix(encode_srgb(gradedFg), edge, amount));
     }
+    let paper = unpack_linear(options.backdrop_rgb);
+    if options.color_mode == 1u && options.mode == 0u && coverage > 0.0 {
+        gradedFg = mono_ramp(linear_to_lab(gradedFg).x);
+    }
+    // Pixel and Braille use picking coverage to build their own edge matte.
+    let alpha = select(coverage, select(0.0, 1.0, material != 0u), options.mode != 0u);
+    let rgb = encode_srgb(mix(paper, gradedFg, alpha));
     let c = vec3<u32>(clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5));
     resolvedHigh[id.y * u32(size.x) + id.x] = vec2(c.x | (c.y << 8u) | (c.z << 16u) | (material << 24u), pick.y | (pick.z << 16u));
 }
 
 fn decode_word(word: u32) -> vec3<f32> {
-    let c = vec3<f32>(vec3(word & 255u, (word >> 8u) & 255u, (word >> 16u) & 255u)) / 255.0;
-    return select(c / 12.92, pow((c + vec3(0.055)) / 1.055, vec3(2.4)), c > vec3(0.04045));
+    return srgb_to_linear(source_rgb(word));
 }
 
 // Area-filters supersampled resolve output in linear light with exact fractional texel coverage on downsampled
@@ -393,8 +377,10 @@ fn decode_word(word: u32) -> vec3<f32> {
             let w = wx * wy;
             if w <= 0.0 { continue; }
             let word = resolvedHigh[y * inSize.x + x];
-            sum += decode_word(word.x) * w;
-            weightSum += w;
+            if options.mode == 0u || (word.x >> 24u) != 0u {
+                sum += decode_word(word.x) * w;
+                weightSum += w;
+            }
             if !upX && !upY {
                 let material = word.x >> 24u;
                 let offset = vec2<f32>(f32(x), f32(y)) + vec2(0.5) - center;
@@ -407,7 +393,7 @@ fn decode_word(word: u32) -> vec3<f32> {
             }
         }
     }
-    let rgb = encode_srgb(sum / max(weightSum, 1e-6));
+    let rgb = encode_srgb(select(unpack_linear(options.backdrop_rgb), sum / max(weightSum, 1e-6), weightSum > 0.0));
     let c = vec3<u32>(clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5));
     resolved[id.y * outSize.x + id.x] = vec2(c.x | (c.y << 8u) | (c.z << 16u) | (bestMaterial << 24u), pickWord.y);
 }

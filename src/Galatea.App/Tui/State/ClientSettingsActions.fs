@@ -112,20 +112,65 @@ module internal ClientSettingsActions =
                 | Error reason -> reportValidation operation reason state
             | _ -> reportValidation operation "Load configuration before editing defaults." state
 
-    let private savePreferences (updated: ClientPreferences) (state: ClientSnapshot) =
+    let private savePreferences origin updated (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
 
-        let next = ClientPanels.update (fun panel -> { panel with notice = None }) next
+        let next =
+            match origin with
+            | PreferenceSaveOrigin.Config _ -> ClientPanels.update (fun panel -> { panel with notice = None }) next
+            | PreferenceSaveOrigin.Stage -> next
 
         let pending: PreferencesPending =
             { operation = id
-              target = next.selected
+              target = next.active.target
               preferences = updated
-              panelScope = state.panel |> Option.map _.scope }
+              origin = origin }
 
         { next with
             preferencesPending = Some pending },
         [ ClientEffect.SavePreferences(id, updated) ]
+
+    let private saveConfigPreferences updated state =
+        savePreferences (PreferenceSaveOrigin.Config(state.panel |> Option.map _.scope)) updated state
+
+    let actEditStagePreferences edit (state: ClientSnapshot) =
+        match state.preferencesPending, state.interaction.avatar with
+        | None, Some stage when stage.uiHidden ->
+            let preferences = state.preferences
+            let companion = preferences.companion
+
+            let save updated =
+                savePreferences PreferenceSaveOrigin.Stage updated state
+
+            match stage.display, preferences.avatar, edit with
+            | StageDisplay.Pmx(current, preferred), Some options, StagePreferenceEdit.CyclePmxDisplay ->
+                save
+                    { preferences with
+                        avatar =
+                            Some
+                                { options with
+                                    Display = AvatarInteraction.nextPmxDisplay current preferred } }
+            | StageDisplay.Pmx _, Some options, StagePreferenceEdit.ToggleColor ->
+                save
+                    { preferences with
+                        avatar =
+                            Some
+                                { options with
+                                    Color = options.Color.Next } }
+            | StageDisplay.Companion current, None, StagePreferenceEdit.SetCompanionDisplay display when
+                companion.Mode <> CompanionMode.Off && display <> current
+                ->
+                save
+                    { preferences with
+                        companion = { companion with Display = display } }
+            | StageDisplay.Companion _, None, StagePreferenceEdit.ToggleColor when companion.Mode <> CompanionMode.Off ->
+                save
+                    { preferences with
+                        companion =
+                            { companion with
+                                Color = companion.Color.Next } }
+            | _ -> state, []
+        | _ -> state, []
 
     let private applyAvatarField field value (state: ClientSnapshot) =
         if state.preferencesPending.IsSome then
@@ -141,13 +186,24 @@ module internal ClientSettingsActions =
 
                     next, []
                 else
-                    savePreferences updated state
+                    saveConfigPreferences updated state
 
-    let onPreferencesLoaded result (state: ClientSnapshot) =
+    let onPreferencesLoaded (result: Result<ClientPreferences, string>) (state: ClientSnapshot) =
         match result with
         | Ok preferences ->
-            { state with preferences = preferences },
-            [ ClientEffect.ApplyCompanion(state.preferences.companion, preferences.companion) ]
+            let avatar =
+                if preferences.avatar.IsNone then
+                    state.interaction.avatar
+                    |> Option.map (AvatarInteraction.commitCompanionOptions preferences.companion)
+                else
+                    state.interaction.avatar
+
+            { state with
+                preferences = preferences
+                interaction =
+                    { state.interaction with
+                        avatar = avatar } },
+            [ ClientEffect.ReloadCompanionPacks ]
         | Error problem ->
             reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
 
@@ -158,7 +214,7 @@ module internal ClientSettingsActions =
 
             let updateOrigin transform =
                 ClientPanels.map (fun panel ->
-                    if pending.panelScope = Some panel.scope then
+                    if pending.origin = PreferenceSaveOrigin.Config(Some panel.scope) then
                         transform panel
                     else
                         panel)
@@ -177,8 +233,24 @@ module internal ClientSettingsActions =
                 let companionEdit = saved.companion <> state.preferences.companion
                 let avatarEdit = saved.avatar <> state.preferences.avatar
 
+                let configSave = pending.origin <> PreferenceSaveOrigin.Stage
+
                 let avatarRetry =
-                    not notificationEdit && saved.avatar.IsSome && state.interaction.avatar.IsNone
+                    configSave
+                    && not notificationEdit
+                    && saved.avatar.IsSome
+                    && state.interaction.avatar.IsNone
+
+                let display =
+                    match saved.avatar with
+                    | Some options when not configSave ->
+                        next.interaction.avatar
+                        |> Option.map (AvatarInteraction.commitPmxOptions options)
+                    | None when avatarEdit -> next.interaction.avatar |> Option.filter _.uiHidden
+                    | None when companionEdit ->
+                        next.interaction.avatar
+                        |> Option.map (AvatarInteraction.commitCompanionOptions saved.companion)
+                    | _ -> next.interaction.avatar
 
                 let summary =
                     if companionEdit then "Companion settings saved."
@@ -190,9 +262,8 @@ module internal ClientSettingsActions =
                     { next with
                         preferences = saved
                         interaction =
-                            match saved.avatar with
-                            | None when avatarEdit -> { next.interaction with avatar = None }
-                            | _ -> next.interaction }
+                            { next.interaction with
+                                avatar = display } }
                     |> resolveOperation ClientOperation.Preferences
                     |> (if avatarEdit then
                             resolveOperation ClientOperation.Avatar
@@ -201,10 +272,12 @@ module internal ClientSettingsActions =
 
                 { next with
                     feedback = ClientFeedback.progress summary next.feedback },
-                [ if avatarEdit || avatarRetry then
+                [ if configSave && (avatarEdit || avatarRetry) then
                       ClientEffect.ApplyAvatar saved.avatar
-                  if companionEdit then
-                      ClientEffect.ApplyCompanion(state.preferences.companion, saved.companion) ]
+                  if not configSave && avatarEdit then
+                      yield! saved.avatar |> Option.map ClientEffect.RefreshAvatarOptions |> Option.toList
+                  if configSave && companionEdit then
+                      ClientEffect.ReloadCompanionPacks ]
         | _ -> state, []
 
     let submitBudget (value: string) state =
@@ -415,12 +488,17 @@ module internal ClientSettingsActions =
 
             match cycleChoice NotificationSetting.choices current delta with
             | Some mode when mode <> current ->
-                savePreferences
+                saveConfigPreferences
                     { state.preferences with
                         notifications = mode }
                     state
             | _ -> state, []
-        | PanelField.Companion field when state.preferencesPending.IsNone ->
+        | PanelField.Companion field when
+            state.preferencesPending.IsNone
+            && state.preferences.avatar.IsNone
+            && (field = CompanionSettingField.Character
+                || state.preferences.companion.Mode <> CompanionMode.Off)
+            ->
             let current = state.preferences.companion
 
             let updated =
@@ -434,15 +512,11 @@ module internal ClientSettingsActions =
                     cycleChoice choices current.Mode delta
                     |> Option.map (fun mode -> { current with Mode = mode })
                 | CompanionSettingField.Display ->
-                    cycleChoice
-                        [ AvatarDisplay.Auto
-                          AvatarDisplay.Chars
-                          AvatarDisplay.Braille
-                          AvatarDisplay.Kitty
-                          AvatarDisplay.Sixel ]
-                        current.Display
-                        delta
+                    cycleChoice CellDisplay.Ordered current.Display delta
                     |> Option.map (fun display -> { current with Display = display })
+                | CompanionSettingField.Color ->
+                    cycleChoice StageColor.Ordered current.Color delta
+                    |> Option.map (fun color -> { current with Color = color })
                 | CompanionSettingField.Emotes ->
                     Some
                         { current with
@@ -450,7 +524,7 @@ module internal ClientSettingsActions =
 
             match updated with
             | Some companion when companion <> current ->
-                savePreferences
+                saveConfigPreferences
                     { state.preferences with
                         companion = companion }
                     state

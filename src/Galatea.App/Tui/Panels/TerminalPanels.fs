@@ -25,7 +25,20 @@ module internal TerminalPanels =
         | Scroll child -> listRange view width child
         | _ -> None
 
-    let render dispatch palette state (panel: ClientPanel) width height currentReader prepareReader =
+    let rec private selectedEditors (element: Element) =
+        match element.Node with
+        | Edit spec when spec.Editor.HasSelection -> [ element.Key, spec.Editor.SelectedText ]
+        | Stack(_, children)
+        | Flow children -> List.collect selectedEditors children
+        | Padded(_, _, _, _, child)
+        | Bordered(_, child)
+        | Painted(_, child)
+        | FrostedScrim(_, _, child)
+        | Scroll child
+        | Placed(_, _, child) -> selectedEditors child
+        | _ -> []
+
+    let render dispatch palette terminalLink state (panel: ClientPanel) width height currentReader prepareReader =
         let bodyWidth =
             if panel.name = PanelKind.Reference then
                 width
@@ -34,9 +47,21 @@ module internal TerminalPanels =
 
         let bodyHeight = max 1 (height - 2)
 
+        let mutable readerSelections = []
+
+        let prepareReader key (reader: TranscriptState) =
+            prepareReader key reader
+
+            match key with
+            | ReaderKey.Panel(_, kind, slot) when reader.Selection.IsSome && reader.SelectedText <> "" ->
+                let control = PanelControlKey.display kind slot
+                readerSelections <- (control, ClientAction.CopySelection key) :: readerSelections
+            | _ -> ()
+
         let frame =
             { state = state
               panel = panel
+              terminalLink = terminalLink
               width = bodyWidth
               height = bodyHeight
               prepareReader = prepareReader
@@ -128,15 +153,7 @@ module internal TerminalPanels =
             | PanelState.Btw(question, answer) ->
                 [ yield Ui.wrapped (DisplayText.sanitize true None question)
                   for text in Option.toList answer -> Ui.wrapped (DisplayText.sanitize true None text) ]
-            | PanelState.Help ->
-                [ ShortcutTray.render
-                      palette
-                      width
-                      height
-                      (TerminalLayout.shortcutRows width height)
-                      state
-                      panel
-                      dispatch ]
+            | PanelState.Help -> []
             | PanelState.Rename -> RenamePanel.view frame
             | PanelState.Sessions browser -> SessionsPanel.view frame browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
@@ -155,6 +172,30 @@ module internal TerminalPanels =
             | PanelState.ModelPicker(destination, _, _, customProvider) ->
                 ModelPickerPanel.view frame destination customProvider
             | PanelState.Tools -> ToolsPanel.view frame
+
+        let copy =
+            let selections =
+                [ for key, text in List.collect selectedEditors (header @ body) do
+                      yield key, ClientAction.Copy text
+                  yield! List.rev readerSelections ]
+
+            selections
+            |> List.tryFind (fun (key, _) -> state.focusOrigin.key = Some key)
+            |> Option.orElseWith (fun () -> List.tryHead selections)
+            |> Option.map (fun (key, action) ->
+                renderHintButton palette (key + ":copy-selection") "Copy selection" (fun () ->
+                    renderDispatch frame action))
+
+        let retry = ClientChrome.frameCopyRetry palette state dispatch
+        let controls = renderEscape chrome :: (Option.toList copy @ Option.toList retry)
+        let reserved = List.sumBy UiMeasure.width controls
+        let wrappedControls = Ui.flow controls
+
+        let keybarHeight =
+            if reserved <= width then
+                1
+            else
+                UiMeasure.height wrappedControls width
 
         let reference = body
         let hintKey = panel.name.key + ":keybar-hint"
@@ -202,11 +243,50 @@ module internal TerminalPanels =
 
         let height =
             if TerminalLayout.isDockedGate panel.name then
-                min height (total + actionHeight + 2)
+                min height (total + actionHeight + 1 + keybarHeight)
             else
                 height
 
-        let bodyHeight = max 1 (height - actionHeight - 2)
+        let visibleActions = min actionHeight (max 0 (height - 2 - keybarHeight))
+        let bodyHeight = max 1 (height - visibleActions - 1 - keybarHeight)
+
+        let actions =
+            if visibleActions = actionHeight then
+                actions
+            elif visibleActions = 0 then
+                []
+            else
+                [ Ui.vertical actions
+                  |> Ui.scroll
+                  |> Ui.key (panel.name.key + ":action-scroll")
+                  |> Ui.fixedHeight visibleActions ]
+
+        let keybar =
+            let hint =
+                hint.Split(" · ", StringSplitOptions.None)
+                |> Array.filter (fun part -> not (part.StartsWith("Esc ", StringComparison.OrdinalIgnoreCase)))
+                |> String.concat " · "
+
+            fun range ->
+                let bar =
+                    if reserved > width then
+                        wrappedControls
+                    else
+                        let status =
+                            if range <> "" && TextWidth.measure range + 2 <= width - reserved then
+                                " " + range + " "
+                            else
+                                ""
+
+                        let cols = width - reserved - TextWidth.measure status
+
+                        Ui.horizontal
+                            [ yield renderRule { chrome with width = cols } hint "" |> Ui.fillWidth
+                              if status <> "" then
+                                  yield text status |> Ui.fixedWidth (TextWidth.measure status)
+                              yield! controls ]
+
+                bar |> Ui.key (panel.name.key + ":keybar") |> Ui.fixedHeight keybarHeight
 
         let content =
             body
@@ -222,8 +302,7 @@ module internal TerminalPanels =
                     renderDispatch frame ClientAction.Escape)
 
                 if panel.name = PanelKind.Context then
-                    bindings.Bind("C", fun () -> renderDispatch frame (ClientAction.CompactContext None))
-                    bindings.Bind("T", fun () -> renderDispatch frame ClientAction.BrowseTools))
+                    ContextPanel.bindControls frame bindings)
 
         let range =
             if total > bodyHeight then
@@ -247,14 +326,15 @@ module internal TerminalPanels =
                 listRange state.interaction.terminal.View width body |> Option.defaultValue ""
 
         if panel.name = PanelKind.Reference then
-            Ui.vertical reference |> Ui.fillWidth
-        else
             Ui.vertical
-                [ yield! header
-                  yield content
-                  yield! actions
-                  if panel.name <> PanelKind.Reference then
-                      yield renderRule chrome hint range |> Ui.key (panel.name.key + ":keybar") ]
+                [ Ui.vertical reference |> Ui.scroll |> Ui.key key |> Ui.fillHeight
+                  if reserved <= width then
+                      Ui.horizontal controls |> Ui.fixedHeight 1
+                  else
+                      wrappedControls |> Ui.fixedHeight keybarHeight ]
+            |> Ui.fillWidth
+        else
+            Ui.vertical [ yield! header; yield content; yield! actions; yield keybar range ]
             |> Ui.fixedHeight height
             |> Ui.inRegion FocusRegion.Panel
             |> Ui.focusScope
@@ -265,6 +345,7 @@ module internal TerminalPanels =
                     renderDispatch frame ClientAction.Escape)
 
                 match panel.state with
+                | PanelState.Context _ -> ContextPanel.bindControls frame bindings
                 | PanelState.Rename ->
                     TerminalKeys.bind bindings "Ctrl+S" (fun () ->
                         renderDispatch frame ClientAction.SubmitSessionTitle)

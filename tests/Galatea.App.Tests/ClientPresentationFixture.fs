@@ -33,6 +33,7 @@ let renderPanels (actions: PanelActions) (state: ClientSnapshot) width height =
     TerminalPanels.render
         actions.dispatch
         actions.palette
+        None
         state
         state.panel.Value
         width

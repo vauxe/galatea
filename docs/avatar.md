@@ -11,16 +11,23 @@ Place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/compa
 Run `/config` and open the **Client** section:
 
 - **Companion** cycles through `auto`, installed pack IDs in sorted order, and `off`.
-- **Companion display** cycles through `auto`, `chars`, `braille`, `kitty`, and `sixel`.
+- **Companion display** cycles through `chars`, `pixel`, and `braille`. Display values are case-insensitive. Older `auto`, `kitty`, and `sixel` values load as `chars`.
+- **Companion color** switches between `color` (default) and `mono` in any display mode.
 - **Companion emotes** toggles sweatdrops, sparkles, and sleep cues.
 
-Choices save atomically and apply live. Existing preferences without `companion`, or with `companion: null`, use these defaults. Saves omit the object when all values are defaults.
+| display | appearance |
+|---|---|
+| `chars` (default) | Fits terminal glyphs to the sprite's shapes, gradients, and soft edges. |
+| `pixel` | Uses half blocks with crisp alpha cutouts, selective outlines, and ordered dithering. |
+| `braille` | Stipples dots over the backdrop. Bright tones draw more dots on dark backdrops and dark tones draw more on light backdrops. |
+
+Choices save atomically to `tui.json` and apply live. Existing preferences without `companion`, or with `companion: null`, use the defaults. Saves omit `color` when it is `color` and omit the entire object when all values are defaults. Use `"color": "mono"` with one of the three supported display values.
 
 ```json
 {
   "companion": {
     "mode": "auto",
-    "display": "auto",
+    "display": "chars",
     "emotes": true
   }
 }
@@ -28,7 +35,9 @@ Choices save atomically and apply live. Existing preferences without `companion`
 
 `auto` matches the active model, then provider, against each pack's case-insensitive `model_match` substrings. In a Channel, a streaming member takes priority over a running or waiting member with a known Session binding. Otherwise the active conversation supplies the model and provider. The fallback is the installed `deepseek` pack, then the first installed pack. `off` or an unresolved explicit ID leaves the native canvas visible.
 
-Companions yield completely below 64 columns or 12 rows. They pause immediately when the terminal loses focus or animation is paused. A configured PMX model always takes precedence over 2D packs. Clear **Avatar model** to return to the companion. If a discovered PNG becomes unreadable, the client disables that pack revision, shows one notice, and restores the native canvas. Reloading the same revision does not retry it.
+At 20 columns by 8 rows or larger, the companion scales to fill the backdrop while keeping the head and face in view. Framing can crop the lower torso or art to the sides of the face. In very narrow viewports where the head limits the scale, the torso aligns to the bottom as far as the protected head allows. Poses, blinks, and emotes keep the same scale and position. Smaller viewports use the native canvas.
+
+A configured PMX model takes precedence over 2D packs. In Config, **Companion** shows `inactive (3D set)` and the display, color, and emote choices are hidden. Clear **Avatar model** to restore the saved companion settings. Setting **Companion** to `off` also hides its display, color, and emote choices. If a discovered PNG becomes unreadable, the client disables that pack revision, shows a notice, and falls back to the native canvas. A hidden stage stays hidden. A failed revision stays disabled while reloads continue to find it. Both stages use the reported terminal palette when available and a dark stage palette otherwise. A missing or invalid bundled glyph atlas disables `chars` and shows a separate notice. The other companion modes remain available.
 
 ### Pack format
 
@@ -78,14 +87,15 @@ dotnet build src/Galatea.App/Galatea.App.fsproj -c Release --no-restore
 
 Either configure it inside the running terminal client or edit `<GALATEA_HOME>/tui.json`:
 
-- **In the terminal client**: Run `/avatar` (or pick `avatar` in `Ctrl+P`) to open **Avatar · Model** in Config, then press `Enter` to pick an absolute `.pmx` 2.0 file. Once a model is set, **Display** appears in the same group. Changes validate, save atomically to `tui.json`, and apply live. Use **Clear** in the Model picker to disable the avatar.
+- **In the terminal client**: Run `/avatar` (or pick `avatar` in `Ctrl+P`) to open **Avatar · Model** in Config, then press `Enter` to pick an absolute `.pmx` 2.0 file. Once a model is set, **Avatar display** and **Avatar color** appear in the same group. Changes validate, save atomically to `tui.json`, and apply live. Use **Clear** in the Model picker to disable the avatar.
 - **In `tui.json`**:
 
 ```json
 {
   "avatar": {
     "model": "/absolute/path/character/model.pmx",
-    "display": "auto"
+    "display": "pixel",
+    "color": "mono"
   }
 }
 ```
@@ -93,28 +103,33 @@ Either configure it inside the running terminal client or edit `<GALATEA_HOME>/t
 | field | meaning |
 |---|---|
 | `model` | Required absolute path to a `.pmx` 2.0 model file |
-| `display` | Optional output mode: `auto` (default, selects Kitty PNG -> Sixel -> Chars from terminal capabilities), `kitty`, `sixel`, `chars`, or `braille` |
+| `display` | Optional output mode. The default `auto` uses `chars` over SSH/Mosh or in tmux/screen. Elsewhere it prefers Kitty PNG, then Sixel, then Chars. Explicit modes are `chars`, `pixel`, `braille`, `kitty`, and `sixel` |
+| `color` | Optional. Use `color` (default) or `mono`. Mono follows the stage palette in every display mode |
 
-Saves omit `display` when set to `auto`. Unknown, duplicate, or legacy avatar fields (such as `motion` or `layout`) fail validation. Restart the client only when editing `tui.json` externally.
+Saves omit the default display and color fields. Unknown, duplicate, or legacy avatar fields (such as `motion` or `layout`) fail validation. Restart the client only when editing `tui.json` externally.
 
-The renderer launches in a separate helper process on the first visible frame without blocking chat input. If the model is missing or GPU initialization fails, Galatea reports a notice and keeps the conversation usable.
+The renderer launches in a separate helper process on the first visible frame. It tries compatible hardware adapters first and can fall back to a software adapter such as Vulkan llvmpipe. Set `GALATEA_GPU=discrete` to require a discrete GPU, `GALATEA_GPU=cpu` to require software, or `GALATEA_GPU` to an adapter name or substring. The diagnostics overlay labels software FPS as **CPU**. If model loading or adapter initialization fails, the conversation remains usable and the client shows a notice.
 
 For humanoid PMX rigs (using common Japanese bone and expression names), the renderer automatically infers anime material roles (`face`, `eye`, `hair`, `skin`, `cloth`, `metal`) and derives spring-based secondary motion from the model's PMX rigid bodies and joints.
 
 ## Idle, sleep, and expressions
 
-- **Startup presence**: Starts asleep when the chat and UI are idle; starts awake if there is a draft, an open panel or palette, or active/waiting agent work.
-- **Sleep and wake**: After 30 seconds of inactivity on the animation clock, the character eases into sleep (planted feet, bowed head, closed eyes). Keyboard input, typing, paste, clicks, drags, and scrolling wake it smoothly; passive mouse movement leaves it asleep.
-- **Session activity**: Thinking, errors, and fatigue use a troubled expression without blush. Tools and panels draw the gaze toward the workspace. Typing draws it toward the composer. Streaming and questions use welcoming expressions. Context pressure continuously increases fatigue. Substantial completions and successful compaction trigger a nod. Losing window focus puts the character to sleep.
+Both characters start awake. Five minutes of inactivity put the 2D companion into its doze pose and ease the PMX avatar into sleep. Keyboard input, paste, clicks, drags, and scrolling wake the character. Open panels, the command palette, drafts with text or attachments, prompts, errors, and agent work keep it awake. The idle interval starts fresh when that activity ends. Terminal focus reports only affect desktop notifications.
+
+The PMX avatar renders at up to 15 FPS during calm awake idle, including while a draft sits in the composer. Camera input, reactions, speech, agent work, and sleep or wake transitions use the active display cap. After the 2.4-second sleep transition, the avatar keeps its last pose and parks at 0 FPS. Changes to the viewport or stage appearance refresh the sleeping pose once. The character remains clickable and resumes rendering on wake.
+
+Four minutes after live model activity ends in the observed Session, the character shows a quiet prompt-cache cue. The 2D companion uses the pack's sleepy face patch if available and keeps the pose's face otherwise. It shows a sweatdrop when emotes are enabled. The PMX avatar looks tired. The cue can appear while you type or browse a panel. It clears when you send the next message and expires at five minutes. The timing follows a local estimate of prompt-prefix reuse, displayed through the character alone.
+
+Thinking, errors, and fatigue use a troubled expression in PMX. Tools and panels draw the gaze toward the workspace, and drafts draw it toward the composer. Streaming and questions use welcoming expressions. Context pressure increases fatigue. Substantial completions and successful compaction can trigger a nod while the character is awake.
 - **Reactions**: Clicking the character's face wakes it with a 2.5-second nod, smile, and glance toward the click. Mouth motion reflects provisional assistant text (not reasoning or tool output) as a visual activity cue, with no audio.
 
 ## Interaction
 
-Both character views support `Alt+V` to hide or restore the UI and `Shift+M` to cycle display modes while hidden. Clicking an opaque 2D character cell triggers a cheerful proud bounce or wakes it from sleep. Transparent background cells do not trigger a poke. Companions support pause and diagnostics through the shared avatar controls. Camera controls below apply to 3D PMX models.
+Press `Alt+V` or click **Alt+V Hide UI** to enter viewing mode. The terminal keeps the draft, conversation, and covered panels while the stage owns input. Press `Esc` or `Alt+V`, or click **Esc show UI**, to restore the UI and prior focus. The stage consumes ordinary typing, paste, and composer and palette shortcuts.
 
-The avatar fills the terminal whenever a model is configured and the window is at least 20 columns by 8 rows. Messages, drawers, and the bottom bar sit over dark frosted scrims so text remains readable while the empty landing canvas stays full brightness.
+A small viewport, missing asset, or renderer error leaves the hidden stage in place with its restore control and a notice. The PMX avatar fills supported viewports starting at 20 columns by 6 rows. Rendering pauses below that size while inactivity and cache timers keep counting. Occupied UI surfaces sit over frosted scrims, leaving the empty landing canvas at full brightness.
 
-Press `Alt+V` to hide the UI and inspect the character while keeping your draft and conversation alive. Press `Esc`, `Alt+V`, or `Enter`—or start typing or pasting—to restore the UI.
+Both stages support diagnostics. Click a rendered 2D character cell to trigger a proud pose or wake the companion. With the UI visible, clicking empty stage space focuses the composer. The camera controls apply to PMX models.
 
 | input | action |
 |---|---|
@@ -125,11 +140,14 @@ Press `Alt+V` to hide the UI and inspect the character while keeping your draft 
 | Double-click character | Reset camera |
 | `Arrows` / `Shift+Arrows` (UI hidden) | Orbit / pan camera |
 | `+` / `-` (UI hidden) | Zoom in or out |
-| `Tab` (UI hidden) | Cycle camera framing |
-| `Space` (UI hidden) | Pause or resume animation |
-| `Shift+M` (UI hidden) | Cycle Chars, Braille, and graphics mode (uses Sixel if reported, otherwise Kitty) |
+| `Tab` or **Tab view** (UI hidden) | Cycle camera framing |
+| `r` / `R` or **r reset** (UI hidden) | Restore the default camera |
+| `m` / `M` or **m display** (UI hidden) | Save the next companion display in the `chars`, `pixel`, `braille` cycle. The cycle skips `chars` after an atlas failure. PMX cycles through the same cell modes and then its preferred image protocol, when available or explicitly selected. Auto image selection is disabled over SSH/Mosh and in tmux/screen. |
+| `c` / `C` or **c color** (UI hidden) | Save the other color setting, `color` or `mono`. |
 | Search **Avatar: Display** (`/` or `Ctrl+P`) | Jump to **Display** in Config |
 | Search **Avatar: Diagnostics** (`/` or `Ctrl+P`) | Toggle framing, action, expression, and frame-timing overlay |
 | Search **Avatar: Reset camera** (`/` or `Ctrl+P`) | Restore default camera |
+
+Display and color changes save to `tui.json` and update Config. The hint bar shows any save error. Narrow windows prioritize **Esc show UI** and fit complete controls beside it.
 
 To export frame-timing statistics on exit, set `GALATEA_FRAME_METRICS` to an output file path before launching. (Timestamps measure up to terminal write completion, not monitor presentation.)

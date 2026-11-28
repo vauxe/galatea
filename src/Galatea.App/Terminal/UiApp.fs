@@ -7,9 +7,15 @@ open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
+type private PointerScope =
+    { Surface: obj
+      FocusScope: string
+      Modal: string option }
+
 type private PresentedLayout =
     { Root: Arranged
       PointerRoot: Arranged
+      Scope: PointerScope
       Targets: FocusTarget list
       View: UiViewState }
 
@@ -27,11 +33,34 @@ type private UiRun =
       mutable Suspension: (CancellationToken -> Task<unit -> unit>) option
       mutable CancellationCompletion: Task }
 
-type private PointerCapture =
-    { Button: MouseButton
-      Drag: DragSession
-      DragOwner: Arranged
-      Click: (MouseArgs * (MouseArgs -> unit) * Arranged) option }
+type private ClickTarget =
+    { Owner: Arranged
+      Row: (int * string option * string) option
+      Handler: MouseArgs -> unit }
+
+type private ClickIdentity =
+    | Control of ClickTarget
+    | Word of anchor: struct (int * int) * endpoint: struct (int * int) * text: string
+
+type private FrameRange =
+    { Snapshot: CellSelection.Snapshot
+      Anchor: struct (int * int)
+      Endpoint: struct (int * int)
+      Scope: PointerScope }
+
+type private PointerPress =
+    { Event: MouseEvent
+      Path: Arranged list
+      Scope: PointerScope
+      Click: ClickTarget option
+      DoubleClick: ClickTarget option
+      Outside: (unit -> unit) option }
+
+type private PointerGesture =
+    | Pending of PointerPress * CellSelection.Snapshot option
+    | OwnedDrag of PointerPress * DragSession * Arranged * moved: bool
+    | FrameDrag of FrameRange
+    | FrameSelected of FrameRange
 
 /// Runs an element view on a terminal: draws frames when state changes and
 /// dispatches input to the focused element and its ancestors.
@@ -48,7 +77,9 @@ type UiApp
         ?gate: obj,
         ?interaction: unit -> UiInteractionState,
         ?onInteractionChange: UiInteractionState -> unit,
-        ?frameInterval: TimeSpan
+        ?frameInterval: TimeSpan,
+        ?onCopyFrameText: string -> unit,
+        ?pointerScope: unit -> obj
     ) =
     static let defaultFrameInterval = TimeSpan.FromMilliseconds 16.
 
@@ -173,8 +204,36 @@ type UiApp
     let mutable queryColors = false
     let mutable queryCellPixels = false
     let mutable enableColorUpdates = false
-    let mutable pointerCapture: PointerCapture option = None
-    let mutable lastPress = struct (0L, -1, -1, 0)
+    let mutable pointer: PointerGesture option = None
+
+    let mutable lastClick: (int64 * struct (int * int) * PointerScope * ClickIdentity * int) option =
+        None
+
+    let mutable selectionStyle = Style.withAttributes TextAttributes.Reverse
+    let pointerScope = defaultArg pointerScope (fun () -> "" :> obj)
+
+    let clearFrameSelection () =
+        match pointer with
+        | Some(Pending _ | FrameDrag _ | FrameSelected _) -> pointer <- None
+        | _ -> ()
+
+        lastClick <- None
+
+    let scopeOf root =
+        { Surface = pointerScope ()
+          FocusScope = (UiFocus.scopeOf root).Element.Key
+          Modal = UiFocus.modalLayer root |> Option.map (fun (_, node) -> node.Element.Key) }
+
+    let cancelChangedScope scope =
+        let oldScope =
+            match pointer with
+            | Some(Pending(press, _)) -> Some press.Scope
+            | Some(FrameDrag range | FrameSelected range) -> Some range.Scope
+            | _ -> None
+
+        if oldScope |> Option.exists ((<>) scope) then
+            clearFrameSelection ()
+
     let mutable pushedKeyboard = false
     let mutable managesColorUpdates = false
     let bindings = Dictionary<Arranged, Bindings>(HashIdentity.Reference)
@@ -310,6 +369,14 @@ type UiApp
             let cursor =
                 UiDraw.draw theme state.View state.FocusedKey focusPath state.Hover theme.Text buffer root
 
+            let pointerScope = scopeOf root
+            cancelChangedScope pointerScope
+
+            match pointer with
+            | Some(FrameDrag range | FrameSelected range) ->
+                range.Snapshot.Highlight(buffer, range.Anchor, range.Endpoint, selectionStyle)
+            | _ -> ()
+
             frameDrawn buffer
             let frame = { Cells = buffer; Cursor = cursor }
 
@@ -322,7 +389,12 @@ type UiApp
 
             let layout =
                 { Root = root
-                  PointerRoot = if scope.Element.FocusScope then scope else root
+                  PointerRoot =
+                    if pointerScope.Modal.IsNone && scope.Element.FocusScope then
+                        scope
+                    else
+                        root
+                  Scope = pointerScope
                   Targets = UiLayout.focusables scope ""
                   View = state.View }
 
@@ -439,189 +511,348 @@ type UiApp
         |> List.tryPick (fun node -> (bindingsFor node).Paste)
         |> Option.iter (fun handler -> handler text |> ignore)
 
+    let position (event: MouseEvent) = struct (event.Column, event.Row)
+
+    let hitPath (event: MouseEvent) (displayed: PresentedLayout) =
+        let root = displayed.PointerRoot
+
+        UiLayout.pathAt event.Column event.Row root
+        |> Option.defaultValue (if root.Element.FocusScope then [] else [ root ])
+        |> List.rev
+
+    let outsideClick (root: Arranged) path =
+        match UiFocus.modalLayer root, path with
+        | Some(layer, content), last :: _ when path |> List.exists (fun node -> obj.ReferenceEquals(node, content)) ->
+            match last.Element.Node with
+            | Empty
+            | Stack _
+            | Flow _
+            | Layers _
+            | Padded _
+            | Scroll _
+            | Placed _ -> layer.OnOutsideClick
+            | _ -> None
+        | _ -> None
+
+    let rowIdentity (node: Arranged) (spec: ListSpec) index =
+        if spec.IsSelectable index then
+            let key = List.tryItem index node.Element.PointerRowKeys |> Option.flatten
+            Some(index, key, spec.Items[index])
+        else
+            None
+
+    let clickTarget (event: MouseEvent) (view: UiViewState) binding (path: Arranged list) =
+        path
+        |> List.tryPick (fun node ->
+            let target row =
+                binding (bindingsFor node)
+                |> Option.map (fun handler ->
+                    { Owner = node
+                      Row = row
+                      Handler = handler })
+
+            match node.Element.Node with
+            | ListBox spec ->
+                view.ListIndexAt(node.Element.Key, spec, event.Row - node.Bounds.Y)
+                |> rowIdentity node spec
+                |> Option.bind (Some >> target)
+            | _ when not node.Element.PointerRowKeys.IsEmpty ->
+                let row = event.Row - node.Bounds.Y
+
+                List.tryItem row node.Element.PointerRowKeys
+                |> Option.flatten
+                |> Option.bind (fun key -> target (Some(row, Some key, "")))
+            | _ -> target None)
+
+    let sameOwner (owner: Arranged) (candidate: Arranged) =
+        let original, current = owner.Element, candidate.Element
+
+        original.Key = current.Key
+        && (original.Key <> ""
+            || (owner.Bounds.X, owner.Bounds.Y) = (candidate.Bounds.X, candidate.Bounds.Y))
+        && (match original.Node, current.Node with
+            | Button before, Button after -> before.Label = after.Label
+            | ListBox before, ListBox after -> before.StateKey original.Key = after.StateKey current.Key
+            | Label(before, _), Label(after, _) -> before = after
+            | Edit _, Edit _
+            | Canvas _, Canvas _ -> original.Key <> "" || obj.ReferenceEquals(original, current)
+            | _ -> obj.ReferenceEquals(original, current))
+
+    let activeClickOwner root target =
+        UiLayout.tryFind (sameOwner target.Owner) (UiFocus.scopeOf root)
+        |> Option.filter (fun owner ->
+            match target.Row, owner.Element.Node with
+            | Some(index, _, _), ListBox spec -> rowIdentity owner spec index = target.Row
+            | Some(index, key, _), _ -> List.tryItem index owner.Element.PointerRowKeys = Some key
+            | None, _ -> true)
+
+    let copyRange currentScope (range: FrameRange) =
+        pointer <- None
+
+        if
+            currentScope = range.Scope
+            && presentation.MatchesText(range.Snapshot, range.Anchor, range.Endpoint)
+        then
+            range.Snapshot.Extract(range.Anchor, range.Endpoint)
+            |> Option.iter (fun text ->
+                pointer <- Some(FrameSelected range)
+                onCopyFrameText |> Option.iter (fun copy -> copy text))
+
+    let clickCount scope point identity =
+        let now = Stopwatch.GetTimestamp()
+
+        let sameIdentity prior =
+            match prior, identity with
+            | Control a, Control b -> sameOwner a.Owner b.Owner && a.Row = b.Row
+            | Word(a, b, text), Word(c, d, next) -> a = c && b = d && text = next
+            | _ -> false
+
+        let count =
+            match lastClick with
+            | Some(time, prior, priorScope, priorIdentity, count) when
+                prior = point
+                && priorScope = scope
+                && sameIdentity priorIdentity
+                && Stopwatch.GetElapsedTime(time, now).TotalMilliseconds < 450.
+                ->
+                count + 1
+            | _ -> 1
+
+        lastClick <- Some(now, point, scope, identity, count)
+        count
+
+    let stationary current event (displayed: PresentedLayout) (press: PointerPress) snapshot finish =
+        let currentScope = scopeOf current
+
+        if press.Scope = displayed.Scope && press.Scope = currentScope then
+            let path =
+                match List.tryLast press.Path with
+                | Some root when obj.ReferenceEquals(root, displayed.PointerRoot) -> press.Path
+                | _ -> hitPath event displayed
+
+            let resolve (binding: Bindings -> _) (target: ClickTarget) =
+                clickTarget event displayed.View binding path
+                |> Option.filter (fun candidate -> sameOwner target.Owner candidate.Owner && target.Row = candidate.Row)
+                |> Option.bind (fun _ -> activeClickOwner current target)
+                |> Option.filter (fun _ -> (bindingsFor target.Owner).AcceptClick(mouseArgs press.Event target.Owner 1))
+                |> Option.bind (fun owner ->
+                    if finish |> Option.isSome then
+                        Some target.Handler
+                    elif owner.Element.PrepareCanvas.IsSome then
+                        Some target.Handler
+                    else
+                        binding (bindingsFor owner))
+                |> Option.map (fun handler -> { target with Handler = handler })
+
+            let point = position event
+
+            match press.Outside with
+            | Some dismiss ->
+                lastClick <- None
+
+                if (outsideClick displayed.PointerRoot path).IsSome then
+                    dismiss ()
+            | None ->
+                let click = press.Click |> Option.bind (resolve _.Click)
+                let double = press.DoubleClick |> Option.bind (resolve _.DoubleClick)
+
+                let word =
+                    match press.Click, press.DoubleClick, snapshot with
+                    | None, None, Some(snapshot: CellSelection.Snapshot) ->
+                        snapshot.WordAt point
+                        |> Option.filter (fun (anchor, endpoint) ->
+                            presentation.MatchesText(snapshot, anchor, endpoint))
+                        |> Option.bind (fun (anchor, endpoint) ->
+                            snapshot.Extract(anchor, endpoint)
+                            |> Option.map (fun text ->
+                                Word(anchor, endpoint, text),
+                                { Snapshot = snapshot
+                                  Anchor = anchor
+                                  Endpoint = endpoint
+                                  Scope = press.Scope }))
+                    | _ -> None
+
+                let identity =
+                    double
+                    |> Option.orElse click
+                    |> Option.map Control
+                    |> Option.orElseWith (fun () -> Option.map fst word)
+
+                let clicks =
+                    match press.Event.Button, identity with
+                    | Left, Some identity -> clickCount press.Scope point identity
+                    | _ ->
+                        lastClick <- None
+                        1
+
+                let handle target =
+                    target.Handler(mouseArgs press.Event target.Owner clicks)
+
+                match if clicks >= 2 then double else None with
+                | Some target -> handle target
+                | None ->
+                    finish |> Option.iter (fun complete -> complete ())
+                    click |> Option.iter handle
+
+                    if clicks = 2 then
+                        word |> Option.iter (snd >> copyRange currentScope)
+
     let mouseEvent (event: MouseEvent) =
         match presentation.Displayed with
         | None -> ()
         | Some displayed ->
-            let root = displayed.PointerRoot
+            let point = position event
+            let moved (press: PointerPress) = point <> position press.Event
 
-            match event.Action, event.Button with
-            | Drag, _ ->
-                updateInteraction (fun state ->
-                    { state with
-                        Hover = ValueSome(struct (event.Column, event.Row)) })
+            let sameButton button =
+                event.Button = button || event.Button = NoButton
 
-                match pointerCapture with
-                | Some capture when event.Button = capture.Button || event.Button = NoButton ->
+            cancelChangedScope displayed.Scope
+
+            if displayed.Scope.Surface <> pointerScope () then
+                clearFrameSelection ()
+
+            match event.Action, pointer with
+            | (Drag | Move), Some(OwnedDrag(press, drag, owner, changed)) when sameButton press.Event.Button ->
+                if changed || moved press then
                     let current, _, _ = prepare ()
 
-                    match activeOwner current capture.DragOwner with
-                    | Some currentOwner ->
-                        pointerCapture <-
-                            Some
-                                { capture with
-                                    DragOwner = currentOwner
-                                    Click = None }
+                    match activeOwner current owner with
+                    | Some next when press.Scope = scopeOf current ->
+                        pointer <- Some(OwnedDrag(press, drag, next, true))
+                        lastClick <- None
+                        drag.Move(mouseArgs event next 1)
+                    | _ -> pointer <- None
+            | (Drag | Move), Some(Pending(press, snapshot)) when sameButton press.Event.Button && moved press ->
+                lastClick <- None
 
-                        capture.Drag.Move(mouseArgs event currentOwner 1)
-                    | None -> pointerCapture <- None
-                | _ -> ()
-            | Release, button when
-                pointerCapture
-                |> Option.exists (fun capture -> button = capture.Button || button = NoButton)
-                ->
+                pointer <-
+                    snapshot
+                    |> Option.map (fun value ->
+                        FrameDrag
+                            { Snapshot = value
+                              Anchor = position press.Event
+                              Endpoint = point
+                              Scope = press.Scope })
+            | (Drag | Move), Some(FrameDrag range) when sameButton Left ->
+                pointer <- Some(FrameDrag { range with Endpoint = point })
+            | Release, Some(OwnedDrag(press, drag, owner, changed)) when sameButton press.Event.Button ->
+                pointer <- None
                 let current, _, _ = prepare ()
-                let capture = pointerCapture
-                pointerCapture <- None
 
-                capture
-                |> Option.iter (fun capture ->
-                    activeOwner current capture.DragOwner
-                    |> Option.iter (fun currentOwner -> capture.Drag.Finish(mouseArgs event currentOwner 1))
+                match activeOwner current owner with
+                | Some next when press.Scope = scopeOf current ->
+                    let args = mouseArgs event next 1
 
-                    capture.Click
-                    |> Option.iter (fun (args, handler, owner) ->
-                        activeOwner current owner |> Option.iter (fun _ -> handler args)))
-            | Release, _
-            | Move, _ -> ()
-            | Press, button ->
-                if button = Left || button = Right || button = Middle then
-                    pointerCapture <- None
+                    if changed || moved press then
+                        lastClick <- None
 
-                let path =
-                    UiLayout.pathAt event.Column event.Row root
-                    |> Option.defaultValue (if root.Element.FocusScope then [] else [ root ])
+                        drag.Finish args
+                    elif press.Event.Button = Right then
+                        drag.Finish args
 
-                let deepest = path |> List.rev
-
-                let onListDivider () =
-                    deepest
-                    |> List.tryHead
-                    |> Option.exists (fun node ->
-                        match node.Element.Node with
-                        | ListBox spec ->
-                            displayed.View.ListIndexAt(node.Element.Key, spec, event.Row - node.Bounds.Y)
-                            |> spec.Dividers.Contains
-                        | _ -> false)
-
-                // Pointer input outside a modal layer's content dismisses it.
-                let outside =
-                    match UiFocus.modalLayer root with
-                    | Some(layer, content) when path |> List.exists (fun node -> obj.ReferenceEquals(node, content)) ->
-                        let last = List.last path
-
-                        match last.Element.Node with
-                        | Empty
-                        | Stack _
-                        | Flow _
-                        | Layers _
-                        | Padded _
-                        | Scroll _
-                        | Placed _ -> layer.OnOutsideClick
-                        | _ -> None
-                    | _ -> None
-
-                match outside, button with
-                | Some dismiss, (Left | Right | Middle) -> dismiss ()
-                | _, (WheelUp | WheelDown) ->
-                    let delta = if button = WheelUp then -3 else 3
-
-                    deepest
-                    |> List.tryPick (fun node -> (bindingsFor node).Wheel |> Option.map (fun handler -> handler, node))
-                    |> Option.iter (fun (handler, node) -> handler delta (mouseArgs event node 1))
-                | _, Left when onListDivider () -> ()
-                | _, Left ->
-                    let struct (time, x, y, count) = lastPress
-                    let now = Stopwatch.GetTimestamp()
-
-                    let clicks =
-                        if
-                            x = event.Column
-                            && y = event.Row
-                            && Stopwatch.GetElapsedTime(time, now).TotalMilliseconds < 450.
-                        then
-                            count + 1
-                        else
-                            1
-
-                    lastPress <- struct (now, event.Column, event.Row, clicks)
-
-                    // Clicking focuses the nearest focusable element, if it is in scope.
-                    deepest
-                    |> List.tryFind (fun node -> UiLayout.isFocusable node.Element)
-                    |> Option.filter (fun node ->
-                        (presentation.Displayed |> Option.map _.Targets |> Option.defaultValue [])
-                        |> List.exists (fun target -> target.Key = node.Element.Key))
-                    |> Option.iter (fun node ->
-                        updateFocus (fun state ->
-                            { state with
-                                FocusedKey = node.Element.Key }))
-
-                    let double =
-                        if clicks >= 2 then
-                            deepest
-                            |> List.tryPick (fun node ->
-                                (bindingsFor node).DoubleClick |> Option.map (fun handler -> handler, node))
-                        else
-                            None
-
-                    match double with
-                    | Some(handler, node) -> handler (mouseArgs event node clicks)
-                    | None ->
-                        let drag =
-                            deepest
-                            |> List.tryPick (fun node ->
-                                (bindingsFor node).Drag
-                                |> Option.bind (fun start -> start (mouseArgs event node clicks))
-                                |> Option.map (fun session -> session, node))
-
-                        let click =
-                            deepest
-                            |> List.tryPick (fun node ->
-                                (bindingsFor node).Click |> Option.map (fun handler -> handler, node))
-
-                        match drag, click with
-                        | Some(session, owner), Some(handler, node) ->
-                            pointerCapture <-
-                                Some
-                                    { Button = Left
-                                      Drag = session
-                                      DragOwner = owner
-                                      Click = Some(mouseArgs event node clicks, handler, node) }
-                        | Some(session, owner), None ->
-                            pointerCapture <-
-                                Some
-                                    { Button = Left
-                                      Drag = session
-                                      DragOwner = owner
-                                      Click = None }
-                        | None, Some(handler, node) -> handler (mouseArgs event node clicks)
-                        | None, None -> ()
-                | _, Right ->
-                    let drag =
-                        deepest
-                        |> List.tryPick (fun node ->
-                            (bindingsFor node).RightDrag
-                            |> Option.bind (fun start -> start (mouseArgs event node 1))
-                            |> Option.map (fun session -> session, node))
-
-                    let click =
-                        deepest
-                        |> List.tryPick (fun node ->
-                            (bindingsFor node).RightClick |> Option.map (fun handler -> handler, node))
-
-                    match drag with
-                    | Some(session, owner) ->
-                        pointerCapture <-
-                            Some
-                                { Button = Right
-                                  Drag = session
-                                  DragOwner = owner
-                                  Click =
-                                    click
-                                    |> Option.map (fun (handler, node) -> mouseArgs event node 1, handler, node) }
-                    | None -> click |> Option.iter (fun (handler, node) -> handler (mouseArgs event node 1))
+                        press.Click
+                        |> Option.iter (fun target -> target.Handler(mouseArgs press.Event target.Owner 1))
+                    else
+                        stationary current event displayed press None (Some(fun () -> drag.Finish args))
                 | _ -> ()
+            | Release, Some(Pending(press, snapshot)) when sameButton press.Event.Button ->
+                pointer <- None
+
+                if moved press then
+                    lastClick <- None
+
+                    snapshot
+                    |> Option.iter (fun value ->
+                        let current, _, _ = prepare ()
+
+                        copyRange
+                            (scopeOf current)
+                            { Snapshot = value
+                              Anchor = position press.Event
+                              Endpoint = point
+                              Scope = press.Scope })
+                else
+                    let current, _, _ = prepare ()
+                    stationary current event displayed press snapshot None
+            | Release, Some(FrameDrag range) when sameButton Left ->
+                let current, _, _ = prepare ()
+                copyRange (scopeOf current) { range with Endpoint = point }
+            | Press, (None | Some(Pending _ | FrameSelected _)) when event.Button = WheelUp || event.Button = WheelDown ->
+                let delta = if event.Button = WheelUp then -3 else 3
+
+                hitPath event displayed
+                |> List.tryPick (fun node -> (bindingsFor node).Wheel |> Option.map (fun handler -> handler, node))
+                |> Option.iter (fun (handler, node) -> handler delta (mouseArgs event node 1))
+            | Press, _ when event.Button = Left || event.Button = Right || event.Button = Middle ->
+                pointer <- None
+
+                if event.Button <> Left then
+                    lastClick <- None
+
+                let path = hitPath event displayed
+                let outside = outsideClick displayed.PointerRoot path
+
+                if displayed.Scope.Surface = pointerScope () then
+                    let divider =
+                        match path with
+                        | { Element = { Node = ListBox spec; Key = key }
+                            Bounds = bounds } :: _ ->
+                            displayed.View.ListIndexAt(key, spec, event.Row - bounds.Y)
+                            |> spec.Dividers.Contains
+                        | _ -> false
+
+                    if event.Button = Left && outside.IsNone && not divider then
+                        path
+                        |> List.tryFind (fun node -> UiLayout.isFocusable node.Element)
+                        |> Option.filter (fun node ->
+                            displayed.Targets |> List.exists (fun target -> target.Key = node.Element.Key))
+                        |> Option.iter (fun node ->
+                            updateFocus (fun state ->
+                                { state with
+                                    FocusedKey = node.Element.Key }))
+
+                    let click, double, drag =
+                        match event.Button, outside with
+                        | _, Some _ -> None, None, None
+                        | Left, None ->
+                            Some(fun (b: Bindings) -> b.Click),
+                            Some(fun (b: Bindings) -> b.DoubleClick),
+                            Some(fun (b: Bindings) -> b.Drag)
+                        | Right, None -> Some(fun b -> b.RightClick), None, Some(fun b -> b.RightDrag)
+                        | _ -> None, None, None
+
+                    let press =
+                        { Event = event
+                          Path = path
+                          Scope = displayed.Scope
+                          Outside = outside
+                          Click =
+                            click
+                            |> Option.bind (fun binding -> clickTarget event displayed.View binding path)
+                          DoubleClick =
+                            double
+                            |> Option.bind (fun binding -> clickTarget event displayed.View binding path) }
+
+                    let owned =
+                        drag
+                        |> Option.bind (fun binding ->
+                            path
+                            |> List.tryPick (fun node ->
+                                binding (bindingsFor node)
+                                |> Option.bind (fun start -> start (mouseArgs event node 1))
+                                |> Option.map (fun session -> session, node)))
+
+                    match owned with
+                    | Some(session, owner) -> pointer <- Some(OwnedDrag(press, session, owner, false))
+                    | None when event.Button = Left ->
+                        let snapshot = onCopyFrameText |> Option.bind (fun _ -> presentation.SnapshotText())
+                        pointer <- Some(Pending(press, snapshot))
+                    | None when outside.IsSome -> pointer <- Some(Pending(press, None))
+                    | None ->
+                        press.Click
+                        |> Option.iter (fun target -> target.Handler(mouseArgs event target.Owner 1))
+            | _ -> ()
 
     let movePointer (mouse: MouseEvent) =
         let layout = presentation.Displayed
@@ -643,7 +874,9 @@ type UiApp
         match event with
         | KeyInput _
         | TextInput _
-        | Paste _
+        | Paste _ ->
+            clearFrameSelection ()
+            userActivity ()
         | MouseInput { Action = Press | Drag } -> userActivity ()
         | _ -> ()
 
@@ -665,6 +898,11 @@ type UiApp
 
             try
                 mouseEvent mouse
+
+                if mouse.Action = Drag || mouse.Action = Move then
+                    updateInteraction (fun state ->
+                        { state with
+                            Hover = ValueSome(position mouse) })
             finally
                 pointerView <- None
         | Reply(ColorSchemeChanged _) ->
@@ -707,6 +945,11 @@ type UiApp
             | None -> ()
         | FocusChange focused when focused <> windowFocused ->
             windowFocused <- focused
+
+            if not focused then
+                pointer <- None
+                clearFrameSelection ()
+
             focusChanged focused
         | FocusChange _
         | Reply _ -> ()
@@ -714,12 +957,20 @@ type UiApp
     let dispatch event =
         lock gate (fun () ->
             match event with
-            | MouseInput mouse when mouse.Action = Move -> movePointer mouse
+            | MouseInput mouse when mouse.Action = Move ->
+                match pointer with
+                | Some(Pending _ | OwnedDrag _ | FrameDrag _) ->
+                    dispatchInput event
+                    true
+                | _ -> movePointer mouse
             | _ ->
                 dispatchInput event
                 true)
 
     member _.WindowFocused = windowFocused
+
+    member internal _.SelectionStyle
+        with set callback = selectionStyle <- callback
 
     member _.FocusChanged
         with set (callback: bool -> unit) = focusChanged <- callback
@@ -889,6 +1140,8 @@ type UiApp
         lock lifecycleGate (fun () ->
             match currentRun with
             | Some({ Phase = UiRunPhase.Running _ } as run) ->
+                pointer <- None
+                clearFrameSelection ()
                 run.Suspension <- Some work
                 run.Inbox.CloseClipboard()
                 run.Phase <- UiRunPhase.Suspended
@@ -941,6 +1194,7 @@ type UiApp
         task {
             lock gate (fun () ->
                 lastAttention <- None
+                clearFrameSelection ()
 
                 if not windowFocused then
                     windowFocused <- true
@@ -1158,6 +1412,7 @@ type UiApp
                         let signals = inbox.TakeSignals()
 
                         if signals &&& UiSignal.Resize <> UiSignal.None then
+                            lock gate clearFrameSelection
                             presentation.Reset()
 
                             if capabilities |> Option.exists _.CellPixels.IsSome then
@@ -1315,7 +1570,7 @@ type UiApp
                         if startAttempted then
                             device.Stop()
                     finally
-                        pointerCapture <- None
+                        pointer <- None
         }
 
     member this.RunAsync(cancellation: CancellationToken) : Task =

@@ -109,16 +109,12 @@ type LipStep =
 
 [<RequireQualifiedAccess>]
 type TransitionCurve =
+    | PoseCut of holdSeconds: float
     | FaceDissolve of durationSeconds: float
     | SnappyCut
-    | KineticBounce
-    | KineticTremble
-    | KineticSink
-    | KineticSettle
 
 type DirectorInput =
     { NowSeconds: float
-      WindowFocused: bool
       Connected: bool
       HasError: bool
       HasDestructiveConfirm: bool
@@ -138,6 +134,8 @@ type DirectorInput =
       CompactCompletedRevision: int
       ClickRevision: int
       InactivitySeconds: float
+      CacheAgeSeconds: float option
+      CacheWarnSeconds: float
       InactivitySleepSeconds: float }
 
 type DirectorOutput =
@@ -152,24 +150,18 @@ type DirectorOutput =
       PreviousFaceKey: string option
       FaceKey: string
       ContextFatigue: float32
-      Paused: bool
       DeepConcentration: bool
       WaitingOnProvider: bool
       Action: Galatea.Avatar.Action option
       Speaking: bool }
 
-type StageMotion =
-    { OffsetX: int
-      OffsetY: int
-      DissolveProgress: float32
-      PreviousFaceKey: string option }
+
 
 type PmxDirective =
     { Expression: Expression
       Gaze: Vector2
       Action: Galatea.Avatar.Action option
       Fatigue: float32
-      Presence: AvatarPresence
       Speaking: bool }
 
 type private DirectorIntent =
@@ -201,6 +193,21 @@ type DirectorState =
           LastNowSeconds: float }
 
 module AvatarDirector =
+    let internal defaultSleepSeconds = 300.
+
+    let isActive (input: DirectorInput) =
+        not input.Connected
+        || input.HasError
+        || input.HasDestructiveConfirm
+        || input.HasQuestion
+        || input.HasSetupPrompt
+        || input.IsThinking
+        || input.IsRunningTool
+        || input.IsExploringWebOrMcp
+        || input.IsStreaming
+        || input.IsTypingComposer
+        || input.IsBrowsingPanel
+
     let initial =
         { Output = None
           Intent = None
@@ -293,27 +300,24 @@ module AvatarDirector =
             |> Option.map (fun start -> max 0. (now - start))
             |> Option.defaultValue 0.
 
+        let idleSleep =
+            input.InactivitySeconds >= input.InactivitySleepSeconds
+            && not (isActive input)
+            && not clicked
+
         let beat =
-            if clicked then
+            if idleSleep then
+                None
+            elif clicked then
                 Some(ProudBeat.Click, now + 2.)
             elif completed then
                 Some(ProudBeat.Completion, now + 2.5)
             else
                 state.Beat |> Option.filter (fun (_, ends) -> now < ends)
 
-        let active =
-            input.IsThinking
-            || input.IsRunningTool
-            || input.IsExploringWebOrMcp
-            || input.IsStreaming
-            || input.HasDestructiveConfirm
-            || input.HasQuestion
-            || input.HasSetupPrompt
-
-        let idleSleep =
-            input.InactivitySeconds >= input.InactivitySleepSeconds
-            && not active
-            && beat.IsNone
+        let cacheExpiring =
+            input.CacheAgeSeconds
+            |> Option.exists (fun age -> age >= input.CacheWarnSeconds && age < input.InactivitySleepSeconds)
 
         let make pose emotion gaze emote action =
             { Pose = pose
@@ -328,15 +332,18 @@ module AvatarDirector =
             else
                 DirectorEmotion.Calm
 
+        let quietGaze =
+            if input.IsTypingComposer then DirectorGaze.Composer
+            elif input.IsBrowsingPanel then DirectorGaze.Workspace
+            else DirectorGaze.Viewer
+
         let desired, urgent =
-            if not input.WindowFocused then
-                make PoseSlot.Doze DirectorEmotion.Sleepy DirectorGaze.Viewer EmoteOverlay.SleepZzz None, true
-            elif not input.Connected || input.HasError || input.HasDestructiveConfirm then
+            if not input.Connected || input.HasError || input.HasDestructiveConfirm then
                 make PoseSlot.Fluster DirectorEmotion.Flustered DirectorGaze.Viewer EmoteOverlay.Sweatdrop None, true
             elif beat |> Option.exists (fun (kind, _) -> kind = ProudBeat.Click) then
                 make PoseSlot.Proud DirectorEmotion.Cheerful DirectorGaze.Viewer EmoteOverlay.Sparkle (Some Action.Wave),
                 clicked
-            elif input.HasQuestion || input.HasSetupPrompt then
+            elif input.HasQuestion || (input.HasSetupPrompt && not cacheExpiring) then
                 make
                     PoseSlot.Natural
                     DirectorEmotion.Curious
@@ -370,15 +377,15 @@ module AvatarDirector =
                          EmoteOverlay.NoEmote)
                     None,
                 false
+            elif idleSleep then
+                make PoseSlot.Doze DirectorEmotion.Sleepy DirectorGaze.Viewer EmoteOverlay.SleepZzz None, true
             elif beat.IsSome then
                 make PoseSlot.Proud DirectorEmotion.Cheerful DirectorGaze.Viewer EmoteOverlay.Sparkle (Some Action.Nod),
                 true
-            elif idleSleep then
-                make PoseSlot.Doze DirectorEmotion.Sleepy DirectorGaze.Viewer EmoteOverlay.SleepZzz None, false
-            elif input.IsTypingComposer then
-                make PoseSlot.Natural quietEmotion DirectorGaze.Composer EmoteOverlay.NoEmote None, false
-            elif input.IsBrowsingPanel then
-                make PoseSlot.Natural quietEmotion DirectorGaze.Workspace EmoteOverlay.NoEmote None, false
+            elif cacheExpiring then
+                make PoseSlot.Natural DirectorEmotion.Sleepy quietGaze EmoteOverlay.Sweatdrop None, false
+            elif quietGaze <> DirectorGaze.Viewer then
+                make PoseSlot.Natural quietEmotion quietGaze EmoteOverlay.NoEmote None, false
             elif input.ContextPressure >= 0.92f then
                 make PoseSlot.Fluster DirectorEmotion.Weary DirectorGaze.Viewer EmoteOverlay.Sweatdrop None, false
             else
@@ -398,10 +405,14 @@ module AvatarDirector =
 
         let beatEnded = state.Beat.IsSome && beat.IsNone
 
+        let isCacheCue intent =
+            intent.Pose = PoseSlot.Natural && intent.Emotion = DirectorEmotion.Sleepy
+
         let chosen, pending =
             match state.Intent with
             | None -> desired, None
             | Some _ when urgent || waking || beatEnded -> desired, None
+            | Some old when isCacheCue old <> isCacheCue desired -> desired, None
             | Some old when old.Pose = desired.Pose && old.Emotion = desired.Emotion -> desired, None
             | Some old ->
                 match state.Pending with
@@ -474,34 +485,26 @@ module AvatarDirector =
 
             DirectorEmotion.key chosen.Emotion + "_" + suffix
 
-        let poseCurve =
-            if chosen.Pose = PoseSlot.Proud then
-                TransitionCurve.KineticBounce
-            elif chosen.Emotion = DirectorEmotion.Flustered then
-                TransitionCurve.KineticTremble
+        // PMX uses the pose beat start to retrigger actions, including a second poke while already proud.
+        let poseCut =
+            if chosen.Pose = PoseSlot.Proud || chosen.Emotion = DirectorEmotion.Flustered then
+                TransitionCurve.PoseCut 0.15
             elif chosen.Pose = PoseSlot.Doze then
-                TransitionCurve.KineticSink
+                TransitionCurve.PoseCut 0.18
             else
-                TransitionCurve.KineticSettle
+                TransitionCurve.PoseCut 0.11
 
-        let kineticRunning (old: DirectorOutput) =
-            let duration =
-                match old.Transition with
-                | TransitionCurve.KineticBounce
-                | TransitionCurve.KineticTremble -> 0.15
-                | TransitionCurve.KineticSink -> 0.18
-                | TransitionCurve.KineticSettle -> 0.11
-                | TransitionCurve.FaceDissolve _
-                | TransitionCurve.SnappyCut -> 0.
-
-            now - old.TransitionStartedAt < duration
+        let poseBeatActive (old: DirectorOutput) =
+            match old.Transition with
+            | TransitionCurve.PoseCut hold -> now - old.TransitionStartedAt < hold
+            | _ -> false
 
         let transition, started, previous =
             match state.Output with
-            | _ when chosen.Pose = PoseSlot.Proud && (clicked || completed) -> TransitionCurve.KineticBounce, now, None
-            | None -> poseCurve, now, None
-            | Some old when old.Pose <> chosen.Pose -> poseCurve, now, None
-            | Some old when kineticRunning old && old.Emotion = chosen.Emotion && old.Lip = lip ->
+            | _ when chosen.Pose = PoseSlot.Proud && (clicked || completed) -> poseCut, now, None
+            | None -> poseCut, now, None
+            | Some old when old.Pose <> chosen.Pose -> poseCut, now, None
+            | Some old when poseBeatActive old && old.Emotion = chosen.Emotion && old.Lip = lip ->
                 old.Transition, old.TransitionStartedAt, None
             | Some old when old.FaceKey <> faceKey ->
                 if
@@ -528,7 +531,6 @@ module AvatarDirector =
               PreviousFaceKey = previous
               FaceKey = faceKey
               ContextFatigue = fatigue input.ContextPressure
-              Paused = not input.WindowFocused
               DeepConcentration = deep
               WaitingOnProvider = waiting
               Action = chosen.Action
@@ -559,58 +561,29 @@ module AvatarDirector =
               yield since + 20.001
           if state.Streaming then
               yield state.ChunkAt + 0.35
-          if
-              not (
-                  input.IsThinking
-                  || input.IsRunningTool
-                  || input.IsStreaming
-                  || input.HasQuestion
-                  || input.HasSetupPrompt
-                  || input.HasDestructiveConfirm
-                  || input.IsTypingComposer
-                  || input.IsBrowsingPanel
-              )
-          then
-              yield input.NowSeconds + input.InactivitySleepSeconds - input.InactivitySeconds ]
-        |> List.filter (fun deadline -> Double.IsFinite deadline && deadline > input.NowSeconds + 0.0001)
+          for age in Option.toList input.CacheAgeSeconds do
+              yield input.NowSeconds + (input.CacheWarnSeconds - age)
+              yield input.NowSeconds + (input.InactivitySleepSeconds - age)
+          if not (isActive input) then
+              yield input.NowSeconds + (input.InactivitySleepSeconds - input.InactivitySeconds) ]
+        |> List.filter (fun deadline -> Double.IsFinite deadline && deadline > input.NowSeconds)
         |> List.sort
         |> List.tryHead
 
-    let evaluateMotion nowSeconds renderMode (output: DirectorOutput) =
-        let elapsed = max 0. (nowSeconds - output.TransitionStartedAt)
-        let mutable x, y = 0, 0
-        let mutable progress = 1.f
-        let mutable previous = None
-
-        let interpolate duration (values: float array) =
-            let t = min 1. (elapsed / duration) * float (values.Length - 1)
-            let i = min (values.Length - 2) (int t)
-            int (Math.Round(values[i] + (values[i + 1] - values[i]) * (t - float i)))
-
+    let faceDissolve nowSeconds (output: DirectorOutput) =
         match output.Transition with
         | TransitionCurve.FaceDissolve duration ->
-            progress <-
-                if duration <= 0. then
-                    1.f
-                else
-                    float32 (Math.Clamp(elapsed / duration, 0., 1.))
+            let progress =
+                float32 (Math.Clamp((nowSeconds - output.TransitionStartedAt) / duration, 0., 1.))
 
-            previous <- if progress < 1.f then output.PreviousFaceKey else None
-        | TransitionCurve.SnappyCut -> ()
-        | TransitionCurve.KineticBounce -> y <- interpolate 0.15 [| 0.; -4.; 1.; 0. |]
-        | TransitionCurve.KineticTremble -> x <- interpolate 0.15 [| -3.; 3.; -1.; 0. |]
-        | TransitionCurve.KineticSink -> y <- interpolate 0.18 [| 0.; 4. |]
-        | TransitionCurve.KineticSettle -> y <- interpolate 0.11 [| 0.; 2.; 0. |]
-
-        let pixels =
-            renderMode = AvatarRenderMode.Graphics || renderMode = AvatarRenderMode.Sixel
-
-        { OffsetX = (if pixels then x else 0)
-          OffsetY = (if pixels then y else 0)
-          DissolveProgress = progress
-          PreviousFaceKey = previous }
+            progress, (if progress < 1.f then output.PreviousFaceKey else None)
+        | TransitionCurve.PoseCut _
+        | TransitionCurve.SnappyCut -> 1.f, None
 
     let toPmxDirective (output: DirectorOutput) =
+        let cacheCue =
+            output.Pose = PoseSlot.Natural && output.Emotion = DirectorEmotion.Sleepy
+
         let expression =
             match output.Emotion with
             | DirectorEmotion.Cheerful -> Expression.Happy
@@ -623,6 +596,7 @@ module AvatarDirector =
             | DirectorEmotion.Thoughtful
             | DirectorEmotion.Flustered
             | DirectorEmotion.Weary -> Expression.Troubled
+            | DirectorEmotion.Sleepy when cacheCue -> Expression.Troubled
             | DirectorEmotion.Calm
             | DirectorEmotion.Focused
             | DirectorEmotion.Sleepy -> Expression.Neutral
@@ -635,10 +609,9 @@ module AvatarDirector =
             | DirectorGaze.Workspace -> Vector2(0.22f, -0.06f)
             | DirectorGaze.Distant -> Vector2(-0.16f, 0.14f)
           Action = output.Action
-          Fatigue = output.ContextFatigue
-          Presence =
-            if output.Pose = PoseSlot.Doze then
-                AvatarPresence.Sleeping
+          Fatigue =
+            if cacheCue then
+                max output.ContextFatigue 0.65f
             else
-                AvatarPresence.Awake
+                output.ContextFatigue
           Speaking = output.Speaking }

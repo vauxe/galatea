@@ -50,7 +50,8 @@ Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`
 | `Alt+P` | Open the model and reasoning effort picker |
 | `Shift+Tab` | Cycle Auto, Ask, and Plan from the composer or conversation (from Bypass, select Ask); move to the previous control inside panels, Channels, and Shell mode |
 | `Alt+V` | Hide or show the UI over an active avatar |
-| `Shift+M` | Cycle avatar display modes while the UI is hidden |
+| `m` / `M` | Cycle and save the avatar display while the UI is hidden. Both stages cycle through `chars`, `pixel`, and `braille`. PMX adds a preferred image protocol when available or explicitly selected. |
+| `c` / `C` | Toggle and save `color` or `mono` on either hidden stage. The hint bar shows save errors. |
 | `Esc` | Dismiss menus, cancel inline edits, clear filters, dismiss `/` completion, interrupt running work, leave idle Shell mode, or (double-press when empty and idle) rewind/edit a prior prompt |
 | `Ctrl+C` | Inside menus, match `Esc` filter/edit/back behavior; in the composer, interrupt running work, clear draft text (undoable) and pending images, or exit an empty eligible composer |
 | `Ctrl+D` | Exit from an empty focused chat composer (asking if work is running); otherwise delete forward |
@@ -65,7 +66,8 @@ Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`
 | `Ctrl+A`, `Ctrl+E` | Move to start / end of logical editor line |
 | `Ctrl+U`, `Ctrl+K`, `Ctrl+W`, `Ctrl+_` | Kill to line start, kill to line end, kill previous word, undo |
 | `PageUp`, `PageDown`, `Space` | Scroll reader viewport; `Space` starts or finishes keyboard selection |
-| Right-click | Copy active pointer selection and clear it on success |
+| Left drag / double-click | Copy a selected range or word |
+| **Copy selection** | Copy the active reader or editor selection |
 
 Additional input details:
 
@@ -80,7 +82,11 @@ Press `Ctrl+G` with the composer focused, or choose `/editor` from the command p
 
 ### Copy text
 
-Over SSH or Mosh, `/copy`, selections, code-block buttons, item menus, and Alerts draft copies send text back to the originating terminal through OSC 52. The footer shows **Copy request sent to terminal.** after the client writes the request. The receiving terminal decides whether to update its clipboard. A successful local clipboard helper shows **Copied.** An explicit selection copy clears the matching selection on success and preserves it on failure. See [External editor and clipboard helpers](configuration.md#external-editor-and-clipboard-helpers) for routing, size limits, and tmux setup.
+Drag across visible text to select it and copy on release. A stationary release activates a button or list row. Double-click a word to copy it. Readers and text editors select from their source, and the PMX stage keeps its camera gestures. Frame selection copies displayed text, skips decorative borders, rules, and avatar artwork, and rejoins soft-wrapped lines. The frame highlight clears on the next key or mouse press, resize, focus loss, or surface change.
+
+Use **[Copy selection]** in the footer or panel when you select text with the keyboard or want to copy the same reader or editor selection again. A successful explicit reader copy clears that selection. Editor selections remain available for another copy. Failed delivery preserves the selection, and **[Retry copy]** resends the captured frame text if the clipboard is busy or delivery fails.
+
+Over SSH or Mosh, `/copy`, selections, code-block buttons, item menus, and Alerts draft copies send text back to the originating terminal through OSC 52. The footer shows **Copy request sent to terminal.** after the client writes the request. The receiving terminal decides whether to update its clipboard. A successful local clipboard helper shows **Copied.** See [External editor and clipboard helpers](configuration.md#external-editor-and-clipboard-helpers) for routing, size limits, and tmux setup.
 
 ### Image attachments
 
@@ -92,48 +98,50 @@ Refused and unconfirmed messages retain their pending images for recovery alongs
 
 ### Avatar overlay
 
-When enabled at 20×8 cells or larger, the [avatar](avatar.md#interaction) fills the terminal behind the UI. Drag or scroll on the empty landing screen to move the camera, press `Alt+V` to hide or show the UI (keeping your draft intact), and press `Esc`, `Alt+V`, or `Enter`—or start typing/pasting—to restore it. See [Terminal avatar](avatar.md#interaction) for full camera and display controls.
+The [avatar](avatar.md#interaction) fills supported viewports behind the UI. Drag or scroll on the empty landing screen to move the PMX camera. Enter viewing mode with `Alt+V` or **Alt+V Hide UI**. Press `Esc` or `Alt+V`, or click **Esc show UI**, to return to the same draft and controls. The hidden stage consumes composer and palette input. Display, color, and PMX framing have individual controls along the bottom.
 
 ### Layout and status bars
 
-The transcript starts at row 0. Wide terminals show a Live Rack of child Sessions beside it. The Composer Dock uses the terminal's native canvas, with semantic colors adapted to the reported background and an ANSI 16 fallback.
+The transcript fills the work pane in one column. A compact strip above it shows parent and child Sessions or channel members, at every width where the conversation is visible. Click entries to follow them. **Sessions** opens the Session browser. **Members** opens the active channel's member list, including entries outside the strip.
 
-The top embedded rule, `horizon`, doubles as a context gauge. It shows the model, reasoning effort, usage, and relevant Session or connection state. Activity stays quiet for a two-second grace period. If the first response byte has not arrived after 12 seconds, it identifies the upstream wait. Scrolling away from the tail locks the `↓ N new lines · End` landmark until follow resumes.
+The top rule, `horizon`, shows the model, reasoning effort, context usage, and current Session or connection state. Click the model to open its picker, or click the gauge or token readout to open Context. **↓ N new lines · End** returns to the latest output. Activity stays quiet for two seconds. After 12 seconds without a first response byte, the rule identifies the upstream wait.
 
-The prompt glyph encodes input mode, permission posture, and busy activity. Type-ahead stays editable while work runs, so the next message can steer the active Session. The bottom embedded rule, `datum`, shows quiet directory and permission context, right-aligned telemetry, and live notices. Narrow or short terminals reclaim optional chrome.
+The prompt glyph shows the input mode, permission mode, and activity. Type ahead during execution to steer the active Session. Click **Send** or **Run** to submit and **Stop** to interrupt when available. The bottom rule, `datum`, shows directory, permission mode, shortcuts, and live notices. Click the directory to open its picker, the permission label to cycle eligible modes, and **? keys** to open the scrollable shortcut tray. Notice text and notice action buttons have separate hit areas.
 
-Read-only tool runs fold into semantic trees. Active tool and reasoning windows retain compact progress. Code copy preserves source text without gutters, soft wraps, or tree decoration.
+Read-only tool runs fold into semantic trees. Active tool and reasoning windows retain compact progress. Code-block **Copy** preserves source text without gutters, soft wraps, or tree decoration.
 
 ### Panels and drawers
 
-Standard Sheets use a fixed viewport share, a one-row embedded title or filter rule, bounded columns, and a pinned bottom keybar with the live scroll range when needed. Compact Docks keep more transcript visible and shrink to their content. Both trap focus, omit header **Back** buttons, and provide a focusable scroll body when no list action exists. Covering a panel preserves its state and focus.
+Standard Sheets use a fixed viewport share, a one-row embedded title or filter rule, bounded columns, and a pinned bottom keybar with the live scroll range when needed. Compact Docks keep more transcript visible and shrink to their content. Both trap focus and provide a focusable scroll body. The keybar offers **Esc Close**, **Esc Back**, or **Esc Clear filter** for the current Escape action. Click the **/ filter** or **/ search** hint to focus an inline filter. Covering a panel preserves its state and focus.
 
-- **Status (`/status`)** independently refreshes host metrics, active Sessions, and tasks. Select a Session or task to inspect it. Cached Session facts remain readable offline.
-- **Context (`/context`)** independently shows a segmented input-usage bar, reserved output, category estimates, cumulative spend, cache audit, and largest consumers. Press `c` to compact or `t` to manage tools. See [Context breakdown](agent.md#context-breakdown).
-- **Config (`/config`)** opens on its list. `/` filters in the top rule. `Choice` rows cycle with `Enter`, `Space`, or arrows. `Subpage` rows open covered forms, and `ReadOnly` rows remain muted. Token budget uses a compact covered editor. See [Configuration](configuration.md#backend-configuration) for section order and settings ownership.
-- **Quick setup (`/setup`)** opens a single provider/model form from the unconfigured Landing Canvas, Config, or an empty model picker. The landing view offers `Enter` to set up a model and otherwise shows the configured summary. Credential indicators report host presence only. See [Quick setup](configuration.md#quick-setup).
+- **Status (`/status`)** independently refreshes host metrics, active Sessions, and tasks. Select a Session or task to inspect it. Cached Session facts remain readable offline. Status can copy the full directory, Session ID, and model ID.
+- **Context (`/context`)** independently shows a segmented input-usage bar, reserved output, category estimates, cumulative spend, cache audit, and largest consumers. Breakdown and Session spend stack vertically. Use **Compact** (`c`) or **Tools** (`t`) when eligible. See [Context breakdown](agent.md#context-breakdown).
+- **Config (`/config`)** opens on its list. `/` filters in the top rule. Choice rows cycle with `Enter`, `Space`, or arrow keys. Click **‹**, **›**, or the value to step backward, step forward, or cycle forward. `Subpage` rows open covered forms, and `ReadOnly` rows remain muted. Token budget uses a compact covered editor. See [Configuration](configuration.md#backend-configuration) for section order and settings ownership.
+- **Quick setup (`/setup`)** opens a single provider/model form from the unconfigured landing screen, Config, or an empty model picker. An active 3D avatar or 2D companion hides the centered landing text. If no model is configured, the bottom bar shows the setup hint and `Enter` opens setup from the empty composer. Credential indicators report host presence only. See [Quick setup](configuration.md#quick-setup).
 - **Tools (`/tools`)** opens on the capabilities checklist. `Space` or `Enter` toggles, `/` activates the top-rule filter, `Enter` in the filter refreshes from the host, `r` refreshes, and `m` loads another page when available.
 - **Select model (`/model`)** groups models by provider and offers **Custom model…** or **Quick setup…** when no provider exists. In the `Interactive` picker, `Enter` applies to the Session or draft and then saves the global default. `s` applies only to the Session or draft. If only the default save fails, the applied binding stays and a partial-success notice explains the failure. Config's Session Model picker uses `SessionOnly` and changes only the Session or draft. Config's Default Model picker uses `DefaultOnly` and changes only the global default.
-- **Sessions (`/resume`)** opens on the list. `/` searches loaded titles, excerpts, IDs, and directories. `Enter` in the top-rule search queries the host. On the list, `Enter` opens, `Left`/`Right` collapse/expand children, `d` opens deletion confirmation, `m` loads more, `a` opens an attention destination, and `f` follows up in the parent of the viewed closed child. Delete confirmations retain their explicit delete and cancel buttons, including force-subtree confirmation after an active-descendant refusal. **Cancel** receives initial focus. `Tab` switches buttons and `Enter` runs the focused action.
+- **Sessions (`/resume`)** opens on the list. `/` searches loaded titles, excerpts, IDs, and directories. `Enter` in the top-rule search queries the host. On the list, `Enter` opens, `Left`/`Right` collapse/expand children, `d` opens deletion confirmation, `m` loads more, `a` opens an attention destination, and `f` follows up in the parent of the viewed closed child. The tree markers expand or collapse their own rows. **Delete…**, **More**, and **Follow up** run the corresponding shortcuts when eligible. Delete confirmations retain their explicit delete and cancel buttons, including force-subtree confirmation after an active-descendant refusal. **Cancel** receives initial focus. `Tab` switches buttons and `Enter` runs the focused action.
 - **Search (`/search`)** uses a one-row conversation query. `Enter` searches, and `Up`/`Down` plus `Enter` open retained results.
 - **Alerts (`/warnings`)** retains restore, copy, reconnect, and retry actions for recovered drafts. Use `Tab` to choose an action and `Enter` to run it.
 - **Item, Diagnostics, and Call** inspect retained content in bounded columns. Item lists actions with `Up`/`Down` and `Enter`. Diagnostics and Call scroll with arrows and return with `Esc`.
 
-Approval and question docks show numbered choices and a compact one-row custom answer field. Approval subjects appear once in the amber top rule. On an approval choice list, keys `1` through `9` confirm the corresponding option immediately. Digits typed in the answer field stay text. Open questions also accept custom answers. `Esc` dismisses the dock without answering.
+Approval and question docks show numbered choices and a compact one-row custom answer field. Approval subjects appear once in the amber top rule. On an approval choice list, keys `1` through `9` confirm the corresponding option immediately. Digits typed in the answer field stay text. Submit a custom answer with `Enter` or **Submit**. `Esc` dismisses the dock without answering.
 
-Rewind dims later transcript turns and shows a compact prompt list. `Enter` rewinds, `f` forks before the selected prompt, and `l` loads older turns when available. Rename uses a one-row title field with `Enter` or `Ctrl+S` to save. Close and Leave use compact confirmations. Prompt history uses `Up`/`Down` and `Enter` to load a draft. The side-question dock (`/btw <question>`) shows its streamed answer outside shared history and closes with `Esc`.
+Rewind dims later transcript turns and shows a compact prompt list. `Enter` rewinds. **Fork** (`f`) forks before the selected prompt, and **Older** (`l`) loads more turns when available. Rename uses a one-row title field with `Enter` or `Ctrl+S` to save. Close and Leave use compact confirmations. Prompt history uses `Up`/`Down` and `Enter` to load a draft. The side-question dock (`/btw <question>`) shows its streamed answer outside shared history and closes with `Esc`.
 
 ### Channels
 
-Run `/channels` to open the channel browser with list focus, even while empty or loading. Pick a group or DM to view its timeline, or press `m` on the highlighted room to manage it. Press `g` for a group, `d` for a DM, or `l` to load more rooms. `/` or `Up` from the first row activates the inline top-rule filter over loaded room titles and IDs. `Enter` or `Down` returns to the filtered list. The first `Esc` clears an active filter and returns to the list; the next closes the sheet. **New group** and **New DM** remain available with the mouse or `Tab`. The list refreshes automatically after reconnect.
+Run `/channels` to open the channel browser with list focus, even while empty or loading. Pick a group or DM to view its timeline, or press `m` on the highlighted room to manage it. Press `g` for a group, `d` for a DM, or `l` to load more rooms. `/` or `Up` from the first row activates the inline top-rule filter over loaded room titles and IDs. `Enter` or `Down` returns to the filtered list. The first `Esc` clears an active filter and returns to the list; the next closes the sheet. **Manage**, **More**, **New group**, and **New DM** expose the same actions by mouse when available. The list refreshes automatically after reconnect.
 
-- **Create and manage**: Choose **New group** or **New DM**, set a title, optionally set a relay budget (1–128; defaults to 6 for peer groups/DMs and 24 for coordinated groups), and add members (a DM requires two). Members can be human handles, open root Sessions, or new Sessions created from a profile with a chosen folder and optional provider/model/effort overrides. In **Manage**, edit the title, budget, and archive state, add, remove, mute, or trigger members, or delete the channel (after confirmation, preserving member Sessions). Use `c` on an eligible selected member to switch between Coordinated and Peer modes; clear or reassign the coordinator before muting or removing that member. The member list uses `m` to mute, `t` to trigger, `x` to remove, and `a` to add. Draft members use `c`, `x`, and `a`. Title and relay budget stay in compact scalar fields above the pinned action row. `Ctrl+S` saves or creates from any control.
-- **View and navigate**: The browser and header show the group mode, and the member rack (wide terminals) or member strip (narrow terminals) marks the coordinator with `[coord]`. The timeline shows committed messages and live peer or worker text, while the coordinator replies to you in its private Session and uses the channel backstage. Activate any Session member to inspect its private chat, tools, and subagents; press `Alt+Left` (with panels closed), **Back to #channel**, or `/back` to return to the same channel scroll position while new messages keep arriving.
+- **Create and manage**: Choose **New group** or **New DM**, set a title, optionally set a relay budget (1–128; defaults to 6 for peer groups/DMs and 24 for coordinated groups), and add members (a DM requires two). Members can be human handles, open root Sessions, or new Sessions created from a profile with a chosen folder and optional provider/model/effort overrides. In **Manage**, edit the title, budget, and archive state, add, remove, mute, or trigger members, or delete the channel (after confirmation, preserving member Sessions). Use `c` on an eligible selected member to switch between Coordinated and Peer modes; clear or reassign the coordinator before muting or removing that member. The member list uses `m` to mute, `t` to trigger, `x` to remove, and `a` to add. Draft members use `c`, `x`, and `a`. Use **Coord**, **Mute**, **Trigger**, and **Remove** on eligible members. `Ctrl+S` saves or creates from any control.
+- **View and navigate**: The browser and header show the group mode, and the member strip marks the coordinator with `[coord]`. Open **Members** for the complete list and choose **Open Session** on a selected Session member. The timeline shows committed messages and live peer or worker text, while the coordinator replies to you in its private Session and uses the channel backstage. Activate any Session member to inspect its private chat, tools, and subagents; press `Alt+Left` (with panels closed), **Back to #channel**, or `/back` to return to the same channel scroll position while new messages keep arriving.
 - **Post and respond**: Type `@` to complete member handles (including `@all` in groups) or workspace paths, and press `Enter` to post up to 16 KiB of UTF-8 text (use **As @handle** when a channel has multiple humans). Archived rooms and incomplete DMs block posting, and refused or unconfirmed posts restore into an empty draft or Alerts. When members need approval or ask questions, the dock scopes each prompt by handle: switch waiting members with `Left`/`Right` from the choice list, open private context with **Open @handle Session**, or stop that member with **Cancel turn**. From an empty channel composer, `Esc` or `Ctrl+C` stops running members; Session-only commands require a private Session, while `/config` returns to your last Session and `/clear` starts a new one.
 
 See [Channels in the client protocol](client.md#channels) for mention routing, relays, and channel persistence.
 
 ### Configuration and profile forms
+
+Config marks choices as `‹ value ›`. Use `Left` or `Right` to cycle them, or `Enter` to advance. Rows marked with a trailing `›` open a subpage with `Enter`. The footer shows the selected row's action or marks it read-only. **Avatar color** follows **Avatar display** when a PMX model is configured. For image-based **Avatar display** choices over SSH/Mosh or in tmux/screen, it shows the transport warning.
 
 Config collection rows open forms for providers, default model, classifier model, permissions, shell environment, MCP mounts, and lifecycle hooks. Provider renames update both model sections in the same save, model forms configure context/output limits and **Clear model**, and permission rules and environment allowlists take one entry per line. MCP forms show fields for the selected transport and authentication and trigger live reload on save (if activation fails, a pending banner stays visible so you can review the notice and retry with `/reload`). Hook entries run in display order and can be reordered within each group; stop hooks configure a command and timeout.
 
@@ -143,9 +151,9 @@ Press `Ctrl+S` from any control in an editable Config, profile, or Quick Setup f
 
 Scalar fields occupy one row. Multiline wells show at least five rows when space allows. In multiline fields, `Enter` inserts a line break, `Tab` and `Shift+Tab` move focus between controls, and `Esc` cancels the drawer. Instructions and profile prompts allow up to 64 KiB of UTF-8, list fields use one entry per line, and MCP arguments accept JSON string notation for empty values or embedded line breaks. Rejected saves keep the form open with your values and the error message.
 
-The **Notifications** preference in Config controls attention alerts when Sessions finish or open a prompt. A focused terminal suppresses alerts for the visible Session and for members of the visible channel. `desktop` emits the terminal's supported notification sequence (falling back to a bell), `bell` always rings the terminal bell, and `off` disables notifications. The initial Session snapshot on connect sets the baseline so pre-existing prompts do not re-alert.
+The **Notifications** preference in Config controls attention alerts when Sessions finish or open a prompt. A focused terminal suppresses alerts for the visible Session and for members of the visible channel. Focus reports affect these alerts independently of [character activity](avatar.md#idle-sleep-and-expressions). `desktop` emits the terminal's supported notification sequence (falling back to a bell), `bell` always rings the terminal bell, and `off` disables notifications. The initial Session snapshot on connect sets the baseline so pre-existing prompts do not re-alert.
 
-The **Client** section also contains **Companion**, **Companion display**, and **Companion emotes**. These choices save locally and update the 2D backdrop immediately. See [2D companion setup](avatar.md#use-a-2d-companion) for packs, model matching, PMX precedence, and viewport limits.
+The **Client** section also contains **Companion**, **Companion display**, **Companion color**, and **Companion emotes**. Display selects `chars` (default), `pixel`, or `braille`. Color selects `color` (default) or `mono` for any display. Config and the hidden-stage shortcuts share the saved preferences. With a PMX model configured, **Companion** is read-only and shows `inactive (3D set)`. Clearing **Avatar model** restores the saved companion choices. The display, color, and emote rows are hidden while PMX is configured or **Companion** is `off`. See [2D companion setup](avatar.md#use-a-2d-companion) for packs, model matching, and viewport limits.
 
 ### Settings path picker
 
@@ -153,14 +161,16 @@ Run `/cd` from the composer or activate any path row in Config to browse the loc
 
 | action | input |
 |---|---|
-| Navigate and expand | `Up`/`Down` move rows; `Left`/`Right` collapse/expand folders inline; `Space` toggles expansion |
+| Navigate and expand | `Up`/`Down` move rows, `Left`/`Right` collapse or expand folders inline, and `Space` toggles expansion |
 | Open folder or pick file | `Enter` or click |
 | Folder history | `Alt+Left` / `Alt+Right` (Back / Forward) |
 | Parent or home | Activate `../`, press `Backspace` in the tree, or `Alt+Home` / **Home** |
-| Filter or jump | Press `/` on the tree to use the inline top-rule filter/path input. `Enter` returns to the tree for a name filter or resolves an absolute/`~/...` path |
+| Focus the action bar | Press `Up` from the first tree row or an empty tree to focus **Home** |
+| Navigate the action bar | `Left`/`Right` move between enabled buttons, `Enter`/`Space` activate, and `Down` returns to the tree |
+| Filter or jump | Press `/` from the tree or action bar, or `Up` from the action bar, to focus the filter/path input. `Down` returns to the tree. `Enter` applies a name filter or resolves an absolute/`~/...` path |
 | Confirm or clear | **Select this folder** confirms the open folder; **Clear** clears optional fields (clearing Avatar **Model** disables the avatar) |
 
-Folder pickers preview files marked with `·`. File pickers filter to matching extensions by default; `Alt+A` (**All files**) shows all files and `Alt+H` (**Show dotfiles**) reveals hidden entries. Browsing reads only local metadata and returns to the composer or originating Config row on confirm or `Esc`.
+Folder pickers preview files marked with `·`. File pickers filter to matching extensions by default; `Alt+A` (**All files**) shows all files and `Alt+H` (**Show dotfiles**) reveals hidden entries. Click **Back** or **Forward** to traverse folder history. Browsing reads only local metadata and returns to the composer or originating Config row on confirm or `Esc`.
 
 ### Slash and omni-palette commands
 

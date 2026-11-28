@@ -22,11 +22,16 @@ let private ok =
 let private act action state =
     ClientTransition.update (ClientEvent.Act action) state |> fst
 
+let private receive notification state =
+    ClientTransition.update (ClientEvent.Received notification) state |> fst
+
 let private observe now state tracker =
     AvatarDirectorBridge.observe now 0 0. 30. state tracker
 
 let private palette = TerminalTheme.avatarPalette
-let private interaction = AvatarInteraction.createForDisplay AvatarDisplay.Chars
+
+let private interaction =
+    AvatarInteraction.createCompanion CompanionOptions.defaults
 
 let private session stepping =
     { instance = "fixture"
@@ -202,26 +207,63 @@ let private preferencesTests =
                       (ClientPreferences.load packs.Preferences |> ok).companion
                       CompanionOptions.defaults
                       "legacy default"
+
+              for legacy in [ "AUTO"; "KiTtY"; "sixel"; "CHARS" ] do
+                  File.WriteAllText(packs.Preferences, sprintf """{"companion":{"display":"%s"}}""" legacy)
+                  let loaded = ClientPreferences.load packs.Preferences |> ok
+                  Expect.equal loaded.companion.Display CellDisplay.Chars "legacy cell display"
+                  ClientPreferences.save packs.Preferences loaded |> ok
+
+                  Expect.isFalse
+                      ((File.ReadAllText packs.Preferences).Contains "companion")
+                      "canonical defaults omitted"
+
+              for value, expected in [ "PiXeL", CellDisplay.Pixel; "BRAILLE", CellDisplay.Braille ] do
+                  File.WriteAllText(packs.Preferences, $"""{{"companion":{{"display":"%s{value}"}}}}""")
+
+                  Expect.equal
+                      (ClientPreferences.load packs.Preferences |> ok).companion.Display
+                      expected
+                      "case insensitive"
+
+              for key, expected in [ "CoLoR", StageColor.Color; "MoNo", StageColor.Mono ] do
+                  File.WriteAllText(packs.Preferences, $"""{{"companion":{{"color":"%s{key}"}}}}""")
+
+                  Expect.equal
+                      (ClientPreferences.load packs.Preferences |> ok).companion.Color
+                      expected
+                      "color is case insensitive"
           testCase "all companion options round trip and defaults are omitted"
           <| fun () ->
               use packs = new Packs(installed = false)
 
               for mode in [ CompanionMode.Auto; CompanionMode.Character "claude"; CompanionMode.Off ] do
-                  for display in
-                      [ AvatarDisplay.Auto
-                        AvatarDisplay.Chars
-                        AvatarDisplay.Braille
-                        AvatarDisplay.Kitty
-                        AvatarDisplay.Sixel ] do
-                      let preferences =
-                          { ClientPreferences.defaults with
-                              companion =
-                                  { Mode = mode
-                                    Display = display
-                                    Emotes = false } }
+                  for display in CellDisplay.Ordered do
+                      for color in StageColor.Ordered do
+                          let preferences =
+                              { ClientPreferences.defaults with
+                                  companion =
+                                      { Mode = mode
+                                        Display = display
+                                        Color = color
+                                        Emotes = false } }
 
-                      ClientPreferences.save packs.Preferences preferences |> ok
-                      Expect.equal (ClientPreferences.load packs.Preferences |> ok) preferences "round trip"
+                          ClientPreferences.save packs.Preferences preferences |> ok
+                          use json = System.Text.Json.JsonDocument.Parse(File.ReadAllText packs.Preferences)
+                          let companion = json.RootElement.GetProperty("companion")
+
+                          Expect.equal
+                              (companion.GetProperty("display").GetString())
+                              display.Key
+                              "canonical saved display"
+
+                          match color with
+                          | StageColor.Color ->
+                              Expect.isFalse (companion.TryGetProperty("color") |> fst) "default color omitted"
+                          | StageColor.Mono ->
+                              Expect.equal (companion.GetProperty("color").GetString()) "mono" "canonical color"
+
+                          Expect.equal (ClientPreferences.load packs.Preferences |> ok) preferences "round trip"
 
               ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
               Expect.isFalse ((File.ReadAllText packs.Preferences).Contains "companion") "default omitted"
@@ -233,6 +275,11 @@ let private preferencesTests =
                   [ """{"mode":"../escape"}"""
                     """{"mode":42}"""
                     """{"display":"invalid"}"""
+                    """{"display":"mono"}"""
+                    """{"color":"sepia"}"""
+                    """{"color":null}"""
+                    """{"color":false}"""
+                    """{"color":"mono","color":"color"}"""
                     """{"emotes":"yes"}"""
                     """{"unknown":true}""" ] do
                   File.WriteAllText(packs.Preferences, "{\"companion\":" + value + "}")
@@ -373,17 +420,17 @@ let private bridgeTests =
 
               Expect.isTrue input.HasDestructiveConfirm "approval"
               Expect.isTrue input.HasQuestion "question"
-          testCase "focus event immediately sleeps and pauses the director"
+          testCase "terminal focus updates the notification flag and leaves the director input alone"
           <| fun () ->
-              let snapshot =
-                  ClientTransition.update (ClientEvent.TerminalFocusChanged false) (state false)
-                  |> fst
+              let focused = state false
 
-              let input, _ = observe 0. snapshot AvatarDirectorBridge.initial
-              let output, _ = AvatarDirector.step input AvatarDirector.initial
-              Expect.isFalse input.WindowFocused "actual client focus field"
-              Expect.isTrue output.Paused "pause"
-              Expect.equal output.Pose PoseSlot.Doze "sleep"
+              let unfocused =
+                  ClientTransition.update (ClientEvent.TerminalFocusChanged false) focused |> fst
+
+              let expected, tracker = observe 0. focused AvatarDirectorBridge.initial
+              let actual, _ = observe 0. unfocused tracker
+              Expect.isFalse unfocused.windowFocused "focus flag reaches client"
+              Expect.equal actual expected "director observes the same in-app state"
           for duration, tools, proud in [ 1., 0, false; 4., 0, true; 1., 2, true ] do
               testCase (sprintf "completion %.0fs %d tools" duration tools)
               <| fun () ->
@@ -433,6 +480,7 @@ let private bridgeTests =
               let input, tracker = observe 1. compacted tracker
               let repeated, _ = observe 2. compacted tracker
               Expect.equal (input.CompactCompletedRevision, repeated.CompactCompletedRevision) (1, 1) "one completion"
+              Expect.equal (input.CacheAgeSeconds, repeated.CacheAgeSeconds) (Some 0., Some 1.) "compaction warms cache"
 
               Expect.equal
                   (AvatarDirector.step input AvatarDirector.initial |> fst).Action
@@ -457,7 +505,7 @@ let private bridgeTests =
               let _, tracker = observe 0. snapshot AvatarDirectorBridge.initial
               let input, _ = observe 1. (settle snapshot) tracker
               Expect.equal input.LastTurnToolCount 0 "historical tools are excluded"
-          testCase "completion duration includes time while animation is paused"
+          testCase "completion duration uses client monotonic time"
           <| fun () ->
               let _, tracker =
                   observe 1. { state true with nowMs = 1000L } AvatarDirectorBridge.initial
@@ -590,7 +638,479 @@ let private switchTo target stepping (snapshot: ClientSnapshot) =
 let private outcomeTests =
     testList
         "turn boundaries"
-        [ for text, isError in [ "The model request failed: HTTP 500", true; "Interrupted.", false ] do
+        [ testCase "only observed model work starts the cache clock and sending clears the cue"
+          <| fun () ->
+              let observe now =
+                  AvatarDirectorBridge.observe now 0 0. 300.
+
+              let idle = state false
+
+              let history =
+                  idle |> withItems [ item "a" ItemKind.Assistant ItemState.Complete "old" None ]
+
+              let empty = ClientState.create "/tmp" "draft"
+
+              for snapshot in [ empty; history ] do
+                  let _, tracker = observe 0. snapshot AvatarDirectorBridge.initial
+                  let input, tracker = observe 240. snapshot tracker
+                  Expect.isNone tracker.LastModelActivityAt "history and empty drafts have no live turn"
+                  Expect.isNone input.CacheAgeSeconds "no cache cue"
+
+              let running =
+                  state true
+                  |> withItems [ item "live" ItemKind.Assistant ItemState.Streaming "new" None ]
+
+              let input, tracker = observe 1. running AvatarDirectorBridge.initial
+              Expect.equal tracker.LastModelActivityAt (Some 1.) "the observed live stream refreshes the cache clock"
+              Expect.isNone input.CacheAgeSeconds "streaming hides cache age"
+
+              let finished =
+                  settle running
+                  |> withItems [ item "live" ItemKind.Assistant ItemState.Complete "new reply" None ]
+
+              let _, tracker = observe 2. finished tracker
+              let drafting = finished |> act (ClientAction.InsertComposerText "next")
+              let cue, tracker = observe 242. drafting tracker
+
+              Expect.equal
+                  (cue.CacheAgeSeconds, cue.CacheWarnSeconds, cue.InactivitySleepSeconds)
+                  (Some 240., 240., 300.)
+                  "cache clock ignores drafting"
+
+              let output, _ = AvatarDirector.step cue AvatarDirector.initial
+
+              Expect.equal
+                  (output.Emotion, output.Gaze)
+                  (DirectorEmotion.Sleepy, DirectorGaze.Composer)
+                  "cue remains while typing"
+
+              let sending = drafting |> act ClientAction.ComposerEnter
+              let id = sending.pending |> Map.toList |> List.exactlyOne |> fst
+              let admission, sent = observe 243. sending tracker
+              Expect.isNone admission.CacheAgeSeconds "sending clears the cue before the running snapshot"
+
+              let accepted = sending |> receive (Notification.Accepted(id, "main", "next", 1L))
+              Expect.isFalse accepted.sessions["main"].stepping "receipt arrives before stepping"
+              Expect.isFalse (accepted.pending.ContainsKey id) "the send is acknowledged"
+              let acknowledged, acceptedTracker = observe 244. accepted sent
+              Expect.isNone acknowledged.CacheAgeSeconds "acknowledgement keeps the old cue clear"
+              Expect.isNone acceptedTracker.LastModelActivityAt "the previous cache timestamp is cleared"
+              let started, _ = observe 245. running acceptedTracker
+              Expect.isNone started.CacheAgeSeconds "new live turn keeps the cue clear"
+
+              let refused =
+                  sending
+                  |> receive (
+                      Notification.Problem
+                          { id = Some id
+                            session = Some "main"
+                            code = ProblemCode.Refused
+                            text = "Message refused." }
+                  )
+
+              let rejected, _ = observe 244. refused sent
+              Expect.isTrue rejected.HasError "the send was refused"
+              Expect.equal rejected.CacheAgeSeconds (Some 242.) "a refusal preserves the cache age"
+
+              let sharing =
+                  ClientDrafts.beginMessage "main" "share" "shell output" (MessageOrigin.Shell "shell:share") finished
+                  |> fst
+
+              match sharing.pending["share"].request with
+              | Request.Message { context_only = true } -> ()
+              | request -> failtestf "Expected a context-only message, got %A" request
+
+              let shared, sharingTracker = observe 243. sharing tracker
+              Expect.equal shared.CacheAgeSeconds (Some 241.) "context-only sends keep showing the cache age"
+
+              let receivedShare =
+                  sharing |> receive (Notification.Accepted("share", "main", "shell-input", 1L))
+
+              let receivedAge, _ = observe 244. receivedShare sharingTracker
+              Expect.equal receivedAge.CacheAgeSeconds (Some 242.) "context-only acknowledgement keeps the timestamp"
+
+              let switched, tracker = observe 245. (switchTo "other" false finished) tracker
+              Expect.isNone switched.CacheAgeSeconds "surface switch discards the old cache clock"
+              let returned, _ = observe 246. finished tracker
+              Expect.isNone returned.CacheAgeSeconds "previous work now appears as history"
+          testCase "sending from a selector clears the canonical Session's cache age"
+          <| fun () ->
+              let id = "session-canonical"
+
+              let snapshot stepping =
+                  let initial = state stepping
+
+                  { initial with
+                      sessions =
+                          Map.ofList
+                              [ id,
+                                { session stepping with
+                                    session = id
+                                    root = id } ] }
+                  |> ClientConversations.change "main" (fun view -> { view with session = None })
+
+              let _, tracker = observe 0. (snapshot true) AvatarDirectorBridge.initial
+              let _, tracker = observe 1. (snapshot false) tracker
+              let idle = snapshot false |> act (ClientAction.InsertComposerText "next")
+              let cue, tracker = observe 242. idle tracker
+              Expect.equal cue.CacheAgeSeconds (Some 241.) "cache age before submission"
+
+              let unrelated =
+                  idle
+                  |> ClientConversations.change "other" (fun view -> view)
+                  |> ClientDrafts.beginMessage "other" "unrelated" "hello" MessageOrigin.Composer
+                  |> fst
+
+              let unaffected, _ = observe 242. unrelated tracker
+              Expect.equal unaffected.CacheAgeSeconds (Some 241.) "another selector leaves the cue visible"
+
+              let sending = act ClientAction.ComposerEnter idle
+
+              match sending.pending |> Map.toList |> List.map snd with
+              | [ { target = "main"
+                    request = Request.Message { target = MessageTarget.Selector("main", _) } } ] -> ()
+              | pending -> failtestf "Expected one selector-addressed message, got %A" pending
+
+              let admission, _ = observe 242. sending tracker
+              Expect.isNone admission.CacheAgeSeconds "submission clears the age before model work"
+          testCase "posting to the active Channel clears the member's cache age"
+          <| fun () ->
+              let member_ =
+                  { actor_kind = ChannelActorKind.Session
+                    actor_id = "main"
+                    handle = "agent"
+                    muted = false
+                    last_seen_seq = 0L
+                    joined_at = 0L
+                    state = Some SessionRunState.Running
+                    question = None }
+
+              let human =
+                  { member_ with
+                      actor_kind = ChannelActorKind.Human
+                      actor_id = "human"
+                      handle = "human"
+                      state = None }
+
+              let view =
+                  { snapshot =
+                      { channel_id = "channel"
+                        kind = ChannelKind.Group
+                        title = "Team"
+                        ttl_budget = 10
+                        coordinator = None
+                        archived = false
+                        created_at = 0L
+                        updated_at = 0L
+                        latest_seq = 0L
+                        members = [ member_; human ] }
+                    messages = Map.empty
+                    streams = Map.empty
+                    syncedThrough = 0L
+                    historyRequest = None
+                    sender = None }
+
+              let running =
+                  { state true with
+                      active = ActiveSurface.Channel "channel"
+                      channels = Map.ofList [ "channel", view ] }
+
+              let _, tracker = observe 0. running AvatarDirectorBridge.initial
+
+              let idleView =
+                  { view with
+                      snapshot =
+                          { view.snapshot with
+                              members =
+                                  [ { member_ with
+                                        state = Some SessionRunState.Idle }
+                                    human ] } }
+
+              let idle =
+                  { settle running with
+                      channels = Map.ofList [ "channel", idleView ] }
+
+              let _, tracker = observe 1. idle tracker
+              let cue, tracker = observe 242. idle tracker
+              Expect.equal cue.CacheAgeSeconds (Some 241.) "the idle member's cache age is visible"
+
+              let sending =
+                  idle
+                  |> act (ClientAction.InsertComposerText "hello")
+                  |> act ClientAction.ComposerEnter
+
+              let id =
+                  match sending.pending |> Map.toList |> List.map (snd >> _.request) with
+                  | [ Request.Channel(id, ChannelRequest.Post("channel", _, "hello")) ] -> id
+                  | requests -> failtestf "Expected one post to the active Channel, got %A" requests
+
+              let admission, tracker = observe 242. sending tracker
+              Expect.isNone admission.CacheAgeSeconds "the pending post clears the age immediately"
+
+              let acknowledged =
+                  sending
+                  |> receive (
+                      Notification.Channel(
+                          id,
+                          ChannelReply.Posted
+                              { channel_id = "channel"
+                                seq = 1L
+                                id = "post"
+                                sender_kind = ChannelActorKind.Human
+                                sender_id = "human"
+                                session_id = None
+                                handle = "human"
+                                content = "hello"
+                                mentions = []
+                                created_at = 0L }
+                      )
+                  )
+
+              Expect.isFalse (acknowledged.pending.ContainsKey id) "the post is acknowledged"
+              let receipt, tracker = observe 243. acknowledged tracker
+              Expect.isFalse receipt.IsStreaming "the receipt arrives before streaming"
+              Expect.isNone receipt.CacheAgeSeconds "the cache cue stays clear after acknowledgement"
+              Expect.isNone tracker.LastModelActivityAt "the previous cache timestamp is cleared"
+          testCase "refused compaction stays awake in flight without starting a cache clock"
+          <| fun () ->
+              let idle = state false
+              let _, tracker = observe 0. idle AvatarDirectorBridge.initial
+              let compacting = act (ClientAction.CompactContext None) idle
+              let id = compacting.pending |> Map.toList |> List.exactlyOne |> fst
+              let pending, tracker = observe 1. compacting tracker
+              Expect.isTrue pending.IsThinking "pending compaction holds off sleep"
+              Expect.isTrue (AvatarDirector.isActive pending) "the director recognizes UI activity"
+              Expect.isNone tracker.LastModelActivityAt "a pending compact does not represent model work"
+
+              let refused =
+                  ClientTransition.update
+                      (ClientEvent.Received(
+                          Notification.Problem
+                              { id = Some id
+                                session = Some "main"
+                                code = ProblemCode.Refused
+                                text = "The Session budget is spent." }
+                      ))
+                      compacting
+                  |> fst
+
+              let stopped, tracker = observe 2. refused tracker
+              Expect.isFalse stopped.IsThinking "refusal ends compaction"
+              Expect.equal stopped.CompactCompletedRevision 0 "no summary completed"
+
+              let later, tracker = AvatarDirectorBridge.observe 242. 0 0. 300. refused tracker
+              Expect.isNone tracker.LastModelActivityAt "refusal never writes a model timestamp"
+              Expect.isNone later.CacheAgeSeconds "no cache cue after four minutes"
+          for wasStepping in [ true; false ] do
+              testCase (sprintf "reconnect preserves cache age after disconnect while stepping = %b" wasStepping)
+              <| fun () ->
+                  let running = state true
+                  let _, tracker = observe 1. running AvatarDirectorBridge.initial
+
+                  let before, tracker =
+                      if wasStepping then
+                          running, tracker
+                      else
+                          settle running, observe 1. (settle running) tracker |> snd
+
+                  let offline =
+                      ClientTransition.update (ClientEvent.Disconnected "test outage") before |> fst
+
+                  Expect.equal offline.sessions["main"].stepping wasStepping "disconnect retains the last Session"
+
+                  let disconnected, tracker = observe 2. offline tracker
+                  let during, tracker = observe 300. offline tracker
+                  Expect.isFalse tracker.ModelActive "offline Session state is stale"
+                  Expect.equal disconnected.CacheAgeSeconds (Some 1.) "disconnect does not stamp an ending"
+                  Expect.equal during.CacheAgeSeconds (Some 299.) "cache age grows during the outage"
+
+                  let connected = ClientTransition.update ClientEvent.Reconnected offline |> fst
+                  let pending, tracker = observe 600. connected tracker
+
+                  Expect.equal
+                      pending.CacheAgeSeconds
+                      (Some 599.)
+                      "the transport reconnect still has stale Session data"
+
+                  let refreshed =
+                      ClientTransition.update (ClientEvent.Received(Notification.Session(session false))) connected
+                      |> fst
+
+                  let idle, tracker = observe 601. refreshed tracker
+                  Expect.isTrue tracker.Connected "fresh Session metadata resumes observation"
+                  Expect.equal tracker.LastModelActivityAt (Some 1.) "the pre-outage timestamp is preserved"
+                  Expect.equal idle.CacheAgeSeconds (Some 600.) "reconnect retains the real elapsed cache age"
+                  Expect.equal idle.CompletedTurnRevision 0 "the idle baseline is not a completion"
+          testCase "empty reconnect metadata keeps stale stepping offline"
+          <| fun () ->
+              let running = state true
+              let _, tracker = observe 1. running AvatarDirectorBridge.initial
+
+              let offline =
+                  ClientTransition.update (ClientEvent.Disconnected "test outage") running |> fst
+
+              let _, tracker = observe 2. offline tracker
+              let reconnecting = ClientTransition.update ClientEvent.Reconnected offline |> fst
+              let _, tracker = observe 3. reconnecting tracker
+
+              let id =
+                  reconnecting.pending
+                  |> Map.toList
+                  |> List.find (fun (_, pending) -> pending.context = RequestContext.SessionMetadata)
+                  |> fst
+
+              let empty =
+                  reconnecting
+                  |> receive (Notification.Sessions(id, { entries = []; cursor = None }))
+
+              Expect.isFalse (ClientState.hasPendingMetadata None empty) "the metadata request has retired"
+              Expect.isEmpty empty.metadataRefresh "the refresh queue is empty"
+              Expect.isTrue empty.sessions["main"].stepping "the previous Session still says stepping"
+              let input, tracker = observe 4. empty tracker
+              Expect.isFalse tracker.Connected "the Session is still stale"
+              Expect.isFalse input.IsThinking "stale stepping cannot resume"
+              Expect.equal input.CacheAgeSeconds (Some 3.) "the cache clock continues from the outage"
+          testCase "idle reconnect metadata ignores old running calls and tracks new calls"
+          <| fun () ->
+              let task id =
+                  HistoryResponseFixtures.task "main" id id "read" TaskRunState.Running
+
+              let running = state true |> receive (Notification.Task(task "old"))
+              let _, tracker = observe 1. running AvatarDirectorBridge.initial
+
+              let offline =
+                  ClientTransition.update (ClientEvent.Disconnected "test outage") running |> fst
+
+              let _, tracker = observe 2. offline tracker
+              let reconnecting = ClientTransition.update ClientEvent.Reconnected offline |> fst
+              let _, tracker = observe 3. reconnecting tracker
+
+              let id =
+                  reconnecting.pending
+                  |> Map.toList
+                  |> List.find (fun (_, pending) -> pending.context = RequestContext.SessionMetadata)
+                  |> fst
+
+              let refreshed =
+                  reconnecting
+                  |> receive (
+                      Notification.Sessions(
+                          id,
+                          { entries =
+                              [ { snapshot = session false
+                                  activity = ""
+                                  priority = 0L
+                                  last_activity = 0L } ]
+                            cursor = None }
+                      )
+                  )
+
+              Expect.equal
+                  (ClientState.activeCalls "main" refreshed |> List.map _.call)
+                  [ "task/old" ]
+                  "old call remains"
+
+              let idle, tracker = observe 4. refreshed tracker
+              Expect.isTrue tracker.Connected "idle metadata refreshes Session facts"
+              Expect.isFalse idle.IsRunningTool "the retained running call is stale"
+              Expect.equal idle.CacheAgeSeconds (Some 3.) "idle metadata preserves the cache age"
+              let stillIdle, tracker = observe 5. refreshed tracker
+              Expect.equal stillIdle.CacheAgeSeconds (Some 4.) "the retained call also stays stale on later frames"
+
+              let newCall = refreshed |> receive (Notification.Task(task "new"))
+              let activity, tracker = observe 6. newCall tracker
+              Expect.isTrue activity.IsRunningTool "a new call is live"
+              Expect.equal tracker.LastModelActivityAt (Some 6.) "new work refreshes the clock"
+
+              let nextTurn = newCall |> receive (Notification.Session(session true))
+              let input, tracker = observe 7. nextTurn tracker
+              Expect.isTrue tracker.Stepping "a new turn is observed"
+              Expect.isNone input.CacheAgeSeconds "the new turn keeps the cue clear"
+          testCase "historical failures leave a sleeping character inactive"
+          <| fun () ->
+              let history =
+                  [ item "failure" ItemKind.Tool ItemState.Failed "failed" (Some "read")
+                    |> ordered 1L
+                    item "refusal" ItemKind.Assistant ItemState.Refused "refused" None |> ordered 2L
+                    item "notice" ItemKind.Notice ItemState.Complete "old failure notice" None
+                    |> ordered 3L ]
+
+              let empty = state false
+
+              let idle, tracker =
+                  AvatarDirectorBridge.observe 300. 0 300. 300. empty AvatarDirectorBridge.initial
+
+              let asleep, director = AvatarDirector.step idle AvatarDirector.initial
+              Expect.equal asleep.Pose PoseSlot.Doze "the stage is asleep before history arrives"
+
+              let loaded = empty |> withItems history
+              let switched = switchTo "other" false empty
+
+              let attached =
+                  { switched with
+                      conversations =
+                          switched.conversations.Add(
+                              "other",
+                              { loaded.conversations["main"] with
+                                  session = Some "other" }
+                          ) }
+
+              let tail =
+                  item "tail" ItemKind.Assistant ItemState.Complete "before outage" None
+                  |> ordered 4L
+
+              let beforeOutage = empty |> withItems [ tail ]
+              let _, previous = observe 0. beforeOutage AvatarDirectorBridge.initial
+              let _, offline = observe 1. { beforeOutage with connected = false } previous
+
+              let replay =
+                  beforeOutage
+                  |> withItems (tail :: (history |> List.mapi (fun i entry -> ordered (5L + int64 i) entry)))
+
+              let loading =
+                  beforeOutage
+                  |> ClientConversations.change "main" (fun view ->
+                      { view with
+                          historyRequest = Some("history", None) })
+
+              let _, awaitingHistory = observe 2. loading offline
+
+              for snapshot, prior in [ loaded, tracker; attached, tracker; replay, offline; replay, awaitingHistory ] do
+                  let input, next = AvatarDirectorBridge.observe 301. 0 301. 300. snapshot prior
+                  let output, director = AvatarDirectorBridge.step input prior next director
+                  Expect.equal output.Pose PoseSlot.Doze "history does not wake the character"
+                  Expect.isFalse next.HasError "history never latches an outcome error"
+                  Expect.isFalse (AvatarDirector.isActive input) "history does not hold off sleep"
+
+                  let later, next = AvatarDirectorBridge.observe 900. 0 900. 300. snapshot next
+                  let output, _ = AvatarDirector.step later director
+                  Expect.isFalse next.HasError "unchanged history stays clear"
+                  Expect.equal output.Pose PoseSlot.Doze "the character stays asleep"
+
+              let _, tracker = observe 301. loaded tracker
+
+              let liveError =
+                  item "live" ItemKind.Notice ItemState.Complete "new failure" None |> ordered 4L
+
+              let input, _ = observe 302. (empty |> withItems (history @ [ liveError ])) tracker
+              Expect.isTrue input.HasError "a new failure appended after the established tail is live"
+              Expect.equal (AvatarDirector.step input director |> fst).Pose PoseSlot.Fluster "live failure flusters"
+          testCase "attachment-only drafts keep the character active"
+          <| fun () ->
+              let snapshot =
+                  state false
+                  |> ClientConversations.change "main" (fun view ->
+                      { view with
+                          attachments =
+                              [ { id = "image"
+                                  path = "/tmp/image.png"
+                                  label = "image.png" } ] })
+
+              let input, _ = observe 0. snapshot AvatarDirectorBridge.initial
+              Expect.equal (ClientState.composerEditor snapshot).Length 0 "editor is empty"
+              Expect.isTrue input.IsTypingComposer "attachment is part of the draft"
+              Expect.isTrue (AvatarDirector.isActive input) "draft holds off sleep"
+          for text, isError in [ "The model request failed: HTTP 500", true; "Interrupted.", false ] do
               testCase text
               <| fun () ->
                   let _, tracker = observe 0. (state true) AvatarDirectorBridge.initial
@@ -624,6 +1144,62 @@ let private outcomeTests =
                   let completed, _ = observe 6. finished tracker
                   Expect.isFalse completed.HasError "successful turn clears the error"
                   Expect.equal completed.CompletedTurnRevision 1 "recovery completes normally"
+          testCase "history caught up during a live turn cannot latch an error"
+          <| fun () ->
+              let idle =
+                  state false
+                  |> withItems [ item "old" ItemKind.User ItemState.Complete "old" None |> ordered 1L ]
+
+              let _, tracker = observe 0. idle AvatarDirectorBridge.initial
+
+              let running =
+                  { idle with
+                      sessions = idle.sessions.Add("main", session true) }
+
+              let loading, _ =
+                  ClientState.requestHistory
+                      false
+                      "main"
+                      None
+                      { ConversationQuery.empty with
+                          after = Some 1L }
+                      running
+
+              let historyId = loading.conversations["main"].historyRequest |> Option.get |> fst
+              let _, tracker = observe 1. loading tracker
+
+              let historical =
+                  HistoryResponseFixtures.notice "main" "historical" None 2L "Missed prior failure."
+
+              let page = HistoryResponseFixtures.page [ historical ] [] None
+              let replayed = loading |> receive (Notification.History(historyId, page))
+              Expect.isNone replayed.conversations["main"].historyRequest "catch-up finished"
+              Expect.isTrue (replayed.conversations["main"].items.ContainsKey "input:historical") "notice was loaded"
+
+              let catchUp, tracker = observe 2. replayed tracker
+              let later, tracker = observe 3. replayed tracker
+
+              for input in [ catchUp; later ] do
+                  Expect.isTrue input.IsThinking "the live turn is still stepping"
+                  Expect.isFalse input.HasError "history does not latch an error"
+
+                  Expect.notEqual
+                      (AvatarDirector.step input AvatarDirector.initial |> fst).Pose
+                      PoseSlot.Fluster
+                      "no fluster"
+
+              let live =
+                  HistoryResponseFixtures.notice "main" "live" (Some "historical") 3L "Live failure."
+
+              let input, tracker =
+                  observe 4. (replayed |> receive (Notification.Message live)) tracker
+
+              Expect.isTrue tracker.HasError "a live notice still latches an error"
+
+              Expect.equal
+                  (AvatarDirector.step input AvatarDirector.initial |> fst).Pose
+                  PoseSlot.Fluster
+                  "live failure flusters"
           testCase "waiting with a question never completes a turn"
           <| fun () ->
               let _, tracker = observe 0. (state true) AvatarDirectorBridge.initial
@@ -948,47 +1524,152 @@ let private companionTests =
               view.ReloadPacks()
               Expect.equal (view.Resolve(state false) |> Option.map _.Id) (Some "deepseek") "reload"
               Expect.isNone (isolated.Resolve(state false)) "no home probing"
-          for mode in
-              [ AvatarRenderMode.Full
-                AvatarRenderMode.Braille
-                AvatarRenderMode.Graphics
-                AvatarRenderMode.Sixel ] do
-              testCase (sprintf "renders %A with frosted scrims and caches" mode)
+          for mode in CellDisplay.Ordered do
+              testCase $"renders %A{mode} with frosted scrims and caches"
               <| fun () ->
                   use packs = new Packs()
                   use view = new CompanionView(Some packs.Directory, ignore)
-                  let avatar = { interaction with mode = mode }
+
+                  let avatar =
+                      AvatarInteraction.createCompanion
+                          { CompanionOptions.defaults with
+                              Display = mode }
+
                   let snapshot = state false
                   let element = render view avatar snapshot 80 24 |> Option.get
                   let cells = draw 80 24 element
                   Expect.equal (cells.Width, cells.Height) (80, 24) "viewport"
 
-                  view.PublishScrims(
-                      80,
-                      24,
-                      [ { Column = 2
-                          Row = 2
-                          Columns = 8
-                          Rows = 4
-                          Tint = struct (20uy, 30uy, 40uy)
-                          Amount = 0.7 } ]
-                  )
+                  let shaded =
+                      Ui.layers
+                          [ Ui.layer element
+                            Ui.layer (Ui.empty |> Ui.fill |> Ui.frostedScrim (Rgb(0uy, 0uy, 0uy)) 0.75) ]
+                      |> draw 80 24
 
-                  let misses = view.CacheMisses
+                  Expect.isTrue cells.Graphics.IsNone "cell output"
+                  Expect.isTrue shaded.Graphics.IsNone "frosted cell output"
 
-                  let scrimmed =
-                      view.RenderBackdrop(80, 24, avatar, ignore, palette) |> Option.get |> draw 80 24
+                  Expect.notEqual
+                      shaded[40, 12].Style.Foreground
+                      cells[40, 12].Style.Foreground
+                      "scrim dims the character"
 
-                  if mode = AvatarRenderMode.Graphics || mode = AvatarRenderMode.Sixel then
-                      Expect.isGreaterThan view.CacheMisses misses "scrim changes raster"
-                      Expect.isTrue scrimmed.Graphics.IsSome "graphics encoded"
-                  else
-                      Expect.isTrue cells.Graphics.IsNone "cell output"
+                  Expect.equal shaded[40, 12].Text cells[40, 12].Text "scrim preserves the glyph"
+                  Expect.isFalse (view.Poke(0, 0)) "transparent cells remain unpickable"
+                  Expect.isTrue (view.Poke(40, 12)) "visible art remains pickable"
 
-                  view.Publish(80, 24, { avatar with paused = true }, snapshot)
+                  view.Publish(80, 24, avatar, snapshot)
                   view.RenderBackdrop(80, 24, avatar, ignore, palette) |> ignore
                   view.RenderBackdrop(80, 24, avatar, ignore, palette) |> ignore
                   Expect.isGreaterThan view.CacheHits 0L "same frame cached"
+          for corrupt in [ false; true ] do
+              testCase $"glyph packaging failure is isolated to Chars (corrupt = %b{corrupt})"
+              <| fun () ->
+                  use packs = new Packs()
+                  let path = Path.Combine(packs.Root, "glyphs.bin")
+
+                  if corrupt then
+                      File.WriteAllBytes(path, [| 0uy |])
+
+                  let atlas = CompanionEncoder.atlas (fun () -> GlyphCatalog.read path)
+                  use view = new CompanionView(Some packs.Directory, ignore, glyphAtlas = atlas)
+                  let snapshot = state false
+                  Expect.isNone (render view interaction snapshot 80 24) "Chars yields native backdrop"
+                  let notice = view.BeforeFrame() |> Option.get
+                  Expect.stringContains notice "Companion chars unavailable (glyphs.bin)" "packaging notice"
+                  Expect.isFalse (view.Poke(40, 12)) "no stale hit frame"
+                  Expect.isFalse view.WakeupScheduled "unavailable Chars stops animation"
+                  Expect.isNone (render view interaction snapshot 80 24) "Chars remains unavailable"
+                  Expect.isNone (view.BeforeFrame()) "only one notice"
+
+                  for mode in [ CellDisplay.Pixel; CellDisplay.Braille ] do
+                      let avatar =
+                          AvatarInteraction.createCompanion
+                              { CompanionOptions.defaults with
+                                  Display = mode }
+
+                      Expect.isSome (render view avatar snapshot 80 24) "same pack still renders"
+                      Expect.isTrue (view.Poke(40, 12)) "same pack still responds to pokes"
+                      Expect.isNone (view.BeforeFrame()) "other modes never consult the atlas"
+
+                  Expect.isNone (render view interaction snapshot 80 24) "cycling back yields the native backdrop"
+                  Expect.isFalse (view.Poke(40, 12)) "last successful frame is cleared"
+          testCase "Mono uses the palette foreground, falls back by backdrop polarity and invalidates the cache"
+          <| fun () ->
+              use packs = new Packs()
+              use view = new CompanionView(Some packs.Directory, ignore)
+
+              let avatar =
+                  { AvatarInteraction.createCompanion
+                        { CompanionOptions.defaults with
+                            Display = CellDisplay.Braille } with
+                      color = StageColor.Mono }
+
+              let snapshot = state false
+              let preferences = snapshot.preferences
+
+              let mono =
+                  { preferences.companion with
+                      Color = StageColor.Mono }
+
+              view.Publish(
+                  80,
+                  24,
+                  avatar,
+                  { snapshot with
+                      preferences = { preferences with companion = mono } }
+              )
+
+              let drawWith palette =
+                  view.RenderBackdrop(80, 24, avatar, ignore, palette) |> Option.get |> draw 80 24
+
+              for backdrop, ink in
+                  [ Rgb(10uy, 15uy, 21uy), Rgb(0xE8uy, 0xF6uy, 0xF5uy)
+                    Rgb(246uy, 240uy, 230uy), Rgb(0x10uy, 0x18uy, 0x1Buy) ] do
+                  let theme =
+                      { palette with
+                          RecessedWell = backdrop
+                          Foreground = Default }
+
+                  let fallback = drawWith theme
+                  let explicit = drawWith { theme with Foreground = ink }
+                  Expect.equal fallback[40, 12] explicit[40, 12] "fallback matches palette-polarity ink"
+
+                  let changed =
+                      drawWith
+                          { theme with
+                              Foreground = Rgb(99uy, 155uy, 82uy) }
+
+                  Expect.equal changed[40, 12].Text explicit[40, 12].Text "ink change preserves halftone"
+
+                  Expect.notEqual
+                      changed[40, 12].Style.Foreground
+                      explicit[40, 12].Style.Foreground
+                      "new theme ink misses the frame cache"
+
+          testCase "reported cell pixels preserve the companion aspect ratio"
+          <| fun () ->
+              use packs = new Packs()
+              use view = new CompanionView(Some packs.Directory, ignore)
+
+              let widthAt cellWidth =
+                  view.ConfigureTerminal
+                      { TerminalCapabilities.Unknown with
+                          CellPixels = Some(cellWidth, 16)
+                          KittyGraphics = true
+                          Sixel = true }
+
+                  let cells =
+                      render view interaction (state false) 100 30 |> Option.get |> draw 100 30
+
+                  [ 0..99 ]
+                  |> List.filter (fun x ->
+                      let cell = cells[x, 15]
+                      cell.Text <> " " || cell.Style.Background <> palette.RecessedWell)
+                  |> List.length
+
+              let narrow, wide = widthAt 8, widthAt 16
+              Expect.isLessThanOrEqual (abs (narrow - wide * 2)) 2 "twice the pixel width needs half as many cells"
           testCase "opaque poke celebrates and transparent background does nothing"
           <| fun () ->
               use packs = new Packs()
@@ -1016,12 +1697,34 @@ let private companionTests =
                   view.Publish(80, 24, interaction, snapshot)
                   Expect.equal view.Output.Value.Pose PoseSlot.Proud "awake"
               }
+          testCase "oversized viewports yield and the same companion resumes after resize"
+          <| fun () ->
+              use packs = new Packs()
+              use view = new CompanionView(Some packs.Directory, ignore)
+              let snapshot = state false
+              let resize = render view interaction snapshot
+              Expect.isSome (resize 80 24) "companion is active"
+
+              for width, height in [ 1025, 24; 80, 1025; 513, 512 ] do
+                  Expect.isNone (resize width height) "oversized viewport yields"
+                  Expect.isFalse view.WakeupScheduled "no animation timer"
+                  Expect.isNone (view.BeforeFrame()) "healthy pack has no fault notice"
+                  Expect.isSome (resize 80 24) "same pack renders again without a reload"
+
           testCase "narrow viewports yield and PMX has precedence"
           <| fun () ->
               use packs = new Packs()
               use view = new CompanionView(Some packs.Directory, ignore)
 
-              for width, height in [ 63, 24; 80, 11; 10, 4 ] do
+              Expect.isSome (render view interaction (state false) 20 8) "minimum active viewport"
+
+              Expect.isTrue (view.CanRenderBackdrop(47, 8, interaction)) "stage remains available at a supported size"
+
+              Expect.isNone
+                  (view.RenderBackdrop(47, 8, interaction, ignore, palette))
+                  "an earlier layout cannot supply the new backdrop"
+
+              for width, height in [ 19, 8; 20, 7; 10, 4 ] do
                   Expect.isNone (render view interaction (state false) width height) "native canvas"
                   Expect.isFalse view.WakeupScheduled "no animation timer"
 
@@ -1029,7 +1732,8 @@ let private companionTests =
 
               let pmx =
                   { Model = "/tmp/fixture.pmx"
-                    Display = AvatarDisplay.Chars }
+                    Display = (AvatarDisplay.Cell CellDisplay.Chars)
+                    Color = StageColor.Color }
 
               Expect.isNone
                   (render
@@ -1042,23 +1746,27 @@ let private companionTests =
                       80
                       24)
                   "PMX wins"
-          testCase "unfocused and manual pause cancel animation wakeups"
+          testCase "2D starts awake and keeps its pose and wakeup schedule across focus reports"
           <| fun () ->
               use packs = new Packs()
               use view = new CompanionView(Some packs.Directory, ignore)
+              let snapshot = state false
 
-              view.Publish(
-                  80,
-                  24,
-                  interaction,
-                  { state false with
-                      windowFocused = false }
-              )
+              view.Publish(80, 24, interaction, snapshot)
+              let awake = view.Output.Value
+              Expect.equal awake.Pose PoseSlot.Natural "awake startup"
 
-              Expect.isTrue view.Output.Value.Paused "focus pause"
-              Expect.isFalse view.WakeupScheduled "zero idle timer"
-              view.Publish(80, 24, { interaction with paused = true }, state false)
-              Expect.isFalse view.WakeupScheduled "manual pause" ]
+              for focused in [ false; true ] do
+                  view.Publish(
+                      80,
+                      24,
+                      interaction,
+                      { snapshot with
+                          windowFocused = focused }
+                  )
+
+                  Expect.equal view.Output.Value awake "focus leaves the current pose and transition time alone"
+                  Expect.isTrue view.WakeupScheduled "idle wakeup stays scheduled" ]
 
 let private cadenceTests =
     testList
@@ -1076,7 +1784,101 @@ let private cadenceTests =
                   do! Task.Delay 250
                   Expect.equal (Volatile.Read(&invalidations)) 0 "no frame tick before the first blink"
               }
-          for stop in [ "dispose"; "unfocus"; "narrow" ] do
+          testCaseTask "the cache cue comes from a scheduled frame and leaves the status text unchanged"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  use wakeups = new SemaphoreSlim(0)
+
+                  use view =
+                      new CompanionView(
+                          Some packs.Directory,
+                          (fun () -> wakeups.Release() |> ignore),
+                          inactivitySleepSeconds = 2.
+                      )
+
+                  let snapshot =
+                      state false
+                      |> act (ClientAction.EnableCompanion CompanionOptions.defaults)
+                      |> act (ClientAction.InsertComposerText "draft")
+
+                  let datum () =
+                      TerminalClientView.render
+                          { columns = 84
+                            lines = 24
+                            palette = palette
+                            pulse = 0
+                            dispatch = ignore
+                            copy = ignore
+                            currentReader = fun key -> snapshot.interaction.reader key
+                            prepareReader = fun _ _ -> ()
+                            terminalLink = None
+                            nextCompanionDisplay = fun display -> display.Next
+                            renderAvatar =
+                              Some(fun cols rows avatar ->
+                                  view.RenderBackdrop(cols, rows, avatar, ignore, palette)
+                                  |> Option.map (fun stage -> stage, None)) }
+                          snapshot
+                      |> draw 84 24
+                      |> fun cells -> String.concat "" [ for col in 0..83 -> cells[col, 23].Text ]
+
+                  let running =
+                      { snapshot with
+                          sessions = Map.ofList [ "main", session true ] }
+
+                  view.Publish(84, 24, interaction, running)
+                  view.Publish(84, 24, interaction, snapshot)
+                  let before = datum ()
+
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 3.5)
+
+                  while view.Output.Value.Emotion <> DirectorEmotion.Sleepy do
+                      do! wakeups.WaitAsync deadline.Token
+                      view.Publish(84, 24, interaction, snapshot)
+
+                  let cue = view.Output.Value
+
+                  Expect.equal
+                      (cue.Pose, cue.Emote, cue.Gaze)
+                      (PoseSlot.Natural, EmoteOverlay.Sweatdrop, DirectorGaze.Composer)
+                      "ambient warning while typing"
+
+                  Expect.equal (datum ()) before "the character cue adds no countdown to the datum"
+              }
+          testCaseTask "closing a long-open panel starts a new idle interval and focus cannot wake sleep"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+
+                  let invalidated =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  use view =
+                      new CompanionView(
+                          Some packs.Directory,
+                          (fun () -> invalidated.TrySetResult() |> ignore),
+                          inactivitySleepSeconds = 0.3
+                      )
+
+                  let idle = state false
+                  let panel = idle |> act ClientAction.OpenOmniPalette
+                  view.Publish(80, 24, interaction, panel)
+                  do! Task.Delay 400
+                  view.Publish(80, 24, interaction, idle)
+                  Expect.equal view.Output.Value.Pose PoseSlot.Natural "closing the panel starts the timer"
+                  do! invalidated.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                  view.Publish(80, 24, interaction, idle)
+                  Expect.equal view.Output.Value.Pose PoseSlot.Doze "scheduled sleep after the renewed interval"
+
+                  for focused in [ false; true ] do
+                      view.Publish(80, 24, interaction, { idle with windowFocused = focused })
+                      Expect.equal view.Output.Value.Pose PoseSlot.Doze "focus cannot wake a sleeping character"
+
+                  view.NotifyUserActivity()
+                  view.Publish(80, 24, interaction, idle)
+                  Expect.equal view.Output.Value.Pose PoseSlot.Natural "application input wakes immediately"
+              }
+          for stop in [ "dispose"; "suspend"; "narrow" ] do
               testCaseTask (stop + " cancels pending wakeups without stray invalidations")
               <| fun () ->
                   task {
@@ -1095,15 +1897,8 @@ let private cadenceTests =
 
                       match stop with
                       | "dispose" -> (view :> IDisposable).Dispose()
-                      | "unfocus" ->
-                          view.Publish(
-                              80,
-                              24,
-                              interaction,
-                              { state false with
-                                  windowFocused = false }
-                          )
-                      | _ -> Expect.isNone (render view interaction (state false) 63 24) "native narrow canvas"
+                      | "suspend" -> view.Suspend()
+                      | _ -> Expect.isNone (render view interaction (state false) 19 24) "native narrow canvas"
 
                       Expect.isFalse view.WakeupScheduled "deadline cancelled"
                       let afterStop = Volatile.Read(&invalidations)
@@ -1130,7 +1925,7 @@ let private cadenceTests =
               Expect.stringContains text "claude" "pack"
               Expect.stringContains text "cache" "cache diagnostics" ]
 
-type private Renderer() =
+type private Renderer(?settledFrames: SemaphoreSlim) =
     let requests = ConcurrentQueue<FrameRequest>()
     let mutable disposals = 0
     let mutable lateRequests = 0
@@ -1140,35 +1935,303 @@ type private Renderer() =
 
     interface IAvatarRenderer with
         member _.Description = "synthetic"
+        member _.IsSoftware = false
         member _.ModelHeight = 10.f
         member _.Pan(_, _, _, _, scene) = scene
 
-        member _.Render(request, _) =
-            if Volatile.Read(&disposals) > 0 then
-                Interlocked.Increment(&lateRequests) |> ignore
+        member _.Render(request, token) =
+            task {
+                if Volatile.Read(&disposals) > 0 then
+                    Interlocked.Increment(&lateRequests) |> ignore
 
-            requests.Enqueue request
-            let frame = new CellFrame(request.Columns, request.Rows)
+                requests.Enqueue request
 
-            for i in 0 .. request.Columns * request.Rows - 1 do
-                frame.Buffer[i * 5] <- uint32 ' '
+                match settledFrames with
+                | Some gate when request.IsSettledSleep -> do! gate.WaitAsync token
+                | _ -> ()
 
-            Task.FromResult frame
+                let frame = new CellFrame(request.Columns, request.Rows)
+
+                for i in 0 .. request.Columns * request.Rows - 1 do
+                    let offset = i * 5
+                    frame.Buffer[offset] <- 0x20u
+                    frame.Buffer[offset + 1] <- 0u
+                    frame.Buffer[offset + 2] <- 0u
+                    frame.Buffer[offset + 3] <- 0u
+                    frame.Buffer[offset + 4] <- 0u
+
+                return frame
+            }
 
         member _.Dispose() =
             Interlocked.Increment(&disposals) |> ignore
 
+let private parkedPmx display =
+    testCaseTask (sprintf "%A settled sleep parks after acceptance, refreshes once, and wakes on input" display)
+    <| fun () ->
+        task {
+            use settledFrames = new SemaphoreSlim(0)
+            let renderer = new Renderer(settledFrames)
+
+            let options =
+                { Model = "/tmp/test.pmx"
+                  Display = display
+                  Color = StageColor.Color }
+
+            let mutable invalidations = 0
+            let mutable timestamp = 0L
+
+            let advance seconds =
+                Interlocked.Add(&timestamp, int64 (seconds * float Stopwatch.Frequency))
+                |> ignore
+
+            use view =
+                new AvatarView(
+                    options,
+                    renderer,
+                    (fun () -> Interlocked.Increment(&invalidations) |> ignore),
+                    inactivitySleepSeconds = 1.5,
+                    getTimestamp = (fun () -> Volatile.Read(&timestamp))
+                )
+
+            let snapshot = state false
+
+            let avatar =
+                { AvatarInteraction.create options with
+                    diagnostics = true }
+
+            let scrim =
+                { Column = 0
+                  Row = 0
+                  Columns = 2
+                  Rows = 2
+                  Tint = struct (10uy, 20uy, 30uy)
+                  Amount = 0.5 }
+
+            let diagnosticsParked () =
+                let overlay = view.RenderDiagnostics(avatar, palette) |> Option.get
+                let cells = draw 80 24 overlay
+
+                [ for row in 0..23 -> String.concat "" [ for col in 0..79 -> cells[col, row].Text ] ]
+                |> List.exists (fun line -> line.Contains "parked (0 fps)")
+
+            let assertQuiet () =
+                task {
+                    let frames = renderer.Requests.Length
+                    let redraws = Volatile.Read(&invalidations)
+                    do! Task.Delay 100
+                    Expect.equal renderer.Requests.Length frames "no further render requests"
+                    Expect.equal (Volatile.Read(&invalidations)) redraws "no further redraws"
+                }
+
+            let acceptSettled label =
+                task {
+                    view.BeforeFrame() |> ignore
+                    Expect.isFalse (diagnosticsParked ()) "the settled request is in flight"
+                    let redraws = Volatile.Read(&invalidations)
+                    settledFrames.Release() |> ignore
+                    do! waitFor label (fun () -> Volatile.Read(&invalidations) > redraws)
+                    view.BeforeFrame() |> ignore
+                    Expect.isTrue (diagnosticsParked ()) "the current settled frame has been accepted"
+                    do! assertQuiet ()
+                }
+
+            view.Publish(80, 24, avatar, snapshot, scrimsFollow = true)
+            view.PublishScrims(80, 24, [ scrim ])
+            view.Start()
+            advance 2.
+
+            do!
+                waitFor "sleep ease-in" (fun () ->
+                    renderer.Requests
+                    |> Array.exists (fun request ->
+                        request.State.Presence = AvatarPresence.Sleeping
+                        && not request.IsSettledSleep
+                        && request.MotionActive))
+
+            advance 2.
+            do! waitFor "settled request" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
+            do! acceptSettled "settled completion"
+
+            view.Publish(81, 24, avatar, snapshot, scrimsFollow = true)
+            view.Publish(80, 24, avatar, snapshot, scrimsFollow = true)
+            Expect.isTrue (diagnosticsParked ()) "returning to the accepted viewport keeps its scrims"
+            view.PublishScrims(80, 24, [ scrim ])
+            do! assertQuiet ()
+
+            let settled = renderer.Requests |> Array.filter _.IsSettledSleep
+            Expect.hasLength settled 1 "exactly one settled request before parking"
+            Expect.equal (AvatarPresence.sleepWeight settled[0].State) 1.f "the final frame is fully asleep"
+
+            let refresh (change: unit -> Task<unit>) label =
+                task {
+                    let before = renderer.Requests.Length
+                    do! change ()
+                    do! waitFor label (fun () -> renderer.Requests.Length > before)
+                    do! acceptSettled label
+                    let requests = renderer.Requests[before..]
+                    Expect.hasLength requests 1 label
+                    let request = requests[0]
+                    Expect.isTrue request.IsSettledSleep "a presentation update keeps the avatar asleep"
+                    Expect.equal request.State.Time settled[0].State.Time "refresh keeps the settled pose"
+                    return request
+                }
+
+            let resizedScrim = { scrim with Column = 3 }
+
+            let! resized =
+                refresh
+                    (fun () ->
+                        task {
+                            view.Publish(81, 24, avatar, snapshot, scrimsFollow = true)
+                            view.Publish(81, 24, avatar, snapshot, scrimsFollow = true)
+                            view.PublishScrims(80, 24, [ scrim ])
+                            Expect.isFalse (diagnosticsParked ()) "resize is awaiting the matching scrims"
+                            do! assertQuiet ()
+                            view.PublishScrims(81, 24, [ resizedScrim ])
+                        })
+                    "one resize refresh"
+
+            Expect.equal resized.Columns 81 "the refresh uses the new viewport"
+            Expect.equal resized.Scrims [ resizedScrim ] "the refresh includes the resized layout's scrims"
+
+            let monochrome = { avatar with color = StageColor.Mono }
+
+            let! _ = refresh (fun () -> task { view.Publish(81, 24, monochrome, snapshot) }) "visual refresh"
+
+            let! _ = refresh (fun () -> task { view.PublishScrims(81, 24, [ scrim ]) }) "scrim refresh"
+            let camera = AvatarInteraction.update (AvatarAction.Drag(24, 2, 1)) monochrome
+            let! _ = refresh (fun () -> task { view.Publish(81, 24, camera, snapshot) }) "camera refresh"
+
+            view.Publish(19, 24, camera, snapshot, scrimsFollow = true)
+            Expect.isTrue (diagnosticsParked ()) "unsupported viewport parks immediately"
+            do! assertQuiet ()
+
+            let! restored =
+                refresh
+                    (fun () ->
+                        task {
+                            view.Publish(81, 24, { camera with uiHidden = true }, snapshot, scrimsFollow = true)
+                            view.PublishScrims(81, 24, [])
+                        })
+                    "restored viewport refresh"
+
+            Expect.isEmpty restored.Scrims "empty scrims complete a hidden-UI resize"
+
+            advance 25.
+            let parkedAt = renderer.Requests.Length
+            view.NotifyUserActivity()
+            do! waitFor "wake from park" (fun () -> renderer.Requests.Length > parkedAt)
+            let waking = renderer.Requests[parkedAt]
+            Expect.equal waking.State.Presence AvatarPresence.Awake "input wakes"
+            Expect.equal waking.State.PresenceFrom 1.f "wake starts from the settled blend"
+            Expect.isTrue waking.MotionActive "wake uses active pacing"
+            Expect.equal waking.State.PresenceStart settled[0].State.Time "wake starts at the parked pose time"
+            Expect.equal waking.State.Time settled[0].State.Time "the first wake sample retains the parked phase"
+
+            advance 1.3
+
+            do!
+                waitFor "calm again after waking" (fun () ->
+                    let request = renderer.Requests |> Array.last
+                    request.State.Presence = AvatarPresence.Awake && not request.MotionActive)
+
+            let awake = renderer.Requests |> Array.last
+            Expect.equal (AvatarPresence.sleepWeight awake.State) 0.f "wake finishes before calm pacing resumes"
+        }
+
 let private pmxTests =
     testList
         "PMX"
-        [ testCaseTask "thinking and errors use troubled without blush and focus loss sleeps"
+        [ parkedPmx AvatarDisplay.Kitty
+          parkedPmx AvatarDisplay.Sixel
+          testCaseTask "agent work resumes a parked avatar"
+          <| fun () ->
+              task {
+                  let renderer = new Renderer()
+
+                  let options =
+                      { Model = "/tmp/test.pmx"
+                        Display = AvatarDisplay.Cell CellDisplay.Chars
+                        Color = StageColor.Color }
+
+                  use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.2)
+                  let avatar = AvatarInteraction.create options
+                  view.Publish(80, 24, avatar, state false)
+                  view.Start()
+                  do! waitFor "parked" (fun () -> renderer.Requests |> Array.exists _.IsSettledSleep)
+                  let before = renderer.Requests.Length
+                  view.Publish(80, 24, avatar, state true)
+                  do! waitFor "agent wake" (fun () -> renderer.Requests.Length > before)
+                  let request = renderer.Requests[before]
+                  Expect.equal request.State.Presence AvatarPresence.Awake "thinking wakes the avatar"
+                  Expect.equal request.State.PresenceFrom 1.f "thinking wakes from the parked pose"
+                  Expect.isTrue request.MotionActive "thinking requests active pacing"
+              }
+          testCaseTask "static composer gaze returns to calm pacing while camera motion and speech stay active"
+          <| fun () ->
+              task {
+                  let renderer = new Renderer()
+
+                  let options =
+                      { Model = "/tmp/test.pmx"
+                        Display = AvatarDisplay.Cell CellDisplay.Chars
+                        Color = StageColor.Color }
+
+                  use view = new AvatarView(options, renderer, ignore)
+                  let avatar = AvatarInteraction.create options
+                  let draft = state false |> act (ClientAction.InsertComposerText "draft")
+                  view.Publish(80, 24, avatar, draft)
+                  view.Start()
+
+                  do!
+                      waitFor "composer gaze burst" (fun () ->
+                          renderer.Requests
+                          |> Array.exists (fun request -> request.State.Gaze.Y < 0.f && request.MotionActive))
+
+                  do!
+                      waitFor "calm while the draft remains" (fun () ->
+                          renderer.Requests
+                          |> Array.filter (fun request -> not request.MotionActive)
+                          |> Array.length
+                          >= 4)
+
+                  let calm =
+                      renderer.Requests |> Array.filter (fun request -> not request.MotionActive)
+
+                  for previous, next in Array.pairwise calm do
+                      Expect.isLessThan next.State.Gaze.Y 0.f "the gaze still points at the composer"
+                      Expect.isGreaterThan (next.State.Time - previous.State.Time) 0.06 "calm submission cadence"
+
+                  let camera = AvatarInteraction.update (AvatarAction.Drag(24, 2, 1)) avatar
+                  view.Publish(80, 24, camera, draft)
+
+                  do!
+                      waitFor "camera burst" (fun () ->
+                          renderer.Requests
+                          |> Array.exists (fun request ->
+                              request.State.Yaw = camera.camera.yaw && request.MotionActive))
+
+                  let streaming =
+                      receive (Notification.Delta("main", None, false, "new tokens")) draft
+
+                  view.Publish(80, 24, camera, streaming)
+
+                  do!
+                      waitFor "speaking at the active cap" (fun () ->
+                          renderer.Requests
+                          |> Array.exists (fun request ->
+                              request.State.SpeakingUntil > request.State.Time && request.MotionActive))
+              }
+          testCaseTask "thinking and errors use troubled with an uninterrupted clock across focus reports"
           <| fun () ->
               task {
                   use renderer = new Renderer()
 
                   let options =
                       { Model = "/tmp/test.pmx"
-                        Display = AvatarDisplay.Chars }
+                        Display = (AvatarDisplay.Cell CellDisplay.Chars)
+                        Color = StageColor.Color }
 
                   use view = new AvatarView(options, renderer, ignore)
                   let avatar = AvatarInteraction.create options
@@ -1197,23 +2260,19 @@ let private pmxTests =
                               && r.State.Gaze = System.Numerics.Vector2.Zero
                               && r.State.Action <> Action.Nod))
 
-                  let beforeSleep = renderer.Requests.Length
-                  view.Publish(80, 24, avatar, { failed with windowFocused = false })
+                  for focused in [ false; true ] do
+                      let previous = renderer.Requests |> Array.last
+                      view.Publish(80, 24, avatar, { failed with windowFocused = focused })
 
-                  do!
-                      waitFor "sleep" (fun () ->
-                          renderer.Requests
-                          |> Array.skip beforeSleep
-                          |> Array.exists (fun r -> r.State.Presence = AvatarPresence.Sleeping && not r.Animating))
+                      do!
+                          waitFor "another animated frame with the same expression" (fun () ->
+                              let current = renderer.Requests |> Array.last
 
-                  let beforeWake = renderer.Requests.Length
-                  view.Publish(80, 24, avatar, failed)
+                              current.State.Time > previous.State.Time
+                              && current.State.Presence = AvatarPresence.Awake
+                              && current.State.Expression = Expression.Troubled
+                              && current.Animating)
 
-                  do!
-                      waitFor "focus restoration wakes and resumes animation" (fun () ->
-                          renderer.Requests
-                          |> Array.skip beforeWake
-                          |> Array.exists (fun r -> r.State.Presence = AvatarPresence.Awake && r.Animating))
               }
           testCaseTask "fatigue is continuous and substantial tool completion nods"
           <| fun () ->
@@ -1222,7 +2281,8 @@ let private pmxTests =
 
                   let options =
                       { Model = "/tmp/test.pmx"
-                        Display = AvatarDisplay.Chars }
+                        Display = (AvatarDisplay.Cell CellDisplay.Chars)
+                        Color = StageColor.Color }
 
                   use view = new AvatarView(options, renderer, ignore)
                   let avatar = AvatarInteraction.create options
@@ -1268,7 +2328,193 @@ let private pmxTests =
                   do!
                       waitFor "substantial nod" (fun () ->
                           renderer.Requests |> Array.exists (fun r -> r.State.Action = Action.Nod))
+              }
+          testCaseTask "PMX cache and inactivity deadlines elapse below the minimum viewport"
+          <| fun () ->
+              task {
+                  use renderer = new Renderer()
+
+                  let options =
+                      { Model = "/tmp/test.pmx"
+                        Display = AvatarDisplay.Cell CellDisplay.Chars
+                        Color = StageColor.Color }
+
+                  use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 2.5)
+                  let avatar = AvatarInteraction.create options
+                  let idle = state false
+                  view.Publish(80, 24, avatar, state true)
+                  view.Publish(80, 24, avatar, idle)
+                  view.Publish(19, 5, avatar, idle)
+                  view.Start()
+
+                  do! Task.Delay 2050
+                  Expect.isEmpty renderer.Requests "the unsupported viewport produces no render requests"
+                  view.Publish(80, 24, avatar, idle)
+                  do! waitFor "first restored frame" (fun () -> not (Array.isEmpty renderer.Requests))
+                  let cue = renderer.Requests[0].State
+                  Expect.equal cue.Presence AvatarPresence.Awake "the cache cue precedes inactivity sleep"
+                  Expect.equal cue.Expression Expression.Troubled "cache age reached the warning while hidden"
+                  Expect.isGreaterThanOrEqual cue.Fatigue 0.65f "the tired expression comes from the cache cue"
+
+                  view.Publish(19, 5, avatar, idle)
+                  do! Task.Delay 2550
+                  view.Publish(81, 24, avatar, idle)
+
+                  do!
+                      waitFor "expanded viewport frame" (fun () ->
+                          renderer.Requests |> Array.exists (fun r -> r.Columns = 81))
+
+                  let restored = renderer.Requests |> Array.find (fun r -> r.Columns = 81)
+                  Expect.equal restored.State.Presence AvatarPresence.Sleeping "the first restored frame is asleep"
+                  Expect.equal restored.State.Expression Expression.Neutral "the cache cue expired while hidden"
               } ]
+
+let private hiddenInputTests =
+    testList
+        "hidden stage input"
+        [ for pmx in [ false; true ] do
+              testCase (
+                  if pmx then
+                      "PMX consumes ordinary input and binds stage keys"
+                  else
+                      "2D consumes ordinary input and binds stage keys"
+              )
+              <| fun () ->
+                  use packs = new Packs()
+                  use companion = new CompanionView(Some packs.Directory, ignore)
+                  use renderer = new Renderer()
+
+                  let options =
+                      { Model = "/tmp/test.pmx"
+                        Display = AvatarDisplay.Cell CellDisplay.Chars
+                        Color = StageColor.Color }
+
+                  use view = new AvatarView(options, renderer, ignore)
+
+                  let avatar =
+                      { (if pmx then
+                             AvatarInteraction.create options
+                         else
+                             interaction) with
+                          uiHidden = true }
+
+                  let idle = state false
+
+                  let hidden =
+                      { idle with
+                          interaction =
+                              { idle.interaction with
+                                  avatar = Some avatar } }
+
+                  let actions = ResizeArray<ClientAction>()
+
+                  let stage =
+                      if pmx then
+                          view.RenderBackdrop(80, 24, avatar, actions.Add, palette)
+                      else
+                          companion.Publish(80, 24, avatar, hidden)
+                          companion.RenderBackdrop(80, 24, avatar, actions.Add, palette) |> Option.get
+
+                  let focus =
+                      { new IFocusControl with
+                          member _.FocusNext() = ()
+                          member _.FocusPrevious() = ()
+                          member _.FocusVertical _ = ()
+                          member _.FocusHorizontal _ = ()
+                          member _.Focus _ = () }
+
+                  let bindings = Bindings(focus)
+                  stage.Configure |> List.iter (fun configure -> configure bindings)
+
+                  let handle (input: string) =
+                      actions.Clear()
+                      let decoder = InputDecoder()
+
+                      let decoded =
+                          decoder.Feed(System.Text.Encoding.UTF8.GetBytes(input).AsSpan())
+                          @ decoder.Flush()
+
+                      for event in decoded do
+                          match event with
+                          | KeyInput press -> bindings.TryFind press |> Option.iter (fun run -> run ())
+                          | TextInput text -> Expect.isTrue (bindings.Text.Value text) "stage consumes text"
+                          | Paste text -> Expect.isTrue (bindings.Paste.Value text) "stage consumes paste"
+                          | _ -> failtestf "Unexpected input %A" event
+
+                      List.ofSeq actions
+
+                  for input in
+                      [ "typing"
+                        " "
+                        "\u001b[32u"
+                        "\r"
+                        "\u0010"
+                        "\u001bp"
+                        "\u001b[200~mcMC\u001b[201~" ] do
+                      Expect.isEmpty (handle input) "ordinary input does not dispatch composer actions"
+
+                  let display =
+                      if pmx then
+                          StagePreferenceEdit.CyclePmxDisplay
+                      else
+                          StagePreferenceEdit.SetCompanionDisplay CellDisplay.Pixel
+
+                  for input in [ "m"; "M"; "\u001b[109u"; "\u001b[109;2u" ] do
+                      Expect.equal (handle input) [ ClientAction.EditStagePreferences display ] "display"
+
+                  for input in [ "c"; "C"; "\u001b[99u"; "\u001b[99;2u" ] do
+                      Expect.equal
+                          (handle input)
+                          [ ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor ]
+                          "color"
+
+                  for input in [ "r"; "R"; "\u001b[114u"; "\u001b[114;2u" ] do
+                      Expect.equal
+                          (handle input)
+                          (if pmx then
+                               [ ClientAction.Avatar AvatarAction.ResetCamera ]
+                           else
+                               [])
+                          "PMX reset only"
+
+                  if pmx then
+                      let fallback =
+                          TerminalClientView.render
+                              { columns = 80
+                                lines = 24
+                                palette = palette
+                                pulse = 0
+                                dispatch = actions.Add
+                                copy = ignore
+                                currentReader = hidden.interaction.reader
+                                prepareReader = fun _ _ -> ()
+                                terminalLink = None
+                                nextCompanionDisplay = fun display -> display.Next
+                                renderAvatar = None }
+                              hidden
+
+                      let bindings = Bindings(focus)
+                      fallback.Configure |> List.iter (fun configure -> configure bindings)
+
+                      let binding key =
+                          bindings.TryFind(KeyChord.tryParse key |> Option.get)
+
+                      for key, action in
+                          [ "Left", AvatarAction.Orbit(-0.15f, 0.f)
+                            "Right", AvatarAction.Orbit(0.15f, 0.f)
+                            "Up", AvatarAction.Orbit(0.f, 0.10f)
+                            "Down", AvatarAction.Orbit(0.f, -0.10f)
+                            "+", AvatarAction.Zoom 1.f
+                            "-", AvatarAction.Zoom -1.f ] do
+                          actions.Clear()
+                          (binding key).Value()
+
+                          Expect.sequenceEqual
+                              actions
+                              [ ClientAction.Avatar action ]
+                              "camera key works without a backdrop"
+
+                      Expect.isNone (binding "Shift+Left") "pan needs the rendered backdrop" ]
 
 let private hintTests =
     testList
@@ -1283,20 +2529,22 @@ let private hintTests =
               <| fun () ->
                   let snapshot = state false
 
+                  let stage =
+                      if pmx then
+                          AvatarInteraction.create
+                              { Model = "/tmp/test.pmx"
+                                Display = (AvatarDisplay.Cell CellDisplay.Chars)
+                                Color = StageColor.Color }
+                      else
+                          interaction
+
                   let snapshot =
                       { snapshot with
-                          preferences =
-                              { snapshot.preferences with
-                                  avatar =
-                                      if pmx then
-                                          Some
-                                              { Model = "/tmp/test.pmx"
-                                                Display = AvatarDisplay.Chars }
-                                      else
-                                          None }
                           interaction =
                               { snapshot.interaction with
-                                  avatar = Some { interaction with uiHidden = true } } }
+                                  avatar = Some { stage with uiHidden = true } } }
+
+                  let actions = ResizeArray<ClientAction>()
 
                   let element =
                       TerminalClientView.render
@@ -1304,21 +2552,84 @@ let private hintTests =
                             lines = 24
                             palette = palette
                             pulse = 0
-                            dispatch = ignore
+                            dispatch = actions.Add
                             copy = ignore
                             currentReader = fun key -> snapshot.interaction.reader key
                             prepareReader = fun _ _ -> ()
+                            terminalLink = None
+                            nextCompanionDisplay = fun display -> display.Next
                             renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None)) }
                           snapshot
 
                   let cells = draw 84 24 element
                   let text = String.concat "" [ for col in 0..83 -> cells[col, 23].Text ]
                   Expect.stringContains text "Esc show UI" "restore hint"
-                  Expect.stringContains text "Space pause" "shared pause"
-                  Expect.stringContains text "Shift+M display" "shared display"
-                  Expect.equal (text.Contains "Click poke") (not pmx) "2D interaction"
-                  Expect.equal (text.Contains "Arrows orbit") pmx "3D orbit only"
-                  Expect.equal (text.Contains "+/- zoom") pmx "3D zoom only" ]
+                  Expect.isFalse (text.Contains "Space pause") "manual pause is absent"
+                  Expect.stringContains text "m display" "shared display"
+                  Expect.stringContains text "c color" "both stages show the color shortcut"
+                  Expect.equal (text.Contains "[Tab view]") pmx "PMX composition only"
+                  Expect.equal (text.Contains "[r reset]") pmx "PMX camera reset only"
+
+                  let bounds =
+                      { X = 0
+                        Y = 0
+                        Width = 84
+                        Height = 24 }
+
+                  let tree = UiLayout.arrange UiViewState.Empty "" element bounds bounds
+
+                  let focus =
+                      { new IFocusControl with
+                          member _.FocusNext() = ()
+                          member _.FocusPrevious() = ()
+                          member _.FocusVertical _ = ()
+                          member _.FocusHorizontal _ = ()
+                          member _.Focus _ = () }
+
+                  let restore = ClientAction.Avatar(AvatarAction.SetUiHidden false)
+
+                  let display =
+                      if pmx then
+                          StagePreferenceEdit.CyclePmxDisplay
+                      else
+                          StagePreferenceEdit.SetCompanionDisplay CellDisplay.Pixel
+
+                  for key, action in
+                      [ yield "stage.restore", restore
+                        yield "stage.display", ClientAction.EditStagePreferences display
+                        yield "stage.color", ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor
+                        if pmx then
+                            yield "stage.view", ClientAction.Avatar AvatarAction.CycleComposition
+                            yield "stage.reset", ClientAction.Avatar AvatarAction.ResetCamera ] do
+                      let node = UiLayout.tryFind (fun node -> node.Element.Key = key) tree |> Option.get
+                      let hits = UiLayout.pathAt node.Bounds.X node.Bounds.Y tree |> Option.get
+                      Expect.equal (List.last hits).Element.Key key "chip is the actual hit target"
+                      let bindings = Bindings(focus, node.Bounds)
+                      node.Element.Configure |> List.iter (fun configure -> configure bindings)
+                      actions.Clear()
+
+                      bindings.Click.Value
+                          { Column = node.Bounds.X
+                            Row = node.Bounds.Y
+                            LocalColumn = 0
+                            LocalRow = 0
+                            Bounds = node.Bounds
+                            Button = Left
+                            Modifiers = Modifiers.None
+                            ClickCount = 1 }
+
+                      Expect.sequenceEqual actions [ action ] "each chip dispatches its own action"
+
+                  let bindings = Bindings(focus)
+                  element.Configure |> List.iter (fun configure -> configure bindings)
+
+                  for chord, action in
+                      [ "Esc", ClientAction.Escape
+                        "Alt+V", ClientAction.Avatar AvatarAction.ToggleUiOverlay ] do
+                      actions.Clear()
+                      bindings.TryFind(KeyChord.tryParse chord |> Option.get).Value()
+                      Expect.sequenceEqual actions [ action ] "restore key"
+                      Expect.isFalse (act action snapshot).interaction.avatar.Value.uiHidden "restore leaves the stage" ]
 
 let private settingsTests =
     testList
@@ -1355,14 +2666,15 @@ let private settingsTests =
                   step CompanionSettingField.Character
                   Expect.equal snapshot.preferences.companion.Mode expected "sorted cycle"
 
-              for expected in
-                  [ AvatarDisplay.Chars
-                    AvatarDisplay.Braille
-                    AvatarDisplay.Kitty
-                    AvatarDisplay.Sixel
-                    AvatarDisplay.Auto ] do
+              for expected in [ CellDisplay.Pixel; CellDisplay.Braille; CellDisplay.Chars ] do
                   step CompanionSettingField.Display
                   Expect.equal snapshot.preferences.companion.Display expected "display cycle"
+
+              for expected in [ StageColor.Mono; StageColor.Color ] do
+                  step CompanionSettingField.Color
+                  Expect.equal snapshot.preferences.companion.Color expected "color cycle"
+
+                  Expect.equal snapshot.preferences.companion.Display CellDisplay.Chars "color leaves geometry alone"
 
               step CompanionSettingField.Emotes
               Expect.isFalse snapshot.preferences.companion.Emotes "emotes off" ]
@@ -1370,18 +2682,130 @@ let private settingsTests =
 let private journeys =
     testList
         "e2e"
-        [ testCaseTask "uncached image failure reaches the runtime notice and native canvas"
+        [ testCaseTask "hidden Braille survives a failed Chars atlas and cycles to Pixel"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  let defaults = ClientPreferences.defaults
+
+                  let preferences =
+                      { defaults with
+                          companion =
+                              { defaults.companion with
+                                  Display = CellDisplay.Braille } }
+
+                  ClientPreferences.save packs.Preferences preferences |> ok
+                  let terminal = TestPresentation(width = 84, height = 24)
+                  use peer = new ClientConnectionFixture()
+                  use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                  use reconnect = new SemaphoreSlim(0, 1)
+                  use changed = new SemaphoreSlim(0, 1)
+
+                  let brokenAtlas =
+                      CompanionEncoder.atlas (fun () -> GlyphCatalog.read (Path.Combine(packs.Root, "missing.bin")))
+
+                  let firstNativePalette =
+                      TaskCompletionSource<TerminalPalette>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let owner =
+                      TerminalClientRuntime.ClientRun(
+                          terminal.Device,
+                          (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
+                          Some packs.Preferences,
+                          packs.Root,
+                          "main",
+                          peer.Connection,
+                          lifetime,
+                          reconnect,
+                          changed,
+                          (fun _ _ -> failtest "PMX is disabled"),
+                          companionGlyphAtlas = brokenAtlas
+                      )
+
+                  let avatarIs display hidden (snapshot: ClientSnapshot) =
+                      snapshot.interaction.avatar
+                      |> Option.exists (fun interaction ->
+                          interaction.display = StageDisplay.Companion display
+                          && interaction.uiHidden = hidden)
+
+                  let render (inputs: TerminalClientView.FrameInputs) snapshot =
+                      if inputs.renderAvatar.IsNone && avatarIs CellDisplay.Chars true snapshot then
+                          firstNativePalette.TrySetResult inputs.palette |> ignore
+
+                      TerminalClientView.render inputs snapshot
+
+                  owner.Start()
+                  owner.LoadPreferences()
+                  let ui = owner.CreateUi(fun () -> owner.PrepareFrame render)
+                  owner.Attach(ui, terminal.Attach)
+                  let running = owner.Run(ui, owner.Receive())
+
+                  let exercise () =
+                      task {
+                          let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, lifetime.Token)
+                          terminal.Push "\u001bv"
+                          do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
+                          terminal.Push "m"
+                          do! terminal.WaitFor("Companion chars unavailable", lifetime.Token)
+                          do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
+
+                          Expect.isTrue
+                              (avatarIs CellDisplay.Chars true owner.State)
+                              "atlas failure preserves the hidden stage"
+
+                          Expect.isTrue (terminal.ScreenContains "[Esc show UI]") "restore remains visible"
+
+                          Expect.equal
+                              (ClientPreferences.load packs.Preferences |> ok).companion.Display
+                              CellDisplay.Chars
+                              "failed atlas leaves the saved Chars choice"
+
+                          let! actual = firstNativePalette.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                          Expect.equal
+                              actual
+                              (TerminalTheme.createForBackground None)
+                              "the first fallback uses the native palette"
+
+                          terminal.Push "m"
+
+                          do!
+                              waitFor "Pixel selected with UI hidden" (fun () ->
+                                  avatarIs CellDisplay.Pixel true owner.State)
+
+                          do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
+
+                          Expect.equal
+                              (ClientPreferences.load packs.Preferences |> ok).companion.Display
+                              CellDisplay.Pixel
+                              "working fallback persisted"
+
+                          terminal.Push "m"
+
+                          do!
+                              waitFor "Braille remains available" (fun () ->
+                                  avatarIs CellDisplay.Braille true owner.State)
+
+                          Expect.equal
+                              (ClientPreferences.load packs.Preferences |> ok).companion.Display
+                              CellDisplay.Braille
+                              "display cycles between working modes"
+                      }
+
+                  let cleanup () =
+                      task {
+                          lifetime.Cancel()
+                          do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                      }
+
+                  do! Galatea.TestSupport.withAsyncCleanup exercise cleanup
+              }
+          testCaseTask "uncached image failure reaches the runtime notice and native canvas"
           <| fun () ->
               task {
                   use packs = new Packs()
 
-                  ClientPreferences.save
-                      packs.Preferences
-                      { ClientPreferences.defaults with
-                          companion =
-                              { CompanionOptions.defaults with
-                                  Display = AvatarDisplay.Chars } }
-                  |> ok
+                  ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
 
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
@@ -1402,12 +2826,25 @@ let private journeys =
                       task {
                           let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, lifetime.Token)
                           terminal.Push "\u001bv"
-                          do! terminal.WaitFor("Click poke", lifetime.Token)
+                          do! terminal.WaitFor("[m display]", lifetime.Token)
                           File.Delete(Path.Combine(packs.Directory, "deepseek", "proud.png"))
                           terminal.Push "\u001b[<0;43;13M\u001b[<0;43;13m"
                           do! terminal.WaitFor("Companion disabled (deepseek):", lifetime.Token)
+                          let! restore = terminal.WaitForBounds("stage.restore", lifetime.Token)
+
+                          Expect.isFalse
+                              (terminal.ScreenContains "Message Galatea")
+                              "the asset failure keeps viewing mode"
+
+                          let x, y = restore.X + 1, restore.Y + 1
+                          terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
                           do! terminal.WaitForNoBounds(AvatarControl.Stage.key, lifetime.Token)
-                          Expect.isFalse (terminal.Screen.Contains "▀") "native canvas replaces cached companion"
+                          let cell = terminal.Cell(42, 12) |> Option.get
+
+                          Expect.notEqual
+                              cell.Background
+                              (Nullable(TestColor.FromRgb(255uy, 127uy, 80uy)))
+                              "native canvas replaces cached companion"
                       }
 
                   let cleanup () =
@@ -1514,7 +2951,7 @@ let private journeys =
                       task {
                           let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, lifetime.Token)
                           do! invoke (fun () -> owner.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
-                          do! terminal.WaitFor("Click poke", lifetime.Token)
+                          do! terminal.WaitFor("[m display]", lifetime.Token)
 
                           for round in 1..2 do
                               do! invoke (fun () -> owner.Act(ClientAction.Avatar(AvatarAction.SetUiHidden false)))
@@ -1526,8 +2963,14 @@ let private journeys =
                                       && (renderers.ToArray() |> Array.item (round - 1)).Requests.Length > 0)
 
                               do! invoke (fun () -> owner.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
-                              do! terminal.WaitFor("Arrows orbit", lifetime.Token)
-                              Expect.isFalse (terminal.Screen.Contains "▀") "configured PMX suppresses 2D art"
+                              do! terminal.WaitFor("[Tab view]", lifetime.Token)
+
+                              do!
+                                  waitFor "PMX stage replaces companion color" (fun () ->
+                                      terminal.Cell(42, 12)
+                                      |> Option.exists (fun cell ->
+                                          cell.Background = Nullable(TestColor.FromRgb(0uy, 0uy, 0uy))))
+
                               do! invoke (fun () -> owner.Act(ClientAction.Avatar(AvatarAction.SetUiHidden false)))
                               do! choose ""
 
@@ -1538,8 +2981,14 @@ let private journeys =
                               let previous = renderers.ToArray()[round - 1]
                               let count = previous.Requests.Length
                               do! invoke (fun () -> owner.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
-                              do! terminal.WaitFor("Click poke", lifetime.Token)
-                              Expect.isTrue (terminal.Screen.Contains "▀") "clearing PMX restores companion art"
+                              do! terminal.WaitFor("[m display]", lifetime.Token)
+
+                              do!
+                                  waitFor "companion color restored" (fun () ->
+                                      terminal.Cell(42, 12)
+                                      |> Option.exists (fun cell ->
+                                          cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))))
+
                               do! Task.Delay 100
                               Expect.equal previous.Requests.Length count "retired PMX stops rendering"
                               Expect.equal previous.LateRequests 0 "zero rendering after disposal"
@@ -1559,19 +3008,18 @@ let private journeys =
                       Expect.equal renderer.Disposals 1 "renderer released exactly once"
                       Expect.equal renderer.LateRequests 0 "no leaked rendering"
               }
-          testCaseTask "companion runs live with config UI hide display cycling and resize yield"
+          testCaseTask "companion shortcuts save display and color through Config, resize, and restart"
           <| fun () ->
               task {
                   use packs = new Packs()
 
-                  let preferences =
-                      { ClientPreferences.defaults with
-                          companion =
-                              { CompanionOptions.defaults with
-                                  Display = AvatarDisplay.Chars } }
+                  ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
 
-                  ClientPreferences.save packs.Preferences preferences |> ok
-                  let presentation = TestPresentation(width = 80, height = 24)
+                  let background = 245uy, 241uy, 233uy
+
+                  let presentation =
+                      TestPresentation(width = 80, height = 24, background = background, kitty = true, sixel = true)
+
                   use peer = new ClientConnectionFixture()
                   use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
@@ -1591,16 +3039,134 @@ let private journeys =
                   let exercise () =
                       task {
                           let! _ = presentation.WaitForBounds(stage, cancellation.Token)
+                          let! startup = peer.ReadRequest cancellation.Token
+
+                          match startup with
+                          | Request.Settings(id, SettingsRequest.Get _) ->
+                              do!
+                                  peer.Notify(
+                                      Notification.Settings(id, SettingsFixtures.unconfigured),
+                                      cancellation.Token
+                                  )
+                          | other -> failtestf "Expected startup settings request, got %A" other
+
+                          let setupHint = "! No model configured · Enter or /setup"
+                          do! presentation.WaitFor(setupHint, cancellation.Token)
+
+                          let isChars cell =
+                              cell.Text = " "
+                              && cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))
+
+                          do! waitFor "Chars flat art" (fun () -> presentation.Cell(40, 12) |> Option.exists isChars)
+                          let! datum = presentation.WaitForBounds("footer.supporting", cancellation.Token)
+                          let rows = presentation.Screen.Split('\n')
+                          Expect.stringContains rows[datum.Y] setupHint "the datum offers setup over the companion"
+                          Expect.isFalse (presentation.ScreenContains "◇ Galatea") "the companion has no landing title"
+
+                          Expect.isFalse
+                              (presentation.ScreenContains "No model configured. …standing by.")
+                              "the setup callout leaves the character visible"
+
+                          do! presentation.TabToMetric("footer.details", cancellation.Token)
+                          let! landing = presentation.WaitForBounds("conversation", cancellation.Token)
+                          let x, y = landing.X + 1, landing.Y + 1
+                          presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                          do! presentation.WaitForFocusedMetric(ComposerControl.Editor.key, cancellation.Token)
+                          presentation.Push "\r"
+                          do! presentation.WaitFor("◇ Quick setup", cancellation.Token)
+                          presentation.Push "\u001b"
+                          do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                           presentation.Push "\u001bv"
-                          do! presentation.WaitFor("Click poke", cancellation.Token)
-                          Expect.isFalse (presentation.ScreenContains "Arrows orbit") "2D has no orbit hint"
-                          Expect.isFalse (presentation.ScreenContains "+/- zoom") "2D has no zoom hint"
-                          presentation.Push "M"
+                          do! presentation.WaitFor("[c color]", cancellation.Token)
+                          Expect.isTrue (presentation.ScreenContains "c color") "2D shows the color shortcut"
+
+                          let stageAt columns =
+                              presentation.Bounds stage
+                              |> Option.exists (fun bounds -> bounds.Width = columns)
+
+                          for columns, expected, absent in
+                              [ 20, "Esc show UI", "m display"; 30, "m display", "c color" ] do
+                              presentation.Resize(columns, 24)
+                              do! presentation.WaitFor(expected, cancellation.Token)
+
+                              do!
+                                  waitFor $"compact stage hints at %d{columns} columns" (fun () ->
+                                      stageAt columns
+                                      && presentation.ScreenContains expected
+                                      && not (presentation.ScreenContains absent))
+
+                          presentation.Resize(80, 24)
 
                           do!
-                              waitFor "braille mode" (fun () ->
-                                  presentation.Screen |> Seq.exists (fun c -> int c >= 0x2801 && int c <= 0x28ff))
+                              waitFor "full stage hints" (fun () ->
+                                  stageAt 80 && presentation.ScreenContains "[c color]")
 
+                          Expect.isFalse (presentation.ScreenContains "Arrows orbit") "2D has no orbit hint"
+                          Expect.isFalse (presentation.ScreenContains "± zoom") "2D has no zoom hint"
+                          let center () = presentation.Cell(40, 12)
+
+                          let isDot cell =
+                              let code = Char.ConvertToUtf32(cell.Text, 0)
+                              code >= 0x2801 && code <= 0x28ff
+
+                          let saved () =
+                              (ClientPreferences.load packs.Preferences |> ok).companion
+
+                          presentation.Push "m"
+
+                          do!
+                              waitFor "Pixel half blocks" (fun () ->
+                                  center () |> Option.exists (fun cell -> cell.Text = "▀"))
+
+                          Expect.equal (saved ()).Display CellDisplay.Pixel "Pixel saved before rendering"
+                          presentation.Push "m"
+                          do! waitFor "Braille sprite-colored dots" (fun () -> center () |> Option.exists isDot)
+                          let braille = center () |> Option.get
+                          Expect.equal (saved ()).Display CellDisplay.Braille "Braille saved before rendering"
+
+                          let expectedBackdrop =
+                              match (TerminalTheme.createForBackground (Some background)).RecessedWell with
+                              | Rgb(r, g, b) -> Nullable(TestColor.FromRgb(r, g, b))
+                              | color -> failtestf "Expected a light RGB backdrop, got %A" color
+
+                          Expect.equal
+                              braille.Background
+                              expectedBackdrop
+                              "light terminal palette reaches the live companion"
+
+                          let backup = Path.Combine(packs.Root, "saved-tui.json")
+                          File.Move(packs.Preferences, backup)
+                          Directory.CreateDirectory(packs.Preferences) |> ignore
+
+                          try
+                              presentation.Push "\u001b[99;2u"
+                              do! presentation.WaitFor("Preferences path is a directory.", cancellation.Token)
+                              do! presentation.WaitForFocusedMetric(stage, cancellation.Token)
+
+                              Expect.equal
+                                  (center () |> Option.get).Foreground
+                                  braille.Foreground
+                                  "failed save leaves the rendered color"
+                          finally
+                              Directory.Delete packs.Preferences
+                              File.Move(backup, packs.Preferences)
+
+                          presentation.Push "\u001b[99;2u"
+
+                          do!
+                              waitFor "Mono theme-colored dots" (fun () ->
+                                  center ()
+                                  |> Option.exists (fun cell ->
+                                      cell.Text = braille.Text && cell.Foreground <> braille.Foreground))
+
+                          Expect.equal (saved ()).Display CellDisplay.Braille "color keeps geometry"
+                          Expect.equal (saved ()).Color StageColor.Mono "Mono persisted before rendering"
+
+                          let assertCellOutput () =
+                              Expect.isFalse (presentation.Output.Contains "\u001b_Ga=T") "no Kitty frame"
+                              Expect.isFalse (presentation.Output.Contains "\u001bP0;1;0q") "no Sixel frame"
+
+                          assertCellOutput ()
                           presentation.Push "\u001bv"
                           do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                           presentation.Push "/config\r"
@@ -1614,7 +3180,10 @@ let private journeys =
 
                           presentation.Push "/Companion"
                           do! presentation.WaitFor("Companion display", cancellation.Token)
+                          do! presentation.WaitFor("Companion color", cancellation.Token)
                           do! presentation.WaitFor("Companion emotes", cancellation.Token)
+                          Expect.isTrue (presentation.ScreenContains "‹ braille ›") "Config reflects shortcut display"
+                          Expect.isTrue (presentation.ScreenContains "‹ mono ›") "Config reflects shortcut color"
                           presentation.Push "\u001b[B"
 
                           do!
@@ -1628,7 +3197,9 @@ let private journeys =
                                   presentation.FocusedListItem
                                   |> Option.exists (fun row ->
                                       row.Contains("Companion")
-                                      && not (row.Contains("display") || row.Contains("emotes"))))
+                                      && not (
+                                          row.Contains("display") || row.Contains("emotes") || row.Contains("color")
+                                      )))
 
                           presentation.Push "\u001b[C"
 
@@ -1637,11 +3208,35 @@ let private journeys =
                                   (ClientPreferences.load packs.Preferences |> ok).companion.Mode = CompanionMode.Character
                                       "claude")
 
-                          presentation.Push "\u001b[B\u001b[C"
+                          presentation.Push "\u001b[B"
+
+                          for display in
+                              [ CellDisplay.Chars; CellDisplay.Pixel; CellDisplay.Braille; CellDisplay.Chars ] do
+                              presentation.Push "\u001b[C"
+
+                              do!
+                                  waitFor $"%s{display.Key} display saved" (fun () ->
+                                      (saved ()).Display = display
+                                      && presentation.ScreenContains $"‹ %s{display.Key} ›")
+
+                          presentation.Push "\u001b[B"
 
                           do!
-                              waitFor "display saved" (fun () ->
-                                  (ClientPreferences.load packs.Preferences |> ok).companion.Display = AvatarDisplay.Braille)
+                              waitFor "color row selected" (fun () ->
+                                  presentation.FocusedListItem
+                                  |> Option.exists (fun row -> row.Contains "Companion color"))
+
+                          presentation.Push "\u001b[C"
+
+                          do!
+                              waitFor "Color saved" (fun () ->
+                                  (saved ()).Color = StageColor.Color && presentation.ScreenContains "‹ color ›")
+
+                          presentation.Push "\u001b[C"
+
+                          do!
+                              waitFor "Mono saved again" (fun () ->
+                                  (saved ()).Color = StageColor.Mono && presentation.ScreenContains "‹ mono ›")
 
                           presentation.Push "\u001b[B\u001b[C"
 
@@ -1650,13 +3245,42 @@ let private journeys =
                                   not (ClientPreferences.load packs.Preferences |> ok).companion.Emotes)
 
                           presentation.Push "\u001b"
+
+                          do!
+                              waitFor "Config filter cleared" (fun () ->
+                                  not (presentation.ScreenContains "[Esc Clear filter]"))
+
                           presentation.Push "\u001b"
-                          presentation.Resize(63, 24)
+                          do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
+                          presentation.Resize(19, 24)
                           do! presentation.WaitForNoBounds(stage, cancellation.Token)
                           Expect.isFalse (presentation.ScreenContains "Esc show UI") "native UI survives narrow resize"
                           presentation.Resize(80, 24)
                           let! _ = presentation.WaitForBounds(stage, cancellation.Token)
-                          return ()
+                          assertCellOutput ()
+
+                          do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
+                          presentation.Push "\u001bv"
+                          do! presentation.WaitForFocusedMetric(stage, cancellation.Token)
+                          let beforePaste = saved ()
+                          presentation.Push "\u001b[200~mcMC\u001b[201~ \r\u0010\u001bp"
+                          presentation.Resize(19, 24)
+                          do! presentation.WaitFor("[Esc show UI]", cancellation.Token)
+                          do! waitFor "narrow hidden stage" (fun () -> stageAt 19)
+
+                          Expect.isFalse
+                              (presentation.ScreenContains "Message Galatea")
+                              "narrow resize keeps the stage hidden"
+
+                          presentation.Resize(80, 24)
+                          do! waitFor "stage restored to 80 columns" (fun () -> stageAt 80)
+                          Expect.equal (saved ()).Color beforePaste.Color "paste leaves color alone"
+                          Expect.equal (saved ()).Display beforePaste.Display "paste leaves display alone"
+                          presentation.Push "m"
+
+                          do!
+                              waitFor "Pixel saved from the hidden stage" (fun () ->
+                                  (saved ()).Display = CellDisplay.Pixel)
                       }
 
                   let cleanup () =
@@ -1666,6 +3290,49 @@ let private journeys =
                       }
 
                   do! Galatea.TestSupport.withAsyncCleanup exercise cleanup
+
+                  let restarted = TestPresentation(width = 80, height = 24, background = background)
+                  use restartedPeer = new ClientConnectionFixture()
+                  use restartedLifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                  let restartedRun =
+                      TerminalClient.runWithPreferences
+                          restarted.Device
+                          restarted.Attach
+                          (fun _ -> Ok())
+                          (Some packs.Preferences)
+                          packs.Root
+                          "main"
+                          restartedPeer.Connection
+                          restartedLifetime.Token
+
+                  do!
+                      Galatea.TestSupport.withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  let! _ = restarted.WaitForBounds(stage, restartedLifetime.Token)
+
+                                  do!
+                                      waitFor "Pixel restored on restart" (fun () ->
+                                          restarted.Cell(40, 12) |> Option.exists (fun cell -> cell.Text = "▀"))
+
+                                  restarted.Push "/config\r"
+
+                                  do!
+                                      restarted.WaitForFocusedMetric(
+                                          PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields,
+                                          restartedLifetime.Token
+                                      )
+
+                                  restarted.Push "/Companion"
+                                  do! restarted.WaitFor("‹ pixel ›", restartedLifetime.Token)
+                                  do! restarted.WaitFor("‹ mono ›", restartedLifetime.Token)
+                              })
+                          (fun () ->
+                              task {
+                                  restartedLifetime.Cancel()
+                                  do! restartedRun.WaitAsync(TimeSpan.FromSeconds 5.)
+                              })
               } ]
 
 let tests =
@@ -1679,6 +3346,7 @@ let tests =
                 companionTests
                 cadenceTests
                 pmxTests
+                hiddenInputTests
                 hintTests
                 settingsTests ]
           journeys ]

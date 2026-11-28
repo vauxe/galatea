@@ -92,7 +92,19 @@ module ClientTransition =
             | ClientEvent.Act action -> CommandAvailability.surfaceReason state action
             | _ -> None
 
+        let hidden = state.interaction.avatar |> Option.exists _.uiHidden
+
+        let (|HiddenInput|_|) =
+            function
+            | ClientEvent.Act(ClientAction.Avatar _ | ClientAction.PanAvatar _ | ClientAction.EditStagePreferences _ | ClientAction.EnableAvatar _ | ClientAction.DisableAvatar _ | ClientAction.EnableCompanion _ | ClientAction.ClearStage | ClientAction.RetryFrameCopy | ClientAction.Notice _ | ClientAction.Progress _ | ClientAction.SetExiting _ | ClientAction.RefreshGitBranch | ClientAction.RefreshSelectedSessionMetadata) ->
+                None
+            | ClientEvent.Act _ when hidden -> Some()
+            | _ -> None
+
         match event with
+        | ClientEvent.Act ClientAction.Escape when hidden ->
+            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
+        | HiddenInput -> state, []
         | Unavailable reason -> finish (actNotice reason)
         | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.ComposerBackspace | ClientAction.ComposerDelete | ClientAction.ComposerVertical _ as action) when
             state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help)
@@ -107,24 +119,6 @@ module ClientTransition =
             state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help)
             ->
             act ClientAction.ClosePanel state
-        | ClientEvent.Act ClientAction.Escape when state.interaction.avatar |> Option.exists _.uiHidden ->
-            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
-        | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.PasteComposerText _ as action) when
-            state.interaction.avatar |> Option.exists _.uiHidden
-            ->
-            let restored =
-                act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
-                |> thenAct ClientAction.CloseOmniPalette
-
-            let restored =
-                if TerminalLayout.hasDrawer ((fst restored).panel |> Option.map _.name) then
-                    ClientPanels.showConversation (fst restored), snd restored
-                else
-                    restored
-
-            restored
-            |> thenAct action
-            |> thenAct (ClientAction.FocusRegion FocusRegion.Composer)
         | ClientEvent.Act(ClientAction.PanelGesture(scope, actions)) ->
             if
                 state.panel
@@ -192,19 +186,7 @@ module ClientTransition =
                 | None -> state, []
             | _ -> state, []
         | ClientEvent.Act ClientAction.ComposerEnter when state.panel.IsSome && not (referenceOpen state) -> state, []
-        | ClientEvent.Act ClientAction.ComposerEnter when
-            ClientState.modelUnconfigured state
-            && state.activeChannel.IsNone
-            && (conversation state).session.IsNone
-            && (composerEditor state).Length = 0
-            && (conversation state).attachments.IsEmpty
-            && (state.interaction.attachmentRead
-                |> Option.forall (fun read -> read.target <> state.selected || read.discard))
-            && not (ClientState.shellMode state)
-            && state.panel.IsNone
-            && not (ClientState.omniPaletteVisible state)
-            && (CommandSuggestions.slash state).IsNone
-            ->
+        | ClientEvent.Act ClientAction.ComposerEnter when CommandSuggestions.setupEnterEligible state ->
             act (ClientAction.OpenPanel PanelKind.QuickSetup) state
         | ClientEvent.Act ClientAction.ComposerEnter ->
             match CommandSuggestions.slash state with
@@ -277,9 +259,6 @@ module ClientTransition =
                             |> CommandCompletion.selected
                             |> Option.map _.action })
             )
-        | ClientEvent.Act ClientAction.ToggleOmniPalette when state.interaction.avatar |> Option.exists _.uiHidden ->
-            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
-            |> thenAct ClientAction.OpenOmniPalette
         | ClientEvent.Act ClientAction.ToggleOmniPalette ->
             act
                 (if omniPaletteVisible state then
@@ -307,6 +286,11 @@ module ClientTransition =
             state,
             [ if session = state.selected then
                   ClientEffect.OpenLink target ]
+        | ClientEvent.Act ClientAction.RetryFrameCopy ->
+            state,
+            [ match state.interaction.frameCopyRetry with
+              | Some(target, text) when target = state.active.target -> ClientEffect.CopyFrameText text
+              | _ -> () ]
         | ClientEvent.Act ClientAction.CopyComposerSelection ->
             let editor = composerEditor state
 
@@ -445,7 +429,8 @@ module ClientTransition =
                 state,
                 [ if not state.connected then
                       ClientEffect.Reconnect ])
-        | ClientEvent.Act ClientAction.DisableCompanion ->
+        | ClientEvent.Act ClientAction.ClearStage when hidden -> state, []
+        | ClientEvent.Act ClientAction.ClearStage ->
             finish (fun state ->
                 { state with
                     interaction = { state.interaction with avatar = None } },
@@ -455,17 +440,24 @@ module ClientTransition =
                 { state with
                     interaction =
                         { state.interaction with
-                            avatar = Some(AvatarInteraction.createForDisplay options.Display) } },
+                            avatar =
+                                Some
+                                    { AvatarInteraction.createCompanion options with
+                                        uiHidden = hidden } } },
                 [])
         | ClientEvent.Act(ClientAction.EnableAvatar options) ->
             finish (fun state ->
                 { state with
                     interaction =
                         { state.interaction with
-                            avatar = Some(AvatarInteraction.create options) } }
+                            avatar =
+                                Some
+                                    { AvatarInteraction.create options with
+                                        uiHidden = hidden } } }
                 |> resolveOperation ClientOperation.Avatar,
                 [])
         | ClientEvent.Act(ClientAction.DisableAvatar problem) -> finish (actDisableAvatar problem)
+        | ClientEvent.Act(ClientAction.EditStagePreferences edit) -> finish (actEditStagePreferences edit)
         | ClientEvent.Act(ClientAction.Avatar action) ->
             finish (fun state ->
                 { state with
@@ -521,9 +513,6 @@ module ClientTransition =
                 actAnswerQuestion session question text state)
         | ClientEvent.Act ClientAction.SubmitSessionTitle -> finish actSubmitSessionTitle
         | ClientEvent.Act(ClientAction.OpenLink target) -> finish (fun state -> state, [ ClientEffect.OpenLink target ])
-        | ClientEvent.Act ClientAction.OpenModelSettings when state.interaction.avatar |> Option.exists _.uiHidden ->
-            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
-            |> thenAct ClientAction.OpenModelSettings
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
         | ClientEvent.Act ClientAction.ReloadSettings ->
             finish (querySettings RequestContext.Default SettingsRequest.Reload)
@@ -610,6 +599,12 @@ module ClientTransition =
                 [])
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)
+        | ClientEvent.FrameCopyRetryChanged retry ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        frameCopyRetry = retry } },
+            []
         | ClientEvent.ClipboardBusy target ->
             finish (fun state ->
                 let feedback =

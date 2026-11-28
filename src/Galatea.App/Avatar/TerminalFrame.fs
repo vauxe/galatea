@@ -32,6 +32,7 @@ module TerminalFrame =
         member _.Height = rows
         member _.GraphicsFormat = graphicsFormat
         member _.GraphicsPayload = graphicsPayload
+        member internal _.CopyWordsTo(destination: Span<uint32>) = packed.AsSpan().CopyTo destination
 
         member _.Background(x, y) = color packed[offset x y + 2]
 

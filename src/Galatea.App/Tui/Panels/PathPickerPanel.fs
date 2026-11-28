@@ -28,6 +28,22 @@ module internal PathPickerPanel =
         let dispatch action =
             renderDispatch frame (ClientAction.PathPicker action)
 
+        let focusFilter () =
+            renderDispatch frame (ClientAction.FocusPanelFilter PanelField.PathFilter)
+
+        let bindTree (bindings: Bindings) =
+            bindings.Bind("/", focusFilter)
+            let up = bindings.TryFind(KeyPress.Of Key.Up)
+
+            bindings.Bind(
+                KeyPress.Of Key.Up,
+                fun () ->
+                    if bindings.SelectedListIndex() |> Option.forall ((=) 0) then
+                        bindings.Focus.Focus(PanelControlKey.button panel.name PanelButton.PathHome)
+                    else
+                        up |> Option.iter (fun run -> run ())
+            )
+
         let rows =
             PathPicker.tree (ClientEditors.pageText panel PanelField.PathFilter "") picker
             |> List.toArray
@@ -35,6 +51,14 @@ module internal PathPickerPanel =
         let control button title enabled action =
             if enabled then
                 renderButton frame button title (fun () -> dispatch action)
+                |> Ui.bind (fun bindings ->
+                    bindings.Bind(KeyPress.Of Key.Up, focusFilter)
+                    bindings.Bind("/", focusFilter)
+
+                    bindings.Bind(
+                        KeyPress.Of Key.Down,
+                        fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main)
+                    ))
             else
                 renderMenuHint frame ("[" + title + "]")
                 |> Ui.key (PanelControlKey.button panel.name button)
@@ -77,13 +101,22 @@ module internal PathPickerPanel =
 
                   yield toggle PanelButton.PathAllFiles picker.showAllFiles matching all PathPickerAction.ToggleAllFiles ]
 
+        let navigation =
+            [ if not picker.back.IsEmpty then
+                  control PanelButton.PathBack "Back" true PathPickerAction.Back
+              if not picker.forward.IsEmpty then
+                  control PanelButton.PathForward "Forward" true PathPickerAction.Forward ]
+
         let controls = actionBar false
 
         let bar =
-            if List.sumBy UiMeasure.width controls + controls.Length - 1 <= frame.width then
-                buttons controls
-            else
-                Ui.horizontal (actionBar true)
+            let primary =
+                if List.sumBy UiMeasure.width controls + controls.Length - 1 <= frame.width then
+                    controls
+                else
+                    actionBar true
+
+            buttons (primary @ navigation)
 
         let status =
             if busy then
@@ -92,9 +125,7 @@ module internal PathPickerPanel =
                 root |> Option.exists _.truncated
                 || picker.expanded |> Map.exists (fun _ listing -> listing.truncated)
             then
-                sprintf
-                    "Listing truncated to %d entries per folder. Enter a path to jump directly."
-                    PathPicker.maximumEntries
+                $"Listing truncated to %d{PathPicker.maximumEntries} entries per folder. Enter a path to jump directly."
             elif root.IsSome && (rows |> Array.forall ((=) PathTreeItem.Parent)) then
                 "No entries match."
             else
@@ -134,9 +165,11 @@ module internal PathPickerPanel =
 
                       PathPicker.treeKey item, name, (fun () -> dispatch action))
                   |> Array.toList
-                  |> renderList frame
+                  |> renderList
+                      { frame with
+                          height = frame.height - UiMeasure.height bar frame.width + 1 }
                   |> Ui.bind (fun bindings ->
-                      bindListFilter frame PanelField.PathFilter bindings
+                      bindTree bindings
 
                       let current () =
                           bindings.SelectedListIndex()
@@ -162,6 +195,6 @@ module internal PathPickerPanel =
                           dispatch PathPickerAction.Parent))
 
           else
-              yield renderList frame [] |> Ui.bind (bindListFilter frame PanelField.PathFilter)
+              yield renderList frame [] |> Ui.bind bindTree
 
           yield renderMenuHint frame "↑↓ move · Enter open/choose · ←→ expand · / filter/path · Esc cancel" ]

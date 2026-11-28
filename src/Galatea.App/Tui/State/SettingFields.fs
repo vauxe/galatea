@@ -218,7 +218,8 @@ module internal NotificationSetting =
 module internal AvatarSettingFields =
     let defaultsForModel model : AvatarOptions =
         { Model = model
-          Display = AvatarDisplay.Auto }
+          Display = AvatarDisplay.Auto
+          Color = StageColor.Color }
 
     let rawValue field (avatar: AvatarOptions option) =
         match avatar with
@@ -227,6 +228,7 @@ module internal AvatarSettingFields =
             match field with
             | AvatarSettingField.Model -> options.Model
             | AvatarSettingField.Display -> AvatarOptions.displayKey options.Display
+            | AvatarSettingField.Color -> options.Color.Key
 
     let displayValue field avatar =
         match avatar, field with
@@ -237,7 +239,8 @@ module internal AvatarSettingFields =
     let choices field =
         match field with
         | AvatarSettingField.Model -> []
-        | AvatarSettingField.Display -> [ "auto"; "chars"; "braille"; "kitty"; "sixel" ]
+        | AvatarSettingField.Display -> AvatarOptions.displays |> List.map AvatarOptions.displayKey
+        | AvatarSettingField.Color -> StageColor.Ordered |> List.map _.Key
 
     let apply field (draft: string) (preferences: ClientPreferences) =
         let validate options =
@@ -248,9 +251,15 @@ module internal AvatarSettingFields =
         | AvatarSettingField.Model, _ when draft = "" -> Ok { preferences with avatar = None }
         | AvatarSettingField.Model, None -> validate (defaultsForModel draft)
         | AvatarSettingField.Model, Some options -> validate { options with Model = draft }
-        | AvatarSettingField.Display, None -> Error "Choose a PMX file in the Avatar Model row first."
+        | (AvatarSettingField.Display | AvatarSettingField.Color), None ->
+            Error "Choose a PMX file in the Avatar Model row first."
         | AvatarSettingField.Display, Some options ->
             AvatarOptions.parseDisplay draft
             |> Result.map (fun display ->
                 { preferences with
                     avatar = Some { options with Display = display } })
+        | AvatarSettingField.Color, Some options ->
+            StageColor.Parse draft
+            |> Result.map (fun color ->
+                { preferences with
+                    avatar = Some { options with Color = color } })

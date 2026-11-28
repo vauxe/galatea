@@ -79,9 +79,10 @@ let motionComposition =
 let glyphMode =
     match optional "--glyphs" with
     | None
-    | Some "full" -> AvatarGlyphMode.Full
-    | Some "braille" -> AvatarGlyphMode.Braille
-    | _ -> invalidArg "--glyphs" "Use full or braille."
+    | Some "full" -> CellDisplay.Chars
+    | Some "braille" -> CellDisplay.Braille
+    | Some "pixel" -> CellDisplay.Pixel
+    | _ -> invalidArg "--glyphs" "Use full, pixel, or braille."
 
 let modelPath = Path.GetFullPath(required "--model")
 let output = Path.GetFullPath(required "--output")
@@ -150,22 +151,22 @@ let renderer =
         model,
         ?gpu = optional "--gpu",
         ?materialProfile = optional "--profile",
-        ?motionProfile = optional "--motion-profile",
-        glyphMode = glyphMode
+        ?motionProfile = optional "--motion-profile"
     )
 
 let atlasPath = Path.Combine(NativeLibraries.AssetDirectory, "shaders/glyphs.bin")
 
 let coverageFor =
     match glyphMode with
-    | AvatarGlyphMode.Full ->
+    | CellDisplay.Chars ->
         let glyphs =
             GlyphAtlas.read atlasPath
             |> Array.map (fun g -> uint32 g.Codepoint, g.Coverage)
             |> dict
 
         fun codepoint x y -> float (glyphs[codepoint][y * 8 + x]) / 255.
-    | AvatarGlyphMode.Braille ->
+    | CellDisplay.Pixel -> fun codepoint _ y -> if codepoint = 0x2580u && y < 8 then 1. else 0.
+    | CellDisplay.Braille ->
         fun codepoint x y ->
             let row, column = y / 4, x / 4
             let bit = if row < 3 then column * 3 + row else 6 + column
@@ -190,7 +191,7 @@ let linearRgb =
             ((srgb + 0.055) / 1.055) ** 2.4)
 
 let reconstruct coverage fg bg =
-    if glyphMode = AvatarGlyphMode.Braille && coverage > 0. && coverage < 1. then
+    if glyphMode = CellDisplay.Braille && coverage > 0. && coverage < 1. then
         let linear = linearRgb[bg] + coverage * (linearRgb[fg] - linearRgb[bg])
 
         let srgb =
@@ -266,7 +267,14 @@ writeJson
 let reports = ResizeArray<obj>()
 
 let capture name (state: SceneState) =
-    let frame = renderer.CaptureFrame(state, columns, rows)
+    let frame =
+        renderer.CaptureFrame(
+            { state with
+                Mode = AvatarRenderMode.Cell glyphMode },
+            columns,
+            rows
+        )
+
     let source = Array.zeroCreate<byte> (width * height * 3)
     let reconstructed = Array.zeroCreate<byte> source.Length
     let mutable squaredError = 0.
@@ -388,7 +396,14 @@ try
     renderer.Reset()
 
     for _ in 1..5 do
-        use frame = renderer.RenderFrame(Scene.initial, columns, rows)
+        use frame =
+            renderer.RenderFrame(
+                { Scene.initial with
+                    Mode = AvatarRenderMode.Cell glyphMode },
+                columns,
+                rows
+            )
+
         ()
 
     let timings =
@@ -398,6 +413,7 @@ try
             use frame =
                 renderer.RenderFrame(
                     { Scene.initial with
+                        Mode = AvatarRenderMode.Cell glyphMode
                         Time = float i / 30. },
                     columns,
                     rows
@@ -432,6 +448,7 @@ try
             use frame =
                 renderer.RenderPixels(
                     { Scene.initial with
+                        Mode = AvatarRenderMode.Cell glyphMode
                         Time = float i / 30. },
                     width,
                     height

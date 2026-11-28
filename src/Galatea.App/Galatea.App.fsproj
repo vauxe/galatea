@@ -53,6 +53,7 @@
     <Compile Include="Terminal/TerminalDevice.fs" />
 
     <Compile Include="Avatar/NativeLibraries.fs" />
+    <Compile Include="Avatar/StageVisuals.fs" />
     <Compile Include="Avatar/GlyphAtlas.fs" />
     <Compile Include="Avatar/FontAtlas.fs" />
     <Compile Include="Avatar/GlyphCatalog.fs" />
@@ -78,6 +79,8 @@
     <Compile Include="Avatar/AvatarDirector.fs" />
     <Compile Include="Avatar/CompanionPack.fs" />
     <Compile Include="Avatar/WorkerProtocol.fs" />
+    <Compile Include="Avatar/GlyphFitter.fs" />
+    <Compile Include="Avatar/CompanionEncoder.fs" />
     <Compile Include="Avatar/CompanionRenderer.fs" />
     <Compile Include="Avatar/WorkerProcess.fs" />
 

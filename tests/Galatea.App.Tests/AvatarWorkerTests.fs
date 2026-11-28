@@ -1,6 +1,7 @@
 module Galatea.App.AvatarWorkerTests
 
 open System
+open System.Buffers
 open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
@@ -16,7 +17,8 @@ open Galatea.Tui
 
 let private options =
     { Model = Path.Combine(Path.GetTempPath(), "unused-worker-model.pmx")
-      Display = AvatarDisplay.Chars }
+      Display = (AvatarDisplay.Cell CellDisplay.Chars)
+      Color = StageColor.Color }
 
 let private deadlines =
     { WorkerProcess.deadlines with
@@ -36,6 +38,7 @@ let private request =
       CellPixelHeight = 16
       Scrims = []
       Animating = true
+      MotionActive = false
       InputChangedAt = 0L }
 
 let private startInfo arguments =
@@ -98,6 +101,7 @@ let private fake mode marker (received: AvatarOptions) =
     { new IWorkerRenderer with
         member _.Camera =
             { Description = "Process fixture"
+              IsSoftware = true
               Face = Vector3.UnitY
               Height = 2.f
               Bounds =
@@ -183,6 +187,7 @@ let private exited pid =
 let private adapter (renderer: WorkerRenderer) =
     { new IAvatarRenderer with
         member _.Description = renderer.Description
+        member _.IsSoftware = renderer.IsSoftware
         member _.ModelHeight = renderer.ModelHeight
         member _.Render(request, token) = renderer.Render(request, token)
 
@@ -196,7 +201,22 @@ let tests =
         "avatar worker"
         [ testList
               "unit"
-              [ testCase "scene messages round trip and reject excess or nonfinite data"
+              [ testCase "active and calm pacing respect renderer and user caps"
+                <| fun () ->
+                    for mode in CellDisplay.Ordered do
+                        let mode = AvatarRenderMode.Cell mode
+                        Expect.equal (FramePacing.target mode true true 60.) 24. "software cell cap"
+                        Expect.equal (FramePacing.target mode false true 120.) 60. "hardware cell cap"
+                        Expect.equal (FramePacing.target mode true false 60.) 15. "calm software cells"
+                        Expect.equal (FramePacing.target mode false false 60.) 15. "calm hardware cells"
+
+                    for mode, cap in [ AvatarRenderMode.Graphics, 30.; AvatarRenderMode.Sixel, 24. ] do
+                        Expect.equal (FramePacing.target mode false true 60.) cap "active graphics cap"
+                        Expect.equal (FramePacing.target mode false false 60.) 15. "calm graphics cap"
+                        Expect.equal (FramePacing.target mode false false 10.) 10. "lower target remains effective"
+                        Expect.equal (FramePacing.target mode false true 0.) 0. "zero stays uncapped"
+
+                testCase "scene messages round trip and reject excess or nonfinite data"
                 <| fun () ->
                     let value =
                         { request with
@@ -279,6 +299,85 @@ let tests =
 
                             Expect.equal samples[i] expected "only covered color is blended"
                             Expect.equal samples[i + 1] 0xFF5A82D2u "picking data is preserved"
+                testCase "graphics reuse keys on post-scrim RGB and gives each frame its own payload"
+                <| fun () ->
+                    let graphics = WorkerProcess.GraphicsEncoder()
+                    let mutable encodes = 0
+
+                    let encode _ _ (samples: uint32 array) =
+                        encodes <- encodes + 1
+                        let payload = ArrayPool<byte>.Shared.Rent 1
+                        payload[0] <- byte samples[0]
+                        struct (payload, 1)
+
+                    let scrim amount =
+                        { Column = 0
+                          Row = 0
+                          Columns = 1
+                          Rows = 1
+                          Tint = struct (65uy, 66uy, 67uy)
+                          Amount = amount }
+
+                    let frame format width height word pick scrims =
+                        let samples =
+                            Array.init (width * height * 2) (fun i -> if i % 2 = 0 then word else pick)
+
+                        let struct (bytes, length) =
+                            graphics.Encode 1 1 scrims format encode width height samples
+
+                        let result = new CellFrame(1, 1, graphicsFormat = format)
+                        result.SetGraphicsUtf8(bytes, length)
+                        result.Buffer[3] <- samples[1]
+                        result
+
+                    let kitty, sixel = GraphicsFormat.KittyPng, GraphicsFormat.SixelDcs
+                    use first = frame kitty 2 1 0xFF000000u 12u [ scrim 1. ]
+                    use same = frame kitty 2 1 0x18010203u 37u [ scrim 1. ]
+                    Expect.equal encodes 1 "identical post-scrim RGB reuses the encoding despite different sources"
+                    Expect.equal same.Words[3] 37u "the latest picking data is retained"
+
+                    let buffer (value: CellFrame) =
+                        match value.TryGetGraphicsUtf8() with
+                        | ValueSome(struct (bytes, _)) -> bytes
+                        | ValueNone -> failtest "expected a graphics payload"
+
+                    Expect.isFalse (obj.ReferenceEquals(buffer first, buffer same)) "each frame owns a separate rent"
+                    (first :> IDisposable).Dispose()
+                    use changed = frame kitty 2 1 0xFF000043u 13u [ scrim 0. ]
+                    Expect.equal changed.GraphicsPayload (Some "C") "new scrims update reused lookup tables"
+                    Expect.equal same.GraphicsPayload (Some "A") "disposing the first frame leaves its successor intact"
+                    Expect.equal encodes 2 "changed RGB encodes again"
+
+                    (same :> IDisposable).Dispose()
+                    use reused = frame kitty 2 1 0x00000043u 0u []
+                    Expect.equal reused.GraphicsPayload (Some "C") "post-scrim cache outlives every owning frame"
+                    Expect.equal encodes 2 "different scrim lists can produce identical RGB"
+                    use resized = frame kitty 1 2 0x00000043u 0u []
+                    Expect.equal encodes 3 "equal pixel counts with different dimensions miss the cache"
+                    use switched = frame sixel 1 2 0x00000043u 0u []
+                    Expect.equal encodes 4 "changing formats misses the cache"
+                    use sixelAgain = frame sixel 1 2 0x00000043u 0u []
+                    Expect.equal sixelAgain.GraphicsPayload switched.GraphicsPayload "Sixel also reuses the payload"
+                    Expect.equal encodes 4 "identical Sixel body is encoded once"
+
+                    let samples = [| 0x00000043u; 0u; 0x00000044u; 0u |]
+                    let reuse = graphics.Encode 1 1 [ scrim 0. ] sixel encode 1 2
+
+                    let render () =
+                        let struct (bytes, _) = reuse samples
+                        ArrayPool<byte>.Shared.Return bytes
+
+                    render ()
+                    Expect.equal encodes 5 "a difference in the last pixel misses the cache"
+
+                    let before = GC.GetAllocatedBytesForCurrentThread()
+
+                    for _ = 1 to 32 do
+                        render ()
+
+                    let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+                    Expect.isLessThan allocated (32L * 512L) "the warmed cache allocates less than one table per frame"
+
                 testCase "presence decoding rejects invalid choices and transition parameters"
                 <| fun () ->
                     let rejects value =
@@ -382,6 +481,7 @@ let tests =
                                     let! pid = workerPid marker
                                     Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
                                     Expect.equal renderer.Description "Process fixture" "child metadata"
+                                    Expect.isTrue renderer.IsSoftware "software adapter survives the worker handshake"
 
                                     Expect.notEqual
                                         (renderer.Pan(60, 13, 1, 0, Scene.initial)).Pan

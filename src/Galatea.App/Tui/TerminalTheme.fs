@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Avatar
 open System
 open Galatea.Terminal
 
@@ -197,6 +198,21 @@ module TerminalTheme =
               AddedBackground = addedBackground
               RemovedBackground = removedBackground
               Hunk = accent }
+
+    let stageColors (palette: TerminalPalette) =
+        let backdrop =
+            match palette.RecessedWell with
+            | Rgb(r, g, b) -> struct (r, g, b)
+            | _ -> struct (7uy, 11uy, 16uy)
+
+        let foreground =
+            match palette.Foreground with
+            | Rgb(r, g, b) -> struct (r, g, b)
+            | _ when (GlyphFitter.rgbWord backdrop |> GlyphFitter.unpackLab).X >= 0.5f ->
+                struct (0x10uy, 0x18uy, 0x1Buy)
+            | _ -> struct (0xE8uy, 0xF6uy, 0xF5uy)
+
+        struct (backdrop, foreground)
 
     let createForCapabilities (capabilities: TerminalCapabilities) =
         let palette = createPalette capabilities.Background capabilities.Foreground

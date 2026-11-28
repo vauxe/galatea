@@ -308,10 +308,262 @@ let private withClipboardApp (app: UiApp) exercise =
                 })
     }
 
+
+let private selectionTests =
+    let press x y =
+        sprintf "\u001b[<0;%d;%dM" (x + 1) (y + 1)
+
+    let release x y =
+        sprintf "\u001b[<0;%d;%dm" (x + 1) (y + 1)
+
+    let drag x y =
+        sprintf "\u001b[<32;%d;%dM" (x + 1) (y + 1)
+
+    let isSelected (device: TestTerminalDevice) x y =
+        device.Read(fun screen -> screen[x, y].Style.Attributes.HasFlag TextAttributes.Reverse)
+
+    let run view action =
+        task {
+            let device = TestTerminalDevice(32, 5)
+            let copies = Collections.Concurrent.ConcurrentQueue<string>()
+            use checkpoint = new InputCheckpoint(device)
+            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+            let app = UiApp(device, view >> checkpoint.Bind, onCopyFrameText = copies.Enqueue)
+            let running = app.RunAsync cancellation.Token
+
+            do!
+                withAsyncCleanup (fun () -> action device app checkpoint copies) (fun () ->
+                    task {
+                        app.Stop()
+                        do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                    })
+        }
+
+    testList
+        "frame selection/unit"
+        [ testCaseTask "stationary click waits for release and moved releases copy once"
+          <| fun () ->
+              let mutable clicks = 0
+
+              let view () =
+                  Ui.button "alpha beta" (fun () -> clicks <- clicks + 1) |> Ui.key "button"
+
+              run view (fun device _ checkpoint copies ->
+                  task {
+                      do! waitScreen device "alpha beta"
+                      do! checkpoint.Push(press 1 0)
+                      Expect.equal clicks 0 "press alone does not activate"
+                      // The synchronization key cancels the held gesture; start a fresh click.
+                      device.Push(press 1 0 + release 1 0)
+                      do! waitUntil "stationary click" (fun () -> clicks = 1)
+
+                      device.Push(press 1 0 + release 5 0)
+                      do! waitUntil "copy without a motion packet" (fun () -> copies.Count = 1)
+                      Expect.equal (copies.ToArray()) [| "alpha" |] "copy uses the inclusive release coordinate"
+                      Expect.equal clicks 1 "drag suppresses activation"
+
+                      device.Push(press 3 0 + drag 5 0 + drag 3 0 + release 3 0)
+                      do! waitUntil "latched drag returning to its origin" (fun () -> copies.Count = 2)
+                      Expect.equal (copies.ToArray()) [| "alpha"; "p" |] "returning to the anchor selects one cell"
+                      Expect.equal clicks 1 "a returned drag cannot turn into a click"
+                  })
+
+          testCaseTask "outside-modal presses are stationary dismissals or drags"
+          <| fun () ->
+              let mutable dismissals = 0
+
+              let view () =
+                  Ui.layers
+                      [ Ui.layer (Ui.text "behind modal")
+                        Ui.scrimModal
+                            (Some(fun () -> dismissals <- dismissals + 1))
+                            (Ui.placed 17 1 (Ui.text "Modal" |> Ui.fixedWidth 5 |> Ui.focusScope |> Ui.key "modal")) ]
+
+              run view (fun device _ _ copies ->
+                  task {
+                      do! waitScreen device "Modal"
+                      device.Push(press 0 0 + release 5 0)
+                      do! waitUntil "outside drag copy" (fun () -> copies.Count = 1)
+                      Expect.equal dismissals 0 "drag never dismisses the modal"
+                      device.Push(press 3 0 + release 3 0)
+                      do! waitUntil "stationary outside release" (fun () -> dismissals = 1)
+                  })
+
+          testCaseTask "a frame drag shows a highlight and cancels copy after a committed text mutation"
+          <| fun () ->
+              let mutable label = "alpha beta"
+              let view () = Ui.text label
+
+              run view (fun device app checkpoint copies ->
+                  task {
+                      do! waitScreen device "alpha beta"
+                      device.Push(press 0 0 + drag 4 0)
+                      do! waitUntil "live highlight" (fun () -> isSelected device 2 0)
+                      app.Post(fun () -> label <- "omega beta")
+                      do! waitScreen device "omega beta"
+                      do! checkpoint.Push(release 4 0)
+                      Expect.isEmpty copies "selected cells changed after press"
+                      Expect.isFalse (isSelected device 2 0) "stale highlight disappears"
+                  })
+
+          testCaseTask "clicking a repainted passive word starts a new click sequence"
+          <| fun () ->
+              let mutable label = "alpha"
+
+              run (fun () -> Ui.text label) (fun device app checkpoint copies ->
+                  task {
+                      do! waitScreen device "alpha"
+
+                      app.UserActivity <-
+                          fun () ->
+                              app.UserActivity <- ignore
+                              app.Post(fun () -> label <- "omega")
+
+                      let click = press 2 0 + release 2 0
+                      device.Push click
+                      do! waitScreen device "omega"
+                      do! checkpoint.Push click
+                      Expect.isEmpty copies "the two clicks hit different words"
+
+                      device.Push(click + click)
+                      do! waitUntil "double click on the same word" (fun () -> copies.Count = 1)
+                      Expect.sequenceEqual copies [ "omega" ] "a fresh double click copies the new word"
+                  })
+
+          testCaseTask "passive double click copies one word and selection clears across input boundaries"
+          <| fun () ->
+              let mutable modal = false
+
+              let view () =
+                  Ui.layers
+                      [ Ui.layer (Ui.text "alpha /tmp/a_b.fs 中文")
+                        if modal then
+                            Ui.scrimModal None (Ui.placed 17 1 (Ui.text "Modal" |> Ui.fixedWidth 5)) ]
+
+              run view (fun device app checkpoint copies ->
+                  task {
+                      do! waitScreen device "alpha /tmp/a_b.fs"
+
+                      let select count =
+                          task {
+                              device.Push(press 6 0 + release 16 0)
+                              do! waitUntil "selection copied" (fun () -> copies.Count = count)
+                              do! waitUntil "retained highlight" (fun () -> isSelected device 8 0)
+                          }
+
+                      let cleared () =
+                          waitUntil "highlight cleared" (fun () -> not (isSelected device 8 0))
+
+                      let click = press 8 0 + release 8 0
+                      device.Push(click + click)
+                      do! waitUntil "double-click copy" (fun () -> copies.Count = 1)
+                      Expect.equal (copies.ToArray()) [| "/tmp/a_b.fs" |] "double click copies the whole path"
+                      do! waitUntil "word highlight" (fun () -> isSelected device 8 0)
+                      do! checkpoint.Push ""
+                      do! cleared ()
+
+                      do! select 2
+                      device.Push "\u001b[O"
+                      do! cleared ()
+                      device.Push "\u001b[I"
+
+                      do! select 3
+                      device.Resize(31, 5)
+                      do! cleared ()
+
+                      do! select 4
+                      app.Post(fun () -> modal <- true)
+                      do! waitScreen device "Modal"
+                      do! cleared ()
+                  })
+
+          testCaseTask "replacing an identically rendered list row cancels its pending activation"
+          <| fun () ->
+              let mutable rowKey = "first"
+              let mutable activated = []
+              let mutable marker = "initial"
+
+              let view () =
+                  let key = rowKey
+
+                  Ui.vertical
+                      [ Ui.listBox
+                            { Items = [ "identical row" ]
+                              SectionHeaders = Set.empty
+                              Dividers = Set.empty
+                              ActivateOnClick = true
+                              ValueColumns = []
+                              ActiveWhenUnfocused = false
+                              ViewKey = None
+                              Selected = 0
+                              OnFocus = ignore
+                              OnActivate = fun _ -> activated <- key :: activated }
+                        |> Ui.key "list"
+                        |> Ui.pointerRows [ Some key ]
+                        Ui.text marker ]
+
+              run view (fun device app checkpoint _ ->
+                  task {
+                      do! waitScreen device "initial"
+
+                      let pressed =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      app.UserActivity <- fun () -> pressed.TrySetResult() |> ignore
+                      device.Push(press 4 0)
+                      do! pressed.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+
+                      app.Post(fun () ->
+                          rowKey <- "second"
+                          marker <- "updated")
+
+                      do! waitScreen device "updated"
+                      do! checkpoint.Push(release 4 0)
+                      Expect.isEmpty activated "a reused list key and label do not identify the same row"
+
+                      device.Push(press 4 0 + release 4 0)
+                      do! waitUntil "new row activation" (fun () -> activated = [ "second" ])
+                  })
+
+          testCaseTask "an element's drag handles a moved release before frame fallback"
+          <| fun () ->
+              let moves = Collections.Concurrent.ConcurrentQueue<MouseArgs>()
+              let mutable finishes = 0
+
+              let view () =
+                  Ui.canvas
+                      { Measure = fun _ -> 1
+                        Focusable = true
+                        Draw = fun painter -> painter.Write(0, 0, "owned text", Style.Default) |> ignore }
+                  |> Ui.key "stage"
+                  |> Ui.bind (fun bindings ->
+                      bindings.Drag <-
+                          Some(fun _ ->
+                              Some
+                                  { Move = moves.Enqueue
+                                    Finish = fun _ -> finishes <- finishes + 1 }))
+
+              run view (fun device _ _ copies ->
+                  task {
+                      do! waitScreen device "owned text"
+                      device.Push("\u001b[<4;1;1M\u001b[<36;6;1M\u001b[<4;7;1m")
+                      do! waitUntil "owned finish" (fun () -> finishes = 1)
+                      Expect.equal moves.Count 1 "the frame fallback does not synthesize owned drag motion"
+                      let moved = moves.ToArray()[0]
+
+                      Expect.equal
+                          (moved.LocalColumn, moved.Modifiers)
+                          (5, Modifiers.Shift)
+                          "stage pan keeps its modifiers"
+
+                      Expect.isEmpty copies "the frame does not copy an owned drag"
+                  }) ]
+
 let tests =
     testList
         "ui app"
-        [ testList
+        [ selectionTests
+          testList
               "unit"
               [ testCase "a wide cell straddling a zero-width clip leaves both columns untouched"
                 <| fun () ->
@@ -323,9 +575,9 @@ let tests =
                     painter.PlaceCell(
                         1,
                         0,
-                        { Text = "界"
-                          Width = 2
-                          Style = Style.Default }
+                        { Cell.blank with
+                            Text = "界"
+                            Width = 2 }
                     )
 
                     Expect.equal buffer[1, 0].Text "b" "left side of the empty clip"
@@ -3514,13 +3766,21 @@ let tests =
                                         do! waitUntil "hover leaves list" (fun () -> not (hovered 2 5))
                                         Expect.equal (Volatile.Read(&activity)) 0 "hover never reports activity"
 
+                                        device.Push "\u001b[<3;1;3M\u001b[<31;1;3M\u001b[<35;1;3M"
+
+                                        do!
+                                            waitUntil "motion after both releases reaches button" (fun () ->
+                                                hovered 0 2)
+
+                                        Expect.equal (Volatile.Read(&activity)) 0 "neither release reports activity"
+
                                         let inputs =
                                             [ "\u001b[A"
                                               "x"
                                               "\u001b[200~paste\u001b[201~"
                                               "\u001b[<0;1;3M"
                                               "\u001b[<32;2;3M"
-                                              "\u001b[<64;2;3M" ]
+                                              "\u001b[<67;2;3M" ]
 
                                         for index, input in List.indexed inputs do
                                             device.Push input

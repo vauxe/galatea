@@ -10,16 +10,26 @@ open System.Globalization
 type Cell =
     { Text: string
       Width: int
-      Style: Style }
+      Style: Style
+      NoSelect: bool
+      BlankLine: bool
+      SoftWrap: struct (int * int) voption }
+
+    member this.SoftWrapped = this.SoftWrap.IsSome
+
+    member internal this.SameOutput(other: Cell) =
+        this.Width = other.Width && this.Text = other.Text && this.Style = other.Style
 
 module Cell =
     let blank =
         { Text = " "
           Width = 1
-          Style = Style.Default }
+          Style = Style.Default
+          NoSelect = false
+          BlankLine = false
+          SoftWrap = ValueNone }
 
-    let space style =
-        { Text = " "; Width = 1; Style = style }
+    let space style = { blank with Style = style }
 
 /// One validated, displayable grapheme. Reuse it when drawing repeated glyphs.
 type PreparedGlyph private (text: string, width: int) =
@@ -113,14 +123,18 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
 
         background
 
+    let erase (cell: Cell) =
+        { Cell.space cell.Style with
+            NoSelect = cell.NoSelect }
+
     /// Replace the other half of any wide character overlapping (x, y).
     let releaseAt idx x =
         let current = cells[idx]
 
         if current.Width = 0 && x > 0 then
-            cells[idx - 1] <- Cell.space cells[idx - 1].Style
+            cells[idx - 1] <- erase cells[idx - 1]
         elif current.Width = 2 && x + 1 < width then
-            cells[idx + 1] <- Cell.space current.Style
+            cells[idx + 1] <- erase current
 
     let place x y (cell: Cell) =
         if uint x < uint width && uint y < uint height then
@@ -150,11 +164,12 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                     cells[idx] <- cell
 
                     cells[nextIdx] <-
-                        { Text = ""
-                          Width = 0
-                          Style = cell.Style }
+                        { cell with
+                            Text = ""
+                            Width = 0
+                            SoftWrap = ValueNone }
                 else
-                    cells[idx] <- Cell.space cell.Style
+                    cells[idx] <- erase cell
             else
                 cells[idx] <- cell
 
@@ -211,9 +226,9 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
             place
                 x
                 y
-                { Text = glyph.Text
-                  Width = glyph.Width
-                  Style = style }
+                { Cell.space style with
+                    Text = glyph.Text
+                    Width = glyph.Width }
 
     /// Fill a rectangle with spaces in `style`, typically to paint a surface.
     member _.Fill(x, y, columns, rows, style: Style) =
@@ -230,12 +245,12 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 let leftIdx = rowBase + x0
 
                 if cells[leftIdx].Width = 0 && x0 > 0 then
-                    cells[leftIdx - 1] <- Cell.space cells[leftIdx - 1].Style
+                    cells[leftIdx - 1] <- erase cells[leftIdx - 1]
 
                 let rightIdx = rowBase + x1
 
                 if cells[rightIdx].Width = 2 && x1 + 1 < width then
-                    cells[rightIdx + 1] <- Cell.space cells[rightIdx].Style
+                    cells[rightIdx + 1] <- erase cells[rightIdx]
 
                 let length = x1 - x0 + 1
 
@@ -247,10 +262,10 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                     Array.Copy(backdrop, leftIdx, cells, leftIdx, length)
 
                     if cells[leftIdx].Width = 0 then
-                        cells[leftIdx] <- Cell.space cells[leftIdx].Style
+                        cells[leftIdx] <- erase cells[leftIdx]
 
                     if cells[rightIdx].Width = 2 then
-                        cells[rightIdx] <- Cell.space cells[rightIdx].Style
+                        cells[rightIdx] <- erase cells[rightIdx]
                 else
                     Array.Fill(cells, spaceCell, leftIdx, length)
 
@@ -302,9 +317,9 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 for column = x0 to x1 do
                     let i = index column row
 
-                    let dim cell =
-                        if cell = Cell.blank && coveredByGraphics column row then
-                            Cell.blank
+                    let dim (cell: Cell) =
+                        if cell.SameOutput(Cell.blank) && coveredByGraphics column row then
+                            cell
                         else
                             dimCell cell
 
@@ -322,9 +337,10 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
     /// the left supports horizontal scrolling. Returns the column after the
     /// text, counting clipped columns, so consecutive writes can continue from it.
-    member _.Write(x, y, text: string, style: Style, ?right, ?left) =
+    member _.Write(x, y, text: string, style: Style, ?right, ?left, ?noSelect) =
         let right = min width (defaultArg right width)
         let left = max 0 (defaultArg left 0)
+        let noSelect = defaultArg noSelect false
         let mutable column = x
         let mutable start = 0
 
@@ -348,9 +364,10 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                     place
                         column
                         y
-                        { Text = TextWidth.display text start length
-                          Width = columns
-                          Style = style }
+                        { Cell.space style with
+                            Text = TextWidth.display text start length
+                            Width = columns
+                            NoSelect = noSelect }
 
                     column <- column + columns
 
@@ -361,3 +378,182 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     /// The visible text of one row, for tests and diagnostics.
     member _.RowText(y) =
         String.Join("", Array.init width (fun x -> cells[index x y].Text))
+
+    member internal _.MarkNoSelect(x, y, columns, rows) =
+        for row = y to y + rows - 1 do
+            let first = index x row
+            let last = first + columns - 1
+
+            if first <= last then
+                let first = if cells[first].Width = 0 then first - 1 else first
+                let last = if cells[last].Width = 2 then last + 1 else last
+
+                for i = first to last do
+                    cells[i] <- { cells[i] with NoSelect = true }
+
+    member internal _.MarkBlankLine(x, y) =
+        let i = index x y
+        cells[i] <- { cells[i] with BlankLine = true }
+
+    member internal _.MarkSoftWrap(x, y, indent, spaces) =
+        let i = index x y
+        let i = if cells[i].Width = 0 then i - 1 else i
+
+        cells[i] <-
+            { cells[i] with
+                SoftWrap = ValueSome(struct (indent, spaces)) }
+
+[<Struct>]
+type private SelectableCell =
+    { Text: string
+      Width: int
+      NoSelect: bool
+      BlankLine: bool
+      SoftWrap: struct (int * int) voption }
+
+module internal CellSelection =
+    let private project (cell: Cell) =
+        { Text = cell.Text
+          Width = cell.Width
+          NoSelect = cell.NoSelect
+          BlankLine = cell.BlankLine
+          SoftWrap = cell.SoftWrap }
+
+    type Snapshot internal (buffer: CellBuffer) =
+        let width, height = buffer.Width, buffer.Height
+        let cells = Array.map project buffer.RawCells
+
+        let leading i = if cells[i].Width = 0 then i - 1 else i
+
+        let offset (struct (x, y)) =
+            Math.Clamp(y, 0, height - 1) * width + Math.Clamp(x, 0, width - 1) |> leading
+
+        member private _.Range(anchor, endpoint) =
+            let a, b = offset anchor, offset endpoint
+            let last = max a b
+            struct (min a b, last + cells[last].Width - 1)
+
+        member this.Matches(buffer: CellBuffer, anchor, endpoint) =
+            if cells.Length = 0 || width <> buffer.Width || height <> buffer.Height then
+                false
+            else
+                let struct (first, last) = this.Range(anchor, endpoint)
+                let actual = buffer.RawCells
+                let mutable i = first
+
+                let matches i =
+                    let before, after = cells[i], actual[i]
+
+                    before.NoSelect = after.NoSelect
+                    && before.BlankLine = after.BlankLine
+                    && (before.NoSelect
+                        || (before.Text = after.Text
+                            && before.Width = after.Width
+                            && before.SoftWrap = after.SoftWrap))
+
+                while i <= last && matches i do
+                    i <- i + 1
+
+                i > last
+
+        member this.Extract(anchor, endpoint) =
+            if cells.Length = 0 then
+                None
+            else
+                let struct (first, last) = this.Range(anchor, endpoint)
+                let result = Text.StringBuilder()
+                let mutable haveRow = false
+                let mutable precedingWrap = ValueNone
+
+                for row = first / width to last / width do
+                    let rowStart = row * width
+                    let final = min last (rowStart + width - 1)
+                    let start = max first rowStart
+
+                    let start =
+                        match precedingWrap with
+                        | ValueSome(struct (indent, _)) -> max start (rowStart + indent)
+                        | ValueNone -> start
+
+                    let mutable finalText = final
+                    let mutable hasDecoration = false
+                    let mutable explicitBlank = false
+
+                    // The wrap marker also identifies the last source cell before padding.
+                    while finalText >= start
+                          && (let cell = cells[finalText] in
+                              cell.NoSelect || cell.Width = 0 || (cell.Text = " " && cell.SoftWrap.IsNone)) do
+                        hasDecoration <- hasDecoration || cells[finalText].NoSelect
+                        explicitBlank <- explicitBlank || cells[finalText].BlankLine
+                        finalText <- finalText - 1
+
+                    if finalText >= start || explicitBlank || not hasDecoration then
+                        if haveRow then
+                            match precedingWrap with
+                            | ValueSome(struct (_, spaces)) -> result.Append(' ', spaces) |> ignore
+                            | ValueNone -> result.Append('\n') |> ignore
+
+                        for i = start to finalText do
+                            let cell = cells[i]
+
+                            if not cell.NoSelect && cell.Width > 0 then
+                                result.Append(cell.Text) |> ignore
+
+                        haveRow <- true
+
+                        precedingWrap <-
+                            if finalText >= start then
+                                cells[finalText].SoftWrap
+                            else
+                                ValueNone
+
+                let text = result.ToString()
+                if String.IsNullOrWhiteSpace text then None else Some text
+
+        member this.Highlight(buffer: CellBuffer, anchor, endpoint, selectionStyle: Style -> Style) =
+            if this.Matches(buffer, anchor, endpoint) then
+                let struct (first, last) = this.Range(anchor, endpoint)
+                let target = buffer.RawCells
+
+                for i = first to last do
+                    if not cells[i].NoSelect then
+                        let cell = target[i]
+
+                        target[i] <-
+                            { cell with
+                                Style = selectionStyle cell.Style }
+
+        member _.WordAt(struct (x, y) as position) =
+            if uint x >= uint width || uint y >= uint height then
+                None
+            else
+                let i = offset position
+                let cell = cells[i]
+
+                if cell.NoSelect || String.IsNullOrWhiteSpace cell.Text then
+                    None
+                else
+                    let isWord index =
+                        let cell = cells[index]
+
+                        not cell.NoSelect
+                        && cell.Width > 0
+                        && (let c = cell.Text[0] in
+
+                            (Char.IsAsciiLetterOrDigit c || "_/\\.:@%~+-?&=#".Contains c)
+                            || (not (Char.IsAscii c) && cell.Width = 1 && Char.IsLetterOrDigit c))
+
+                    let mutable first = i
+                    let mutable last = i
+                    let row = i / width
+                    let start = row * width
+                    let finish = start + width
+
+                    if isWord i then
+                        while first > start && isWord (leading (first - 1)) do
+                            first <- leading (first - 1)
+
+                        while last + cells[last].Width < finish && isWord (last + cells[last].Width) do
+                            last <- last + cells[last].Width
+
+                    Some(struct (first - start, row), struct (last - start, row))

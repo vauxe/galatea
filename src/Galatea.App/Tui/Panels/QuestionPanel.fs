@@ -73,10 +73,10 @@ module internal QuestionPanel =
 
                       yield
                           buttons
-                              [ button (PanelButton.StepWaitingMember -1) "‹" (fun () ->
+                              [ button (PanelButton.StepWaitingMember(session, -1)) "‹" (fun () ->
                                     dispatch (ClientAction.ChannelQuestion -1))
                                 text (sprintf "%d/%d" (index + 1) waiting.Length)
-                                button (PanelButton.StepWaitingMember 1) "›" (fun () ->
+                                button (PanelButton.StepWaitingMember(session, 1)) "›" (fun () ->
                                     dispatch (ClientAction.ChannelQuestion 1)) ]
 
                   let label = "@" + name
@@ -85,9 +85,9 @@ module internal QuestionPanel =
 
                   yield
                       buttons
-                          [ button PanelButton.OpenMemberSession ("Open @" + name + " Session") (fun () ->
+                          [ button (PanelButton.OpenMemberSession session) ("Open @" + name + " Session") (fun () ->
                                 dispatch (ClientAction.OpenChannelSession session))
-                            button PanelButton.CancelMemberTurn "Cancel turn" (fun () ->
+                            button (PanelButton.CancelMemberTurn session) "Cancel turn" (fun () ->
                                 dispatch (ClientAction.CancelChannelMember session)) ]
 
               let choices =
@@ -137,7 +137,7 @@ module internal QuestionPanel =
                               PanelListSlot.Main
                               (choices
                                |> List.mapi (fun index option ->
-                                   question.id + ":" + string<int> index,
+                                   session + ":" + question.id + ":" + string<int> index,
                                    option,
                                    (fun () -> question.options |> List.tryItem index |> Option.iter submit)))
                           |> Ui.bind (fun bindings ->
@@ -174,7 +174,11 @@ module internal QuestionPanel =
 
                       renderEntryAccept answerFrame "Your answer" field (renderDraftFor answerFrame field) submitAnswer
 
-                  yield entryElement
+                  yield
+                      Ui.horizontal
+                          [ entryElement |> Ui.fillWidth
+                            button (PanelButton.SubmitAnswer(session, question.id)) "Submit" submitAnswer ]
+                      |> Ui.fixedHeight 1
           | None when pendingDisplay.IsEmpty ->
               yield
                   (text (

@@ -38,6 +38,8 @@ type TerminalCapabilities =
         /// DECRQM setting for color palette update notifications (mode 2031).
         ColorUpdateMode: int option
         SynchronizedOutput: bool
+        RemoteSession: bool
+        Multiplexed: bool
         KittyGraphics: bool
         Sixel: bool
         CellPixels: (int * int) option
@@ -51,6 +53,8 @@ type TerminalCapabilities =
           KeyboardFlags = None
           ColorUpdateMode = None
           SynchronizedOutput = false
+          RemoteSession = false
+          Multiplexed = false
           KittyGraphics = false
           Sixel = false
           CellPixels = None
@@ -65,7 +69,8 @@ type NotificationProtocol =
 
 module TerminalCapabilities =
     let private isMultiplexed (value: string -> string) (term: string) =
-        value "TMUX" <> ""
+        not (String.IsNullOrWhiteSpace(value "TMUX"))
+        || not (String.IsNullOrWhiteSpace(value "STY"))
         || term.StartsWith("screen", StringComparison.Ordinal)
         || term.StartsWith("tmux", StringComparison.Ordinal)
 
@@ -221,7 +226,14 @@ module TerminalCapabilities =
         let program = value "TERM_PROGRAM"
         let term = value "TERM"
 
-        if isMultiplexed value term then
+        let capabilities =
+            { capabilities with
+                Multiplexed = isMultiplexed value term
+                RemoteSession =
+                    [ "SSH_TTY"; "SSH_CONNECTION"; "SSH_CLIENT"; "MOSH_IP" ]
+                    |> List.exists (fun name -> not (String.IsNullOrWhiteSpace(value name))) }
+
+        if capabilities.Multiplexed then
             { capabilities with
                 KittyGraphics = false
                 Sixel = false }

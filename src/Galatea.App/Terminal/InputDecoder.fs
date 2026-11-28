@@ -242,6 +242,7 @@ type InputDecoder() =
                 if final = 'm' then Release
                 elif motion && button = NoButton then Move
                 elif motion then Drag
+                elif button = NoButton then Release
                 else Press
 
             Some(

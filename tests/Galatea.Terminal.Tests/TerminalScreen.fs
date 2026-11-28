@@ -22,9 +22,9 @@ let canonical (cell: Cell) =
 /// control characters and printing past the last column.
 type Screen(width: int, height: int) =
     let stale =
-        { Text = "?"
-          Width = 1
-          Style = Style.Default }
+        { Cell.space Style.Default with
+            Text = "?"
+            Width = 1 }
 
     let cells = Array.create (width * height) Cell.blank
     let mutable column, row = 0, 0
@@ -163,12 +163,15 @@ type Screen(width: int, height: int) =
         let drawn = { style with Link = link }
 
         cells[index column row] <-
-            { Text = text.Substring(start, length)
-              Width = columns
-              Style = drawn }
+            { Cell.space drawn with
+                Text = text.Substring(start, length)
+                Width = columns }
 
         if columns = 2 then
-            cells[index (column + 1) row] <- { Text = ""; Width = 0; Style = drawn }
+            cells[index (column + 1) row] <-
+                { Cell.space drawn with
+                    Text = ""
+                    Width = 0 }
 
         column <- column + columns
         joinable <- printed

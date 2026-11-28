@@ -30,16 +30,7 @@ module ShortcutTray =
           key KeyActionId.PasteImage, "paste image"
           key KeyActionId.ToggleUiOverlay, "hide/show avatar" ]
 
-    let render
-        (palette: TerminalPalette)
-        columns
-        terminalRows
-        height
-        (state: ClientSnapshot)
-        (panel: ClientPanel)
-        dispatch
-        =
-        let columnCount = TerminalLayout.shortcutColumns columns terminalRows
+    let render (palette: TerminalPalette) height (state: ClientSnapshot) (panel: ClientPanel) dispatch =
         let key = PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)
 
         let listKey =
@@ -48,58 +39,45 @@ module ShortcutTray =
 
         let labels = entries |> List.map (fun (key, label) -> key + " " + label)
 
+        let selected =
+            panel.listSelections.TryFind listKey
+            |> Option.bind (fun label -> labels |> List.tryFindIndex ((=) label))
+            |> Option.defaultValue 0
+
+        let dismiss () =
+            dispatch (ClientAction.PanelGesture(panel.scope, [ ClientAction.Escape ]))
+
         let content =
-            if columnCount = 1 then
-                let selected =
-                    panel.listSelections.TryFind listKey
-                    |> Option.bind (fun label -> labels |> List.tryFindIndex ((=) label))
-                    |> Option.defaultValue 0
+            Ui.listBox
+                { Items = labels
+                  SectionHeaders = Set.empty
+                  Dividers = Set.empty
+                  ActivateOnClick = false
+                  ValueColumns = []
+                  ActiveWhenUnfocused = false
+                  ViewKey = None
+                  Selected = selected
+                  OnFocus =
+                    fun index ->
+                        dispatch (
+                            ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(listKey, labels[index]))
+                        )
+                  OnActivate = fun _ -> dispatch ClientAction.ClosePanel }
+            |> Ui.key key
 
-                Ui.listBox
-                    { Items = labels
-                      SectionHeaders = Set.empty
-                      Dividers = Set.empty
-                      ActivateOnClick = false
-                      ValueColumns = []
-                      ActiveWhenUnfocused = false
-                      ViewKey = None
-                      Selected = selected
-                      OnFocus =
-                        fun index ->
-                            dispatch (
-                                ClientAction.UpdatePanel(
-                                    PanelOwner.Active,
-                                    PanelAction.SelectList(listKey, labels[index])
-                                )
-                            )
-                      OnActivate = fun _ -> dispatch ClientAction.ClosePanel }
-            else
-                Ui.canvas
-                    { Focusable = true
-                      Measure = fun _ -> height
-                      Draw =
-                        fun painter ->
-                            let rows = 12 / columnCount
-                            let cellWidth = columns / columnCount
+        let close =
+            let label = "[" + ClientActions.panelEscapeLabel state panel + "]"
 
-                            for index, (key, label) in List.indexed entries do
-                                let x = index / rows * cellWidth
-                                let y = index % rows
-                                let key = key + " "
+            Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground palette.Accent) ] ]
+            |> Ui.key "help:escape"
+            |> Ui.fixedWidth (TextWidth.measure label)
+            |> Ui.fixedHeight 1
+            |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> dismiss ()))
 
-                                painter.Write(x + 1, y, key, TerminalTheme.foreground palette.Foreground)
-                                |> ignore
-
-                                painter.Write(
-                                    x + 1 + TextWidth.measure key,
-                                    y,
-                                    ClientChrome.abbreviate (max 0 (cellWidth - TextWidth.measure key - 2)) label,
-                                    TerminalTheme.foreground palette.Muted
-                                )
-                                |> ignore }
-
-        content
-        |> Ui.key key
+        (if height > 1 then
+             Ui.vertical [ content |> Ui.fixedHeight (height - 1); close ]
+         else
+             Ui.horizontal [ content |> Ui.fillWidth; close ])
         |> Ui.inRegion FocusRegion.Panel
         |> Ui.focusScope
         |> Ui.fixedHeight height
@@ -115,7 +93,7 @@ module ShortcutTray =
                 change
                 (fun () -> dispatch ClientAction.ClosePanel)
                 (fun () -> dispatch ClientAction.ClosePanel)
-                (fun () -> dispatch ClientAction.ClosePanel)
+                dismiss
                 bindings
 
             for press, edit in
@@ -329,6 +307,7 @@ module TerminalPanelState =
 type internal PanelRenderFrame =
     { state: ClientSnapshot
       panel: ClientPanel
+      terminalLink: string option
       width: int
       height: int
       prepareReader: ReaderKey -> TranscriptState -> unit

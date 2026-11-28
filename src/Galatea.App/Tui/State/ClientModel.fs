@@ -820,11 +820,22 @@ type ClipboardPending =
       target: string
       selection: (ReaderKey * TranscriptState) option }
 
+[<RequireQualifiedAccess>]
+type StagePreferenceEdit =
+    | CyclePmxDisplay
+    | SetCompanionDisplay of CellDisplay
+    | ToggleColor
+
+[<RequireQualifiedAccess>]
+type PreferenceSaveOrigin =
+    | Config of panelScope: obj option
+    | Stage
+
 type PreferencesPending =
     { operation: string
       target: string
       preferences: ClientPreferences
-      panelScope: obj option }
+      origin: PreferenceSaveOrigin }
 
 [<RequireQualifiedAccess>]
 type SessionDestination =
@@ -894,6 +905,7 @@ type ClientAction =
     | ComposerDelete
     | ComposerVertical of delta: int * textColumns: int
     | CopyComposerSelection
+    | RetryFrameCopy
     | PasteComposerText of string
     | SetExiting of bool
     | SetReader of key: ReaderKey * reader: TranscriptState
@@ -940,11 +952,12 @@ type ClientAction =
     | Progress of string
     | DismissNotice
     | Reconnect
-    | DisableCompanion
+    | ClearStage
     | EnableCompanion of CompanionOptions
     | EnableAvatar of AvatarOptions
     | DisableAvatar of string
     | Avatar of AvatarAction
+    | EditStagePreferences of StagePreferenceEdit
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
     | Quit
     /// Leave the background host; with `stop`, first stop the work of every running Session.
@@ -966,6 +979,7 @@ module internal EmptyEditor =
 type TerminalInteractionState =
     { backtrackPrimed: bool
       clipboardPending: ClipboardPending option
+      frameCopyRetry: (string * string) option
       attachmentRead: AttachmentRead option
       terminal: UiInteractionState
       editors: Map<EditorKey, TextEditor>
@@ -991,6 +1005,7 @@ module TerminalInteractionState =
     let empty =
         { backtrackPrimed = false
           clipboardPending = None
+          frameCopyRetry = None
           attachmentRead = None
           terminal = UiInteractionState.Empty
           editors = Map.empty
@@ -1098,6 +1113,7 @@ type ClientEvent =
     /// Local paths found for a reference query, relative to the conversation's working directory.
     | PathsFound of id: string * paths: string list
     | PathPickerRead of id: string * Result<PathPickerReadResult, string>
+    | FrameCopyRetryChanged of (string * string) option
     | ClipboardBusy of target: string
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
@@ -1118,6 +1134,7 @@ type ClientEffect =
     | ReadPathPicker of id: string * PathPickerRead
     | Send of Request
     | Copy of target: string * text: string
+    | CopyFrameText of text: string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
     | OpenExternalEditor of ExternalEditTarget * baseVersion: int64 * initialText: string * extension: string
     | ReadAttachment of id: string
@@ -1132,7 +1149,8 @@ type ClientEffect =
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
     | SavePreferences of operation: string * preferences: ClientPreferences
     | ApplyAvatar of AvatarOptions option
-    | ApplyCompanion of previous: CompanionOptions * next: CompanionOptions
+    | RefreshAvatarOptions of AvatarOptions
+    | ReloadCompanionPacks
     | Quit
     | QuitAgent of closeWindow: bool
 

@@ -182,27 +182,32 @@ type SettingField =
 type AvatarSettingField =
     | Model
     | Display
+    | Color
 
     member this.key =
         match this with
         | AvatarSettingField.Model -> "model"
         | AvatarSettingField.Display -> "display"
+        | AvatarSettingField.Color -> "color"
 
     member this.label =
         match this with
         | AvatarSettingField.Model -> "Model"
         | AvatarSettingField.Display -> "Display"
+        | AvatarSettingField.Color -> "Color"
 
 [<RequireQualifiedAccess>]
 type CompanionSettingField =
     | Character
     | Display
+    | Color
     | Emotes
 
     member this.key =
         match this with
         | CompanionSettingField.Character -> "character"
         | CompanionSettingField.Display -> "display"
+        | CompanionSettingField.Color -> "color"
         | CompanionSettingField.Emotes -> "emotes"
 
 [<RequireQualifiedAccess>]
@@ -462,7 +467,7 @@ type PanelField =
         match this with
         | PanelField.Session SettingField.Provider
         | PanelField.Default SettingField.Provider
-        | PanelField.Avatar AvatarSettingField.Display
+        | PanelField.Avatar(AvatarSettingField.Display | AvatarSettingField.Color)
         | PanelField.Companion _
         | PanelField.Notifications -> true
         | _ -> false
@@ -600,6 +605,24 @@ type OmniControl =
 
 [<RequireQualifiedAccess>]
 type PanelButton =
+    | StepChoice of DetailFieldId * direction: int
+    | Compact
+    | BrowseTools
+    | FollowUp
+    | VisitAttention
+    | ManageChannel
+    | Coordinator
+    | MuteMember
+    | TriggerMember
+    | RemoveMember
+    | Fork
+    | Submit
+    | SubmitAnswer of session: string * question: string
+    | PathBack
+    | PathForward
+    | CopyPath
+    | CopySessionId
+    | CopyModelId
     | Save
     | EditExternal
     | EditExternalField of DetailFieldId
@@ -620,9 +643,9 @@ type PanelButton =
     | AddMember
     | MemberSource of ChannelMemberSource
     | OpenChannel
-    | StepWaitingMember of direction: int
-    | OpenMemberSession
-    | CancelMemberTurn
+    | StepWaitingMember of session: string * direction: int
+    | OpenMemberSession of session: string
+    | CancelMemberTurn of session: string
     | RefreshMetadata
     | CloseSession
     | MoreResults
@@ -657,6 +680,25 @@ type PanelButton =
 
     member this.key =
         match this with
+        | PanelButton.StepChoice(field, direction) ->
+            "detail:choice:" + field.key + (if direction < 0 then ":previous" else ":next")
+        | PanelButton.Compact -> "compact"
+        | PanelButton.BrowseTools -> "browse-tools"
+        | PanelButton.FollowUp -> "follow-up"
+        | PanelButton.VisitAttention -> "visit-attention"
+        | PanelButton.ManageChannel -> "manage-channel"
+        | PanelButton.Coordinator -> "member-coordinator"
+        | PanelButton.MuteMember -> "member-mute"
+        | PanelButton.TriggerMember -> "member-trigger"
+        | PanelButton.RemoveMember -> "member-remove"
+        | PanelButton.Fork -> "fork"
+        | PanelButton.Submit -> "submit"
+        | PanelButton.SubmitAnswer(session, question) -> "submit-answer:" + session + ":" + question
+        | PanelButton.PathBack -> "path-back"
+        | PanelButton.PathForward -> "path-forward"
+        | PanelButton.CopyPath -> "copy-path"
+        | PanelButton.CopySessionId -> "copy-session-id"
+        | PanelButton.CopyModelId -> "copy-model-id"
         | PanelButton.Save -> "detail:save"
         | PanelButton.EditExternal -> "detail:external-editor"
         | PanelButton.EditExternalField field -> "detail:external-editor:" + field.key
@@ -681,13 +723,14 @@ type PanelButton =
         | PanelButton.AddMember -> "detail:add-member"
         | PanelButton.MemberSource source -> "detail:source:" + source.key
         | PanelButton.OpenChannel -> "detail:open-channel"
-        | PanelButton.StepWaitingMember direction ->
-            if direction < 0 then
-                "detail:previous-member"
-            else
-                "detail:next-member"
-        | PanelButton.OpenMemberSession -> "detail:open-member-session"
-        | PanelButton.CancelMemberTurn -> "detail:cancel-member-turn"
+        | PanelButton.StepWaitingMember(session, direction) ->
+            (if direction < 0 then
+                 "detail:previous-member:"
+             else
+                 "detail:next-member:")
+            + session
+        | PanelButton.OpenMemberSession session -> "detail:open-member-session:" + session
+        | PanelButton.CancelMemberTurn session -> "detail:cancel-member-turn:" + session
         | PanelButton.RefreshMetadata -> "refresh-metadata"
         | PanelButton.CloseSession -> "close-session"
         | PanelButton.MoreResults -> "more-results"

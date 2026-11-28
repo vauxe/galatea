@@ -263,89 +263,138 @@ module internal WorkerProcess =
                 compressedStream.Dispose()
                 pngStream.Dispose()
 
-    let internal tintGraphics columns rows (scrims: GraphicsScrim list) width height (samples: uint32 array) =
-        for scrim in scrims do
-            let x0 = scrim.Column * width / columns
-            let x1 = (scrim.Column + scrim.Columns) * width / columns
-            let y0 = scrim.Row * height / rows
-            let y1 = (scrim.Row + scrim.Rows) * height / rows
-            let struct (r, g, b) = scrim.Tint
+    type private GraphicsTintScratch() =
+        let red = Array.zeroCreate<uint32> 256
+        let green = Array.zeroCreate<uint32> 256
+        let blue = Array.zeroCreate<uint32> 256
 
-            let blend tint shift =
-                Array.init 256 (fun channel ->
-                    uint32 (Math.Round(float channel * (1. - scrim.Amount) + float tint * scrim.Amount))
-                    <<< shift)
+        member _.Apply columns rows (scrims: GraphicsScrim list) width height (samples: uint32 array) =
+            for scrim in scrims do
+                let x0 = scrim.Column * width / columns
+                let x1 = (scrim.Column + scrim.Columns) * width / columns
+                let y0 = scrim.Row * height / rows
+                let y1 = (scrim.Row + scrim.Rows) * height / rows
+                let struct (r, g, b) = scrim.Tint
+                let amount = scrim.Amount
 
-            let red, green, blue = blend r 0, blend g 8, blend b 16
+                let redTint, greenTint, blueTint =
+                    float r * amount, float g * amount, float b * amount
 
-            for y = y0 to y1 - 1 do
-                for x = x0 to x1 - 1 do
-                    let i = (y * width + x) * 2
-                    let word = samples[i]
+                for channel = 0 to 255 do
+                    let source = float channel * (1. - amount)
+                    red[channel] <- uint32 (Math.Round(source + redTint))
+                    green[channel] <- uint32 (Math.Round(source + greenTint)) <<< 8
+                    blue[channel] <- uint32 (Math.Round(source + blueTint)) <<< 16
 
-                    samples[i] <-
-                        (word &&& 0xff000000u)
-                        ||| red[int (byte word)]
-                        ||| green[int (byte (word >>> 8))]
-                        ||| blue[int (byte (word >>> 16))]
+                for y = y0 to y1 - 1 do
+                    for x = x0 to x1 - 1 do
+                        let i = (y * width + x) * 2
+                        let word = samples[i]
+
+                        samples[i] <-
+                            (word &&& 0xff000000u)
+                            ||| red[int (byte word)]
+                            ||| green[int (byte (word >>> 8))]
+                            ||| blue[int (byte (word >>> 16))]
+
+    let internal tintGraphics columns rows scrims width height samples =
+        GraphicsTintScratch().Apply columns rows scrims width height samples
+
+    type internal GraphicsEncoder() =
+        let tint = GraphicsTintScratch()
+        let mutable key: struct (int * int * GraphicsFormat) voption = ValueNone
+        let mutable rgb = Array.empty<uint32>
+        let mutable payload = Array.empty<byte>
+        let mutable payloadLength = 0
+
+        member _.Encode columns rows scrims format encode width height (samples: uint32 array) =
+            tint.Apply columns rows scrims width height samples
+
+            let count = width * height
+
+            let mutable same =
+                match key with
+                | ValueSome(struct (w, h, f)) -> w = width && h = height && f = format
+                | ValueNone -> false
+
+            let mutable i = 0
+
+            while same && i < count do
+                same <- rgb[i] = (samples[i * 2] &&& 0x00ffffffu)
+                i <- i + 1
+
+            if same then
+                let bytes = ArrayPool<byte>.Shared.Rent payloadLength
+                payload.AsSpan(0, payloadLength).CopyTo(bytes.AsSpan())
+                struct (bytes, payloadLength)
+            else
+                let struct (bytes: byte array, length: int) = encode width height samples
+
+                try
+                    let nextRgb = if rgb.Length < count then Array.zeroCreate count else rgb
+
+                    let nextPayload =
+                        if payload.Length < length then
+                            Array.zeroCreate length
+                        else
+                            payload
+
+                    for pixel = 0 to count - 1 do
+                        nextRgb[pixel] <- samples[pixel * 2] &&& 0x00ffffffu
+
+                    bytes.AsSpan(0, length).CopyTo(nextPayload.AsSpan())
+                    rgb <- nextRgb
+                    payload <- nextPayload
+                    payloadLength <- length
+                    key <- ValueSome(struct (width, height, format))
+                    struct (bytes, length)
+                with _ ->
+                    ArrayPool<byte>.Shared.Return bytes
+                    reraise ()
 
     let private create options =
         let model = Model.load options.Model
         let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
         let pngScratch = new PngScratch()
         let sixelEncoder = SixelCodec.Encoder()
+        let graphics = GraphicsEncoder()
 
         let renderer =
-            new StageRenderer.Renderer(
-                model,
-                motionProfile = "authored",
-                glyphMode = AvatarGlyphMode.Full,
-                bounds = bounds
-            )
+            new StageRenderer.Renderer(model, motionProfile = "authored", bounds = bounds)
 
         { new IWorkerRenderer with
             member _.Camera =
                 { Description = renderer.Description
+                  IsSoftware = renderer.IsSoftware
                   Face = face
                   Height = model.Height
                   Bounds = bounds }
 
             member _.Render(state, columns, rows, cellPixelWidth, cellPixelHeight, scrims) =
-                let encode encoder width height samples =
-                    tintGraphics columns rows scrims width height samples
-                    encoder width height samples
+                let encode = graphics.Encode columns rows scrims
 
                 match state.Mode with
                 | AvatarRenderMode.Graphics ->
-                    renderer.SetGlyphMode AvatarGlyphMode.Full
-
                     renderer.RenderGraphicsFrame(
                         state,
                         columns,
                         rows,
                         cellPixelWidth,
                         cellPixelHeight,
-                        encode pngScratch.EncodeUtf8,
+                        encode GraphicsFormat.KittyPng pngScratch.EncodeUtf8,
                         graphicsFormat = GraphicsFormat.KittyPng
                     )
                 | AvatarRenderMode.Sixel ->
-                    renderer.SetGlyphMode AvatarGlyphMode.Full
-
                     renderer.RenderGraphicsFrame(
                         state,
                         columns,
                         rows,
                         cellPixelWidth,
                         cellPixelHeight,
-                        encode sixelEncoder.EncodeUtf8,
+                        encode GraphicsFormat.SixelDcs sixelEncoder.EncodeUtf8,
                         graphicsFormat = GraphicsFormat.SixelDcs
                     )
-                | AvatarRenderMode.Braille ->
-                    renderer.SetGlyphMode AvatarGlyphMode.Braille
-                    renderer.RenderFrame(state, columns, rows)
-                | AvatarRenderMode.Full ->
-                    renderer.SetGlyphMode AvatarGlyphMode.Full
-                    renderer.RenderFrame(state, columns, rows)
+                | AvatarRenderMode.Cell _ -> renderer.RenderFrame(state, columns, rows)
 
             member _.Dispose() =
                 (pngScratch :> IDisposable).Dispose()
@@ -360,6 +409,7 @@ module internal WorkerProcess =
 type internal IAvatarRenderer =
     inherit IDisposable
     abstract Description: string
+    abstract IsSoftware: bool
     abstract ModelHeight: float32
     abstract Render: FrameRequest * CancellationToken -> Task<CellFrame>
     abstract Pan: int * int * int * int * SceneState -> SceneState
@@ -529,6 +579,8 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         |> Option.map _.Description
         |> Option.defaultValue "Starting renderer"
 
+    member _.IsSoftware = Volatile.Read(&metadata) |> Option.exists _.IsSoftware
+
     member _.ModelHeight =
         Volatile.Read(&metadata) |> Option.map _.Height |> Option.defaultValue 0.f
 
@@ -596,6 +648,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     interface IAvatarRenderer with
         member this.Description = this.Description
+        member this.IsSoftware = this.IsSoftware
         member this.ModelHeight = this.ModelHeight
         member this.Render(request, token) = this.Render(request, token)
         member this.Pan(width, height, dx, dy, state) = this.Pan(width, height, dx, dy, state)

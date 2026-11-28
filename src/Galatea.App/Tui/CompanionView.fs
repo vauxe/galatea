@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Threading
 open System.Threading.Tasks
@@ -9,10 +10,20 @@ open Galatea.Terminal
 
 /// The UI loop owns discovery, director state, and all renderer access.
 type internal CompanionView
-    (companionsDirectory: string option, invalidate: unit -> unit, ?inactivitySleepSeconds: float) =
-    let renderer = new CompanionRenderer()
+    (
+        companionsDirectory: string option,
+        invalidate: unit -> unit,
+        ?inactivitySleepSeconds: float,
+        ?glyphAtlas: Lazy<GlyphFitter.Template array>
+    ) =
+    let renderer =
+        new CompanionRenderer(64, defaultArg glyphAtlas CompanionEncoder.packagedAtlas)
+
     let clock = AnimationClock()
-    let sleepSeconds = defaultArg inactivitySleepSeconds 30.
+
+    let sleepSeconds =
+        defaultArg inactivitySleepSeconds AvatarDirector.defaultSleepSeconds
+
     let mutable packs = []
     let mutable errors = []
     let mutable tracker = AvatarDirectorBridge.initial
@@ -22,15 +33,27 @@ type internal CompanionView
     let mutable options = CompanionOptions.defaults
     let mutable columns, rows = 0, 0
     let mutable cellWidth, cellHeight = 8, 16
-    let mutable scrims: GraphicsScrim list = []
     let mutable image: TerminalFrame.Image option = None
     let mutable clickRevision = 0
     let mutable lastActive = 0.
+    let mutable activeUi = false
     let mutable wakeup: CancellationTokenSource option = None
     let mutable disposed = false
     let wakeupGate = obj ()
     let mutable faulted = Set.empty
+    let mutable charsUnavailable = false
     let mutable notice: string option = None
+
+    let supportsDisplay mode =
+        mode <> CellDisplay.Chars || not charsUnavailable
+
+    let canRender width height (avatar: AvatarInteraction) =
+        match avatar.display with
+        | StageDisplay.Companion mode ->
+            selected.IsSome
+            && supportsDisplay mode
+            && CompanionRenderer.shouldRender width height
+        | StageDisplay.Pmx _ -> false
 
     let cancelWakeup () =
         lock wakeupGate (fun () ->
@@ -48,72 +71,66 @@ type internal CompanionView
             |> Option.defaultValue ([], [])
 
         packs <- discovered
+        faulted <- Set.intersect faulted (discovered |> Seq.map (fun pack -> pack.Id, pack.AssetRevision) |> Set.ofSeq)
         errors <- problems
         image <- None
 
     do reload ()
 
-    let schedule (input: DirectorInput) (value: DirectorOutput) mode =
+    let schedule (input: DirectorInput) (value: DirectorOutput) =
         cancelWakeup ()
 
-        if not clock.Paused then
-            let now = input.NowSeconds
+        let now = input.NowSeconds
 
-            let transitionDuration =
-                match value.Transition with
-                | TransitionCurve.FaceDissolve duration -> duration
-                | TransitionCurve.KineticBounce
-                | TransitionCurve.KineticTremble ->
-                    if mode = AvatarRenderMode.Graphics || mode = AvatarRenderMode.Sixel then
-                        0.15
-                    else
-                        0.
-                | TransitionCurve.KineticSink ->
-                    if mode = AvatarRenderMode.Graphics || mode = AvatarRenderMode.Sixel then
-                        0.18
-                    else
-                        0.
-                | TransitionCurve.KineticSettle ->
-                    if mode = AvatarRenderMode.Graphics || mode = AvatarRenderMode.Sixel then
-                        0.11
-                    else
-                        0.
-                | TransitionCurve.SnappyCut -> 0.
+        let transitionDuration =
+            match value.Transition with
+            | TransitionCurve.FaceDissolve duration -> duration
+            | TransitionCurve.PoseCut _
+            | TransitionCurve.SnappyCut -> 0.
 
-            let deadlines =
-                [ if now < value.TransitionStartedAt + transitionDuration then
-                      yield min (now + 0.04) (value.TransitionStartedAt + transitionDuration)
-                  if value.Pose <> PoseSlot.Doze && not value.DeepConcentration then
-                      let cycle = floor (now / 4.2)
+        let deadlines =
+            [ if now < value.TransitionStartedAt + transitionDuration then
+                  yield min (now + 0.04) (value.TransitionStartedAt + transitionDuration)
+              if value.Pose <> PoseSlot.Doze && not value.DeepConcentration then
+                  let cycle = floor (now / 4.2)
 
-                      for offset in [ 0.25; 0.30; 0.41; 0.46; 3.8; 3.85; 3.96; 4.01; 4.2 ] do
-                          if (offset >= 3.8 || int64 cycle % 4L = 3L) && cycle * 4.2 + offset > now + 0.001 then
-                              yield cycle * 4.2 + offset
-                  yield! AvatarDirector.nextWakeup input director |> Option.toList ]
+                  for offset in [ 0.25; 0.30; 0.41; 0.46; 3.8; 3.85; 3.96; 4.01; 4.2 ] do
+                      if (offset >= 3.8 || int64 cycle % 4L = 3L) && cycle * 4.2 + offset > now + 0.001 then
+                          yield cycle * 4.2 + offset
+              yield! AvatarDirector.nextWakeup input director |> Option.toList ]
 
-            match
-                deadlines
-                |> List.filter (fun deadline -> deadline > now + 0.001)
-                |> List.sort
-                |> List.tryHead
-            with
-            | None -> ()
-            | Some deadline ->
-                let source = new CancellationTokenSource()
-                let token = source.Token
-                wakeup <- Some source
+        match
+            deadlines
+            |> List.filter (fun deadline -> deadline > now)
+            |> List.sort
+            |> List.tryHead
+        with
+        | None -> ()
+        | Some deadline ->
+            let source = new CancellationTokenSource()
+            let token = source.Token
+            let timeline = clock.Snapshot
+            wakeup <- Some source
 
-                task {
-                    try
-                        do! Task.Delay(TimeSpan.FromSeconds(max 0.001 (deadline - now)), token)
+            task {
+                try
+                    let remaining () =
+                        deadline - timeline.At(Stopwatch.GetTimestamp())
 
-                        lock wakeupGate (fun () ->
-                            if not token.IsCancellationRequested then
-                                invalidate ())
-                    with :? OperationCanceledException when token.IsCancellationRequested ->
-                        ()
-                }
-                |> ignore
+                    // Re-arm only when the timer fires ahead of the monotonic deadline.
+                    let mutable delay = remaining ()
+
+                    while delay > 0. do
+                        do! Task.Delay(TimeSpan.FromMilliseconds(ceil (delay * 1000.)), token)
+                        delay <- remaining ()
+
+                    lock wakeupGate (fun () ->
+                        if not token.IsCancellationRequested then
+                            invalidate ())
+                with :? OperationCanceledException when token.IsCancellationRequested ->
+                    ()
+            }
+            |> ignore
 
     member _.BeforeFrame() =
         let pending = notice
@@ -131,7 +148,6 @@ type internal CompanionView
 
     member _.Suspend() =
         cancelWakeup ()
-        clock.Paused <- true
         image <- None
 
     member _.ReloadPacks() =
@@ -152,20 +168,9 @@ type internal CompanionView
     member _.NotifyUserActivity() = lastActive <- clock.Time
 
     member this.Publish(width, height, avatar: AvatarInteraction, snapshot: ClientSnapshot) =
-        if columns <> width || rows <> height then
-            scrims <- []
-
         columns <- width
         rows <- height
         options <- snapshot.preferences.companion
-
-        if tracker.Surface <> Some snapshot.active then
-            tracker <- AvatarDirectorBridge.initial
-            director <- AvatarDirector.initial
-            output <- None
-            image <- None
-            clickRevision <- 0
-            lastActive <- clock.Time
 
         selected <-
             if snapshot.preferences.avatar.IsSome then
@@ -173,51 +178,40 @@ type internal CompanionView
             else
                 this.Resolve snapshot
 
-        if selected.IsNone || not (CompanionRenderer.shouldRender columns rows) then
+        let now = clock.Time
+
+        if tracker.Surface.IsNone then
+            lastActive <- now
+
+        let observation, nextTracker =
+            AvatarDirectorBridge.observe now clickRevision (now - lastActive) sleepSeconds snapshot tracker
+
+        if tracker.Surface <> nextTracker.Surface || tracker.Session <> nextTracker.Session then
+            clickRevision <- 0
+            image <- None
+
+        let active = AvatarDirector.isActive observation
+
+        if active || activeUi then
+            lastActive <- now
+
+        activeUi <- active
+
+        let input =
+            { observation with
+                ClickRevision = clickRevision
+                InactivitySeconds = now - lastActive }
+
+        let value, next = AvatarDirectorBridge.step input tracker nextTracker director
+        tracker <- nextTracker
+        director <- next
+        output <- Some value
+
+        if canRender width height avatar then
+            schedule input value
+        else
             cancelWakeup ()
             image <- None
-            clock.Paused <- true
-        else
-            clock.Paused <- avatar.paused || not snapshot.windowFocused
-            let now = clock.Time
-
-            let input, nextTracker =
-                AvatarDirectorBridge.observe now clickRevision (max 0. (now - lastActive)) sleepSeconds snapshot tracker
-
-            let active =
-                input.IsThinking
-                || input.IsRunningTool
-                || input.IsStreaming
-                || input.HasQuestion
-                || input.HasSetupPrompt
-                || input.IsTypingComposer
-                || input.IsBrowsingPanel
-
-            if active then
-                lastActive <- now
-
-            let input =
-                { input with
-                    InactivitySeconds = if active then 0. else input.InactivitySeconds }
-
-            let input =
-                if avatar.uiHidden then
-                    { input with
-                        IsTypingComposer = false
-                        IsBrowsingPanel = false }
-                else
-                    input
-
-            let value, next = AvatarDirectorBridge.step input tracker nextTracker director
-            tracker <- nextTracker
-            director <- next
-            output <- Some value
-            schedule input value avatar.mode
-
-    member _.PublishScrims(width, height, drawnScrims) =
-        if width = columns && height = rows && scrims <> drawnScrims then
-            scrims <- drawnScrims
-            invalidate ()
 
     member _.Poke(column, row) =
         match image with
@@ -228,17 +222,24 @@ type internal CompanionView
             true
         | _ -> false
 
-    member _.RenderBackdrop
+    member _.NextDisplay(mode: CellDisplay) =
+        if supportsDisplay mode.Next then
+            mode.Next
+        else
+            mode.Next.Next
+
+    member _.CanRenderBackdrop(width, height, avatar) = canRender width height avatar
+
+    member this.RenderBackdrop
         (width, height, avatar: AvatarInteraction, dispatch: ClientAction -> unit, palette: TerminalPalette)
         =
-        match selected, output with
-        | Some pack, Some value when width = columns && height = rows && CompanionRenderer.shouldRender width height ->
-            let motion = AvatarDirector.evaluateMotion clock.Time avatar.mode value
+        match selected, output, avatar.display with
+        | Some pack, Some value, StageDisplay.Companion mode when
+            width = columns && height = rows && canRender width height avatar
+            ->
+            let progress, previousFace = AvatarDirector.faceDissolve clock.Time value
 
-            let backdrop =
-                match palette.RecessedWell with
-                | Rgb(r, g, b) -> struct (r, g, b)
-                | _ -> struct (7uy, 11uy, 16uy)
+            let struct (backdrop, foreground) = TerminalTheme.stageColors palette
 
             let rendered =
                 try
@@ -246,30 +247,33 @@ type internal CompanionView
                         { Pack = pack
                           Pose = value.Pose
                           FaceKey = value.FaceKey
-                          PreviousFaceKey = motion.PreviousFaceKey
-                          DissolveProgress = motion.DissolveProgress
+                          PreviousFaceKey = previousFace
+                          DissolveProgress = progress
                           Emote = value.Emote
                           EmotesEnabled = options.Emotes
-                          OffsetX = motion.OffsetX
-                          OffsetY = motion.OffsetY
                           Columns = width
                           Rows = height
                           CellPixelWidth = cellWidth
                           CellPixelHeight = cellHeight
-                          Mode = avatar.mode
+                          Mode = mode
+                          Color = avatar.color
                           BackdropColor = backdrop
-                          Scrims =
-                            if avatar.mode = AvatarRenderMode.Graphics || avatar.mode = AvatarRenderMode.Sixel then
-                                scrims
-                            else
-                                [] }
+                          ForegroundColor = foreground }
                     |> Some
-                with (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
+                with
+                | CompanionAtlasUnavailable message ->
+                    image <- None
+
+                    charsUnavailable <- true
+                    cancelWakeup ()
+                    notice <- Some message
+                    invalidate ()
+                    None
+                | (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
                     faulted <- faulted.Add(pack.Id, pack.AssetRevision)
                     selected <- None
                     image <- None
                     cancelWakeup ()
-                    clock.Paused <- true
                     notice <- Some($"Companion disabled (%s{pack.Id}): %s{error.Message}")
                     invalidate ()
                     None
@@ -277,33 +281,27 @@ type internal CompanionView
             rendered
             |> Option.map (fun frame ->
                 image <- Some frame
-                let act action = dispatch (ClientAction.Avatar action)
 
                 Ui.canvas
                     { Measure = fun _ -> height
                       Focusable = avatar.uiHidden
-                      Draw = fun painter -> frame.Draw(painter, enableGraphics = frame.GraphicsPayload.IsSome) }
+                      Draw = fun painter -> frame.Draw(painter, enableGraphics = false) }
+                |> Ui.noSelect
                 |> Ui.key AvatarControl.Stage.key
                 |> Ui.inRegion FocusRegion.Avatar
                 |> Ui.fill
                 |> Ui.bind (fun bindings ->
                     if avatar.uiHidden then
-                        bindings.Bind(KeyPress.Of Key.Space, fun () -> act AvatarAction.TogglePause)
-                        bindings.Bind(KeyPress.Of Key.Enter, fun () -> act (AvatarAction.SetUiHidden false))
-
-                        bindings.Text <-
-                            Some(fun text ->
-                                if text = ClientKeys.avatarDisplayText then
-                                    act AvatarAction.CycleRenderMode
-                                else
-                                    dispatch (ClientAction.TypeComposerText text)
-
-                                true)
-
-                        bindings.Paste <-
-                            Some(fun text ->
-                                dispatch (ClientAction.PasteComposerText text)
-                                true)
+                        TerminalKeys.configureStage
+                            bindings
+                            (fun () ->
+                                dispatch (
+                                    ClientAction.EditStagePreferences(
+                                        StagePreferenceEdit.SetCompanionDisplay(this.NextDisplay mode)
+                                    )
+                                ))
+                            (fun () -> dispatch (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor))
+                            None
 
                     bindings.Click <-
                         Some(fun args ->
@@ -312,15 +310,19 @@ type internal CompanionView
                             if material >= 0 then
                                 clickRevision <- clickRevision + 1
                                 lastActive <- clock.Time
-                                invalidate ())))
-        | _ -> None
+                                invalidate ()
+                            elif not avatar.uiHidden then
+                                dispatch (ClientAction.FocusRegion FocusRegion.Composer))))
+        | _ ->
+            image <- None
+            None
 
     member _.RenderDiagnostics(avatar: AvatarInteraction, palette: TerminalPalette) =
-        match selected, output with
-        | Some pack, Some value when avatar.diagnostics && not avatar.uiHidden ->
+        match selected, output, avatar.display with
+        | Some pack, Some value, StageDisplay.Companion mode when avatar.diagnostics && not avatar.uiHidden ->
             [ sprintf "GALATEA / COMPANION · %s" pack.Id
               sprintf "%A / %A / %A" value.Pose value.Emotion value.Gaze
-              sprintf "%A · cache %d hits / %d misses" avatar.mode renderer.CacheHits renderer.CacheMisses ]
+              sprintf "%A · cache %d hits / %d misses" mode renderer.CacheHits renderer.CacheMisses ]
             |> List.map (fun line -> [ Ui.span line (TerminalTheme.foreground palette.Muted) ])
             |> Ui.spans Ellipsis
             |> Ui.fixedWidth 60

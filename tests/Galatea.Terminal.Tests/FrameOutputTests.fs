@@ -128,7 +128,33 @@ let tests =
         "frame output"
         [ testList
               "unit"
-              [ testCase "only true grapheme continuations join an adjacent terminal cell"
+              [ testCase "selection metadata stays off the wire while the highlight uses ordinary style diffs"
+                <| fun () ->
+                    let plain = written 8 1 [ 0, 0, "中abcd", Style.Default ]
+                    let marked = written 8 1 [ 0, 0, "中abcd", Style.Default ]
+                    marked.MarkNoSelect(5, 0, 1, 1)
+                    marked.MarkSoftWrap(4, 0, 0, 1)
+                    let before = frame plain ValueNone
+                    let metadata = frame marked ValueNone
+                    Expect.equal (FrameOutput.render full (ValueSome before) metadata) "" "metadata emits no bytes"
+
+                    let snapshot = CellSelection.Snapshot marked
+
+                    snapshot.Highlight(
+                        marked,
+                        struct (1, 0),
+                        struct (5, 0),
+                        Style.withAttributes TextAttributes.Reverse
+                    )
+
+                    let screen = Screen(8, 1)
+                    screen.Apply(FrameOutput.render full ValueNone before)
+                    screen.Apply(FrameOutput.render full (ValueSome before) metadata)
+                    Expect.equal screen[0, 0].Style.Attributes TextAttributes.Reverse "the wide glyph is styled"
+                    Expect.equal screen[4, 0].Style.Attributes TextAttributes.Reverse "selected foreground is styled"
+                    Expect.equal screen[5, 0].Style.Attributes TextAttributes.None "excluded foreground keeps its style"
+
+                testCase "only true grapheme continuations join an adjacent terminal cell"
                 <| fun () ->
                     for text in [ "⠿"; "═"; "界"; "a" ] do
                         Expect.isFalse (FrameOutput.joins "e" text) text

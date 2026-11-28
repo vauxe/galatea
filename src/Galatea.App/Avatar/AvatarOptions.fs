@@ -9,18 +9,19 @@ open Galatea.App.Common
 [<RequireQualifiedAccess>]
 type AvatarDisplay =
     | Auto
-    | Chars
-    | Braille
+    | Cell of CellDisplay
     | Kitty
     | Sixel
 
 type AvatarOptions =
     { Model: string
-      Display: AvatarDisplay }
+      Display: AvatarDisplay
+      Color: StageColor }
 
 type AvatarDto =
     { model: string
-      display: string option }
+      display: string option
+      color: string option }
 
 module AvatarOptions =
     open ResultWorkflow
@@ -46,22 +47,25 @@ module AvatarOptions =
             return options
         }
 
-    let parseDisplay (value: string) =
-        match value.ToLowerInvariant() with
-        | "auto" -> Ok AvatarDisplay.Auto
-        | "chars" -> Ok AvatarDisplay.Chars
-        | "braille" -> Ok AvatarDisplay.Braille
-        | "kitty" -> Ok AvatarDisplay.Kitty
-        | "sixel" -> Ok AvatarDisplay.Sixel
-        | _ -> Error "display: Use auto, chars, braille, kitty, or sixel."
+    let displays =
+        [ AvatarDisplay.Auto
+          yield! CellDisplay.Ordered |> List.map AvatarDisplay.Cell
+          AvatarDisplay.Kitty
+          AvatarDisplay.Sixel ]
 
     let displayKey =
         function
         | AvatarDisplay.Auto -> "auto"
-        | AvatarDisplay.Chars -> "chars"
-        | AvatarDisplay.Braille -> "braille"
+        | AvatarDisplay.Cell display -> display.Key
         | AvatarDisplay.Kitty -> "kitty"
         | AvatarDisplay.Sixel -> "sixel"
+
+    let parseDisplay (value: string) =
+        let key = value.ToLowerInvariant()
+
+        displays
+        |> List.tryFind (fun display -> displayKey display = key)
+        |> ofOption "display: Use auto, chars, pixel, braille, kitty, or sixel."
 
     /// Parses the `avatar` preference. Null means no avatar.
     let tryParse (value: JsonElement) =
@@ -73,7 +77,13 @@ module AvatarOptions =
                 let! dto = StrictJson.decodeElement<AvatarDto> value
                 let! display = parseDisplay (defaultArg dto.display "auto")
 
-                let! valid = tryValidate { Model = dto.model; Display = display }
+                let! color = StageColor.Parse(defaultArg dto.color StageColor.Color.Key)
+
+                let! valid =
+                    tryValidate
+                        { Model = dto.model
+                          Display = display
+                          Color = color }
 
                 return Some valid
             }
@@ -91,6 +101,11 @@ module AvatarOptions =
                   display =
                     match options.Display with
                     | AvatarDisplay.Auto -> None
-                    | display -> Some(displayKey display) }
+                    | display -> Some(displayKey display)
+                  color =
+                    if options.Color = StageColor.Color then
+                        None
+                    else
+                        Some options.Color.Key }
 
             JsonSerializer.SerializeToElement(dto, jsonOptions)

@@ -76,6 +76,53 @@ let tests =
                         | _ -> failtest "Unexpected input"
                     }
 
+                testCase "remote markers preserve graphics independently of multiplexing"
+                <| fun () ->
+                    let probed =
+                        { TerminalCapabilities.Unknown with
+                            KittyGraphics = true
+                            Sixel = true }
+
+                    let resolve variables caps =
+                        TerminalCapabilities.withGraphics (Map.ofList variables).TryFind caps
+
+                    for name in [ "SSH_TTY"; "SSH_CONNECTION"; "SSH_CLIENT"; "MOSH_IP" ] do
+                        let remote = resolve [ name, "present" ] probed
+                        Expect.isTrue remote.RemoteSession name
+                        Expect.isFalse remote.Multiplexed "direct connection"
+                        Expect.isTrue (remote.KittyGraphics && remote.Sixel) "both probe replies survive direct SSH"
+
+                        for blank in [ ""; "  \t" ] do
+                            Expect.isFalse (resolve [ name, blank ] probed).RemoteSession "blank marker is absent"
+
+                    let hinted =
+                        resolve [ "SSH_TTY", "/dev/pts/1"; "TERM_PROGRAM", "WezTerm" ] TerminalCapabilities.Unknown
+
+                    Expect.isTrue (hinted.KittyGraphics && hinted.Sixel) "direct SSH also keeps environmental hints"
+
+                    let xterm = "TERM", "xterm-256color"
+
+                    let blank = resolve [ xterm; "TMUX", " "; "STY", "\t" ] probed
+                    Expect.isFalse blank.Multiplexed "blank markers are absent"
+                    Expect.isTrue (blank.KittyGraphics && blank.Sixel) "blank markers preserve both probe replies"
+
+                    for markers in
+                        [ [ xterm; "STY", "1234.session" ]
+                          [ xterm; "TMUX", "/tmp/tmux" ]
+                          [ "TERM", "screen-256color" ]
+                          [ "TERM", "tmux-256color" ] ] do
+                        for remote in [ false; true ] do
+                            let variables =
+                                [ yield! markers
+                                  if remote then
+                                      yield "SSH_CLIENT", "client" ]
+
+                            let caps = resolve variables probed
+                            Expect.equal caps.RemoteSession remote "SSH is independent of the multiplexer"
+                            Expect.isTrue caps.Multiplexed "tmux and screen are multiplexers"
+                            Expect.isFalse caps.KittyGraphics "multiplexers suppress Kitty"
+                            Expect.isFalse caps.Sixel "multiplexers suppress Sixel"
+
                 testCase "OSC 52 preserves UTF-8, multiplexing boundaries and byte limits"
                 <| fun () ->
                     let encode variables text =

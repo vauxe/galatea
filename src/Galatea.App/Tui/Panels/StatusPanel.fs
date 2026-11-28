@@ -263,12 +263,29 @@ module internal StatusPanel =
         let dispatch = renderDispatch frame
         let button = renderButton frame
 
+        let view = ClientState.conversation state
+
+        let copy control label value =
+            button control label (fun () -> dispatch (ClientAction.Copy value))
+
         let actions =
             [ for parent in ClientState.selectedSession state |> Option.bind _.parent |> Option.toList do
-                  button PanelButton.OpenParent "Open parent" (fun () ->
-                      dispatch (ClientAction.VisitSession(parent, SessionDestination.Panel PanelKind.Status)))
+                  yield
+                      button PanelButton.OpenParent "Open parent" (fun () ->
+                          dispatch (ClientAction.VisitSession(parent, SessionDestination.Panel PanelKind.Status)))
               if not state.connected then
-                  button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect) ]
+                  yield button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect)
+              if view.workdir <> "" then
+                  yield copy PanelButton.CopyPath "Copy full path" view.workdir
+              for id in Option.toList view.session do
+                  yield copy PanelButton.CopySessionId "Copy session ID" id
+              for id in
+                  Option.toList (
+                      ClientState.selectedSession state
+                      |> Option.map _.binding.model
+                      |> Option.orElse view.model
+                  ) do
+                  yield copy PanelButton.CopyModelId "Copy model ID" id ]
 
         let blocked =
             ClientState.selectedSession state

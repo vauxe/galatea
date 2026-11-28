@@ -77,6 +77,15 @@ module internal ContextPanel =
 
         Ui.spans Wrap [ spans ]
 
+    let private controls (frame: PanelRenderFrame) =
+        [ "C", PanelButton.Compact, "Compact", ClientAction.CompactContext None
+          "T", PanelButton.BrowseTools, "Tools", ClientAction.BrowseTools ]
+        |> List.filter (fun (_, _, _, action) -> (CommandAvailability.reason frame.state action).IsNone)
+
+    let bindControls frame (bindings: Bindings) =
+        for key, _, _, action in controls frame do
+            bindings.Bind(key, fun () -> renderDispatch frame action)
+
     let view (frame: PanelRenderFrame) breakdown =
         let counts rows =
             renderKvGrid frame (List.map (fun (label, count) -> label, plain (tokens count)) rows)
@@ -117,21 +126,10 @@ module internal ContextPanel =
                     "Cache write", plain (tokens value.spent.cache_write)
                     "Cache hit", plain (percent value.spent.cache_read value.spent.input) ]
 
-              let column frame title rows =
-                  Ui.vertical [ renderSectionHeader frame title; renderKvGrid frame rows ]
-
-              if frame.width >= 80 then
-                  let half = (frame.width - 2) / 2
-                  let narrow = { frame with width = half }
-
-                  yield
-                      Ui.horizontal
-                          [ column narrow "Breakdown" breakdown |> Ui.fixedWidth half
-                            Ui.text "" |> Ui.fixedWidth 2
-                            column narrow "Session spend" spend |> Ui.fixedWidth half ]
-              else
-                  yield column frame "Breakdown" breakdown
-                  yield column frame "Session spend" spend
+              yield renderSectionHeader frame "Breakdown"
+              yield renderKvGrid frame breakdown
+              yield renderSectionHeader frame "Session spend"
+              yield renderKvGrid frame spend
 
               for audit in Option.toList value.cache_audit do
                   yield
@@ -151,4 +149,13 @@ module internal ContextPanel =
                       counts (
                           value.top_consumers
                           |> List.map (fun consumer -> consumer.label, consumer.estimated_tokens)
-                      ) ]
+                      )
+
+          let actions = controls frame
+
+          if not actions.IsEmpty then
+              yield
+                  renderActions
+                      frame
+                      [ for _, button, label, action in actions ->
+                            renderButton frame button label (fun () -> renderDispatch frame action) ] ]

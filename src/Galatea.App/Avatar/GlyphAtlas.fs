@@ -6,11 +6,6 @@ open System.Globalization
 open System.IO
 open System.Text
 
-[<RequireQualifiedAccess>]
-type AvatarGlyphMode =
-    | Full
-    | Braille
-
 /// Bounded coverage data. Sampling coordinates are normalized to one terminal cell.
 module GlyphAtlas =
     [<Literal>]

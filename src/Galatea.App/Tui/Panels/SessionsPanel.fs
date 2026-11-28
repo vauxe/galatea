@@ -64,6 +64,52 @@ module internal SessionsPanel =
 
         let cursor = ClientState.sessionSearchCursor panel browser
 
+        let canAct = browser.deletion.IsNone
+
+        let delete (row: SessionListRow) =
+            dispatch (ClientAction.Detail(DetailAction.ConfirmSessionDelete row.id))
+
+        let visit (row: SessionListRow) destination =
+            dispatch (ClientAction.VisitSession(row.id, destination))
+
+        let followUp =
+            match ClientState.selectedSession state with
+            | Some { state = SessionRunState.Closed
+                     parent = Some parent
+                     session = child } when canAct ->
+                Some(fun () ->
+                    renderDispatchMany
+                        frame
+                        [ ClientAction.SelectSession parent
+                          ClientAction.AppendToComposer(parent, "Regarding child Session " + child + ": ") ])
+            | _ -> None
+
+        let toggleTree (row: SessionListRow) =
+            renderChangePage frame (PanelAction.ToggleExpandedSession row.id)
+
+        let more cursor () =
+            dispatch (ClientAction.SearchSessions(Some cursor))
+
+        let controls =
+            [ if canAct then
+                  match List.tryItem selected rows with
+                  | Some row when row.id <> "" ->
+                      yield renderButton frame PanelButton.Delete "Delete…" (fun () -> delete row)
+
+                      for destination in Option.toList (attentionDestination state sessionRows row.id) do
+                          yield
+                              renderButton frame PanelButton.VisitAttention "Inspect attention" (fun () ->
+                                  visit row destination)
+                  | _ -> ()
+
+                  for follow in Option.toList followUp do
+                      yield renderButton frame PanelButton.FollowUp "Follow up" follow
+
+                  for cursor in Option.toList cursor do
+                      yield renderButton frame PanelButton.MoreResults "More" (more cursor) ]
+
+        let actionBar = renderActions frame controls
+
         let confirmation =
             [ for deletion in Option.toList browser.deletion do
                   let id, label, warning =
@@ -94,11 +140,7 @@ module internal SessionsPanel =
                             renderButton frame PanelButton.CancelDelete "Cancel" (fun () ->
                                 dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
 
-        let listHeight =
-            max
-                1
-                (frame.height
-                 - (confirmation |> List.sumBy (fun row -> UiMeasure.height row frame.width)))
+        let listHeight = max 1 (frame.height - UiMeasure.height actionBar frame.width)
 
         let list =
             if rows.IsEmpty then
@@ -117,7 +159,7 @@ module internal SessionsPanel =
                       ValueColumns = []
                       SectionHeaders = Set.empty
                       Dividers = Set.empty
-                      ActivateOnClick = true
+                      ActivateOnClick = canAct
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey PanelListSlot.Main)
                       Selected = selected
@@ -134,6 +176,7 @@ module internal SessionsPanel =
                             |> List.tryItem index
                             |> Option.filter (fun row -> row.id <> "")
                             |> Option.iter (fun row -> dispatch (ClientAction.OpenBrowserSession(Some row.id, focused))) }
+                |> Ui.pointerRows (rows |> List.map (fun row -> Some row.id))
 
         [ yield
               list
@@ -154,45 +197,45 @@ module internal SessionsPanel =
                   let children expanded =
                       withRow (fun row ->
                           if row.hasChildren && browser.expandedSessions.Contains row.id <> expanded then
-                              renderChangePage frame (PanelAction.ToggleExpandedSession row.id))
+                              toggleTree row)
 
                   bindings.Bind(KeyPress.Of Key.Left, children false)
                   bindings.Bind(KeyPress.Of Key.Right, children true)
 
-                  bindings.Bind(
-                      "D",
-                      withRow (fun row -> dispatch (ClientAction.Detail(DetailAction.ConfirmSessionDelete row.id)))
-                  )
+                  bindings.ListClick <-
+                      Some(fun index args ->
+                          let row = rows[index]
+                          let marker = row.label.IndexOfAny([| '▾'; '▸' |])
+
+                          if
+                              canAct
+                              && row.hasChildren
+                              && args.LocalColumn = 2 + TextWidth.measure (row.label.Substring(0, marker))
+                          then
+                              toggleTree row
+                              true
+                          else
+                              false)
+
+                  bindings.Bind("D", withRow delete)
 
                   bindings.Bind(
                       "A",
-                      withRow (fun row ->
-                          attentionDestination state sessionRows row.id
-                          |> Option.iter (fun destination ->
-                              dispatch (ClientAction.VisitSession(row.id, destination))))
+                      withRow (fun row -> attentionDestination state sessionRows row.id |> Option.iter (visit row))
                   )
 
-                  bindings.Bind(
-                      "F",
-                      fun () ->
-                          match ClientState.selectedSession state with
-                          | Some { state = SessionRunState.Closed
-                                   parent = Some parent
-                                   session = child } when browser.deletion.IsNone ->
-                              renderDispatchMany
-                                  frame
-                                  [ ClientAction.SelectSession parent
-                                    ClientAction.AppendToComposer(parent, "Regarding child Session " + child + ": ") ]
-                          | _ -> ()
-                  )
+                  for follow in Option.toList followUp do
+                      bindings.Bind("F", follow)
 
                   bindListFilter frame PanelField.SessionQuery bindings
 
-                  if browser.deletion.IsNone then
+                  if canAct then
                       for cursor in Option.toList cursor do
-                          bindings.Bind("M", fun () -> dispatch (ClientAction.SearchSessions(Some cursor))))
+                          bindings.Bind("M", more cursor))
           if not confirmation.IsEmpty then
               yield Ui.vertical confirmation |> Ui.key (panel.name.key + ":actions")
+          elif not controls.IsEmpty then
+              yield actionBar
           yield
               renderMenuHint
                   frame

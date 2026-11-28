@@ -171,6 +171,23 @@ let tests =
                                 Modifiers = Modifiers.None } ]
                         "SGR mouse"
 
+                testCase "SGR no-button reports release while motion and horizontal wheel keep their actions"
+                <| fun () ->
+                    for code, button, action, modifiers in
+                        [ 3, NoButton, Release, Modifiers.None
+                          31, NoButton, Release, (Modifiers.Shift ||| Modifiers.Alt ||| Modifiers.Ctrl)
+                          35, NoButton, Move, Modifiers.None
+                          67, WheelRight, Press, Modifiers.None ] do
+                        Expect.equal
+                            (decode (sprintf "\u001b[<%d;5;10M" code))
+                            [ MouseInput
+                                  { Button = button
+                                    Action = action
+                                    Column = 4
+                                    Row = 9
+                                    Modifiers = modifiers } ]
+                            "uppercase SGR action"
+
                 testCase "bracketed paste is literal text, including escape bytes and split markers"
                 <| fun () ->
                     let content = "line 1\r\n\u001b[A 中文🙂 \u001b[201 not end"

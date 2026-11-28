@@ -87,6 +87,8 @@ let private frame width height dispatch state =
               copy = ignore
               currentReader = state.interaction.reader
               prepareReader = (fun _ _ -> ())
+              terminalLink = None
+              nextCompanionDisplay = fun display -> display.Next
               renderAvatar = None }
             state
 
@@ -197,9 +199,19 @@ let private firstLaunchJourney () =
 
                 (fun () ->
                     task {
+                        do! shown "Loading model settings"
+                        do! presentation.TabToMetric("conversation", lifetime.Token)
                         do! replyGet ()
                         do! shown "No model configured. …standing by."
+                        do! shown "◇ Galatea"
                         do! shown "! No model configured · Enter or /setup"
+                        do! presentation.WaitForFocusedMetric(ComposerControl.Editor.key, lifetime.Token)
+                        presentation.Push "\r"
+                        do! replyGet ()
+                        do! shown "◇ Quick setup"
+                        presentation.Push "\u001b"
+                        do! presentation.WaitForAbsent("◇ Quick setup", lifetime.Token)
+                        do! presentation.WaitForFocusedRegion(FocusRegion.Composer.key, lifetime.Token)
                         presentation.Push "/context\r"
                         do! shown "Send a message to inspect context usage."
 
@@ -460,6 +472,32 @@ let tests =
                     Expect.isTrue
                         (ClientState.modelUnconfigured modelOnly)
                         "a model ID without a provider is not a binding"
+
+                testCase "the unconfigured landing returns blank clicks to the composer and skips Tab until editing"
+                <| fun () ->
+                    let empty = initial ()
+                    let actions = ResizeArray<ClientAction>()
+
+                    let landing state =
+                        frame 80 24 actions.Add state |> snd |> find "conversation"
+
+                    let canvas = landing empty
+                    Expect.isFalse (UiLayout.isFocusable canvas.Element) "empty Enter stays with the composer"
+
+                    (configured canvas).Click.Value
+                        { Column = canvas.Bounds.X
+                          Row = canvas.Bounds.Y
+                          LocalColumn = 0
+                          LocalRow = 0
+                          Bounds = canvas.Bounds
+                          Button = MouseButton.Left
+                          Modifiers = Modifiers.None
+                          ClickCount = 1 }
+
+                    Expect.equal (List.ofSeq actions) [ ClientAction.FocusRegion FocusRegion.Composer ] "blank click"
+
+                    for state in [ text "draft" empty; apply (ClientAction.SetShellMode true) empty ] do
+                        Expect.isTrue (UiLayout.isFocusable (landing state).Element) "Tab can reach the landing"
 
                 testCase "empty Enter opens setup only for a connected empty private draft"
                 <| fun () ->
@@ -841,9 +879,11 @@ let tests =
                         let rules = screen.Split('\n') |> Array.filter (fun row -> row.StartsWith("── "))
                         Expect.isGreaterThan rules.Length 0 "embedded chrome is present"
 
-                        for row in rules do
-                            Expect.isTrue (row.EndsWith("────")) "continuous rule reaches the right edge"
-                            Expect.isFalse (row.EndsWith(" ──")) "no empty right token gap"
+                        Expect.isTrue (rules[0].EndsWith("────")) "the heading rule reaches the right edge"
+
+                        Expect.isTrue
+                            (rules[rules.Length - 1].EndsWith("[Esc Close]"))
+                            "the keybar ends at its close target"
 
                         Expect.isFalse
                             ((ClientBottomPane.supporting 84 state).hints.Contains "Esc Back")
@@ -928,11 +968,21 @@ let tests =
                         "categories have distinct glyphs"
 
                     Expect.equal (segments |> List.last |> snd) 8 "reserved output is distinct from free usable space"
-                    let state = initial () |> ClientPanels.openPanel (PanelState.Context(Some value))
+
+                    let state =
+                        initial ()
+                        |> ClientConversations.change "draft" (fun view ->
+                            { view with
+                                session = Some "context-session" })
+                        |> ClientPanels.openPanel (PanelState.Context(Some value))
+
                     let actions = ResizeArray<ClientAction>()
                     let screen, tree = frame 110 32 actions.Add state
                     Expect.stringContains screen "reserved output" "visual legend"
-                    Expect.stringContains screen "Session spend" "spend alongside breakdown"
+                    let lines = screen.Split('\n')
+                    let breakdown = lines |> Array.findIndex (fun line -> line.Contains "Breakdown")
+                    let spend = lines |> Array.findIndex (fun line -> line.Contains "Session spend")
+                    Expect.isLessThan breakdown spend "spend follows breakdown vertically"
                     Expect.stringContains screen "cache" "cache summary in title"
 
                     let bindings =

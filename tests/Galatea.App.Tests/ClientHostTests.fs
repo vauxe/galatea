@@ -56,7 +56,7 @@ let tests =
         "client host"
         [ testList
               "integration"
-              [ testCaseTask "explicit right-click copy clears selection only after clipboard success"
+              [ testCaseTask "explicit reader copy clears selection only after clipboard success"
                 <| fun () ->
                     task {
                         use peer = new BlockedPeer()
@@ -108,9 +108,12 @@ let tests =
                             |> Array.tryFind (fun (x, _) -> x >= 0)
                             |> Option.defaultWith (fun () -> failtestf "Expected message on screen: %s" terminal.Screen)
 
-                        let rightClick () =
-                            let x, y = findText ()
-                            terminal.Push(sprintf "\u001b[<2;%d;%dM" (x + 2) (y + 1))
+                        let copySelection () =
+                            task {
+                                let! bounds = terminal.WaitForBounds("conversation:copy-selection", lifetime.Token)
+                                let x, y = bounds.X + 1, bounds.Y + 1
+                                terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                            }
 
                         do!
                             (Galatea.TestSupport.withAsyncCleanup
@@ -139,16 +142,16 @@ let tests =
                                             (selectedCell (x + 2) y)
                                             "automatic copy success retains the selection"
 
-                                        rightClick ()
+                                        do! copySelection ()
                                         do! terminal.WaitFor("Test clipboard failure.", lifetime.Token)
-                                        Expect.equal copies.Count 2 "the first right click observationed explicit copy"
+                                        Expect.equal copies.Count 2 "the first explicit copy reaches the clipboard"
                                         let x, y = findText ()
 
                                         Expect.isTrue
                                             (selectedCell (x + 2) y)
                                             "failed explicit copy retains the selection"
 
-                                        rightClick ()
+                                        do! copySelection ()
 
                                         do! waitUntil "successful explicit copy" (fun () -> copies.Count = 3)
 
@@ -164,18 +167,9 @@ let tests =
                                             [| "alpha "; "alpha "; "alpha " |]
                                             "each copy uses the same range"
 
-                                        rightClick ()
-                                        do! terminal.TabToRegion("composer", lifetime.Token)
+                                        do! terminal.WaitForNoBounds("conversation:copy-selection", lifetime.Token)
+                                        Expect.equal copies.Count 3 "the affordance disappears with the selection"
 
-                                        Expect.isFalse
-                                            (terminal.Screen.Contains "Copy message")
-                                            "right click never opens an action menu"
-
-                                        return
-                                            Expect.equal
-                                                copies.Count
-                                                3
-                                                "a later right click without selection does not copy"
                                     })
                                 (fun () ->
                                     task {

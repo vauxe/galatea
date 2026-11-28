@@ -1,4 +1,4 @@
-// Run after building avatar-native and the Debug App. Requires a hardware GPU.
+// Run after building avatar-native and the Debug App. Uses the selected WebGPU adapter.
 #r "../../src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"
 
 open System
@@ -185,7 +185,14 @@ let checkCapture () =
     let repeated = renderer.CaptureFrame(state, 80, 24)
     check "diagnostic capture is deterministic" (capture.Samples = repeated.Samples && capture.Cells = repeated.Cells)
     use pixels = renderer.RenderPixels(state, 640, 384)
-    check "pixel output matches diagnostic source samples" (pixels.Words.ToArray() = capture.Samples)
+
+    if renderer.IsSoftware then
+        check
+            "software cell capture uses a lower supersampling scale than image pixels"
+            (pixels.Words.ToArray() <> capture.Samples)
+    else
+        check "pixel output matches diagnostic source samples" (pixels.Words.ToArray() = capture.Samples)
+
     use ordinary = renderer.RenderFrame(state, 80, 24)
     check "ordinary rendering works after capture" (ordinary.Words.ToArray() = capture.Cells)
     use cancelled = new System.Threading.CancellationTokenSource()
@@ -201,6 +208,67 @@ let checkCapture () =
     check "capture observes cancellation" rejected
 
 checkCapture ()
+
+let checkVisualModes () =
+    use renderer = new StageRenderer.Renderer(model true 1.f false)
+
+    let palette =
+        { state with
+            BackdropColor = 0xf6f6f6u
+            ForegroundColor = 0x151515u }
+
+    let capture mode color =
+        renderer.CaptureFrame(
+            { palette with
+                Mode = mode
+                Color = color },
+            24,
+            12
+        )
+
+    let chars = capture (AvatarRenderMode.Cell CellDisplay.Chars) StageColor.Color
+
+    for mode in CellDisplay.Ordered do
+        let color = capture (AvatarRenderMode.Cell mode) StageColor.Color
+        let mono = capture (AvatarRenderMode.Cell mode) StageColor.Mono
+        let positions = [| 0..5 .. mono.Cells.Length - 1 |]
+
+        check
+            (sprintf "%A keeps picking across display and Mono changes" mode)
+            (positions
+             |> Array.forall (fun i -> mono.Cells[i + 3] = chars.Cells[i + 3] && mono.Cells[i + 4] = chars.Cells[i + 4]))
+
+        check
+            (sprintf "%A uses the exact palette backdrop" mode)
+            (mono.Cells[0] = 0x20u
+             && mono.Cells[1] = palette.BackdropColor
+             && mono.Cells[2] = palette.BackdropColor)
+
+        check (sprintf "%A Mono changes surface color" mode) (color.Cells <> mono.Cells)
+
+        check
+            (sprintf "%A Mono settles deterministically" mode)
+            (mono.Cells = (capture (AvatarRenderMode.Cell mode) StageColor.Mono).Cells)
+
+    for mode in [ AvatarRenderMode.Graphics; AvatarRenderMode.Sixel ] do
+        let color = capture mode StageColor.Color
+        let mono = capture mode StageColor.Mono
+
+        let isNeutral word =
+            (word &&& 255u) = ((word >>> 8) &&& 255u)
+            && (word &&& 255u) = ((word >>> 16) &&& 255u)
+
+        check
+            (sprintf "%A Mono ramps foreground samples before compositing" mode)
+            (seq { 0..2 .. mono.Samples.Length - 2 }
+             |> Seq.forall (fun i ->
+                 isNeutral mono.Samples[i]
+                 && (mono.Samples[i] >>> 24) = (color.Samples[i] >>> 24)
+                 && mono.Samples[i + 1] = color.Samples[i + 1]))
+
+        check (sprintf "%A Mono changes the image" mode) (color.Samples <> mono.Samples)
+
+checkVisualModes ()
 
 let checkCaptureBudget () =
     use renderer = new StageRenderer.Renderer(model true 1.f false)
@@ -1041,6 +1109,7 @@ let checkAnimeAndPipelineExtensions () =
             use uvShiftedPx =
                 r.RenderPixels(
                     { state with
+                        Time = 1.
                         Expression = Expression.Happy },
                     320,
                     192
@@ -1049,12 +1118,13 @@ let checkAnimeAndPipelineExtensions () =
             use darkenedPx =
                 r.RenderPixels(
                     { state with
+                        Time = 2.
                         Expression = Expression.Surprise },
                     320,
                     192
                 )
 
-            use restoredPx = r.RenderPixels(state, 320, 192)
+            use restoredPx = r.RenderPixels({ state with Time = 3. }, 320, 192)
             let a = neutralPx.Words.ToArray()
             let b = uvShiftedPx.Words.ToArray()
             let c = darkenedPx.Words.ToArray()
@@ -1097,6 +1167,7 @@ let checkAnimeAndPipelineExtensions () =
             use revealedPx =
                 r.RenderPixels(
                     { state with
+                        Time = 1.
                         Expression = Expression.Shy },
                     320,
                     192
@@ -1267,14 +1338,20 @@ let checkAnimeAndPipelineExtensions () =
                                     (if idx % 2 = 0 then 0.2f else 0.8f)
                                 ) }) }
 
-        use fullR =
-            new StageRenderer.Renderer(brailleScene, glyphMode = AvatarGlyphMode.Full)
+        use fullR = new StageRenderer.Renderer(brailleScene)
 
-        use brailleR =
-            new StageRenderer.Renderer(brailleScene, glyphMode = AvatarGlyphMode.Braille)
+        use brailleR = new StageRenderer.Renderer(brailleScene)
 
         use fullCells = fullR.RenderFrame(state, 40, 20)
-        use brailleCells = brailleR.RenderFrame(state, 40, 20)
+
+        use brailleCells =
+            brailleR.RenderFrame(
+                { state with
+                    Mode = AvatarRenderMode.Cell CellDisplay.Braille },
+                40,
+                20
+            )
+
         let fw = fullCells.Words.ToArray()
         let bw = brailleCells.Words.ToArray()
         let mutable occupiedBraille = 0

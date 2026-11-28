@@ -83,6 +83,11 @@ module private CommandResults =
                                 )
                                 |> ignore }
         |> Ui.fixedHeight rows
+        |> Ui.key (if slash then "slash:results" else "omni:results")
+        |> Ui.pointerRows
+            [ for index = first to min (matches.Length - 1) (first + rows - 1) do
+                  let choice = matches[index]
+                  yield Some(sprintf "%s %A" choice.name choice.action) ]
         |> Ui.bind (fun bindings ->
             bindings.Click <-
                 Some(fun args ->
@@ -107,7 +112,7 @@ module internal InlineTray =
         |> Ui.placed 0 (max 0 (top - rows))
 
 module internal OmniModal =
-    let render (palette: TerminalPalette) surface dispatch (columns, lines) editor completion onAccept onMove =
+    let render (palette: TerminalPalette) surface dispatch (columns, lines) editor retry completion onAccept onMove =
         let width = max 1 (min (columns - 2) 88)
         let innerWidth = max 1 (width - 4)
 
@@ -142,6 +147,7 @@ module internal OmniModal =
                     (fun () -> dispatch ClientAction.CloseOmniPalette)
                     bindings
 
+                TerminalKeys.configurePointerCopy (ClientAction.Copy >> dispatch) bindings
                 TerminalKeys.configureEditorAccept (fun () -> dispatch (ClientAction.AcceptOmni None)) bindings
                 bindings.Bind(KeyPress.Of Key.Up, fun () -> onMove -1)
                 bindings.Bind(KeyPress.Of Key.Down, fun () -> onMove 1)
@@ -153,10 +159,16 @@ module internal OmniModal =
             [ header
               Ui.spans
                   Clip
-                  [ [ Ui.span (String.replicate innerWidth "─") (TerminalTheme.foreground palette.Hairline) ] ]
+                  [ [ Ui.decoration (String.replicate innerWidth "─") (TerminalTheme.foreground palette.Hairline) ] ]
               |> Ui.fixedHeight 1
               CommandResults.canvas palette false innerWidth rows completion onAccept onMove
-              Ui.spans Clip [ [ Ui.span "Enter run · Esc close" (TerminalTheme.foreground palette.Muted) ] ]
+              Ui.horizontal
+                  [ Ui.spans Clip [ [ Ui.span "Enter run · Esc close" (TerminalTheme.foreground palette.Muted) ] ]
+                    |> Ui.fillWidth
+                    if editor.HasSelection then
+                        PanelControls.renderHintButton palette "omni:copy-selection" "Copy selection" (fun () ->
+                            dispatch (ClientAction.Copy editor.SelectedText))
+                    yield! Option.toList retry ]
               |> Ui.fixedHeight 1 ]
         |> Ui.pad 1 1 0 0
         |> Ui.border

@@ -11,7 +11,221 @@ let tests =
         "cells"
         [ testList
               "unit"
-              [ testCase "prepared glyphs preserve cell invariants and sanitize controls"
+              [ testCase "frame selection is inclusive, directional, grapheme aware and trims physical padding"
+                <| fun () ->
+                    let buffer = CellBuffer(14, 4)
+                    buffer.Write(0, 0, "a中 é  ", Style.Default) |> ignore
+                    buffer.Write(0, 1, "────", Style.Default, noSelect = true) |> ignore
+                    buffer.Write(0, 3, "next item", Style.Default) |> ignore
+                    let selection = CellSelection.Snapshot buffer
+                    let anchor, endpoint = struct (2, 0), struct (8, 3)
+                    let expected = Some "中 e\u0301\n\nnext item"
+                    Expect.equal (selection.Extract(anchor, endpoint)) expected "forward includes the whole wide glyph"
+                    Expect.equal (selection.Extract(endpoint, anchor)) expected "reverse gives the same source order"
+                    Expect.equal (selection.Extract(anchor, anchor)) (Some "中") "a continuation selects one grapheme"
+
+                    Expect.isNone
+                        (selection.Extract(struct (0, 1), struct (13, 2)))
+                        "decoration and blank rows have no text"
+
+                    let highlight = Style.withAttributes TextAttributes.Reverse
+                    selection.Highlight(buffer, anchor, endpoint, highlight)
+                    Expect.equal buffer[0, 0].Style Style.Default "the cell before the anchor is untouched"
+                    Expect.equal buffer[1, 0].Style (highlight Style.Default) "the wide glyph lead is highlighted"
+                    Expect.equal buffer[2, 0].Style (highlight Style.Default) "the continuation is also highlighted"
+                    Expect.equal buffer[0, 1].Style Style.Default "decoration is never highlighted"
+                    Expect.isTrue (selection.Matches(buffer, anchor, endpoint)) "highlight changes only presentation"
+
+                    buffer.Write(1, 0, "文", Style.Default) |> ignore
+                    Expect.isFalse (selection.Matches(buffer, anchor, endpoint)) "mutation invalidates the selection"
+
+                    Expect.equal
+                        (selection.Extract(anchor, endpoint))
+                        expected
+                        "snapshot survives reuse of the composed buffer"
+
+                testCase "wrapped labels recover word gaps, long paths and hard blank rows"
+                <| fun () ->
+                    let bounds = { X = 0; Y = 0; Width = 13; Height = 7 }
+                    let buffer = CellBuffer(bounds.Width, bounds.Height)
+                    let source = "alpha   beta\n\n/tmp/long_identifier"
+                    let element = Ui.wrapped source |> Ui.pad 2 3 0 0 |> Ui.fill
+                    let tree = UiLayout.arrange UiViewState.Empty "" element bounds bounds
+
+                    UiDraw.draw
+                        Theme.Plain
+                        UiViewState.Empty
+                        ""
+                        (System.Collections.Generic.HashSet())
+                        ValueNone
+                        Style.Default
+                        buffer
+                        tree
+                    |> ignore
+
+                    let selection = CellSelection.Snapshot buffer
+                    Expect.isTrue buffer[9, 0].SoftWrapped "the last source cell carries the soft break"
+                    Expect.isFalse buffer[5, 1].SoftWrapped "explicit newline remains a hard break"
+
+                    Expect.equal
+                        (selection.Extract(struct (2, 0), struct (7, 5)))
+                        (Some "alpha   beta\n\n  /tmp/long_identifier")
+                        "spaces and path survive wrapping"
+
+                testCase "soft wraps preserve leading spaces and non-breaking spaces"
+                <| fun () ->
+                    for width, source in [ 3, "  abc"; 2, "a\u00A0b" ] do
+                        let bounds =
+                            { X = 0
+                              Y = 0
+                              Width = width
+                              Height = 2 }
+
+                        let buffer = CellBuffer(width, bounds.Height)
+                        let tree = UiLayout.arrange UiViewState.Empty "" (Ui.wrapped source) bounds bounds
+
+                        UiDraw.draw
+                            Theme.Plain
+                            UiViewState.Empty
+                            ""
+                            (System.Collections.Generic.HashSet())
+                            ValueNone
+                            Style.Default
+                            buffer
+                            tree
+                        |> ignore
+
+                        Expect.equal
+                            ((CellSelection.Snapshot buffer).Extract(struct (0, 0), struct (width - 1, 1)))
+                            (Some source)
+                            "source whitespace survives and physical padding is omitted"
+
+                testCase "a no-select backdrop and borders leave overlaid foreground text selectable"
+                <| fun () ->
+                    for graphics in [ None; Some GraphicsFormat.KittyPng; Some GraphicsFormat.SixelDcs ] do
+                        let bounds = { X = 0; Y = 0; Width = 14; Height = 4 }
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                        let backdrop =
+                            Ui.canvas
+                                { Measure = fun _ -> bounds.Height
+                                  Focusable = false
+                                  Draw =
+                                    fun painter ->
+                                        match graphics with
+                                        | Some format ->
+                                            painter.PlaceGraphics(1, 0, 0, bounds.Width, bounds.Height, "image", format)
+                                        | None ->
+                                            for y = 0 to bounds.Height - 1 do
+                                                painter.Write(0, y, "░░░░░░░░░░░░░░", Style.Default) |> ignore }
+                            |> Ui.noSelect
+                            |> Ui.fill
+
+                        let foreground =
+                            Ui.border
+                                { Style = Style.Default
+                                  FocusedStyle = None
+                                  Title = "" }
+                                (Ui.text "中 UI")
+                            |> Ui.fixedWidth 9
+                            |> Ui.fixedHeight 3
+                            |> Ui.frostedScrim (Rgb(0uy, 0uy, 0uy)) 0.5
+                            |> Ui.placed 2 0
+
+                        let root = Ui.layers [ Ui.backdrop backdrop; Ui.layer foreground ]
+                        let tree = UiLayout.arrange UiViewState.Empty "" root bounds bounds
+
+                        UiDraw.draw
+                            Theme.Plain
+                            UiViewState.Empty
+                            ""
+                            (System.Collections.Generic.HashSet())
+                            ValueNone
+                            Style.Default
+                            buffer
+                            tree
+                        |> ignore
+
+                        Expect.isTrue buffer[0, 1].NoSelect "stage is decorative"
+                        Expect.isTrue buffer[2, 1].NoSelect "border is decorative"
+                        Expect.isFalse buffer[3, 1].NoSelect "text clears the stage flag"
+                        Expect.isFalse buffer[4, 1].NoSelect "the wide continuation clears it too"
+
+                        let snapshot = CellSelection.Snapshot buffer
+
+                        Expect.equal
+                            (snapshot.Extract(struct (0, 0), struct (13, 3)))
+                            (Some "中 UI")
+                            "only foreground is copied"
+
+                testCase "excluded avatar animation preserves selections and explicit foreground blank lines"
+                <| fun () ->
+                    let bounds = { X = 0; Y = 0; Width = 8; Height = 3 }
+
+                    let backdrop glyph =
+                        Ui.canvas
+                            { Measure = fun _ -> bounds.Height
+                              Focusable = false
+                              Draw =
+                                fun painter ->
+                                    for y = 0 to bounds.Height - 1 do
+                                        painter.Write(0, y, String.replicate bounds.Width glyph, Style.Default)
+                                        |> ignore }
+                        |> Ui.noSelect
+                        |> Ui.fill
+                        |> Ui.backdrop
+
+                    let compose glyph =
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+                        let view = Ui.layers [ backdrop glyph; Ui.layer (Ui.wrapped "A\n\nB") ]
+                        let tree = UiLayout.arrange UiViewState.Empty "" view bounds bounds
+
+                        UiDraw.draw
+                            Theme.Plain
+                            UiViewState.Empty
+                            ""
+                            (System.Collections.Generic.HashSet())
+                            ValueNone
+                            Style.Default
+                            buffer
+                            tree
+                        |> ignore
+
+                        buffer
+
+                    let before, after = compose "░", compose "中"
+                    let anchor, endpoint = struct (0, 0), struct (7, 2)
+                    let snapshot = CellSelection.Snapshot before
+
+                    Expect.equal
+                        (snapshot.Extract(anchor, endpoint))
+                        (Some "A\n\nB")
+                        "the blank line survives the backdrop"
+
+                    Expect.isTrue
+                        (snapshot.Matches(after, anchor, endpoint))
+                        "excluded animation leaves the selection valid"
+
+                    after.Write(2, 2, "new", Style.Default) |> ignore
+
+                    Expect.isFalse
+                        (snapshot.Matches(after, anchor, endpoint))
+                        "a newly selectable overlay invalidates it"
+
+                testCase "frame words preserve path characters and select one CJK grapheme"
+                <| fun () ->
+                    let buffer = CellBuffer(30, 1)
+                    buffer.Write(0, 0, "/tmp/a_b.fs 中文 hello", Style.Default) |> ignore
+                    let snapshot = CellSelection.Snapshot buffer
+
+                    let word x =
+                        snapshot.WordAt(struct (x, 0)) |> Option.bind snapshot.Extract
+
+                    Expect.equal (word 7) (Some "/tmp/a_b.fs") "paths and identifiers are one word"
+                    Expect.equal (word 13) (Some "中") "a wide continuation selects its CJK grapheme"
+                    Expect.isNone (word 11) "blank padding has no word"
+
+                testCase "prepared glyphs preserve cell invariants and sanitize controls"
                 <| fun () ->
                     for invalid in [ ""; "ab"; "\u200B" ] do
                         Expect.throwsT<System.ArgumentException>

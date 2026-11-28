@@ -117,6 +117,8 @@ let private frame width height dispatch state =
               copy = ignore
               currentReader = state.interaction.reader
               prepareReader = (fun _ _ -> ())
+              terminalLink = None
+              nextCompanionDisplay = fun display -> display.Next
               renderAvatar = None }
             state
 
@@ -255,7 +257,6 @@ let private configTests =
                       "section order"
 
                   let labels = String.concat "\n" spec.Items
-                  Expect.isFalse (labels.Contains "◂" || labels.Contains "▸") "choices have no arrow brackets"
 
                   Expect.isFalse
                       (labels.Contains "Default model details" || labels.Contains "Key environment")
@@ -279,8 +280,22 @@ let private configTests =
                         "Instructions" ] do
                       Expect.isTrue
                           (spec.Items
-                           |> List.exists (fun row -> row.TrimStart().StartsWith(label + " ") && row.EndsWith " ›"))
+                           |> List.exists (fun row ->
+                               row.TrimStart().StartsWith(label + " ")
+                               && row.EndsWith " ›"
+                               && not (row.Contains "‹ ")))
                           (label + " has a subpage marker")
+
+                  for label in [ "Reasoning effort"; "Notifications" ] do
+                      let index =
+                          spec.Items
+                          |> List.findIndex (fun row -> row.TrimStart().StartsWith(label + " "))
+
+                      let column, tone = spec.ValueColumns[index] |> Option.get
+                      let value = spec.Items[index][column..]
+                      Expect.stringStarts value "‹ " "choice opens with a left marker"
+                      Expect.isTrue (value.EndsWith " ›") "choice closes with a right marker"
+                      Expect.equal tone ListValueTone.SecondaryAccent "choice value uses the secondary accent"
           testCase "filter activation stays on the top rule and Escape clears before closing"
           <| fun () ->
               let state = config ()
@@ -298,7 +313,7 @@ let private configTests =
                   "editor lives on rule"
 
               Expect.equal (find listKey tree).Bounds.Y (find listKey baseline).Bounds.Y "list never shifts"
-              Expect.stringContains screen "Esc clear" "active empty filter is visible"
+              Expect.stringContains screen "[Esc Clear filter]" "active empty filter is visible"
               let filtered = set PanelField.SettingsFilter "model" active
               let screen, _ = frame 84 24 ignore filtered
 
@@ -313,8 +328,11 @@ let private configTests =
                   - (list filtered).Dividers.Count
 
               Expect.stringContains screen (sprintf "(%d/%d)" matched total) "live matched and total counts"
-              let header = screen.Split('\n') |> Array.find (fun row -> row.Contains "Esc clear")
-              Expect.isTrue (header.Contains "─────") "rule fills the gap"
+
+              let keybar =
+                  screen.Split('\n') |> Array.find (fun row -> row.Contains "[Esc Clear filter]")
+
+              Expect.isTrue (keybar.EndsWith "[Esc Clear filter]") "the keybar owns the clear target"
               let cleared = apply ClientAction.Escape filtered
               Expect.equal (ClientState.pageText PanelField.SettingsFilter "" cleared) "" "Escape clears query"
               Expect.equal cleared.focusOrigin.key (Some listKey) "Escape restores list"
@@ -1085,7 +1103,7 @@ let private formTests =
                       [ ClientAction.Detail DetailAction.Save ]
                       "Enter directly saves once"
 
-                  Expect.stringContains screen "↑↓ field · Enter/Ctrl+S save · Esc back" "scalar keybar"
+                  Expect.stringContains screen "↑↓ field · Enter/Ctrl+S save" "scalar keybar"
           testCase "Enter saves directly from every QuickSetup text field"
           <| fun () ->
               let state =
@@ -1116,7 +1134,7 @@ let private formTests =
                       [ ClientAction.SaveQuickSetup ]
                       "Enter saves setup once"
 
-              Expect.stringContains screen "↑↓ field · ←→ dialect · Enter/Ctrl+S save · Esc cancel" "setup keybar"
+              Expect.stringContains screen "↑↓ field · ←→ dialect · Enter/Ctrl+S save" "setup keybar"
           for key, expected in
               [ "Left", "chatgpt"
                 "Right", "openai-compat"
@@ -1214,10 +1232,7 @@ let private formTests =
 
                   Expect.stringContains screen editLabel "external action visible"
 
-                  Expect.stringContains
-                      screen
-                      "Enter newline · Ctrl+S save · Ctrl+G $EDITOR · Esc back"
-                      "accurate keybar"
+                  Expect.stringContains screen "Enter newline · Ctrl+S save · Ctrl+G $EDITOR" "accurate keybar"
           testCase "MCP actions stay visible above the keybar at 40x12"
           <| fun () ->
               let state = config () |> detail (SettingsDetail.Mount None)

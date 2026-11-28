@@ -14,6 +14,7 @@ open Galatea.Terminal
 
 type internal WorkerCamera =
     { Description: string
+      IsSoftware: bool
       Face: Vector3
       Height: float32
       Bounds: Vector3 array }
@@ -29,7 +30,7 @@ module internal WorkerProtocol =
     let graphicsFrame = 6uy
     let sixelFrame = 7uy
     let controlLimit = 65536
-    let private requestHeaderSize = 102
+    let private requestHeaderSize = 114
     let private scrimSize = 27
     let requestLimit = requestHeaderSize + 16 * scrimSize
     let maximumGraphicsFrameBytes = 8 * 1024 * 1024
@@ -144,19 +145,21 @@ module internal WorkerProtocol =
            Expression.Troubled |]
 
     let private renderModes =
-        [| AvatarRenderMode.Full
-           AvatarRenderMode.Braille
+        [| (AvatarRenderMode.Cell CellDisplay.Chars)
+           (AvatarRenderMode.Cell CellDisplay.Braille)
            AvatarRenderMode.Graphics
-           AvatarRenderMode.Sixel |]
+           AvatarRenderMode.Sixel
+           AvatarRenderMode.Cell CellDisplay.Pixel |]
+
+    let validDimensions columns rows =
+        columns >= 1
+        && rows >= 1
+        && columns <= 1024
+        && rows <= 1024
+        && int64 columns * int64 rows <= 262144L
 
     let dimensions columns rows =
-        if
-            columns < 1
-            || rows < 1
-            || columns > 1024
-            || rows > 1024
-            || int64 columns * int64 rows > 262144L
-        then
+        if not (validDimensions columns rows) then
             raise (InvalidDataException "Invalid avatar frame dimensions.")
 
         columns * rows * 20
@@ -182,13 +185,6 @@ module internal WorkerProtocol =
         | Expression.Shy -> 3
         | Expression.Troubled -> 4
 
-    let private renderModeCode =
-        function
-        | AvatarRenderMode.Full -> 0
-        | AvatarRenderMode.Braille -> 1
-        | AvatarRenderMode.Graphics -> 2
-        | AvatarRenderMode.Sixel -> 3
-
     let private presenceCode =
         function
         | AvatarPresence.Awake -> 0
@@ -207,6 +203,12 @@ module internal WorkerProtocol =
             || scrim.Amount > 1.
         then
             raise (InvalidDataException "Invalid avatar scrim.")
+
+    let private rgb value =
+        if value > 0xFFFFFFu then
+            raise (InvalidDataException "Invalid avatar stage RGB.")
+
+        value
 
     let encodeRequest (request: FrameRequest) =
         dimensions request.Columns request.Rows |> ignore
@@ -248,7 +250,7 @@ module internal WorkerProtocol =
         BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(52, 8), state.SpeakingUntil)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(60, 4), state.Gaze.X)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(64, 4), state.Gaze.Y)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), renderModeCode state.Mode)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), Array.findIndex ((=) state.Mode) renderModes)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(72, 4), request.Columns)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(76, 4), request.Rows)
         span[80] <- byte request.CellPixelWidth
@@ -258,6 +260,10 @@ module internal WorkerProtocol =
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(94, 4), state.PresenceFrom)
 
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(98, 4), state.Fatigue)
+
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(102, 4), if state.Color = StageColor.Mono then 1u else 0u)
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(106, 4), rgb state.BackdropColor)
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(110, 4), rgb state.ForegroundColor)
 
         let mutable offset = requestHeaderSize
 
@@ -309,6 +315,12 @@ module internal WorkerProtocol =
 
         let span = ReadOnlySpan<byte> body
 
+        let color =
+            match BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(102, 4)) with
+            | 0u -> StageColor.Color
+            | 1u -> StageColor.Mono
+            | _ -> raise (InvalidDataException "Invalid avatar stage color mode.")
+
         let state =
             { Time = readFiniteDouble span 0
               Yaw = readFiniteSingle span 8
@@ -325,7 +337,10 @@ module internal WorkerProtocol =
               SpeakingUntil = readFiniteDouble span 52
               Fatigue = readFiniteSingle span 98
               Gaze = Vector2(readFiniteSingle span 60, readFiniteSingle span 64)
-              Mode = readChoice span 68 renderModes }
+              Mode = readChoice span 68 renderModes
+              Color = color
+              BackdropColor = rgb (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(106, 4)))
+              ForegroundColor = rgb (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(110, 4))) }
 
         let columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(72, 4))
         let rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(76, 4))
@@ -370,6 +385,7 @@ module internal WorkerProtocol =
 
             writer.Write description.Length
             writer.Write description
+            writer.Write(if value.IsSoftware then 1uy else 0uy)
             writeVector writer value.Face
             writer.Write value.Height
             value.Bounds |> Array.iter (writeVector writer))
@@ -386,8 +402,15 @@ module internal WorkerProtocol =
             if bytes.Length <> count then
                 raise (EndOfStreamException())
 
+            let isSoftware =
+                match reader.ReadByte() with
+                | 0uy -> false
+                | 1uy -> true
+                | _ -> raise (InvalidDataException "Invalid avatar adapter type.")
+
             let value =
                 { Description = Encoding.UTF8.GetString bytes
+                  IsSoftware = isSoftware
                   Face = vector reader
                   Height = single reader
                   Bounds = Array.init 8 (fun _ -> vector reader) }

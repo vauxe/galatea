@@ -89,6 +89,8 @@ let private renderWith dispatch width height avatar (state: ClientSnapshot) =
               copy = ignore
               currentReader = fun key -> state.interaction.reader key
               prepareReader = fun _ _ -> ()
+              terminalLink = None
+              nextCompanionDisplay = fun display -> display.Next
               renderAvatar =
                 if avatar then
                     Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
@@ -550,13 +552,8 @@ let tests =
 
                 testCase "shortcuts reserve responsive rows below the datum and preserve reading"
                 <| fun () ->
-                    for width, height, columns, rows in
-                        [ 100, 24, 3, 4
-                          79, 24, 2, 6
-                          52, 24, 2, 6
-                          51, 24, 1, 12
-                          40, 12, 1, 5
-                          160, 12, 1, 5 ] do
+                    for width, height, rows in
+                        [ 100, 24, 12; 79, 24, 12; 52, 24, 12; 51, 24, 12; 40, 12, 4; 160, 12, 4 ] do
                         let state = ready () |> act (ClientAction.OpenPanel PanelKind.Help)
                         let layout = ClientComposer.layout width height state
                         let _, tree = render width height false state
@@ -565,7 +562,6 @@ let tests =
                             bounds (PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)) tree
 
                         let datum = bounds "footer.supporting" tree
-                        Expect.equal (TerminalLayout.shortcutColumns width height) columns "responsive columns"
                         Expect.equal tray.Height rows "responsive rows"
                         Expect.equal tray.Y (datum.Y + 1) "directly below the dock"
                         Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive"
@@ -640,7 +636,7 @@ let tests =
                     Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive attachments and shortcuts"
                     Expect.isGreaterThan layout.attachmentRows 0 "images stay accessible in the scrolling list"
                     Expect.isGreaterThan layout.shortcutRows 0 "shortcuts stay accessible in the scrolling tray"
-                    Expect.equal tray.Height layout.shortcutRows "rendering uses the shared budget"
+                    Expect.equal tray.Height 1 "the list and close control share the last row"
                     Expect.equal (tray.Y + tray.Height) 12 "the tray fits on screen"
 
                 testCase "datum action follows the leading rule and remains clickable"
@@ -695,7 +691,7 @@ let tests =
                                 "active errors keep priority"
                         else
                             Expect.stringStarts datum "── shortcuts " "tray context starts inside the rule"
-                            Expect.isTrue (datum.EndsWith " Esc close ──") "close hint finishes the rule"
+                            Expect.stringContains (buffer.RowText 23) "[Esc Close]" "scoped close finishes the tray"
                             Expect.isFalse (datum.Contains "↑↓ scroll") "the datum keeps the tray framing quiet"
 
                 testCase "avatar scrims cover both composer and shortcuts"
@@ -867,15 +863,14 @@ let tests =
 
                     actions.Clear()
 
-                    let horizon =
-                        UiLayout.tryFind (fun node -> node.Element.Key = "composer:horizon") tree
+                    let rule =
+                        UiLayout.tryFind (fun node -> node.Element.Key = "horizon.latest") tree
                         |> Option.get
 
-                    let rule = horizon.Children.Head
                     let click = (configured rule).Click |> Option.get
 
                     click
-                        { Column = 0
+                        { Column = rule.Bounds.X
                           Row = rule.Bounds.Y
                           LocalColumn = 0
                           LocalRow = 0
@@ -961,6 +956,14 @@ let tests =
                             "source-aware selection excludes only presentation prefixes"
 
                         Expect.equal selected.CodeBlockAtCursor (Some expected) "copy-code uses the same clean contract"
+
+                        let header =
+                            reader.VisibleRows |> Array.findIndex (fun row -> row.style = CodeHeader)
+
+                        Expect.equal
+                            (reader.CopyCodeAtHeader header)
+                            (Some expected)
+                            "the header copies the exact block"
 
                 testCase "unfocused notifications require five seconds unless input is needed"
                 <| fun () ->

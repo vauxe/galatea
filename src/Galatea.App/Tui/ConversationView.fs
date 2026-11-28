@@ -6,6 +6,8 @@ open System
 open Galatea.Terminal
 
 module ConversationView =
+    let private copyCodeLabel = "[Copy]"
+
     let private workspaceName (workspace: string) =
         let trimmed = workspace.TrimEnd('/', '\\')
 
@@ -18,7 +20,7 @@ module ConversationView =
             | name -> name
 
 
-    let internal landing (palette: TerminalPalette) (snapshot: ClientSnapshot) =
+    let private landingHero (palette: TerminalPalette) (snapshot: ClientSnapshot) focusable =
         let view = ClientState.conversation snapshot
 
         let inherited = ClientState.draft snapshot view.workdir
@@ -51,7 +53,7 @@ module ConversationView =
               "/ commands · @ files · ! shell · ? shortcuts", palette.Muted ]
 
         Ui.canvas
-            { Focusable = true
+            { Focusable = focusable
               Measure = fun _ -> lines.Length
               Draw =
                 fun painter ->
@@ -66,7 +68,19 @@ module ConversationView =
                     for index, (line, color) in List.indexed lines do
                         painter.Write(x, y + index, DisplayText.sanitize true None line, TerminalTheme.foreground color)
                         |> ignore }
+
+    let internal landing palette snapshot showHero setupEnterEligible onBlankClick =
+        let focusable = not setupEnterEligible
+
+        if showHero then
+            landingHero palette snapshot focusable
+        else
+            Ui.canvas
+                { Focusable = focusable
+                  Measure = fun _ -> 0
+                  Draw = fun _ -> () }
         |> Ui.key "conversation"
+        |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> onBlankClick ()))
         |> Ui.inRegion FocusRegion.Conversation
         |> Ui.fill
 
@@ -200,25 +214,25 @@ module ConversationView =
         let hints = "/ commands · @ reference · ! shell"
 
         let textLines =
-            [ yield mark, Style.foreground palette.Accent |> Style.withAttributes TextAttributes.Bold
+            [ yield mark, (Style.foreground palette.Accent |> Style.withAttributes TextAttributes.Bold), false
               if folder <> "" then
-                  yield folder, Style.foreground palette.Muted
+                  yield folder, Style.foreground palette.Muted, false
               if painter.Width >= 24 then
                   let ruleLen = min 32 (max 12 (painter.Width / 3))
-                  yield String.replicate ruleLen "─", Style.foreground palette.Hairline
+                  yield String.replicate ruleLen "─", Style.foreground palette.Hairline, true
               if painter.Width >= 48 then
-                  yield hints, Style.foreground palette.Muted ]
+                  yield hints, Style.foreground palette.Muted, false ]
 
         let startY = max 0 ((painter.Height - textLines.Length) / 2)
 
         for index = 0 to textLines.Length - 1 do
-            let text, style = textLines[index]
+            let text, style, decoration = textLines[index]
             let y = startY + index
 
             if y >= 0 && y < painter.Height then
                 let measured = TextWidth.measure text
                 let x = max 0 ((painter.Width - measured) / 2)
-                painter.Write(x, y, text, style) |> ignore
+                painter.Write(x, y, text, style, noSelect = decoration) |> ignore
 
     let internal transcriptHeight hasTip height (reader: TranscriptState) =
         if hasTip && reader.Follow && not reader.Entries.IsEmpty && height > 1 then
@@ -459,10 +473,25 @@ module ConversationView =
                     painter.PlaceCell(
                         x,
                         y,
-                        { Text = cell.text
-                          Width = cell.width
-                          Style = style }
+                        { Cell.space style with
+                            Text = cell.text
+                            Width = cell.width
+                            NoSelect = row.style = Rule || row.style = TableDivider }
                     )
+
+            if
+                row.style = CodeHeader
+                && painter.Width >= 12
+                && state.CodeHeaderSource(y).IsSome
+            then
+                painter.Write(
+                    painter.Width - copyCodeLabel.Length,
+                    y,
+                    copyCodeLabel,
+                    { rowStyle with
+                        Foreground = palette.Accent }
+                )
+                |> ignore
 
             let x = row.DisplayWidth - left
 
@@ -558,7 +587,6 @@ module ConversationView =
         (current: int -> int -> TranscriptState)
         onChange
         onCopy
-        onCopySelection
         expand
         onLoadEarlier
         onLink
@@ -600,11 +628,6 @@ module ConversationView =
             elif selected = "" then
                 onChange (next.ClearSelection())
 
-        bindings.RightClick <-
-            Some(fun _ ->
-                if (state ()).SelectedText <> "" then
-                    onCopySelection ())
-
         bindings.DoubleClick <-
             Some(fun args ->
                 completedLink <- None
@@ -620,6 +643,32 @@ module ConversationView =
                     finishSelection ()
                 | _ -> ())
 
+        let codeCopyHit (args: MouseArgs) (reader: TranscriptState) =
+            if
+                args.Bounds.Width >= 12
+                && args.LocalColumn >= args.Bounds.Width - copyCodeLabel.Length
+                && args.LocalRow >= 0
+            then
+                reader.CodeHeaderSource(args.LocalRow)
+            else
+                None
+
+        bindings.AcceptClick <-
+            fun args ->
+                let shown = displayed ()
+
+                match codeCopyHit args shown with
+                | Some source ->
+                    let live = state ()
+
+                    codeCopyHit args live = Some source
+                    && shown.Entry source.entryId = live.Entry source.entryId
+                | None ->
+                    let column, row = args.LocalColumn, args.LocalRow
+
+                    shown.HitDisclosure(column, row)
+                    |> Option.forall (fun id -> (state ()).HitDisclosure(column, row) = Some id)
+
         bindings.Click <-
             Some(fun args ->
                 let link =
@@ -632,20 +681,23 @@ module ConversationView =
 
                 completedLink <- None
 
-                match link with
-                | Some target -> onLink target
-                | None when args.LocalColumn >= 0 && args.LocalRow >= 0 ->
-                    match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
-                    | None when (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow).IsSome ->
-                        (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow)
-                        |> Option.iter expand
-                    | None when (state ()).HitTest(args.LocalColumn, args.LocalRow).IsNone -> onBlankClick ()
-                    | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
-                        change (fun value -> value.SetCursor position)
-                    | _ ->
-                        (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow)
-                        |> Option.iter expand
-                | None -> ())
+                let shown = displayed ()
+                let live = state ()
+                let column, row = args.LocalColumn, args.LocalRow
+
+                match link, codeCopyHit args shown with
+                | Some target, _ -> onLink target
+                | None, Some _ -> shown.CopyCodeAtHeader(row) |> Option.iter onCopy
+                | None, None when column >= 0 && row >= 0 ->
+                    match shown.HitDisclosure(column, row) with
+                    | Some id -> expand id
+                    | None ->
+                        match shown.HitTest(column, row) with
+                        | None when live.HitTest(column, row).IsNone -> onBlankClick ()
+                        | Some position when sourceStillAt column row position ->
+                            change (fun value -> value.SetCursor position)
+                        | _ -> ()
+                | _ -> ())
 
         bindings.Drag <-
             Some(fun start ->
@@ -666,71 +718,78 @@ module ConversationView =
                 | Some position ->
                     change (fun value -> value.BeginSelectionAt position)
 
-                    Some
-                        { Move =
-                            fun moved ->
-                                pressedLink <- None
-                                let initial = current moved.Bounds.Width moved.Bounds.Height
+                    let mutable last = struct (start.Column, start.Row)
 
-                                let vertical =
-                                    if moved.LocalRow < 0 then -1
-                                    elif moved.LocalRow >= initial.VisibleRows.Length then 1
-                                    else 0
+                    let move (moved: MouseArgs) =
+                        last <- struct (moved.Column, moved.Row)
+                        pressedLink <- None
+                        let initial = current moved.Bounds.Width moved.Bounds.Height
 
-                                let next = if vertical = 0 then initial else initial.Scroll vertical
+                        let vertical =
+                            if moved.LocalRow < 0 then -1
+                            elif moved.LocalRow >= initial.VisibleRows.Length then 1
+                            else 0
 
-                                let horizontal =
-                                    if moved.LocalColumn < 0 then -1
-                                    elif moved.LocalColumn >= moved.Bounds.Width then 1
-                                    else 0
+                        let next = if vertical = 0 then initial else initial.Scroll vertical
 
-                                let next =
-                                    if horizontal = 0 then
-                                        next
+                        let horizontal =
+                            if moved.LocalColumn < 0 then -1
+                            elif moved.LocalColumn >= moved.Bounds.Width then 1
+                            else 0
+
+                        let next =
+                            if horizontal = 0 then
+                                next
+                            else
+                                next.ScrollHorizontal horizontal
+
+                        let line = max 0 (min (next.VisibleRows.Length - 1) moved.LocalRow)
+
+                        let hit =
+                            next.HitTest(moved.LocalColumn, line)
+                            |> Option.bind (fun endpoint ->
+                                let origin = position
+                                let target = endpoint
+
+                                let forward =
+                                    if target.EntryId = origin.EntryId then
+                                        let key value =
+                                            match value with
+                                            | TranscriptPosition.Summary pos -> 0, pos.offset
+                                            | TranscriptPosition.Text pos -> 1, pos.offset
+
+                                        key target > key origin
+                                        || (key target = key origin && moved.LocalColumn > start.LocalColumn)
                                     else
-                                        next.ScrollHorizontal horizontal
+                                        let index id =
+                                            next.Entries |> List.tryFindIndex (fun entry -> entry.id = id)
 
-                                let line = max 0 (min (next.VisibleRows.Length - 1) moved.LocalRow)
+                                        match index origin.EntryId, index target.EntryId with
+                                        | Some first, Some last -> last > first
+                                        | _ -> false
 
-                                let hit =
-                                    next.HitTest(moved.LocalColumn, line)
-                                    |> Option.bind (fun endpoint ->
-                                        let origin = position
-                                        let target = endpoint
+                                if forward then
+                                    next.HitTestAfter(moved.LocalColumn, line)
+                                else
+                                    Some endpoint)
 
-                                        let forward =
-                                            if target.EntryId = origin.EntryId then
-                                                let key value =
-                                                    match value with
-                                                    | TranscriptPosition.Summary pos -> 0, pos.offset
-                                                    | TranscriptPosition.Text pos -> 1, pos.offset
+                        let next =
+                            hit
+                            |> Option.map (fun position -> next.ExtendSelectionAt position)
+                            |> Option.defaultValue next
 
-                                                key target > key origin
-                                                || (key target = key origin && moved.LocalColumn > start.LocalColumn)
-                                            else
-                                                let index id =
-                                                    next.Entries |> List.tryFindIndex (fun entry -> entry.id = id)
+                        onChange next
 
-                                                match index origin.EntryId, index target.EntryId with
-                                                | Some first, Some last -> last > first
-                                                | _ -> false
+                        if vertical < 0 && next.AtStart then
+                            onLoadEarlier ()
 
-                                        if forward then
-                                            next.HitTestAfter(moved.LocalColumn, line)
-                                        else
-                                            Some endpoint)
-
-                                let next =
-                                    hit
-                                    |> Option.map (fun position -> next.ExtendSelectionAt position)
-                                    |> Option.defaultValue next
-
-                                onChange next
-
-                                if vertical < 0 && next.AtStart then
-                                    onLoadEarlier ()
+                    Some
+                        { Move = move
                           Finish =
                             fun released ->
+                                if last <> struct (released.Column, released.Row) then
+                                    move released
+
                                 completedLink <-
                                     pressedLink
                                     |> Option.filter (fun (column, row, target, position) ->
@@ -751,7 +810,6 @@ module ConversationView =
         (current: unit -> TranscriptState)
         (onChange: TranscriptState -> unit)
         (onCopy: string -> unit)
-        (onCopySelection: unit -> unit)
         (onExpand: string -> unit)
         (onLoadEarlier: unit -> unit)
         (onLink: string -> unit)
@@ -788,16 +846,7 @@ module ConversationView =
             configureKeys bindings
 
         let pointer displayed =
-            configurePointer
-                (fun () -> displayed)
-                live
-                onChange
-                onCopy
-                onCopySelection
-                expand
-                onLoadEarlier
-                onLink
-                onBlankClick
+            configurePointer (fun () -> displayed) live onChange onCopy expand onLoadEarlier onLink onBlankClick
 
         Ui.canvas
             { Draw =
@@ -821,7 +870,6 @@ module ConversationView =
         (current: unit -> TranscriptState)
         (onChange: TranscriptState -> unit)
         (onCopy: string -> unit)
-        (onCopySelection: unit -> unit)
         (onExpand: string -> unit)
         (onLoadEarlier: unit -> unit)
         (onLink: string -> unit)
@@ -835,7 +883,6 @@ module ConversationView =
             current
             onChange
             onCopy
-            onCopySelection
             onExpand
             onLoadEarlier
             onLink

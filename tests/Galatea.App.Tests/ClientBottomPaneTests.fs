@@ -119,10 +119,7 @@ let tests =
 
                     let editing = focus "composer" opened
 
-                    Expect.equal
-                        (footer 80 editing).hints
-                        "Esc close"
-                        "an inline help tray does not turn send into choose"
+                    Expect.equal (footer 80 editing).hints "" "the inline tray renders its own close control"
 
                     Expect.isFalse ((footer 80 opened).hints.Contains "send") "panel focus has its own actions"
                 testCase "offline drafts expose recovery and retain exact text"
@@ -161,14 +158,14 @@ let tests =
                         Expect.isLessThanOrEqual (TextWidth.measure shown.hints) (width - 2) "hints respect cell width"
                 testCase "composer wrapping uses its actual two-cell prompt width"
                 <| fun _ ->
-                    let state = draft (String.replicate 37 "x")
+                    let state = draft (String.replicate 31 "x")
 
                     Expect.equal
                         (ClientComposer.layout 40 24 state).composerRows
                         1
-                        "37 cells and the cursor fit after the prompt"
+                        "31 cells and the cursor fit beside Send and the prompt"
 
-                    let wider = draft (String.replicate 38 "x")
+                    let wider = draft (String.replicate 32 "x")
 
                     Expect.equal
                         (ClientComposer.layout 40 24 wider).composerRows

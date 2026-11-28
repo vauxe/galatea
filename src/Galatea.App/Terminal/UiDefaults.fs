@@ -123,7 +123,9 @@ module internal UiDefaults =
                     if spec.IsSelectable index then
                         go index
 
-                        if spec.ActivateOnClick then
+                        let handled = target.ListClick |> Option.exists (fun click -> click index args)
+
+                        if not handled && spec.ActivateOnClick then
                             spec.OnActivate index)
 
             target.Wheel <- Some(fun delta _ -> move delta)
@@ -234,11 +236,18 @@ module internal UiDefaults =
                             current.OnChange placed
                     | _ -> ())
 
+            let copySelection (editor: TextEditor) =
+                if editor.HasSelection then
+                    target.OnEditorPointerSelection
+                    |> Option.iter (fun copy -> copy editor.SelectedText)
+
             target.DoubleClick <-
                 Some(fun args ->
                     pointerEditor ()
                     |> Option.iter (fun current ->
-                        current.OnChange(current.Editor.SelectWordAt(editorOffset (inputView ()) spec args))))
+                        let selected = current.Editor.SelectWordAt(editorOffset (inputView ()) spec args)
+                        current.OnChange selected
+                        copySelection selected))
 
             target.Wheel <-
                 Some(fun delta _ ->
@@ -255,25 +264,38 @@ module internal UiDefaults =
 
                         current.OnChange selected
 
-                        { Move =
-                            fun moved ->
+                        let mutable last = struct (args.Column, args.Row)
+
+                        let move (moved: MouseArgs) =
+                            last <- struct (moved.Column, moved.Row)
+
+                            match currentEditor key (view ()) with
+                            | Some current when obj.ReferenceEquals(current.Editor, selected) ->
+                                let height = max 1 moved.Bounds.Height
+
+                                if moved.LocalRow < 0 || moved.LocalRow >= height then
+                                    let rows = (rowsOf current).Rows
+                                    let delta = if moved.LocalRow < 0 then -1 else 1
+                                    scrollEditor rows.Length height delta
+
+                                let clamped =
+                                    { moved with
+                                        LocalRow = max 0 (min (height - 1) moved.LocalRow) }
+
+                                selected <-
+                                    selected.SetCursor(editorOffset (interaction ()).View current clamped, true)
+
+                                current.OnChange selected
+                            | _ -> ()
+
+                        { Move = move
+                          Finish =
+                            fun released ->
+                                if last <> struct (released.Column, released.Row) then
+                                    move released
+
                                 match currentEditor key (view ()) with
                                 | Some current when obj.ReferenceEquals(current.Editor, selected) ->
-                                    let height = max 1 moved.Bounds.Height
-
-                                    if moved.LocalRow < 0 || moved.LocalRow >= height then
-                                        let rows = (rowsOf current).Rows
-                                        let delta = if moved.LocalRow < 0 then -1 else 1
-                                        scrollEditor rows.Length height delta
-
-                                    let clamped =
-                                        { moved with
-                                            LocalRow = max 0 (min (height - 1) moved.LocalRow) }
-
-                                    selected <-
-                                        selected.SetCursor(editorOffset (interaction ()).View current clamped, true)
-
-                                    current.OnChange selected
-                                | _ -> ()
-                          Finish = ignore }))
+                                    copySelection selected
+                                | _ -> () }))
         | _ -> ()

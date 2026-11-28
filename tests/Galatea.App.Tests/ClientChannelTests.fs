@@ -506,6 +506,153 @@ let private unitTests =
               Expect.equal incoming.channelQuestion (Some beta.actor_id) "new member becomes the selected question"
               Expect.equal incoming.panel.Value.state (PanelState.Question beta.question) "new question opens the dock"
 
+          testCaseTask "a held Cancel turn cannot cancel a different waiting member"
+          <| fun () ->
+              task {
+                  let alpha = waiting "alpha" (question "alpha" "Alpha question" [])
+                  let bravo = waiting "bravo" (question "bravo" "Bravo question" [])
+                  let mutable state = enter (room [ alpha; bravo ]) (baseState ()) |> fst
+                  let actions = System.Collections.Concurrent.ConcurrentQueue<ClientAction>()
+                  let scope = state.panel.Value.scope
+
+                  let handled =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let terminal = TestPresentation(100, 30)
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let token = deadline.Token
+
+                  let inputs: TerminalClientView.FrameInputs =
+                      { columns = 100
+                        lines = 30
+                        palette = TerminalTheme.createForBackground None
+                        pulse = 0
+                        dispatch = actions.Enqueue
+                        copy = ignore
+                        currentReader = fun key -> state.interaction.reader key
+                        prepareReader = fun _ _ -> ()
+                        terminalLink = None
+                        nextCompanionDisplay = fun display -> display.Next
+                        renderAvatar = None }
+
+                  let render () =
+                      TerminalClientView.render inputs state
+                      |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> handled.SetResult()))
+
+                  let app, running = startView terminal render token
+
+                  let key sid =
+                      PanelControlKey.button PanelKind.Question (PanelButton.CancelMemberTurn sid)
+
+                  do!
+                      withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  let! before = terminal.WaitForBounds(key alpha.actor_id, token)
+                                  let press = sprintf "\u001b[<0;%d;%dM" (before.X + 1) (before.Y + 1)
+                                  let release = sprintf "\u001b[<0;%d;%dm" (before.X + 1) (before.Y + 1)
+                                  terminal.Push press
+                                  do! terminal.WaitForFocusedMetric(key alpha.actor_id, token)
+
+                                  app.Post(fun () -> state <- apply (ClientAction.ChannelQuestion 1) state)
+                                  do! terminal.WaitFor("@bravo", token)
+                                  let! after = terminal.WaitForBounds(key bravo.actor_id, token)
+                                  Expect.equal after before "the new Cancel turn occupies the held coordinates"
+
+                                  terminal.Push(release + press + release + "\u001b[24~")
+                                  do! handled.Task.WaitAsync token
+
+                                  Expect.sequenceEqual
+                                      actions
+                                      [ ClientAction.PanelGesture(
+                                            scope,
+                                            [ ClientAction.CancelChannelMember bravo.actor_id ]
+                                        ) ]
+                                      "only the fresh click dispatches"
+                              })
+                          (fun () -> stopView app running)
+              }
+
+          testCaseTask "a held Submit cannot send a different waiting member's draft"
+          <| fun () ->
+              task {
+                  let alpha = waiting "alpha" (question "shared" "Alpha question" [])
+                  let bravo = waiting "bravo" (question "shared" "Bravo question" [])
+
+                  let mutable state =
+                      enter (room [ alpha; bravo ]) { baseState () with connected = true }
+                      |> fst
+                      |> apply (ClientAction.AppendQuestionAnswer("shared", "Alpha draft"))
+                      |> apply (ClientAction.ChannelQuestion 1)
+                      |> apply (ClientAction.AppendQuestionAnswer("shared", "Bravo draft"))
+                      |> apply (ClientAction.ChannelQuestion -1)
+
+                  let requests = System.Collections.Concurrent.ConcurrentQueue<Request>()
+
+                  let handled =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let terminal = TestPresentation(100, 30)
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let token = deadline.Token
+
+                  let dispatch action =
+                      let next, effects = act action state
+                      state <- next
+                      sends effects |> List.iter requests.Enqueue
+
+                  let inputs: TerminalClientView.FrameInputs =
+                      { columns = 100
+                        lines = 30
+                        palette = TerminalTheme.createForBackground None
+                        pulse = 0
+                        dispatch = dispatch
+                        copy = ignore
+                        currentReader = fun key -> state.interaction.reader key
+                        prepareReader = fun _ _ -> ()
+                        terminalLink = None
+                        nextCompanionDisplay = fun display -> display.Next
+                        renderAvatar = None }
+
+                  let render () =
+                      TerminalClientView.render inputs state
+                      |> Ui.bind (fun bindings -> bindings.Bind("F12", fun () -> handled.SetResult()))
+
+                  let app, running = startView terminal render token
+
+                  let key sid =
+                      PanelControlKey.button PanelKind.Question (PanelButton.SubmitAnswer(sid, "shared"))
+
+                  do!
+                      withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  let! before = terminal.WaitForBounds(key alpha.actor_id, token)
+                                  let press = sprintf "\u001b[<0;%d;%dM" (before.X + 1) (before.Y + 1)
+                                  let release = sprintf "\u001b[<0;%d;%dm" (before.X + 1) (before.Y + 1)
+                                  terminal.Push press
+                                  do! terminal.WaitForFocusedMetric(key alpha.actor_id, token)
+
+                                  app.Post(fun () -> dispatch (ClientAction.ChannelQuestion 1))
+                                  do! terminal.WaitFor("Bravo draft", token)
+                                  let! after = terminal.WaitForBounds(key bravo.actor_id, token)
+                                  Expect.equal after before "the new Submit occupies the held coordinates"
+
+                                  terminal.Push(release + "\u001b[24~")
+                                  do! handled.Task.WaitAsync token
+                                  Expect.isEmpty requests "the stale release sends no answer"
+
+                                  terminal.Push(press + release)
+                                  do! terminal.WaitFor("Alpha draft", token)
+
+                                  match requests.ToArray() with
+                                  | [| Request.Answer(_, sid, "shared", "Bravo draft") |] ->
+                                      Expect.equal sid bravo.actor_id "a fresh click submits Bravo's saved draft"
+                                  | actual -> failtestf "Expected one answer, got %A" actual
+                              })
+                          (fun () -> stopView app running)
+              }
+
           testCase "deleted or refused channels keep their drafts and notices after deleting the fallback Session"
           <| fun () ->
               let snapshot = room [ human "me" ]
@@ -891,6 +1038,30 @@ let private unitTests =
               Expect.isEmpty (snd (act ClientAction.HandleInterrupt stopped)) "duplicate cancels stay single-flight"
               let _, effects = opened |> composer "typing" |> act ClientAction.HandleInterrupt
               Expect.isEmpty effects "interrupt requires an empty channel composer"
+
+          testCase "channel Stop shares keyboard interrupt eligibility and cancellation"
+          <| fun () ->
+              let member_ = agent "alpha" SessionRunState.Running
+              let opened, _ = enter (room [ member_ ]) { baseState () with connected = true }
+
+              let stop state =
+                  ClientComposer.controls 80 state
+                  |> List.tryPick (fun (label, action) -> if label = "Stop" then Some action else None)
+
+              Expect.equal (stop opened) (Some ClientAction.HandleInterrupt) "Stop uses the keyboard action"
+
+              match snd (act (stop opened).Value opened) |> sends with
+              | [ Request.Control(_, ControlRequest.Cancel sid) ] ->
+                  Expect.equal sid member_.actor_id "an empty draft permits cancellation"
+              | effects -> failtestf "Expected one cancellation, got %A" effects
+
+              for draft in [ "typing"; " " ] do
+                  let drafted = composer draft opened
+                  Expect.isNone (stop drafted) "any draft text hides Stop"
+
+                  Expect.isEmpty
+                      (snd (act ClientAction.HandleInterrupt drafted))
+                      "a held Stop or keyboard interrupt still checks the draft"
 
           testCase "question switcher and scoped replies retain the channel across a private drill"
           <| fun () ->
@@ -1368,7 +1539,7 @@ let private unitTests =
               Expect.stringContains
                   (ChannelPanels.memberText coordinated reviewer)
                   "[coord]"
-                  "coordinator is marked in the member rack"
+                  "coordinator is marked in the member strip"
 
               for blocked in
                   [ ChannelAction.ToggleMuted(reviewer.actor_id, reviewer.handle)
@@ -1966,12 +2137,31 @@ let private interactions =
                                   do! view.TabToMetric("question:list", token)
                                   view.Push "\u001b[C"
                                   do! view.WaitFor("Choose a direction", token)
-                                  do! click view token "question:button:detail:previous-member"
+                                  let questionButton = PanelControlKey.button PanelKind.Question
+
+                                  do!
+                                      click
+                                          view
+                                          token
+                                          (questionButton (PanelButton.StepWaitingMember(beta.actor_id, -1)))
+
                                   do! view.WaitFor("Authorize shell?", token)
-                                  do! click view token "question:button:detail:next-member"
+
+                                  do!
+                                      click
+                                          view
+                                          token
+                                          (questionButton (PanelButton.StepWaitingMember(reviewer.actor_id, 1)))
+
                                   do! view.WaitFor("Choose a direction", token)
                                   do! view.WaitFor("Choose a direction", token)
-                                  do! click view token "question:button:detail:previous-member"
+
+                                  do!
+                                      click
+                                          view
+                                          token
+                                          (questionButton (PanelButton.StepWaitingMember(beta.actor_id, -1)))
+
                                   do! view.TabToMetric("question:list", token)
                                   view.Push "\r"
 
@@ -2005,7 +2195,13 @@ let private interactions =
 
                                   do! view.WaitFor("Authorize shell?", token)
                                   do! view.WaitFor("! Approval could not be recorded.", token)
-                                  do! click view token "question:button:detail:open-member-session"
+
+                                  do!
+                                      click
+                                          view
+                                          token
+                                          (questionButton (PanelButton.OpenMemberSession reviewer.actor_id))
+
                                   let! _ = readUntil first token (sessionSubscription (Some reviewer.actor_id))
                                   do! view.WaitFor("Back to #Review", token)
 
@@ -2018,7 +2214,13 @@ let private interactions =
                                   view.Push "\u001b[1;3D"
                                   do! view.WaitFor("retained during private view", token)
                                   do! view.WaitFor("Authorize shell?", token)
-                                  do! click view token "question:button:detail:open-member-session"
+
+                                  do!
+                                      click
+                                          view
+                                          token
+                                          (questionButton (PanelButton.OpenMemberSession reviewer.actor_id))
+
                                   do! view.WaitFor("Back to #Review", token)
 
                                   first.Disconnect()
@@ -2357,6 +2559,8 @@ let private permissionFocusJourney =
                             copy = ignore
                             currentReader = fun key -> state.interaction.reader key
                             prepareReader = fun _ _ -> ()
+                            terminalLink = None
+                            nextCompanionDisplay = fun display -> display.Next
                             renderAvatar = None }
 
                       let app, running =
@@ -2418,6 +2622,8 @@ let private noticeJourney =
                         copy = ignore
                         currentReader = fun key -> state.interaction.reader key
                         prepareReader = fun _ _ -> ()
+                        terminalLink = None
+                        nextCompanionDisplay = fun display -> display.Next
                         renderAvatar = None }
 
                   let app, running =

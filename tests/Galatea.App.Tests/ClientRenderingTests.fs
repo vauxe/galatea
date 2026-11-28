@@ -84,6 +84,7 @@ let private toolEntry id action subject outcome body =
 let private stubRenderer () =
     { new IAvatarRenderer with
         member _.Description = "Stub GPU"
+        member _.IsSoftware = false
         member _.ModelHeight = 10.f
 
         member _.Render(request, _) =
@@ -404,7 +405,6 @@ let tests =
                                 ignore
                                 ignore
                                 ignore
-                                ignore
                                 None
                                 None
                                 rewind
@@ -581,7 +581,6 @@ let tests =
                                 palette
                                 stale
                                 (fun () -> current.interaction.reader key)
-                                ignore
                                 ignore
                                 ignore
                                 ignore

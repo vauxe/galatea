@@ -380,6 +380,16 @@ module ClientNavigation =
                     true
                     { key = None
                       region = FocusRegion.Avatar }
+            | _ when isHidden ->
+                if (origin result).region = FocusRegion.Avatar then
+                    result
+                else
+                    result
+                    |> rememberOverlayFocus (Some(origin result))
+                    |> setFocus
+                        true
+                        { key = None
+                          region = FocusRegion.Avatar }
             | Some(ClientAction.FocusRegion target) -> region target result
             | _ when
                 wasHidden

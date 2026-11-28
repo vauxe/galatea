@@ -54,16 +54,61 @@ module ClientComposer =
             (ClientState.conversation state).attachments
             |> List.chunkBySize (attachmentColumns columns)
 
+    let internal controls columns (state: ClientSnapshot) =
+        let shell = ClientState.shellMode state
+        let view = ClientState.conversation state
+
+        let hasText =
+            not (System.String.IsNullOrWhiteSpace (ClientState.composerEditor state).Text)
+
+        [ if
+              columns >= 40
+              && state.panel.IsNone
+              && not (ClientState.omniPaletteVisible state)
+              && not state.interaction.exiting
+          then
+              let sendable =
+                  if shell then
+                      hasText
+                      && view.shellRunning.IsNone
+                      && (view.session.IsNone || (ClientState.selectedSession state).IsSome)
+                  else
+                      (hasText || (state.activeChannel.IsNone && not view.attachments.IsEmpty))
+                      && (CommandAvailability.messageReason state).IsNone
+
+              if sendable then
+                  yield (if shell then "Run" else "Send"), ClientAction.ComposerEnter
+
+              if ClientState.executionActive state then
+                  if state.activeChannel.IsSome then
+                      if state.connected && ClientActions.canInterruptChannel state then
+                          yield "Stop", ClientAction.HandleInterrupt
+                  elif shell && view.shellRunning.IsSome && not view.shellPending then
+                      yield "Stop", ClientAction.HandleInterrupt
+                  elif
+                      not shell
+                      && state.connected
+                      && not (ClientState.hasPendingCancel state.selected state)
+                  then
+                      yield "Stop", ClientAction.StopAgent ]
+
     let layout columns rows state =
         let current = ClientState.composerEditor state
-        let draftRows = (EditorLayout.rows current.Text (max 1 (columns - 2)) true).Length
+
+        let buttons =
+            controls columns state
+            |> List.sumBy (fun (label, _) -> TextWidth.measure label + 2)
+
+        let draftRows =
+            (EditorLayout.rows current.Text (max 1 (columns - buttons - 2)) true).Length
+
         let extraRows = max 0 (rows - 7)
 
         let attachmentRows = min (min 4 extraRows) (List.length (attachments columns state))
 
         let shortcutRows =
             if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Help) then
-                min (TerminalLayout.shortcutRows columns rows) (extraRows - attachmentRows)
+                min (TerminalLayout.shortcutRows rows) (extraRows - attachmentRows)
             else
                 0
 

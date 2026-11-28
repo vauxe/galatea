@@ -392,10 +392,10 @@ module internal UiLayout =
 
     /// Wrap prose at spaces or grapheme boundaries, keeping Chinese punctuation
     /// with an adjacent character where the available cells allow it.
-    let wrapLine (line: Span list) (columns: int) =
+    let private wrapRows (line: Span list) (columns: int) =
         let columns = max 1 columns
-        let rows = List<Span list>()
-        let current = List<struct (int * int * Style * int)>()
+        let rows = List<struct (Span list * int * int)>()
+        let current = List<struct (int * int * Span * int)>()
         let mutable used = 0
         let source = line |> List.map _.Text |> String.concat ""
 
@@ -411,14 +411,15 @@ module internal UiLayout =
             let mutable index = 0
 
             while index < current.Count do
-                let struct (start, finish, style, _) = current[index]
+                let struct (start, finish, span, _) = current[index]
                 let mutable ending = finish
                 let mutable segment = start
                 let mutable pieces = ValueNone
                 index <- index + 1
 
                 while index < current.Count
-                      && (let struct (_, _, next, _) = current[index] in next = style) do
+                      && (let struct (_, _, next, _) = current[index] in
+                          next.Style = span.Style && next.NoSelect = span.NoSelect) do
                     let struct (nextStart, finish, _, _) = current[index]
 
                     if nextStart <> ending then
@@ -441,9 +442,17 @@ module internal UiLayout =
                     | ValueSome builder -> builder.Append(source, segment, ending - segment).ToString()
                     | ValueNone -> source.Substring(start, ending - start)
 
-                spans.Add { Text = text; Style = style }
+                spans.Add { span with Text = text }
 
-            rows.Add(List.ofSeq spans)
+            let start, ending =
+                if current.Count = 0 then
+                    0, 0
+                else
+                    let struct (first, _, _, _) = current[0]
+                    let struct (_, ending, _, _) = current[current.Count - 1]
+                    first, ending
+
+            rows.Add(struct (List.ofSeq spans, start, ending))
             current.Clear()
             used <- 0
 
@@ -479,31 +488,36 @@ module internal UiLayout =
                    endOffset <- endOffset + part.Text.Length
 
                    if part.Text <> "" then
-                       yield struct (endOffset, part.Style) |]
+                       yield struct (endOffset, part) |]
 
         let styleEnds = styleRanges |> Array.map (fun struct (ending, _) -> ending)
 
         // Split at whole graphemes, including spaces followed by combining marks.
         let pieces =
-            [ let group = List<struct (int * int * Style * int)>()
+            [ let group = List<struct (int * int * Span * int)>()
               let mutable spaces = false
-              let mutable groupStyle = Style.Default
+              let mutable groupSpan = Ui.span "" Style.Default
               let mutable range = 0
 
               for struct (start, length) in TextWidth.clusters source do
                   while range < styleRanges.Length - 1 && start >= styleEnds[range] do
                       range <- range + 1
 
-                  let struct (_, style) = styleRanges[range]
+                  let struct (_, span) = styleRanges[range]
                   let isSpace = length = 1 && source[start] = ' '
 
-                  if group.Count > 0 && (isSpace <> spaces || style <> groupStyle) then
+                  if
+                      group.Count > 0
+                      && (isSpace <> spaces
+                          || span.Style <> groupSpan.Style
+                          || span.NoSelect <> groupSpan.NoSelect)
+                  then
                       yield List.ofSeq group, spaces
                       group.Clear()
 
-                  group.Add(struct (start, start + length, style, TextWidth.cluster source start length))
+                  group.Add(struct (start, start + length, span, TextWidth.cluster source start length))
                   spaces <- isSpace
-                  groupStyle <- style
+                  groupSpan <- span
 
               if group.Count > 0 then
                   yield List.ofSeq group, spaces ]
@@ -541,6 +555,21 @@ module internal UiLayout =
             finish ()
 
         List.ofSeq rows
+
+    let wrapLine (line: Span list) columns =
+        wrapRows line columns |> List.map (fun struct (spans, _, _) -> spans)
+
+    let wrappedLines lines columns =
+        lines
+        |> List.collect (fun line ->
+            let rec breaks =
+                function
+                | struct (spans, _, ending) :: ((struct (_, start, _) :: _) as rest) ->
+                    (spans, ValueSome(max 0 (start - ending))) :: breaks rest
+                | [ struct (spans, _, _) ] -> [ spans, ValueNone ]
+                | [] -> []
+
+            breaks (wrapRows line columns))
 
     let rec naturalWidth (element: Element) =
         match element.Width with
@@ -1094,7 +1123,7 @@ module internal UiDraw =
                 | None -> Style.Default
 
             if marker <> "" then
-                kept @ [ { Text = marker; Style = style } ]
+                kept @ [ Ui.span marker style ]
             else
                 kept
 
@@ -1129,18 +1158,33 @@ module internal UiDraw =
         match element.Node with
         | Empty -> ValueNone
         | Label(lines, mode) ->
-            let rows =
-                match mode with
-                | Wrap -> lines |> List.collect (fun line -> UiLayout.wrapLine line painter.Width)
-                | Ellipsis -> lines |> List.map (fun line -> ellipsize line painter.Width)
-                | Clip -> lines
-
-            rows
-            |> List.iteri (fun y line ->
+            let writeRow y (softWrap: int voption) (line: Span list) =
                 let mutable x = 0
 
                 for part in line do
-                    x <- painter.Write(x, y, part.Text, resolve inherited part.Style))
+                    x <- painter.Write(x, y, part.Text, resolve inherited part.Style, noSelect = part.NoSelect)
+
+                match softWrap with
+                | ValueSome spaces when x > 0 -> painter.MarkSoftWrap(x - 1, y, spaces)
+                | _ when
+                    buffer.HasBackdrop
+                    && not element.NoSelect
+                    && (line |> List.forall (fun span -> String.IsNullOrWhiteSpace span.Text))
+                    ->
+                    painter.MarkBlankLine y
+                | _ -> ()
+
+            match mode with
+            | Wrap ->
+                UiLayout.wrappedLines lines painter.Width
+                |> List.iteri (fun y (line, softWrap) -> writeRow y softWrap line)
+            | Ellipsis ->
+                lines
+                |> List.iteri (fun y line -> ellipsize line painter.Width |> writeRow y ValueNone)
+            | Clip -> lines |> List.iteri (fun y line -> writeRow y ValueNone line)
+
+            if element.NoSelect then
+                painter.MarkNoSelect()
 
             ValueNone
         | Painted(style, _) ->
@@ -1164,19 +1208,17 @@ module internal UiDraw =
 
             if width >= 2 && height >= 2 then
                 let line = String.replicate (width - 2) horizontal
-                painter.Write(0, 0, topLeft + line + topRight, style) |> ignore
-                painter.Write(0, height - 1, bottomLeft + line + bottomRight, style) |> ignore
+                painter.Write(0, 0, topLeft + line + topRight, style, noSelect = true) |> ignore
+
+                painter.Write(0, height - 1, bottomLeft + line + bottomRight, style, noSelect = true)
+                |> ignore
 
                 for y = 1 to height - 2 do
-                    painter.Write(0, y, vertical, style) |> ignore
-                    painter.Write(width - 1, y, vertical, style) |> ignore
+                    painter.Write(0, y, vertical, style, noSelect = true) |> ignore
+                    painter.Write(width - 1, y, vertical, style, noSelect = true) |> ignore
 
                 if spec.Title <> "" && width > 4 then
-                    let title =
-                        ellipsize
-                            [ { Text = " " + spec.Title + " "
-                                Style = style } ]
-                            (width - 4)
+                    let title = ellipsize [ Ui.span (" " + spec.Title + " ") style ] (width - 4)
 
                     let mutable x = 2
 
@@ -1224,7 +1266,13 @@ module internal UiDraw =
                 let index = top + y
 
                 if index < count && spec.Dividers.Contains index then
-                    painter.Write(0, y, String.replicate painter.Width "─", resolve inherited theme.Border)
+                    painter.Write(
+                        0,
+                        y,
+                        String.replicate painter.Width "─",
+                        resolve inherited theme.Border,
+                        noSelect = true
+                    )
                     |> ignore
                 elif index < count then
                     let header = spec.SectionHeaders.Contains index
@@ -1383,6 +1431,10 @@ module internal UiDraw =
                 ValueNone
         | Canvas spec ->
             spec.Draw painter
+
+            if element.NoSelect then
+                painter.MarkNoSelect()
+
             ValueNone
         | Layers layers ->
             List.zip layers arranged.Children

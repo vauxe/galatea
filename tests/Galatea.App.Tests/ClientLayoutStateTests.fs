@@ -114,6 +114,8 @@ let tests =
                               copy = ignore
                               currentReader = state.interaction.reader
                               prepareReader = fun _ _ -> ()
+                              terminalLink = None
+                              nextCompanionDisplay = fun display -> display.Next
                               renderAvatar =
                                 Some(fun columns rows _ ->
                                     Some(
@@ -206,16 +208,16 @@ let tests =
 
                 testCase "the full backdrop is bright in the empty center and frosted only where covered"
                 <| fun () ->
-                    let viewport =
-                        { X = 0
-                          Y = 0
-                          Width = 82
-                          Height = 25 }
-
                     let palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
                     let bright = Rgb(250uy, 240uy, 230uy)
 
-                    let render (state: ClientSnapshot) =
+                    let renderAt width (state: ClientSnapshot) =
+                        let viewport =
+                            { X = 0
+                              Y = 0
+                              Width = width
+                              Height = 25 }
+
                         let inputs: TerminalClientView.FrameInputs =
                             { columns = viewport.Width
                               lines = viewport.Height
@@ -225,6 +227,8 @@ let tests =
                               copy = ignore
                               currentReader = state.interaction.reader
                               prepareReader = fun _ _ -> ()
+                              terminalLink = None
+                              nextCompanionDisplay = fun display -> display.Next
                               renderAvatar =
                                 Some(fun _ _ _ ->
                                     Some(
@@ -254,6 +258,8 @@ let tests =
                         |> ignore
 
                         cells
+
+                    let render = renderAt 82
 
                     let enableAvatar =
                         act (
@@ -326,7 +332,37 @@ let tests =
                     Expect.equal unobstructed[81, 10].Style.Background bright "hiding removes the conversation scrim"
                     let hint = unobstructed.RowText 24
                     Expect.stringContains hint "Esc show UI" "restore hint remains visible"
-                    Expect.stringContains hint "Shift+M display" "the hint names the exact key to press"
+                    Expect.stringContains hint "m display" "the hint names the exact key to press"
+                    Expect.stringContains hint "c color" "PMX offers the shared color shortcut"
+
+                    let companion =
+                        ClientState.create (absolutePath "/project") "first"
+                        |> (act (ClientAction.EnableCompanion CompanionOptions.defaults) >> fst)
+                        |> (act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) >> fst)
+
+                    for width, expected in
+                        [ 20, "[Esc show UI]"
+                          24, "[Esc show UI]"
+                          25, "[Esc show UI] [m display]"
+                          30, "[Esc show UI] [m display]"
+                          34, "[Esc show UI] [m display]"
+                          35, "[Esc show UI] [m display] [c color]"
+                          47, "[Esc show UI] [m display] [c color]"
+                          82, "[Esc show UI] [m display] [c color]" ] do
+                        let bottom = (renderAt width companion).RowText(24).Trim()
+                        Expect.equal bottom expected "controls fit exactly in the available width"
+
+                    let failed =
+                        match act (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor) companion with
+                        | pending, [ ClientEffect.SavePreferences(id, _) ] ->
+                            ClientTransition.update (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
+                            |> fst
+                        | _, effects -> failtestf "Expected a preference save, got %A" effects
+
+                    let narrow = (renderAt 30 failed).RowText 24
+                    Expect.stringContains narrow "Esc show UI" "restore stays visible alongside the error"
+                    Expect.stringContains narrow "disk full" "the save error takes priority over shortcut hints"
+
 
                     let restored, _ = act ClientAction.Escape hidden
                     Expect.equal ((render restored)[81, 10]) shaded[81, 10] "Escape restores the conversation layer"

@@ -94,6 +94,7 @@ module internal ReferencePanel =
                       fun index ->
                           token index
                           |> Option.iter (fun path -> dispatch (ClientAction.CompleteReference path)) }
+               |> Ui.pointerRows (List.map snd rows)
                |> Ui.key (PanelControlKey.list PanelKind.Reference PanelListSlot.Completion)
                |> Ui.fixedHeight (max 1 (min (if channel then 8 else 6) rows.Length)))
 
@@ -111,7 +112,17 @@ module internal HistorySearchPanel =
         let search cursor =
             dispatch (ClientAction.SearchHistory cursor)
 
-        [ yield (renderPageEntryAccept frame "Find in conversation" PanelField.Query queryText (fun () -> search None))
+        [ yield
+              Ui.horizontal
+                  [ renderPageEntryAccept frame "Find in conversation" PanelField.Query queryText (fun () ->
+                        search None)
+                    |> Ui.fillWidth
+                    renderHintButton
+                        frame.palette
+                        (PanelControlKey.button panel.name PanelButton.Submit)
+                        "Search"
+                        (fun () -> search None) ]
+              |> Ui.fixedHeight 1
 
           if page |> Option.exists (fun page -> page.entries.IsEmpty && page.cursor.IsSome) then
               yield (text "Search incomplete. Continue to search older history.")
@@ -212,11 +223,21 @@ module internal PromptHistoryPanel =
                       Selected = selected
                       OnFocus = select
                       OnActivate = fun index -> prompts |> Array.tryItem index |> Option.iter (Some >> usePrompt) }
+                |> Ui.pointerRows (prompts |> Array.map Some |> Array.toList)
                 |> Ui.key listKey.terminalKey
                 |> Ui.bind TerminalKeys.configureControl
                 |> Ui.fixedHeight (min prompts.Length (max 1 (min 6 (frame.height - 2))))
 
-        [ filter; results; renderMenuHint frame "↑↓ select · Enter use · Esc cancel" ]
+        [ Ui.horizontal
+              [ filter |> Ui.fillWidth
+                if prompts.Length > 0 then
+                    renderHintButton
+                        frame.palette
+                        (PanelControlKey.button panel.name PanelButton.Submit)
+                        "Use"
+                        (fun () -> usePrompt None) ]
+          results
+          renderMenuHint frame "↑↓ select · Enter use · Esc cancel" ]
 
 module internal ToolsPanel =
     let view (frame: PanelRenderFrame) =

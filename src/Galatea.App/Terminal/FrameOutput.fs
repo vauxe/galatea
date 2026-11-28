@@ -454,7 +454,7 @@ module FrameOutput =
 
                         while not repaint && x < right do
                             let i = y * width + x
-                            repaint <- rawNext[i] = Cell.blank && rawPrev[i] <> Cell.blank
+                            repaint <- rawNext[i].SameOutput(Cell.blank) && not (rawPrev[i].SameOutput(Cell.blank))
                             x <- x + 1
 
                         y <- y + 1
@@ -558,13 +558,13 @@ module FrameOutput =
 
                     let isChanged =
                         if not hasBefore then
-                            cell <> Cell.blank
+                            not (cell.SameOutput(Cell.blank))
                         else
-                            cell <> rawPrev[idx]
+                            not (cell.SameOutput(rawPrev[idx]))
                             || (sixelNeedsUpdate && overSixel)
                             || (graphicsNeedsUpdate && overlaps previousSixel)
 
-                    if isChanged && (cell <> Cell.blank || not overSixel) then
+                    if isChanged && (not (cell.SameOutput(Cell.blank)) || not overSixel) then
                         startBody ()
 
                         // A cursor move ends the previous cluster, so adjacent cells stay separate.

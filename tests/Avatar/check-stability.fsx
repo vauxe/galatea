@@ -237,14 +237,19 @@ let checkChars () =
     check "disocclusion changes source samples" (away.Samples <> sourceBefore)
 
 let checkBraille () =
-    use renderer =
-        new StageRenderer.Renderer(model, glyphMode = AvatarGlyphMode.Braille)
+    use renderer = new StageRenderer.Renderer(model)
 
-    use independent =
-        new StageRenderer.Renderer(model, glyphMode = AvatarGlyphMode.Braille)
+    use independent = new StageRenderer.Renderer(model)
 
     let render (renderer: StageRenderer.Renderer) state =
-        use frame = renderer.RenderFrame(state, 40, 20)
+        use frame =
+            renderer.RenderFrame(
+                { state with
+                    Mode = AvatarRenderMode.Cell CellDisplay.Braille },
+                40,
+                20
+            )
+
         frame.Words.ToArray()
 
     let mask codepoint =

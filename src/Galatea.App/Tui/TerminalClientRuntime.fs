@@ -52,7 +52,8 @@ module internal TerminalClientRuntime =
             createAvatar: AvatarOptions -> (unit -> unit) -> AvatarView,
             ?readPathPicker: PathPickerRead -> CancellationToken -> Result<PathPickerReadResult, string>,
             ?runExternalEditor: (string * string) -> CancellationToken -> Task<Result<string, string>>,
-            ?readClipboardImage: CancellationToken -> Task<Result<(string * string) option, string>>
+            ?readClipboardImage: CancellationToken -> Task<Result<(string * string) option, string>>,
+            ?companionGlyphAtlas: Lazy<GlyphFitter.Template array>
         ) =
         // Workers may finish after the caller disposes the cancellation source.
         let cancellation = lifetime.Token
@@ -225,19 +226,22 @@ module internal TerminalClientRuntime =
             preferencesPath
             |> Option.map (fun path -> Path.Combine(Path.GetDirectoryName path |> nonNull, "companions"))
 
-        let companion = new CompanionView(companionsDirectory, invalidate)
-
-        let backdropActive columns rows =
-            if state.preferences.avatar.IsSome then
-                TerminalLayout.avatarBackdropActive columns rows state.interaction.avatar.IsSome
-            else
-                TerminalLayout.companionBackdropActive columns rows (companion.Resolve state).IsSome
+        let companion =
+            new CompanionView(companionsDirectory, invalidate, ?glyphAtlas = companionGlyphAtlas)
 
         let framePalette () =
             let struct (columns, lines) = device.Size
 
+            let backdropActive =
+                if state.preferences.avatar.IsSome then
+                    state.interaction.avatar.IsSome
+                    && TerminalLayout.pmxBackdropActive columns lines
+                else
+                    state.interaction.avatar
+                    |> Option.exists (fun interaction -> companion.CanRenderBackdrop(columns, lines, interaction))
+
             let current =
-                if backdropActive columns lines then
+                if backdropActive && palette.RecessedWell = Color.Default then
                     TerminalTheme.avatarPalette
                 else
                     palette
@@ -352,13 +356,7 @@ module internal TerminalClientRuntime =
             | Some(value, _), Some interaction ->
                 let struct (columns, lines) = device.Size
 
-                let height =
-                    if TerminalLayout.avatarBackdropActive columns lines true then
-                        lines
-                    else
-                        0
-
-                value.Publish(columns, height, interaction, state)
+                value.Publish(columns, lines, interaction, state, framePalette (), scrimsFollow = true)
             | _ -> ()
 
             let resolved = companion.Resolve state |> Option.map _.Id
@@ -366,29 +364,29 @@ module internal TerminalClientRuntime =
             if state.companionCharacter <> resolved then
                 post (ClientEvent.CompanionResolved resolved)
 
+            match state.interaction.avatar with
+            | Some stage when not stage.uiHidden ->
+                match stage.display with
+                | StageDisplay.Pmx _ when avatar.IsNone -> act ClientAction.ClearStage
+                | StageDisplay.Companion _ when resolved.IsNone -> act ClientAction.ClearStage
+                | _ -> ()
+            | _ -> ()
+
             if state.preferences.avatar.IsSome then
                 companion.Suspend()
             else
-                if resolved.IsNone && state.interaction.avatar.IsSome then
-                    companion.Suspend()
-                    act ClientAction.DisableCompanion
-
                 if resolved.IsSome && state.interaction.avatar.IsNone then
                     act (ClientAction.EnableCompanion state.preferences.companion)
-
-                    terminalCapabilities
-                    |> Option.iter (fun caps ->
-                        act (
-                            ClientAction.Avatar(
-                                AvatarInteraction.configureDisplay state.preferences.companion.Display caps
-                            )
-                        ))
 
                 match state.interaction.avatar with
                 | Some interaction ->
                     let struct (columns, lines) = device.Size
                     companion.Publish(columns, lines, interaction, state)
-                | None -> ()
+                | None -> companion.Suspend()
+
+        let reloadCompanionPacks () =
+            companion.ReloadPacks()
+            post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
 
         let applyAvatar (nextOptions: AvatarOptions option) =
             match nextOptions with
@@ -422,10 +420,11 @@ module internal TerminalClientRuntime =
 
                         view.Start())
 
-        let copyWithConfirmation target selection text =
+        let copyWithConfirmation target selection text settle =
             // The committed snapshot owns single-flight clipboard admission.
             if state.interaction.clipboardPending.IsSome || stopped then
                 post (ClientEvent.ClipboardBusy target)
+                settle false
             else
                 copySequence <- copySequence + 1L
                 let id = string<int64> copySequence
@@ -447,9 +446,25 @@ module internal TerminalClientRuntime =
 
                 task {
                     let! result = copy
-                    do! enqueue cancellation (fun () -> post (ClientEvent.ClipboardFinished(id, target, result)))
+
+                    do!
+                        enqueue cancellation (fun () ->
+                            post (ClientEvent.ClipboardFinished(id, target, result))
+                            settle (Result.isOk result))
                 }
                 |> trackBackground
+
+        let mutable frameCopyAttempt = 0L
+
+        let copyFrameText text =
+            frameCopyAttempt <- frameCopyAttempt + 1L
+            let attempt = frameCopyAttempt
+            let target = state.active.target
+
+            copyWithConfirmation target None text (fun copied ->
+                if attempt = frameCopyAttempt then
+                    let retry = if copied then None else Some(target, text)
+                    post (ClientEvent.FrameCopyRetryChanged retry))
 
         let disconnected (source: IClientConnection) detail =
             if not stopped && obj.ReferenceEquals(source, connection) && state.connected then
@@ -715,7 +730,8 @@ module internal TerminalClientRuntime =
                                   text = "Client send queue is full or closed; request was not sent." }
                         )
                     )
-            | ClientEffect.Copy(target, text) -> copyWithConfirmation target None text
+            | ClientEffect.Copy(target, text) -> copyWithConfirmation target None text ignore
+            | ClientEffect.CopyFrameText text -> copyFrameText text
             | ClientEffect.CopySelection(key, snapshot) ->
                 let target =
                     match key with
@@ -723,7 +739,7 @@ module internal TerminalClientRuntime =
                     | ReaderKey.Conversation target
                     | ReaderKey.Panel(target, _, _) -> target
 
-                copyWithConfirmation target (Some(key, snapshot)) snapshot.SelectedText
+                copyWithConfirmation target (Some(key, snapshot)) snapshot.SelectedText ignore
             | ClientEffect.ReadGitBranch(target, id, directory) ->
                 let running =
                     Task.Run<unit>(
@@ -812,16 +828,9 @@ module internal TerminalClientRuntime =
                 }
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> applyAvatar target
-            | ClientEffect.ApplyCompanion(previous, next) ->
-                companion.ReloadPacks()
-                post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
-
-                if state.preferences.avatar.IsNone then
-                    act (
-                        ClientAction.Avatar(
-                            AvatarAction.ApplyDisplay(previous.Display, next.Display, terminalCapabilities)
-                        )
-                    )
+            | ClientEffect.RefreshAvatarOptions options ->
+                avatar <- avatar |> Option.map (fun (view, _) -> view, options)
+            | ClientEffect.ReloadCompanionPacks -> reloadCompanionPacks ()
             | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
             | ClientEffect.Quit -> requestExit ()
 
@@ -912,9 +921,7 @@ module internal TerminalClientRuntime =
             let effects = apply event
 
             match event with
-            | ClientEvent.Act ClientAction.ReloadSettings ->
-                companion.ReloadPacks()
-                post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
+            | ClientEvent.Act ClientAction.ReloadSettings -> reloadCompanionPacks ()
             | _ -> ()
 
             syncSubscription (not connected && state.connected) (channelOpenVersion <> state.channelOpenVersion)
@@ -1026,7 +1033,25 @@ module internal TerminalClientRuntime =
         member _.PrepareFrame(render) =
             preparedReaders <- Map.empty
             let struct (columns, lines) = device.Size
-            let framePalette = framePalette ()
+            let stagePalette = framePalette ()
+
+            let companionBackdrop =
+                match state.preferences.avatar, state.interaction.avatar with
+                | None, Some interaction ->
+                    companion.RenderBackdrop(columns, lines, interaction, act, stagePalette)
+                    |> Option.map (fun backdrop -> backdrop, companion.RenderDiagnostics(interaction, stagePalette))
+                | _ -> None
+
+            let framePalette =
+                if state.preferences.avatar.IsSome || companionBackdrop.IsSome then
+                    stagePalette
+                else
+                    palette
+
+            app
+            |> Option.iter (fun ui ->
+                ui.Theme <- TerminalTheme.theme framePalette
+                ui.SelectionStyle <- TerminalTheme.selectionStyle framePalette)
 
             let renderAvatar =
                 avatar
@@ -1035,24 +1060,23 @@ module internal TerminalClientRuntime =
                         view.RenderBackdrop(width, height, interaction, act, framePalette),
                         view.RenderDiagnostics(interaction, framePalette)
                     ))
-                |> Option.orElseWith (fun () ->
-                    if state.preferences.avatar.IsNone && backdropActive columns lines then
-                        Some(fun width height interaction ->
-                            companion.RenderBackdrop(width, height, interaction, act, framePalette)
-                            |> Option.map (fun backdrop ->
-                                backdrop, companion.RenderDiagnostics(interaction, framePalette)))
-                    else
-                        None)
+                |> Option.orElseWith (fun () -> companionBackdrop |> Option.map (fun backdrop _ _ _ -> Some backdrop))
 
             let inputs: TerminalClientView.FrameInputs =
                 { columns = columns
                   lines = lines
                   palette = framePalette
+                  terminalLink =
+                    match terminalCapabilities with
+                    | Some caps when caps.Multiplexed -> Some "in tmux/screen"
+                    | Some caps when caps.RemoteSession -> Some "over SSH/Mosh"
+                    | _ -> None
                   pulse = pulseTick
                   dispatch = act
-                  copy = fun text -> copyWithConfirmation state.active.target None text
+                  copy = fun text -> copyWithConfirmation state.active.target None text ignore
                   currentReader = fun key -> state.interaction.reader key
                   prepareReader = fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)
+                  nextCompanionDisplay = companion.NextDisplay
                   renderAvatar = renderAvatar }
 
             render inputs state
@@ -1066,24 +1090,21 @@ module internal TerminalClientRuntime =
                     view,
                     themeFor =
                         (fun capabilities ->
+                            let graphicsChanged =
+                                terminalCapabilities
+                                |> Option.forall (fun previous ->
+                                    AvatarInteraction.graphicsCapabilitiesChanged previous capabilities)
+
                             terminalCapabilities <- Some capabilities
                             palette <- TerminalTheme.createForCapabilities capabilities
                             companion.ConfigureTerminal capabilities
-
-                            if state.preferences.avatar.IsNone then
-                                act (
-                                    ClientAction.Avatar(
-                                        AvatarInteraction.configureDisplay
-                                            state.preferences.companion.Display
-                                            capabilities
-                                    )
-                                )
 
                             match avatar with
                             | Some(value, opts) ->
                                 value.ConfigureTerminal capabilities
 
-                                act (ClientAction.Avatar(AvatarInteraction.configureGraphics opts capabilities))
+                                if graphicsChanged then
+                                    act (ClientAction.Avatar(AvatarInteraction.configureGraphics opts capabilities))
                             | None -> ()
 
                             TerminalTheme.theme (framePalette ())),
@@ -1091,7 +1112,16 @@ module internal TerminalClientRuntime =
                     // Frame preparation and input resolve focus and scroll positions.
                     // These owner-loop messages use the same pure transition without
                     // requesting another frame during preparation.
-                    onInteractionChange = (fun value -> state <- ClientTransition.commitTerminal value state)
+                    onInteractionChange = (fun value -> state <- ClientTransition.commitTerminal value state),
+                    onCopyFrameText = copyFrameText,
+                    pointerScope =
+                        (fun () ->
+                            struct (state.active,
+                                    state.panel |> Option.map _.scope,
+                                    state.interaction.omniPalette.IsSome,
+                                    state.interaction.avatar
+                                    |> Option.map (fun avatar -> struct (avatar.uiHidden, avatar.display)))
+                            :> obj)
                 )
 
             ui.AfterUpdate <-
@@ -1108,8 +1138,6 @@ module internal TerminalClientRuntime =
 
             ui.FrameDrawn <-
                 fun cells ->
-                    companion.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims)
-
                     avatar
                     |> Option.iter (fun (view, _) ->
                         view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims))
@@ -1135,8 +1163,6 @@ module internal TerminalClientRuntime =
                         act (ClientAction.DisableAvatar problem))
 
                     companion.BeforeFrame() |> Option.iter (ClientAction.Notice >> act)
-
-                    ui.Theme <- TerminalTheme.theme (framePalette ())
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets

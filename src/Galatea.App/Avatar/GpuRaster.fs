@@ -68,7 +68,10 @@ module GpuRaster =
         extern int avatar_gpu_glyphs(nativeint renderer, byte[] bytes, int length)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_glyph_mode(nativeint renderer, int mode)
+        extern int avatar_gpu_visuals(nativeint renderer, int mode, uint32 colorMode, uint32 backdrop, uint32 foreground)
+
+        [<DllImport(Library)>]
+        extern int avatar_gpu_is_software(nativeint renderer)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_mesh(nativeint renderer, int vertices, int[] indices, int count)
@@ -246,15 +249,7 @@ module GpuRaster =
         new Handle(pointer)
 
     /// One worker owns this renderer; calls may move between threads.
-    type Renderer
-        (
-            model: Model,
-            ?gpu: string,
-            ?materialProfile: string,
-            ?fontPath: string,
-            ?glyphMode: AvatarGlyphMode,
-            ?bounds: Vector3 array
-        ) =
+    type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?fontPath: string, ?bounds: Vector3 array) =
         do
             if model.Materials.Length < 1 || model.Materials.Length > Model.maximumMaterials then
                 invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
@@ -324,8 +319,9 @@ module GpuRaster =
             | _, _, Some c -> Vector3(c.Position.X, c.Position.Y, face.Z)
             | _ -> face + Vector3(0.f, model.Height * 0.052f, 0.f)
 
+        let isSoftware = Native.avatar_gpu_is_software handle.Pointer <> 0
         let mutable disposed = false
-        let mutable currentGlyphMode = defaultArg glyphMode AvatarGlyphMode.Full
+
 
         let check result =
             if result = 0 then
@@ -336,10 +332,6 @@ module GpuRaster =
                 match customAtlasBytes with
                 | Some bytes -> Native.avatar_gpu_glyphs (handle.Pointer, bytes, bytes.Length) |> check
                 | None -> ()
-
-                match glyphMode with
-                | Some AvatarGlyphMode.Braille -> Native.avatar_gpu_glyph_mode (handle.Pointer, 1) |> check
-                | _ -> ()
 
                 Native.avatar_gpu_mesh (handle.Pointer, model.Vertices.Length, model.Indices, model.Indices.Length)
                 |> check
@@ -737,6 +729,17 @@ module GpuRaster =
                     materialMorphDirty <- anyActive
 
         let prepare (state: SceneState) (pose: Pose) width height pixelAspect =
+            let mode =
+                match state.Mode with
+                | AvatarRenderMode.Cell CellDisplay.Braille -> 1
+                | AvatarRenderMode.Cell CellDisplay.Pixel -> 2
+                | _ -> 0
+
+            let colorMode = if state.Color = StageColor.Mono then 1u else 0u
+
+            Native.avatar_gpu_visuals (handle.Pointer, mode, colorMode, state.BackdropColor, state.ForegroundColor)
+            |> check
+
             let matrices, weights = pose.Matrices, pose.MorphWeights
 
             if matrices.Length <> model.Bones.Length || weights.Length <> model.Morphs.Length then
@@ -807,22 +810,13 @@ module GpuRaster =
                headFwd.Z |]
 
         member _.Description = description
+        member _.IsSoftware = isSoftware
         member _.Anisotropy = anisotropy
 
         member _.Reset() =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
                 Native.avatar_gpu_reset handle.Pointer)
-
-        member _.SetGlyphMode(mode: AvatarGlyphMode) =
-            lock gate (fun () ->
-                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
-
-                if mode <> currentGlyphMode then
-                    currentGlyphMode <- mode
-
-                    Native.avatar_gpu_glyph_mode (handle.Pointer, if mode = AvatarGlyphMode.Braille then 1 else 0)
-                    |> check)
 
         member private _.Render(state: SceneState, pose: Pose, columns, rows, capture, token: CancellationToken) =
             lock gate (fun () ->

@@ -40,6 +40,7 @@ static int device_state_init(DeviceState *state) {
   atomic_init(&state->phase, DEVICE_CREATING);
   atomic_init(&state->failed, 0);
   atomic_flag_clear(&state->error_lock);
+  state->error[0] = '\0';
   device_registry_lock();
   if (!device_next_token) {
     device_registry_unlock();

@@ -435,6 +435,7 @@ let tests =
                             TerminalPanels.render
                                 ignore
                                 (TerminalTheme.createForBackground None)
+                                None
                                 state
                                 panel
                                 width

@@ -50,7 +50,17 @@ type FrameRequest =
       CellPixelHeight: int
       Scrims: GraphicsScrim list
       Animating: bool
+      MotionActive: bool
       InputChangedAt: int64 }
+
+    member this.HasViewport = this.Columns >= 20 && this.Rows >= 6
+    member this.IsSettledSleep = AvatarPresence.isSettledSleep this.State
+
+module internal FrameRequest =
+    let sameRender (current: FrameRequest) (previous: FrameRequest) =
+        { current with
+            InputChangedAt = previous.InputChangedAt
+            MotionActive = previous.MotionActive } = previous
 
 /// One UI writer; render workers acquire the entire immutable input atomically.
 type RenderInput =
@@ -63,9 +73,22 @@ type RenderInput =
       CellPixelWidth: int
       CellPixelHeight: int
       Scrims: GraphicsScrim list
+      AgentActive: bool
+      MotionUntil: float
       ChangedAt: int64 }
 
-type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellPixelWidth: int, ?cellPixelHeight: int) =
+type RenderInputs
+    (
+        state: SceneState,
+        clock: AnimationTime,
+        columns,
+        rows,
+        ?cellPixelWidth: int,
+        ?cellPixelHeight: int,
+        ?getTimestamp: unit -> int64
+    ) =
+    let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
+
     let mutable current =
         { State = { state with Time = 0. }
           Clock = clock
@@ -76,6 +99,8 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
           CellPixelWidth = defaultArg cellPixelWidth 8
           CellPixelHeight = defaultArg cellPixelHeight 16
           Scrims = []
+          AgentActive = false
+          MotionUntil = Double.NegativeInfinity
           ChangedAt = Stopwatch.GetTimestamp() }
 
     member _.Publish
@@ -88,13 +113,15 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
             ?cellPixelHeight: int,
             ?sleepAt: float,
             ?clickGaze: Vector2,
-            ?scrims: GraphicsScrim list
+            ?scrims: GraphicsScrim list,
+            ?agentActive: bool
         ) =
         let state = { state with Time = 0. }
         let sleepAt = defaultArg sleepAt Double.PositiveInfinity
         let cw = defaultArg cellPixelWidth 8
         let ch = defaultArg cellPixelHeight 16
         let scrims = defaultArg scrims []
+        let agentActive = defaultArg agentActive false
         let old = Volatile.Read(&current)
 
         if
@@ -107,9 +134,25 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
             && old.CellPixelWidth = cw
             && old.CellPixelHeight = ch
             && old.Scrims = scrims
+            && old.AgentActive = agentActive
         then
             false
         else
+            let changedAt = max (Stopwatch.GetTimestamp()) (old.ChangedAt + 1L)
+
+            let motionChanged =
+                old.State.Yaw <> state.Yaw
+                || old.State.Pitch <> state.Pitch
+                || old.State.Zoom <> state.Zoom
+                || old.State.Pan <> state.Pan
+                || old.State.Composition <> state.Composition
+                || old.State.Expression <> state.Expression
+                || old.State.Gaze <> state.Gaze
+                || old.State.Fatigue <> state.Fatigue
+                || old.State.SpeakingUntil <> state.SpeakingUntil
+                || old.ClickGaze <> clickGaze
+                || old.AgentActive <> agentActive
+
             Volatile.Write(
                 &current,
                 { State = state
@@ -121,18 +164,32 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
                   CellPixelWidth = cw
                   CellPixelHeight = ch
                   Scrims = scrims
-                  ChangedAt = Stopwatch.GetTimestamp() }
+                  AgentActive = agentActive
+                  MotionUntil =
+                    if motionChanged then
+                        let pose = AvatarPresence.atTime (clock.At(getTimestamp ())) sleepAt state
+                        pose.Time + 1.
+                    else
+                        old.MotionUntil
+                  ChangedAt = changedAt }
             )
 
             true
 
     member _.Capture() =
         let input = Volatile.Read(&current)
-        let time = input.Clock.At(Stopwatch.GetTimestamp())
-        let state = AvatarPresence.atTime time input.SleepAt input.State
 
-        { State =
-            if state.Action <> Action.Idle && time >= SceneState.actionEndsAt state then
+        let state =
+            AvatarPresence.atTime (input.Clock.At(getTimestamp ())) input.SleepAt input.State
+
+        let time = state.Time
+
+        let state =
+            if
+                state.Action <> Action.Idle
+                && (state.Presence = AvatarPresence.Sleeping
+                    || time >= SceneState.actionEndsAt state)
+            then
                 { state with Action = Action.Idle }
             else
                 match input.ClickGaze with
@@ -142,12 +199,26 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
                     { state with
                         Gaze = Vector2.Lerp(state.Gaze, gaze, weight) }
                 | None -> state
+
+        let motionActive =
+            match state.Presence with
+            | AvatarPresence.Sleeping -> not (AvatarPresence.isSettledSleep state)
+            | AvatarPresence.Awake ->
+                input.AgentActive
+                || time < input.MotionUntil
+                || state.Action <> Action.Idle
+                || time < state.SpeakingUntil
+                || (state.PresenceFrom > 0.f
+                    && time - state.PresenceStart < AvatarPresence.wakeSettlesAfter)
+
+        { State = state
           Columns = input.Columns
           Rows = input.Rows
           CellPixelWidth = input.CellPixelWidth
           CellPixelHeight = input.CellPixelHeight
           Scrims = input.Scrims
           Animating = not input.Clock.Paused
+          MotionActive = motionActive
           InputChangedAt = input.ChangedAt }
 
 type CompletedFrame =
@@ -214,7 +285,18 @@ module FrameAcceptance =
         && a.PresenceFrom = b.PresenceFrom
         && a.Expression = b.Expression
         && a.SpeakingUntil = b.SpeakingUntil
-        && a.Mode = b.Mode
+        && a.Visual = b.Visual
+
+module internal FramePacing =
+    let target mode isSoftware motionActive targetFps =
+        let modeCap =
+            match mode with
+            | AvatarRenderMode.Sixel -> 24.
+            | AvatarRenderMode.Graphics -> 30.
+            | AvatarRenderMode.Cell _ when isSoftware -> 24.
+            | AvatarRenderMode.Cell _ -> 60.
+
+        min targetFps (if motionActive then modeCap else 15.)
 
 /// Runs independently from terminal output. The capture callback reads an immutable input snapshot.
 /// Zero target FPS means uncapped. Only one GPU call and one completed frame can be retained.
@@ -224,7 +306,8 @@ type FrameCoordinator
         render: FrameRequest -> CancellationToken -> Task<CellFrame>,
         notify: unit -> unit,
         failed: unit -> unit,
-        targetFps: float
+        targetFps: float,
+        ?isSoftware: unit -> bool
     ) =
     do
         if
@@ -234,6 +317,7 @@ type FrameCoordinator
         then
             invalidArg "targetFps" "Frame rate must be zero or at least one FPS; zero means uncapped."
 
+    let isSoftware = defaultArg isSoftware (fun () -> false)
     let ready = new LatestFrame<CompletedFrame>()
     let changed = new SemaphoreSlim(0, 1)
     let wakeGate = obj ()
@@ -248,22 +332,57 @@ type FrameCoordinator
         task {
             try
                 let mutable previous = None
+                let mutable lastStartedAt = 0L
+                let mutable lastActive = false
                 let mutable sequence = 0L
 
                 while not token.IsCancellationRequested do
-                    // Capture after pacing, immediately before evaluating animation.
                     let capturedAt = Stopwatch.GetTimestamp()
                     let request = capture ()
                     let captureMs = Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds
 
-                    if
-                        request.Columns < 20
-                        || request.Rows < 6
-                        || (not request.Animating && previous = Some request)
-                    then
+                    let freshInput =
+                        previous
+                        |> Option.exists (fun last -> request.InputChangedAt <> last.InputChangedAt)
+
+                    let active = request.MotionActive || freshInput
+
+                    let pendingWait =
+                        match previous with
+                        | Some last when not request.Animating || request.IsSettledSleep ->
+                            if FrameRequest.sameRender request last then
+                                Double.PositiveInfinity
+                            else
+                                0.
+                        | Some last when targetFps > 0. ->
+                            // Give a fresh publication the first slot from calm, then pace subsequent updates.
+                            let immediate =
+                                last.IsSettledSleep
+                                || last.Columns <> request.Columns
+                                || last.Rows <> request.Rows
+                                || last.CellPixelWidth <> request.CellPixelWidth
+                                || last.CellPixelHeight <> request.CellPixelHeight
+                                || (freshInput && (not last.Animating || not lastActive))
+
+                            if immediate then
+                                0.
+                            else
+                                let fps = FramePacing.target request.State.Mode (isSoftware ()) active targetFps
+                                1000. / fps - Stopwatch.GetElapsedTime(lastStartedAt).TotalMilliseconds
+                        | _ -> 0.
+
+                    if not request.HasViewport then
+                        previous <- None
                         do! changed.WaitAsync(token)
+                    elif Double.IsPositiveInfinity pendingWait then
+                        do! changed.WaitAsync(token)
+                    elif pendingWait > 0. then
+                        let! _ = changed.WaitAsync(TimeSpan.FromMilliseconds(Math.Ceiling pendingWait), token)
+                        ()
                     else
                         let startedAt = Stopwatch.GetTimestamp()
+                        lastStartedAt <- startedAt
+                        lastActive <- active
                         let! cells = render request token
                         let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
                         sequence <- sequence + 1L
@@ -283,19 +402,6 @@ type FrameCoordinator
                             notify ()
 
                         previous <- Some request
-
-                        if targetFps > 0. then
-                            let modeCap =
-                                match request.State.Mode with
-                                | AvatarRenderMode.Sixel -> min targetFps 24.
-                                | AvatarRenderMode.Graphics -> min targetFps 30.
-                                | _ -> targetFps
-
-                            let remaining =
-                                1000. / modeCap - Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
-
-                            if remaining > 0. then
-                                do! Task.Delay(TimeSpan.FromMilliseconds remaining, token)
             with
             | :? OperationCanceledException when token.IsCancellationRequested -> ()
             // boundary: Stop frame production and publish the render fault to the client.

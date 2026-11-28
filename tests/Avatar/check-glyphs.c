@@ -30,7 +30,7 @@ typedef struct {
   const char *name;
   const uint8_t *counts;
   uint32_t surface,detail,detail_subcells,detail_pixels,detail_material,cell_x,previous;
-  uint32_t mask,foreground,background;
+  uint32_t mask,foreground;
 } BrailleFixture;
 
 static const uint8_t empty[8]={0};
@@ -42,32 +42,32 @@ static const uint8_t tiny_spot[8]={1,0,0,2,0,0,0,0};
 static const uint8_t fringe[8]={4,0,0,0,16,16,16,16};
 static const uint32_t stage=0x121216;
 static const BrailleFixture braille_fixtures[]={
-  {"empty stage",                 empty,     0x000000, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x00, 0x121216, 0x121216},
-  {"silhouette",                  half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x07, 0xacacac, 0x121216},
-  {"neighbor Bayer phase",        half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 1, 0x0000, 0x05, 0xacacac, 0x121216},
-  {"flat interior",               full,      0xd8ab92, 0x000000, 0x00,  0, 0, 0, 0x0000, 0xbf, 0xdbac92, 0x191a20},
-  {"near-full interior",          near_full, 0xd8ab92, 0x000000, 0x00,  0, 0, 0, 0x0000, 0xbf, 0xdbac92, 0x141419},
-  {"black after highlights",      full,      0x000000, 0x000000, 0x00,  0, 0, 0, 0x28ff, 0x00, 0x060910, 0x060910},
-  {"deep shadow stipple",         full,      0x202020, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x01, 0x2c2c2c, 0x0d1017},
-  {"midtones",                    full,      0x808080, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x9d, 0x848484, 0x151920},
-  {"light surface",               full,      0xd7d7d7, 0x000000, 0x00,  0, 0, 0, 0x0000, 0xbf, 0xd7d7d7, 0x181c24},
-  {"specular density",            full,      0xffffff, 0x000000, 0x00,  0, 0, 0, 0x28bf, 0xff, 0xffffff, 0x1b1f27},
-  {"local catchlight",            full,      0x232323, 0xf0f0f0, 0x08, 16, 0, 0, 0x0000, 0x40, 0xf0f0f0, 0x0d1118},
-  {"dark chroma lift",            full,      0x402f80, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x05, 0x493691, 0x101323},
-  {"chroma-weighted dots",        full,      0x924253, 0x507b82, 0xaa, 16, 0, 0, 0x0000, 0x95, 0x84646e, 0x16171f},
-  {"thin silhouette",             tiny,      0x402f80, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x40, 0x493691, 0x121216},
-  {"hair tip survives a speck",   tiny_spot, 0x241648, 0xffffff, 0x01,  1, 0, 0, 0x0000, 0x40, 0x30215b, 0x121216},
-  {"fringe clears with history",  fringe,    0xffffff, 0x000000, 0x00,  0, 0, 0, 0x28ff, 0xb8, 0xffffff, 0x121216},
-  {"same-material dark contour",  full,      0xbebebe, 0x202020, 0x01,  8, 0, 0, 0x0000, 0xbe, 0xbfbfbf, 0x141820},
-  {"same-material thin shading",  full,      0xd2d2d2, 0x3c3c3c, 0x10,  4, 0, 0, 0x0000, 0xbf, 0xcdcdcd, 0x181c24},
-  {"mixed-material thin contour", full,      0xd2d2d2, 0x3c3c3c, 0x10,  4, 2, 0, 0x0000, 0xb7, 0xd3d3d3, 0x171b23},
-  {"fall without history",        half,      0xa2a2a2, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x05, 0xa4a4a4, 0x121216},
-  {"fall inside deadband",        half,      0xa2a2a2, 0x000000, 0x00,  0, 0, 0, 0x2807, 0x07, 0xa4a4a4, 0x121216},
-  {"rise without history",        half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x07, 0xacacac, 0x121216},
-  {"rise inside deadband",        half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 0, 0x2805, 0x05, 0xacacac, 0x121216},
-  {"fall past deadband",          half,      0x969696, 0x000000, 0x00,  0, 0, 0, 0x2807, 0x05, 0x999999, 0x121216},
-  {"rise past deadband",          half,      0xb5b5b5, 0x000000, 0x00,  0, 0, 0, 0x2805, 0x07, 0xb6b6b6, 0x121216},
-  {"disocclusion clears dots",    empty,     0x000000, 0x000000, 0x00,  0, 0, 0, 0x28ff, 0x00, 0x121216, 0x121216},
+  {"empty stage",                 empty,     0x000000, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x00, 0x121216},
+  {"silhouette",                  half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x07, 0xacacac},
+  {"neighbor Bayer phase",        half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 1, 0x0000, 0x05, 0xacacac},
+  {"flat interior",               full,      0xd8ab92, 0x000000, 0x00,  0, 0, 0, 0x0000, 0xbf, 0xdbac92},
+  {"near-full interior",          near_full, 0xd8ab92, 0x000000, 0x00,  0, 0, 0, 0x0000, 0xbf, 0xdbac92},
+  {"black after highlights",      full,      0x000000, 0x000000, 0x00,  0, 0, 0, 0x28ff, 0x00, 0x121216},
+  {"deep shadow stipple",         full,      0x202020, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x01, 0x2c2c2c},
+  {"midtones",                    full,      0x808080, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x9d, 0x848484},
+  {"light surface",               full,      0xd7d7d7, 0x000000, 0x00,  0, 0, 0, 0x0000, 0xbf, 0xd7d7d7},
+  {"specular density",            full,      0xffffff, 0x000000, 0x00,  0, 0, 0, 0x28bf, 0xff, 0xffffff},
+  {"local catchlight",            full,      0x232323, 0xf0f0f0, 0x08, 16, 0, 0, 0x0000, 0x40, 0xf0f0f0},
+  {"dark chroma lift",            full,      0x402f80, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x05, 0x493691},
+  {"chroma-weighted dots",        full,      0x924253, 0x507b82, 0xaa, 16, 0, 0, 0x0000, 0x95, 0x84646e},
+  {"thin silhouette",             tiny,      0x402f80, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x40, 0x493691},
+  {"hair tip survives a speck",   tiny_spot, 0x241648, 0xffffff, 0x01,  1, 0, 0, 0x0000, 0x40, 0x30215b},
+  {"fringe clears with history",  fringe,    0xffffff, 0x000000, 0x00,  0, 0, 0, 0x28ff, 0xb8, 0xffffff},
+  {"same-material dark contour",  full,      0xbebebe, 0x202020, 0x01,  8, 0, 0, 0x0000, 0xbe, 0xbfbfbf},
+  {"same-material thin shading",  full,      0xd2d2d2, 0x3c3c3c, 0x10,  4, 0, 0, 0x0000, 0xbf, 0xcdcdcd},
+  {"mixed-material thin contour", full,      0xd2d2d2, 0x3c3c3c, 0x10,  4, 2, 0, 0x0000, 0xb7, 0xd3d3d3},
+  {"fall without history",        half,      0xa2a2a2, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x05, 0xa4a4a4},
+  {"fall inside deadband",        half,      0xa2a2a2, 0x000000, 0x00,  0, 0, 0, 0x2807, 0x07, 0xa4a4a4},
+  {"rise without history",        half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 0, 0x0000, 0x07, 0xacacac},
+  {"rise inside deadband",        half,      0xaaaaaa, 0x000000, 0x00,  0, 0, 0, 0x2805, 0x05, 0xacacac},
+  {"fall past deadband",          half,      0x969696, 0x000000, 0x00,  0, 0, 0, 0x2807, 0x05, 0x999999},
+  {"rise past deadband",          half,      0xb5b5b5, 0x000000, 0x00,  0, 0, 0, 0x2805, 0x07, 0xb6b6b6},
+  {"disocclusion clears dots",    empty,     0x000000, 0x000000, 0x00,  0, 0, 0, 0x28ff, 0x00, 0x121216},
 };
 
 static Color to_lab(uint32_t rgb) {
@@ -209,11 +209,90 @@ static int check_loader(void) {
   printf("PASS: %zu atlas loader cases\n",3+sizeof(mutations)/sizeof(mutations[0]));
   return 1;
 }
+static uint32_t sample_word(uint32_t rgb, uint32_t material) {
+  return ((rgb&255u)<<16u)|(rgb&0xff00u)|(rgb>>16u)|(material<<24u);
+}
+static int check_stage_visuals(Renderer *r, WGPUBindGroup group, WGPUBuffer options,
+                               WGPUBuffer input, WGPUBuffer output, WGPUBuffer staging) {
+  const uint32_t light=0xf9f0e6, ink=0x10181b, weak=0x406080;
+  uint32_t cell_colors[6]={0};
+  for(unsigned variant=0;variant<6;variant++) {
+    StageUniform visual={1,1,1,2,0,light,ink,0};
+    uint32_t samples[256]={0};
+    uint32_t paper=light;
+    if(variant==3) {
+      visual.color_mode=1;
+      visual.backdrop_rgb=visual.foreground_rgb=paper=weak;
+    } else if(variant>=4) {
+      visual.mode=1;
+      visual.color_mode=1;
+      if(variant==4) {
+        visual.backdrop_rgb=paper=stage;
+        visual.foreground_rgb=light;
+      }
+    }
+    for(unsigned p=0;p<128;p++) {
+      const unsigned x=p%8,y=p/8;
+      const int covered=variant>=4 || (variant==0 ? p<31 : variant==1 ? p<32 : y<8);
+      const int shine=(variant==2 || variant==3) && x>=2 && x<4 && y>=2 && y<4;
+      const uint32_t rgb=shine ? 0xffffff : 0x202020;
+      samples[p*2]=sample_word(covered ? rgb : paper,covered ? 7 : 0);
+      samples[p*2+1]=covered ? 0x3f800000 : 0;
+    }
+    wgpuQueueWriteBuffer(r->queue,options,0,&visual,sizeof(visual));
+    wgpuQueueWriteBuffer(r->queue,input,0,samples,sizeof(samples));
+    WGPUCommandEncoder encoder=wgpuDeviceCreateCommandEncoder(r->device,NULL);
+    dispatch(encoder,r->adaptive,group,1);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder,output,0,staging,0,20);
+    WGPUCommandBuffer command=wgpuCommandEncoderFinish(encoder,NULL);
+    if(atomic_load(&r->lifecycle.failed)) {
+      fprintf(stderr,"Stage visuals: %s\n",avatar_gpu_error(r));
+      DROP(CommandBuffer,command);DROP(CommandEncoder,encoder);
+      return 0;
+    }
+    wgpuQueueSubmit(r->queue,1,&command);
+    DROP(CommandBuffer,command);DROP(CommandEncoder,encoder);
+    Readback *readback=map_readback(r,staging,20);
+    double deadline=monotonic_seconds()+10.;
+    int status=0;
+    while((status=poll_readback(r,readback))==0 && monotonic_seconds()<deadline) yield_readback();
+    if(status!=1) {
+      if(readback) release_readback(readback);
+      fprintf(stderr,"Stage visual readback failed: %s\n",avatar_gpu_error(r));
+      return 0;
+    }
+    const uint32_t *cells=wgpuBufferGetConstMappedRange(staging,0,20);
+    const uint32_t codepoint=cells[0],fg=cells[1];
+    int valid=cells[2]==paper && cells[3]==7 && cells[4]==0x3f800000;
+    if(variant<4) {
+      valid=valid && (variant==0 ? codepoint==32u && fg==paper : codepoint==0x2580u);
+      if(variant==2) valid=valid && fg>cell_colors[1];
+      if(variant==3) valid=valid && (fg>>16)==((fg>>8)&255u) && (fg>>16)==(fg&255u);
+    } else {
+      Color paper_lab=to_lab(paper),ink_lab=to_lab(visual.foreground_rgb),sprite=to_lab(0x202020);
+      double amount=0.38+0.36*(variant==4 ? sprite.v[0] : 1.-sprite.v[0]);
+      uint32_t expected=from_lab((Color){{paper_lab.v[0]+(ink_lab.v[0]-paper_lab.v[0])*amount,
+                                         ink_lab.v[1]*amount,ink_lab.v[2]*amount}});
+      valid=valid && codepoint>=0x2801u && codepoint<=0x28ffu && colors_agree(fg,expected);
+      if(variant==5)
+        valid=valid && __builtin_popcount(codepoint-0x2800u)>__builtin_popcount(cell_colors[4]);
+    }
+    cell_colors[variant]=variant<4 ? fg : codepoint-0x2800u;
+    if(!valid)
+      fprintf(stderr,"Stage visual fixture %u: U+%04X %06X/%06X pick=%u/%08X\n",
+              variant,codepoint,fg,cells[2],cells[3],cells[4]);
+    wgpuBufferUnmap(staging);
+    release_readback(readback);
+    if(!valid) return 0;
+  }
+  puts("PASS: 6 Pixel and Braille stage visual fixtures (coverage, catchlight, palette, polarity, mono, picking)");
+  return 1;
+}
 int main(int argc,char **argv) {
   if(argc<2 || argc>3){fprintf(stderr,"Usage: check-glyphs SHADER_DIRECTORY [GPU]\n");return 2;}
   if(!check_loader()){fprintf(stderr,"Atlas loader checks failed\n");return 1;}
   char error[4096];
-  Renderer *r=avatar_gpu_create(argv[1],0,1,argc==3?argv[2]:"auto",error,sizeof(error));
+  Renderer *r=avatar_gpu_create(argv[1],0,1,argc==3?argv[2]:NULL,error,sizeof(error));
   if(!r){fprintf(stderr,"%s\n",error);return 1;}
   printf("GPU: %s\n",avatar_gpu_description(r));
   size_t size=0;unsigned char *bytes=file_data(r,argv[1],"glyphs.bin",&size);
@@ -244,7 +323,7 @@ int main(int argc,char **argv) {
   if(!geometry) { fprintf(stderr,"Probe atlas is invalid\n");return 1; }
   WGPUBuffer probe_glyphs=buffer(r,geometry_bytes,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst,geometry);
   free(geometry);
-  size_t shader_size=0;unsigned char *original=file_data(r,argv[1],"adaptive.wgsl",&shader_size);
+  size_t shader_size=0;unsigned char *original=shader_code(r,argv[1],"adaptive.wgsl",1,&shader_size);
   char *code=malloc(shader_size+strlen(probe)+1);memcpy(code,original,shader_size);strcpy(code+shader_size,probe);free(original);
   WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;wgsl.code=S(code);
   WGPUShaderModuleDescriptor module_desc=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;module_desc.nextInChain=&wgsl.chain;
@@ -258,13 +337,16 @@ int main(int argc,char **argv) {
   WGPUBuffer input=buffer(r,128*8,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst,NULL);
   WGPUBuffer output=buffer(r,out_size,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc,NULL);
   WGPUBuffer staging=buffer(r,out_size,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst,NULL);
-  WGPUBindGroupEntry entries[3];
-  for(unsigned i=0;i<3;i++)entries[i]=(WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+  const uint32_t opts[]={1,1,1,0,0,stage,0xe8f6f5,0};
+  WGPUBuffer options=buffer(r,sizeof(opts),WGPUBufferUsage_Uniform|WGPUBufferUsage_CopyDst,opts);
+  WGPUBindGroupEntry entries[4];
+  for(unsigned i=0;i<4;i++)entries[i]=(WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
   entries[0].binding=2;entries[0].buffer=probe_glyphs;entries[0].size=geometry_bytes;
   entries[1].binding=4;entries[1].buffer=output;entries[1].size=probe_size;
   entries[2].binding=6;entries[2].buffer=input;entries[2].size=128*8;
+  entries[3].binding=3;entries[3].buffer=options;entries[3].size=sizeof(opts);
   WGPUBindGroupLayout layout=wgpuComputePipelineGetBindGroupLayout(pipeline_check,0);
-  WGPUBindGroup group=bind(r,layout,entries,3);
+  WGPUBindGroup group=bind(r,layout,entries,4);
   const unsigned char *half_block=find_coverage(bytes,shipped_count,0x258c);
   const unsigned char *sextant=find_coverage(bytes,shipped_count,0x1fb00);
   const unsigned char *diagonal=find_coverage(bytes,shipped_count,0x1fb3c);
@@ -281,8 +363,6 @@ int main(int argc,char **argv) {
     {"sharp diagonal keeps detail",              diagonal,0.22,0.620,0.00,0x1fb3c,0xcacaca,0x1b1b1b},
   };
   const unsigned chars_count=half_block && sextant && diagonal ? sizeof(chars_fixtures)/sizeof(chars_fixtures[0]) : 0;
-  const uint32_t opts[]={1,1,1,0};
-  WGPUBuffer options=buffer(r,sizeof(opts),WGPUBufferUsage_Uniform|WGPUBufferUsage_CopyDst,opts);
   WGPUBuffer previous=buffer(r,128*4,WGPUBufferUsage_Storage,NULL);
   WGPUBindGroupLayout main_layout=wgpuComputePipelineGetBindGroupLayout(r->adaptive,0);
   WGPUBindGroupEntry main_entries[5];
@@ -376,9 +456,9 @@ int main(int argc,char **argv) {
     }
     const uint32_t *dots=data+glyph_count*5;
     if(braille && (dots[0]!=braille->mask || !colors_agree(dots[1],braille->foreground) ||
-                   !colors_agree(dots[2],braille->background))) {
+                   dots[2]!=stage)) {
       fprintf(stderr,"Braille %s mismatch: mask=%02x/%02x fg=%06x/%06x bg=%06x/%06x\n",
-              braille->name,dots[0],braille->mask,dots[1],braille->foreground,dots[2],braille->background);
+              braille->name,dots[0],braille->mask,dots[1],braille->foreground,dots[2],stage);
       return 1;
     }
     const uint32_t *selected=dots+5;
@@ -397,7 +477,8 @@ int main(int argc,char **argv) {
          glyph_count*fixtures,shipped_count,glyph_count-shipped_count,fixtures,maximum_residual_difference);
   if(chars_count) printf("PASS: %u Chars selection and dither fixtures\n",chars_count);
   printf("PASS: %u Braille halftone fixtures, including per-dot history\n",braille_count);
+  int stage_visuals_passed=check_stage_visuals(r,main_group,options,input,output,staging);
   DROP(BindGroup,main_group);DROP(BindGroupLayout,main_layout);DROP(Buffer,options);DROP(Buffer,previous);
   DROP(BindGroup,group);DROP(BindGroupLayout,layout);DROP(Buffer,input);DROP(Buffer,output);DROP(Buffer,staging);DROP(Buffer,probe_glyphs);
-  DROP(ComputePipeline,pipeline_check);DROP(ShaderModule,module);free(bytes);avatar_gpu_destroy(r);return 0;
+  DROP(ComputePipeline,pipeline_check);DROP(ShaderModule,module);free(bytes);avatar_gpu_destroy(r);return stage_visuals_passed ? 0 : 1;
 }

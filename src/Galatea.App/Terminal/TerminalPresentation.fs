@@ -84,6 +84,15 @@ type internal TerminalPresentation<'Layout>() =
 
     member _.IsIdle = writing.IsNone
     member _.Displayed = displayed |> Option.map (fun (_, _, layout) -> layout)
+
+    member _.SnapshotText() =
+        displayed
+        |> Option.map (fun (_, frame, _) -> CellSelection.Snapshot frame.Cells)
+
+    member _.MatchesText(snapshot: CellSelection.Snapshot, anchor, endpoint) =
+        displayed
+        |> Option.exists (fun (_, frame, _) -> snapshot.Matches(frame.Cells, anchor, endpoint))
+
     member _.Reset() = generation <- generation + 1L
 
     member _.NextBuffer(width, height) =

@@ -116,6 +116,10 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member _.Bounds = defaultArg bounds Rect.Empty
     member val internal SelectedListIndex: unit -> int option = (fun () -> None) with get, set
 
+    member val internal OnEditorPointerSelection: (string -> unit) option = None with get, set
+
+    member val internal ListClick: (int -> MouseArgs -> bool) option = None with get, set
+
     /// Bind a key, replacing any earlier binding of the same key.
     member this.Bind(press: KeyPress, action: unit -> unit, ?role: BindingRole) =
         this.Remove press
@@ -168,6 +172,7 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member val TextBatchBoundary: (string -> bool) option = None with get, set
 
     member val Paste: (string -> bool) option = None with get, set
+    member val internal AcceptClick: MouseArgs -> bool = (fun _ -> true) with get, set
     member val Click: (MouseArgs -> unit) option = None with get, set
     member val DoubleClick: (MouseArgs -> unit) option = None with get, set
     member val RightClick: (MouseArgs -> unit) option = None with get, set
@@ -182,7 +187,10 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member val RightDrag: (MouseArgs -> DragSession option) option = None with get, set
 
 /// A run of text in one style.
-type Span = { Text: string; Style: Style }
+type Span =
+    { Text: string
+      Style: Style
+      NoSelect: bool }
 
 type TextMode =
     /// Lines longer than the width are cut.
@@ -207,14 +215,30 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
 
     /// Write text at an element-relative position. Returns the relative column
     /// after the text, counting clipped columns.
-    member _.Write(column: int, row: int, text: string, style: Style) =
+    member _.Write(column: int, row: int, text: string, style: Style, ?noSelect) =
         let y = bounds.Y + row
         let x = bounds.X + column
 
         if y >= visible.Y && y < visible.Bottom && x < visible.Right then
-            buffer.Write(x, y, text, style, visible.Right, visible.X) - bounds.X
+            buffer.Write(x, y, text, style, visible.Right, visible.X, ?noSelect = noSelect)
+            - bounds.X
         else
             column + TextWidth.measure text
+
+    member internal _.MarkSoftWrap(column, row, spaces) =
+        let x, y = bounds.X + column, bounds.Y + row
+
+        if visible.Contains(x, y) && y + 1 < visible.Bottom then
+            buffer.MarkSoftWrap(x, y, visible.X, spaces)
+
+    member internal _.MarkBlankLine(row) =
+        let y = bounds.Y + row
+
+        if visible.Contains(visible.X, y) then
+            buffer.MarkBlankLine(visible.X, y)
+
+    member internal _.MarkNoSelect() =
+        buffer.MarkNoSelect(visible.X, visible.Y, visible.Width, visible.Height)
 
     member _.Fill(column: int, row: int, columns: int, rows: int, style: Style) =
         let area =
@@ -236,7 +260,8 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
         let x, y = bounds.X + column, bounds.Y + row
 
         if visible.Contains(x, y) && (cell.Width < 2 || x + 1 < visible.Right) then
-            buffer.Write(x, y, cell.Text, cell.Style, visible.Right, visible.X) |> ignore
+            buffer.Write(x, y, cell.Text, cell.Style, visible.Right, visible.X, noSelect = cell.NoSelect)
+            |> ignore
 
     member internal _.PlaceCell(column, row, cell: Cell) =
         let x, y = bounds.X + column, bounds.Y + row
@@ -389,6 +414,8 @@ type Element =
         FocusScope: bool
         Focusable: bool
         PointerTransparent: bool
+        NoSelect: bool
+        PointerRowKeys: string option list
         /// Exclude from `FocusVertical` unless no other target exists in that direction.
         SkipVerticalNavigation: bool
         Width: Size
@@ -446,6 +473,8 @@ module Ui =
           FocusScope = false
           Focusable = false
           PointerTransparent = false
+          NoSelect = false
+          PointerRowKeys = []
           SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
@@ -454,7 +483,19 @@ module Ui =
 
     let empty = element Empty
 
-    let span text style = { Text = text; Style = style }
+    let span text style =
+        { Text = text
+          Style = style
+          NoSelect = false }
+
+    let decoration text style =
+        { Text = text
+          Style = style
+          NoSelect = true }
+
+    let noSelect (element: Element) = { element with NoSelect = true }
+
+    let internal pointerRows keys element = { element with PointerRowKeys = keys }
 
     /// Text in lines of styled spans. Unstyled spans inherit the theme text.
     let spans mode (lines: Span list list) = element (Label(lines, mode))

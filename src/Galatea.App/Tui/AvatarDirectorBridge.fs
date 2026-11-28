@@ -12,11 +12,16 @@ module internal AvatarDirectorBridge =
     type Tracker =
         { Surface: ActiveSurface option
           Session: string option
+          Connected: bool
+          DisconnectedSession: SessionSnapshot option
+          StaleCalls: Set<string>
           Stepping: bool
           TurnStartedAt: float
           Boundary: Boundary
+          HistoryRequest: string option
           TurnBoundary: Boundary
           TurnItems: Set<string>
+          ReplayedTurnItems: Set<string>
           ToolIds: Set<string>
           TurnFailed: bool
           HasError: bool
@@ -28,18 +33,26 @@ module internal AvatarDirectorBridge =
           CompletedTurnRevision: int
           CompactCompletedRevision: int
           LastTurnDurationSeconds: float
-          LastTurnToolCount: int }
+          LastTurnToolCount: int
+          ModelActive: bool
+          Sending: bool
+          LastModelActivityAt: float option }
 
     let private emptyBoundary = { Tail = None; Position = None }
 
     let initial =
         { Surface = None
           Session = None
+          Connected = false
+          DisconnectedSession = None
+          StaleCalls = Set.empty
           Stepping = false
           TurnStartedAt = 0.
           Boundary = emptyBoundary
+          HistoryRequest = None
           TurnBoundary = emptyBoundary
           TurnItems = Set.empty
+          ReplayedTurnItems = Set.empty
           ToolIds = Set.empty
           TurnFailed = false
           HasError = false
@@ -51,7 +64,10 @@ module internal AvatarDirectorBridge =
           CompletedTurnRevision = 0
           CompactCompletedRevision = 0
           LastTurnDurationSeconds = 0.
-          LastTurnToolCount = 0 }
+          LastTurnToolCount = 0
+          ModelActive = false
+          Sending = false
+          LastModelActivityAt = None }
 
     let private boundary (items: ClientItem list) =
         { Tail = items |> List.tryLast |> Option.map _.id
@@ -147,9 +163,12 @@ module internal AvatarDirectorBridge =
 
         let sessionId = session |> Option.map _.session
 
+        let conversationKey =
+            sessionId |> Option.map (fun id -> ClientConversations.keyFor id snapshot)
+
         let conversation =
-            sessionId
-            |> Option.bind (fun id -> snapshot.conversations.TryFind(ClientConversations.keyFor id snapshot))
+            conversationKey
+            |> Option.bind snapshot.conversations.TryFind
             |> Option.defaultWith (fun () ->
                 if snapshot.activeChannel.IsSome then
                     ClientConversations.fresh snapshot.workdir
@@ -159,10 +178,56 @@ module internal AvatarDirectorBridge =
         let identity = sessionId |> Option.orElse (Some snapshot.active.target)
         let sameSession = tracker.Session = identity
         let tracker = if sameSession then tracker else initial
+
+        // Metadata replies replace the stored Session snapshot; only live broadcasts add to liveSessions.
+        let refreshed =
+            match session, tracker.DisconnectedSession with
+            | Some current, Some previous -> not (obj.ReferenceEquals(current, previous))
+            | _ -> false
+
+        let connected =
+            snapshot.connected
+            && (not sameSession
+                || tracker.Connected
+                || refreshed
+                || (sessionId |> Option.forall snapshot.liveSessions.Contains))
+
+        let continuing = connected && tracker.Connected
         let items = ConversationItems.ordered conversation
-        let stepping = session |> Option.exists _.stepping
+
+        let sessionCalls =
+            sessionId
+            |> Option.map (fun id -> ClientState.activeCalls id snapshot)
+            |> Option.defaultValue []
+
+        let staleCalls =
+            if snapshot.connected && tracker.StaleCalls.IsEmpty then
+                Set.empty
+            else
+                let retained =
+                    [ for call in sessionCalls do
+                          if call.state = CallRunState.Running then
+                              yield call.call
+                      for item in items do
+                          if item.state = ItemState.Running || item.state = ItemState.Streaming then
+                              yield! Option.toList item.call ]
+                    |> Set.ofList
+
+                if snapshot.connected then
+                    Set.intersect tracker.StaleCalls retained
+                else
+                    retained
+
+        let isCurrentCall (item: ClientItem) =
+            item.call |> Option.forall (fun id -> not (staleCalls.Contains id))
+
+        let isLiveItem (item: ClientItem) =
+            (item.state = ItemState.Running || item.state = ItemState.Streaming)
+            && isCurrentCall item
+
+        let stepping = connected && Option.exists _.stepping session
         let starting = stepping && not tracker.Stepping
-        let observingTurn = starting || tracker.Stepping
+        let observingTurn = stepping || (continuing && tracker.Stepping)
         let hasQuestion = ClientState.hasQuestions snapshot
 
         let waiting =
@@ -172,20 +237,40 @@ module internal AvatarDirectorBridge =
 
         let turnBoundary =
             if starting then
-                if sameSession then tracker.Boundary else currentBoundary
+                if continuing then tracker.Boundary else currentBoundary
             else
                 tracker.TurnBoundary
 
         let inTurn = newerThan turnBoundary items
+
+        let historyRequest = conversation.historyRequest |> Option.map fst
+
+        let replayedHistory =
+            tracker.HistoryRequest.IsSome && tracker.HistoryRequest <> historyRequest
+
+        let replayedTurnItems =
+            let previous =
+                if observingTurn && not starting then
+                    tracker.ReplayedTurnItems
+                else
+                    Set.empty
+
+            if observingTurn && replayedHistory then
+                (previous, items)
+                ||> List.fold (fun excluded item ->
+                    if inTurn item && not (isLiveItem item) then
+                        excluded.Add item.id
+                    else
+                        excluded)
+            else
+                previous
 
         let turnItems =
             if observingTurn then
                 let observed =
                     items
                     |> List.filter (fun item ->
-                        inTurn item
-                        || item.state = ItemState.Running
-                        || item.state = ItemState.Streaming)
+                        isLiveItem item || (inTurn item && not (replayedTurnItems.Contains item.id)))
                     |> List.map _.id
                     |> Set.ofList
 
@@ -196,9 +281,10 @@ module internal AvatarDirectorBridge =
         let currentTurnItems = items |> List.filter (fun item -> turnItems.Contains item.id)
 
         let calls =
-            sessionId
-            |> Option.map (fun id -> ClientState.activeCalls id snapshot)
-            |> Option.defaultValue []
+            if connected then
+                sessionCalls |> List.filter (fun call -> not (staleCalls.Contains call.call))
+            else
+                []
 
         let running = calls |> List.filter (fun call -> call.state = CallRunState.Running)
 
@@ -208,16 +294,22 @@ module internal AvatarDirectorBridge =
                   | CallTargetView.Tool name -> yield name
                   | _ -> ()
               for item in items do
-                  if item.state = ItemState.Running then
+                  if connected && item.state = ItemState.Running && isCurrentCall item then
                       yield! Option.toList item.tool ]
 
         let streaming =
-            [ for item in items do
-                  if item.kind = ItemKind.Assistant && item.state = ItemState.Streaming then
-                      yield item.id, ClientText.length item.textContent
-              for channel in Option.toList snapshot.activeChannel do
-                  for KeyValue(id, stream) in channel.streams do
-                      yield "channel:" + id, ClientText.length stream.text ]
+            [ if connected then
+                  for item in items do
+                      if
+                          item.kind = ItemKind.Assistant
+                          && item.state = ItemState.Streaming
+                          && isCurrentCall item
+                      then
+                          yield item.id, ClientText.length item.textContent
+
+                  for channel in Option.toList snapshot.activeChannel do
+                      for KeyValue(id, stream) in channel.streams do
+                          yield "channel:" + id, ClientText.length stream.text ]
             |> Map.ofList
 
         let chunks =
@@ -235,6 +327,7 @@ module internal AvatarDirectorBridge =
                 [ for item in currentTurnItems do
                       if
                           (item.kind = ItemKind.Tool || item.kind = ItemKind.Shell)
+                          && isCurrentCall item
                           && (item.state = ItemState.Running
                               || item.state = ItemState.Streaming
                               || (turnBoundary.Tail.IsSome && inTurn item))
@@ -262,7 +355,7 @@ module internal AvatarDirectorBridge =
                 | _ -> None)
 
         let compactStarting =
-            compactRequest.IsSome && compactRequest <> tracker.CompactRequest
+            connected && compactRequest.IsSome && compactRequest <> tracker.CompactRequest
 
         let conditionError =
             snapshot.feedback.conditions
@@ -271,30 +364,32 @@ module internal AvatarDirectorBridge =
                 && (condition.target.IsNone || condition.target = Some snapshot.active.target))
 
         let outcomes =
-            if observingTurn then
+            if not continuing then
+                []
+            elif observingTurn then
                 currentTurnItems
-            elif not sameSession then
-                items |> List.rev |> List.takeWhile (fun item -> item.kind <> ItemKind.User)
-            else
+            elif tracker.Boundary.Tail.IsSome && not replayedHistory then
                 items |> List.filter (newerThan tracker.Boundary items)
+            else
+                []
 
-        let hasError =
-            not snapshot.connected
-            || conditionError
-            || (not starting && not compactStarting && tracker.HasError)
+        let outcomeError =
+            (continuing && not starting && not compactStarting && tracker.HasError)
             || (outcomes |> List.exists error)
+
+        let hasError = not snapshot.connected || conditionError || outcomeError
 
         let cancelled =
             sessionId |> Option.exists (fun id -> ClientState.hasPendingCancel id snapshot)
 
         let failed =
             hasError
-            || (not starting && tracker.TurnFailed)
+            || (continuing && not starting && tracker.TurnFailed)
             || (outcomes |> List.exists interrupted)
             || cancelled
 
         let completed =
-            sameSession
+            continuing
             && tracker.Stepping
             && not stepping
             && not waiting
@@ -315,7 +410,8 @@ module internal AvatarDirectorBridge =
             hasError || cancelled || (compactItems |> List.exists interrupted)
 
         let compacted =
-            tracker.Compacting
+            continuing
+            && tracker.Compacting
             && not compactFailed
             && (compactItems
                 |> List.exists (fun item -> item.kind = ItemKind.Summary && item.state = ItemState.Complete))
@@ -336,17 +432,53 @@ module internal AvatarDirectorBridge =
 
         let started = if starting then turnNow else tracker.TurnStartedAt
 
+        let modelActive =
+            connected
+            && (stepping
+                || not running.IsEmpty
+                || not streaming.IsEmpty
+                || (items
+                    |> List.exists (fun item ->
+                        item.kind = ItemKind.Tool
+                        && item.state = ItemState.Running
+                        && isCurrentCall item)))
+
+        let sending =
+            snapshot.pending
+            |> Map.exists (fun _ pending ->
+                match pending.request with
+                | Request.Message message ->
+                    not message.context_only
+                    && (session
+                        |> Option.exists (fun current ->
+                            match message.target with
+                            | MessageTarget.Session id -> id = current.session || pending.target = current.session
+                            | MessageTarget.Selector(selector, _) ->
+                                current.parent.IsNone && selector = current.selector))
+                | Request.Channel(_, ChannelRequest.Post(channelId, _, _)) ->
+                    snapshot.activeChannel
+                    |> Option.exists (fun channel -> channel.snapshot.channel_id = channelId)
+                | _ -> false)
+
         let next =
             { Surface = Some snapshot.active
               Session = identity
+              Connected = connected
+              DisconnectedSession =
+                if connected then None
+                elif snapshot.connected then tracker.DisconnectedSession
+                else session
+              StaleCalls = staleCalls
               Stepping = stepping
               TurnStartedAt = started
               Boundary = currentBoundary
+              HistoryRequest = historyRequest
               TurnBoundary = turnBoundary
               TurnItems = turnItems
+              ReplayedTurnItems = replayedTurnItems
               ToolIds = toolIds
               TurnFailed = failed
-              HasError = hasError && not completed
+              HasError = outcomeError && not completed
               StreamingLengths = streaming
               StreamingChunkCount = tracker.StreamingChunkCount + chunks
               CompactRequest =
@@ -365,7 +497,21 @@ module internal AvatarDirectorBridge =
                 if completed then
                     toolIds.Count
                 else
-                    tracker.LastTurnToolCount }
+                    tracker.LastTurnToolCount
+              ModelActive = modelActive
+              Sending = sending
+              LastModelActivityAt =
+                if modelActive || completed || compacted then
+                    Some now
+                elif tracker.Sending && not sending then
+                    if hasError || cancelled then
+                        tracker.LastModelActivityAt
+                    else
+                        None
+                elif continuing && tracker.ModelActive then
+                    Some now
+                else
+                    tracker.LastModelActivityAt }
 
         let pressure =
             session
@@ -381,7 +527,6 @@ module internal AvatarDirectorBridge =
         let runningTool = conversation.shellRunning.IsSome || not toolNames.IsEmpty
 
         { NowSeconds = now
-          WindowFocused = snapshot.windowFocused
           Connected = snapshot.connected
           HasError = hasError
           HasDestructiveConfirm =
@@ -393,7 +538,7 @@ module internal AvatarDirectorBridge =
           HasSetupPrompt =
             ClientState.modelUnconfigured snapshot
             || (snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.QuickSetup))
-          IsThinking = stepping && streaming.IsEmpty && not runningTool
+          IsThinking = (stepping || compacting) && streaming.IsEmpty && not runningTool
           IsRunningTool = runningTool
           IsExploringWebOrMcp =
             toolNames
@@ -405,6 +550,8 @@ module internal AvatarDirectorBridge =
           StreamingChunkCount = next.StreamingChunkCount
           IsTypingComposer =
             (ClientState.composerEditor snapshot).Length > 0
+            || (snapshot.activeChannel.IsNone
+                && not (ClientState.conversation snapshot).attachments.IsEmpty)
             || (snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference))
           IsBrowsingPanel = snapshot.panel.IsSome || ClientState.omniPaletteVisible snapshot
           ContextPressure = pressure
@@ -414,6 +561,12 @@ module internal AvatarDirectorBridge =
           CompactCompletedRevision = next.CompactCompletedRevision
           ClickRevision = clickRevision
           InactivitySeconds = inactivitySeconds
+          CacheAgeSeconds =
+            if modelActive || sending then
+                None
+            else
+                next.LastModelActivityAt |> Option.map (fun last -> now - last)
+          CacheWarnSeconds = min 240. (sleepSeconds * 0.8)
           InactivitySleepSeconds = sleepSeconds },
         next
 

@@ -7,6 +7,7 @@ open System.Security.Cryptography
 open System.Runtime.InteropServices
 open System.ComponentModel
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -21,7 +22,8 @@ type CompanionMode =
 
 type CompanionOptions =
     { Mode: CompanionMode
-      Display: AvatarDisplay
+      Display: CellDisplay
+      Color: StageColor
       Emotes: bool }
 
 module internal CompanionValidation =
@@ -119,8 +121,12 @@ module internal CompanionValidation =
         then
             Error "Companion PNG dimensions must be between 1 and 4096 pixels, at most 16,777,216 pixels."
         else
+            use srgb = SKColorSpace.CreateSrgb()
+
             let bitmap =
-                new SKBitmap(codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
+                new SKBitmap(
+                    SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Premul, srgb)
+                )
 
             try
                 if codec.GetPixels(bitmap.Info, bitmap.GetPixels()) = SKCodecResult.Success then
@@ -138,11 +144,20 @@ module CompanionOptions =
     type OptionsJson =
         { mode: string option
           display: string option
+          color: string option
           emotes: bool option }
+
+    let private jsonOptions =
+        let value =
+            JsonSerializerOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
+
+        value.MakeReadOnly true
+        value
 
     let defaults =
         { Mode = CompanionMode.Auto
-          Display = AvatarDisplay.Auto
+          Display = CellDisplay.Chars
+          Color = StageColor.Color
           Emotes = true }
 
     let tryParse (element: JsonElement) =
@@ -156,11 +171,22 @@ module CompanionOptions =
                 | id when CompanionValidation.validId id -> Ok(CompanionMode.Character id)
                 | _ -> Error "Invalid companion character ID."
 
-            let! display = AvatarOptions.parseDisplay (defaultArg dto.display "auto")
+            let! display =
+                match (defaultArg dto.display defaults.Display.Key).ToLowerInvariant() with
+                | "auto"
+                | "kitty"
+                | "sixel" -> Ok CellDisplay.Chars
+                | key ->
+                    CellDisplay.Ordered
+                    |> List.tryFind (fun display -> display.Key = key)
+                    |> ofOption ("Unknown companion display: " + key)
+
+            let! color = StageColor.Parse(defaultArg dto.color defaults.Color.Key)
 
             return
                 { Mode = mode
                   Display = display
+                  Color = color
                   Emotes = defaultArg dto.emotes true }
         }
 
@@ -171,10 +197,17 @@ module CompanionOptions =
             | CompanionMode.Off -> "off"
             | CompanionMode.Character id -> id
 
-        JsonSerializer.SerializeToElement
-            {| mode = mode
-               display = AvatarOptions.displayKey options.Display
-               emotes = options.Emotes |}
+        let dto: OptionsJson =
+            { mode = Some mode
+              display = Some options.Display.Key
+              color =
+                if options.Color = defaults.Color then
+                    None
+                else
+                    Some options.Color.Key
+              emotes = Some options.Emotes }
+
+        JsonSerializer.SerializeToElement(dto, jsonOptions)
 
 type FaceRect =
     { X: int
@@ -196,6 +229,8 @@ type CompanionPack =
       ModelMatch: string list
       Canvas: CanvasSize
       FaceRect: FaceRect
+      NaturalBounds: SKRect
+      HeadBounds: SKRect
       Poses: Map<PoseSlot, string>
       Faces: Map<PoseSlot, Map<string, string>>
       Overlays: Map<EmoteOverlay, string> }
@@ -224,6 +259,43 @@ module CompanionPack =
           poses: Map<string, string>
           faces: Map<string, Map<string, string>> option
           overlays: Map<string, string> option }
+
+    let private poseBounds (canvas: CanvasJson) (head: SKRect) (bitmap: SKBitmap) =
+        let pixels = bitmap.GetPixelSpan()
+        let sx = float32 canvas.width / float32 bitmap.Width
+        let sy = float32 canvas.height / float32 bitmap.Height
+        let mutable body = SKRect.Empty
+        let headLeft = float head.Left * float bitmap.Width
+        let headRight = float head.Right * float bitmap.Width
+        let headBottom = float head.Bottom * float bitmap.Height
+        let mutable headTop = float head.Top
+
+        for y = 0 to bitmap.Height - 1 do
+            let mutable left, right = bitmap.Width, -1
+            let row = y * bitmap.RowBytes
+            let top = float32 y * sy
+            let headY = float y * float canvas.height
+            let canRaiseHead = headY < headBottom && headY < headTop * float bitmap.Height
+
+            for x = 0 to bitmap.Width - 1 do
+                if pixels[row + x * 4 + 3] >= 26uy then
+                    left <- min left x
+                    right <- x
+
+                    if
+                        canRaiseHead
+                        && float x * float canvas.width < headRight
+                        && float (x + 1) * float canvas.width > headLeft
+                    then
+                        headTop <- headY / float bitmap.Height
+
+            if right >= left then
+                let band =
+                    SKRect(float32 left * sx, top, float32 (right + 1) * sx, float32 (y + 1) * sy)
+
+                body <- if body.IsEmpty then band else SKRect.Union(body, band)
+
+        body, float32 headTop
 
     let load packDirectory : Result<CompanionPack, string> =
         try
@@ -278,7 +350,7 @@ module CompanionPack =
                     CompanionValidation.relativePath root relative
                     |> Result.bind (CompanionValidation.regularFile limit)
 
-                let png (relative: string) =
+                let png inspect (relative: string) =
                     result {
                         do!
                             check
@@ -288,7 +360,8 @@ module CompanionPack =
                         let! path = file (8L * 1024L * 1024L) relative
                         let imageBytes = File.ReadAllBytes path
                         let! decoded = CompanionValidation.decodePng imageBytes
-                        decoded.Dispose()
+                        use decoded = decoded
+                        inspect decoded
                         revision.AppendData(SHA256.HashData(Encoding.UTF8.GetBytes relative))
                         revision.AppendData(SHA256.HashData imageBytes)
 
@@ -300,13 +373,37 @@ module CompanionPack =
                 let poseKey value =
                     PoseSlot.tryParse value |> ofOption ("Unknown pose: " + value)
 
+                let canvas = SKRect.Create(float32 c.width, float32 c.height)
+
+                let face =
+                    SKRect.Create(float32 f.x, float32 f.y, float32 f.width, float32 f.height)
+
+                let rotation = SKMatrix.CreateRotationDegrees(f.rotation_deg, face.MidX, face.MidY)
+                let rotated = rotation.MapRect face
+                let margin = rotated.Width * 0.1f
+
+                let mutable head =
+                    SKRect.Intersect(
+                        canvas,
+                        SKRect(rotated.Left - margin, rotated.Top, rotated.Right + margin, rotated.Bottom)
+                    )
+
+                let mutable natural = canvas
+
+                let inspectPose slot bitmap =
+                    let body, headTop = poseBounds c head bitmap
+                    head.Top <- headTop
+
+                    if slot = PoseSlot.Natural && not body.IsEmpty then
+                        natural <- body
+
                 let! poses =
                     dto.poses
                     |> Map.toList
                     |> traverse (fun (key, value) ->
                         result {
                             let! slot = poseKey key
-                            let! path = png value
+                            let! path = png (inspectPose slot) value
                             return slot, path
                         })
 
@@ -334,7 +431,7 @@ module CompanionPack =
                                                         (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_'))
                                                 "Invalid face key."
 
-                                        let! path = png value
+                                        let! path = png ignore value
                                         return face, path
                                     })
 
@@ -347,7 +444,7 @@ module CompanionPack =
                     |> traverse (fun (key, value) ->
                         result {
                             let! overlay = EmoteOverlay.tryParse key |> ofOption ("Unknown overlay: " + key)
-                            let! path = png value
+                            let! path = png ignore value
                             return overlay, path
                         })
 
@@ -367,6 +464,8 @@ module CompanionPack =
                           Width = f.width
                           Height = f.height
                           RotationDeg = f.rotation_deg }
+                      NaturalBounds = natural
+                      HeadBounds = head
                       Poses = poses
                       Faces = Map.ofList faces
                       Overlays = Map.ofList overlays }

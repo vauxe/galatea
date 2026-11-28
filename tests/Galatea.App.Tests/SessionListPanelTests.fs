@@ -580,6 +580,8 @@ let tests =
                               copy = ignore
                               currentReader = fun key -> state.interaction.reader key
                               prepareReader = fun _ _ -> ()
+                              terminalLink = None
+                              nextCompanionDisplay = fun display -> display.Next
                               renderAvatar = None }
 
                         let presentation = TestPresentation(100, 24)

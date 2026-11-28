@@ -50,7 +50,11 @@ let private render width height dispatch state =
           copy = ignore
           currentReader = state.interaction.reader
           prepareReader = (fun _ _ -> ())
-          renderAvatar = None }
+          terminalLink = None
+          nextCompanionDisplay = fun display -> display.Next
+          renderAvatar =
+            state.interaction.avatar
+            |> Option.map (fun _ -> fun _ _ _ -> Some(Ui.empty |> Ui.fill, None)) }
         state
 
 let private frame width height dispatch state =
@@ -233,6 +237,54 @@ let private expectAction key control expected state =
     press key (find control tree)
     Expect.contains (actions |> Seq.toList |> List.collect actionsOnly) expected "list dispatches the exact action"
 
+let private clickAt column row tree state =
+    let node =
+        UiLayout.pathAt column row tree
+        |> Option.map List.last
+        |> Option.defaultWith (fun () -> failtest "No hit target")
+
+    let bounds = node.Bounds
+
+    let focus =
+        { new IFocusControl with
+            member _.FocusNext() = ()
+            member _.FocusPrevious() = ()
+            member _.FocusVertical _ = ()
+            member _.FocusHorizontal _ = ()
+            member _.Focus _ = () }
+
+    let bindings = Bindings(focus, bounds)
+
+    let interaction =
+        { state.interaction.terminal with
+            View = UiPrepare.update state.interaction.terminal.View tree }
+
+    UiDefaults.bind (fun () -> tree.Element) (fun () -> interaction) (fun () -> interaction.View) ignore node bindings
+    node.Element.Configure |> List.iter (fun configure -> configure bindings)
+
+    let args =
+        { Column = column
+          Row = row
+          LocalColumn = column - bounds.X
+          LocalRow = row - bounds.Y
+          Bounds = bounds
+          Button = Left
+          Modifiers = Modifiers.None
+          ClickCount = 1 }
+
+    bindings.Click |> Option.iter (fun click -> click args)
+    node.Element.Key
+
+let private clickActions width key state =
+    let actions = ResizeArray<ClientAction>()
+    let _, tree = frame width 40 actions.Add state
+    let target = find key tree
+    Expect.isTrue (target.Clip.Width > 0 && target.Clip.Height > 0) "control is visible"
+    Expect.equal (clickAt target.Clip.X target.Clip.Y tree state) key "control owns the hit"
+    actions |> List.ofSeq |> List.collect actionsOnly
+
+let private inPanel kind control = PanelControlKey.button kind control
+
 let private root = QueryResponseFixtures.snapshot "root"
 
 let private child =
@@ -399,7 +451,389 @@ let tests =
         "milestone four"
         [ testList
               "unit"
-              [ for kind, create, slot, field in
+              [ testCase "wide conversation uses the full pane and independently activates Session strip chips"
+                <| fun () ->
+                    let grandchild =
+                        { QueryResponseFixtures.snapshot "grandchild" with
+                            parent = Some "child"
+                            root = "root" }
+
+                    let selected =
+                        initial ()
+                        |> apply (ClientAction.SelectSession "child")
+                        |> fun state ->
+                            { state with
+                                sessions = Map.ofList [ "root", root; "child", child; "grandchild", grandchild ] }
+
+                    for width in [ 80; 116; 160 ] do
+                        let _, tree = frame width 40 ignore selected
+                        let transcript = find "conversation" tree
+                        Expect.equal transcript.Bounds.Width (width - 2) "only the standard transcript insets remain"
+
+                        Expect.isLessThan
+                            (find "subagents.strip" tree).Bounds.Y
+                            transcript.Bounds.Y
+                            "strip sits above the transcript"
+
+                        for key, action in
+                            [ "strip.sessions", ClientAction.OpenPanel PanelKind.Sessions
+                              "strip.parent", ClientAction.SelectSession "root"
+                              "strip.child:grandchild", ClientAction.SelectSession "grandchild" ] do
+                            Expect.equal (clickActions width key selected) [ action ] "strip action"
+
+                testCase "wide channel uses the transcript width and member overflow preserves channel return"
+                <| fun () ->
+                    let visible =
+                        { room with
+                            coordinator = Some worker.handle
+                            members =
+                                [ { worker with
+                                      state = Some SessionRunState.Running } ] }
+
+                    let state =
+                        channelsWith [ visible ]
+                        |> apply (ClientAction.Channel(ChannelAction.Open "room"))
+
+                    let screen, tree = frame 140 40 ignore state
+
+                    Expect.equal (find "conversation" tree).Bounds.Width 138 "channel timeline fills the work pane"
+
+                    Expect.stringContains
+                        screen
+                        "@worker · running · [coord]"
+                        "member activity and coordinator are visible"
+
+                    Expect.equal
+                        (clickActions 140 "channel:member:worker" state)
+                        [ ClientAction.OpenChannelSession "worker" ]
+                        "member opens the private Session"
+
+                    for width in [ 20; 140 ] do
+                        Expect.equal
+                            (clickActions width "strip.members" state)
+                            [ ClientAction.Channel(ChannelAction.Manage "room") ]
+                            "Members works at every usable width"
+
+                    let detail =
+                        state |> apply (ClientAction.Channel(ChannelAction.Manage "room")) |> ready
+
+                    let actions =
+                        clickActions
+                            110
+                            (inPanel PanelKind.ChannelDetail (PanelButton.OpenMemberSession "worker"))
+                            detail
+
+                    Expect.equal
+                        actions
+                        [ ClientAction.OpenChannelSession "worker" ]
+                        "overflow opens the same Session action"
+
+                    let memberSession =
+                        actions |> List.fold (fun snapshot action -> apply action snapshot) detail
+
+                    Expect.equal
+                        (memberSession.channelReturn |> Option.map _.channelId)
+                        (Some "room")
+                        "member keeps the channel bookmark"
+
+                testCase "composer chrome scopes model, context, latest, directory, help, hide, send and stop clicks"
+                <| fun () ->
+                    let state = initial ()
+
+                    let session =
+                        { root with
+                            stepping = true
+                            tokens_charged = 147L
+                            context =
+                                { root.context with
+                                    estimated_tokens = Some 300L
+                                    window_tokens = 1000L } }
+
+                    let reader =
+                        TranscriptState()
+                            .SetEntries(
+                                [ { id = "reply"
+                                    kind = TranscriptKind.AssistantMessage
+                                    summary = TranscriptSummary.plain ""
+                                    text = String.concat "\n" (List.replicate 50 "line")
+                                    state = ItemState.Complete
+                                    complete = true
+                                    expanded = true } ]
+                            )
+                            .Layout(120, 25)
+                            .Scroll(-1)
+
+                    let active =
+                        { state with
+                            sessions = state.sessions.Add("root", session) }
+                        |> apply (ClientAction.SetReader(state.readerKey, reader))
+                        |> apply (ClientAction.InsertComposerText "follow-up")
+
+                    for key, action in
+                        [ "horizon.model", ClientAction.OpenModelSettings
+                          "horizon.context", ClientAction.OpenPanel PanelKind.Context
+                          "horizon.usage", ClientAction.OpenPanel PanelKind.Context
+                          "horizon.tokens", ClientAction.OpenPanel PanelKind.Context
+                          "horizon.latest", ClientAction.JumpToLatest
+                          "footer.permission", ClientAction.CyclePermissionMode
+                          "footer.workdir", ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir)
+                          "composer:send", ClientAction.ComposerEnter
+                          "composer:stop", ClientAction.StopAgent ] do
+                        Expect.equal (clickActions 140 key active) [ action ] "independent chrome hit"
+
+                    let _, narrow = frame 40 16 ignore active
+
+                    Expect.equal
+                        (find ComposerControl.Editor.key narrow).Bounds.Width
+                        28
+                        "Send and Stop reserve only their labels"
+
+                    let quiet = initial ()
+
+                    Expect.equal
+                        (clickActions 120 "footer.keys" quiet)
+                        [ ClientAction.OpenPanel PanelKind.Help ]
+                        "Help target"
+
+                    let stage =
+                        quiet
+                        |> apply (ClientAction.EnableCompanion Galatea.Avatar.CompanionOptions.defaults)
+
+                    Expect.equal
+                        (clickActions 120 "footer.hide" stage)
+                        [ ClientAction.Avatar AvatarAction.ToggleUiOverlay ]
+                        "hide stage action"
+
+                    let shell =
+                        quiet
+                        |> apply (ClientAction.SetShellMode true)
+                        |> apply (ClientAction.InsertComposerText "pwd")
+
+                    Expect.equal
+                        (clickActions 120 "composer:run" shell)
+                        [ ClientAction.ComposerEnter ]
+                        "Run shares Enter"
+
+                    let actions = ResizeArray<ClientAction>()
+                    let warned = quiet |> apply (ClientAction.Notice "! Check connection")
+                    let _, tree = frame 120 40 actions.Add warned
+                    let footer = find "footer.supporting" tree
+                    clickAt (footer.Bounds.X + 5) footer.Bounds.Y tree warned |> ignore
+                    Expect.isEmpty actions "status text does not invoke the separate Details control"
+
+                    Expect.equal
+                        (clickActions 120 "footer.details" warned)
+                        [ ClientAction.OpenPanel PanelKind.Notice ]
+                        "Details target"
+
+                testCase "panel keybar uses scoped Escape and search hint uses the list filter action"
+                <| fun () ->
+                    let browser = sessions ()
+                    let screen, _ = frame 110 40 ignore browser
+                    Expect.stringContains screen "[Esc Close]" "top-level close"
+                    Expect.equal (clickActions 110 "sessions:escape" browser) [ ClientAction.Escape ] "close action"
+
+                    Expect.equal
+                        (clickActions 110 "sessions:filter-hint" browser)
+                        [ ClientAction.FocusPanelFilter PanelField.SessionQuery ]
+                        "filter action"
+
+                    let filtered = browser |> set PanelField.SessionQuery "root"
+                    let screen, _ = frame 110 40 ignore filtered
+                    Expect.stringContains screen "[Esc Clear filter]" "the first Escape clears the filter"
+
+                    Expect.equal
+                        (clickActions 110 "sessions:escape" filtered)
+                        [ ClientAction.Escape ]
+                        "clear uses Escape"
+
+                    let covered =
+                        initial ()
+                        |> openPanel PanelKind.Settings
+                        |> apply ClientAction.OpenModelSettings
+
+                    let screen, _ = frame 110 40 ignore covered
+                    Expect.stringContains screen "[Esc Back]" "covered panel indicates back"
+
+                    Expect.equal
+                        (clickActions 110 "model-picker:escape" covered)
+                        [ ClientAction.Escape ]
+                        "back uses Escape"
+
+                testCase "panel mouse shortcuts dispatch the same scoped actions as their keys"
+                <| fun () ->
+                    let browser = sessions ()
+
+                    for kind, control, action, state in
+                        [ PanelKind.Context,
+                          PanelButton.Compact,
+                          ClientAction.CompactContext None,
+                          initial () |> openPanel PanelKind.Context
+                          PanelKind.Context,
+                          PanelButton.BrowseTools,
+                          ClientAction.BrowseTools,
+                          initial () |> openPanel PanelKind.Context
+                          PanelKind.Sessions,
+                          PanelButton.Delete,
+                          ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"),
+                          browser
+                          PanelKind.Sessions,
+                          PanelButton.MoreResults,
+                          ClientAction.SearchSessions(Some "older"),
+                          browser
+                          PanelKind.Rewind,
+                          PanelButton.MoreResults,
+                          ClientAction.LoadHistory(Some "older", None),
+                          rewind ()
+                          PanelKind.Question,
+                          PanelButton.SubmitAnswer("root", "approval"),
+                          ClientAction.SubmitQuestionAnswer("root", "approval"),
+                          question ()
+                          PanelKind.Rename,
+                          PanelButton.Rename,
+                          ClientAction.SubmitSessionTitle,
+                          initial () |> openPanel PanelKind.Rename
+                          PanelKind.Search,
+                          PanelButton.Submit,
+                          ClientAction.SearchHistory None,
+                          initial () |> openPanel PanelKind.Search ] do
+                        Expect.equal (clickActions 110 (inPanel kind control) state) [ action ] "panel mouse action"
+
+                    Expect.equal
+                        (clickActions 110 (inPanel PanelKind.Rewind PanelButton.Fork) (rewind ()))
+                        [ ClientAction.ForkBeforePrompt "prompt"; ClientAction.ClosePanel ]
+                        "mouse fork keeps the same close sequence"
+
+                    let actions = ResizeArray<ClientAction>()
+                    let _, tree = frame 110 40 actions.Add browser
+                    let list = find (main PanelKind.Sessions) tree
+                    clickAt (list.Bounds.X + 2) list.Bounds.Y tree browser |> ignore
+
+                    Expect.contains
+                        (actions |> List.ofSeq |> List.collect actionsOnly)
+                        (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.ToggleExpandedSession "root"))
+                        "the parent marker toggles its own tree"
+
+                    Expect.isFalse
+                        (actions
+                         |> Seq.collect actionsOnly
+                         |> Seq.exists (function
+                             | ClientAction.OpenBrowserSession _ -> true
+                             | _ -> false))
+                        "clicking the marker does not open the Session"
+
+                testCase "Config choice arrows and value click resolve the exact visible row"
+                <| fun () ->
+                    let state =
+                        initial ()
+                        |> openPanel PanelKind.Settings
+                        |> set PanelField.SettingsFilter "reasoning effort"
+
+                    let actions = ResizeArray<ClientAction>()
+                    let _, tree = frame 110 40 actions.Add state
+                    let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                    let list = find key tree
+
+                    match list.Element.Node with
+                    | ListBox spec ->
+                        let index =
+                            spec.Items |> List.findIndex (fun row -> row.Contains "Reasoning effort")
+
+                        let row = spec.Items[index]
+                        let start, _ = Option.get spec.ValueColumns[index]
+                        let previous = list.Bounds.X + 2 + TextWidth.measure (row.Substring(0, start))
+                        let following = list.Bounds.X + 2 + TextWidth.measure row - 1
+                        let y = list.Bounds.Y + index
+
+                        for column, direction in [ previous, -1; previous + 2, 1; following, 1 ] do
+                            actions.Clear()
+                            Expect.equal (clickAt column y tree state) key "the choice list owns the hit"
+
+                            Expect.contains
+                                (actions |> Seq.collect actionsOnly |> List.ofSeq)
+                                (ClientAction.StepSetting(PanelField.Session SettingField.ReasoningEffort, direction))
+                                "the cell steps the selected choice"
+                    | _ -> failtest "Settings renders the choice list"
+
+                testCase "Config detail choice arrows stay clickable at twenty columns"
+                <| fun () ->
+                    let state =
+                        initial ()
+                        |> openPanel PanelKind.Settings
+                        |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                        |> apply (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider None)))
+
+                    let field = DetailFieldId.Provider ProviderField.Kind
+                    let _, tree = frame 20 40 ignore state
+
+                    for direction in [ -1; 1 ] do
+                        let key =
+                            inPanel PanelKind.SettingsDetail (PanelButton.StepChoice(field, direction))
+
+                        let arrow = find key tree
+                        Expect.equal arrow.Clip.Width 3 "the full arrow remains visible"
+
+                        match clickActions 20 key state with
+                        | [ ClientAction.UpdatePanel(_, PanelAction.SetFieldText(PanelField.Detail actual, _)) ] ->
+                            Expect.equal actual field "the arrow cycles the provider kind"
+                        | actions -> failtestf "Expected an arrow action, got %A" actions
+
+                testCase "channel and path panel buttons use list key and history actions"
+                <| fun () ->
+                    let memberTarget = worker.actor_id, worker.handle
+
+                    let history =
+                        picker ()
+                        |> ClientPanels.update (fun panel ->
+                            match panel.state with
+                            | PanelState.PathPicker picker ->
+                                let withHistory =
+                                    { picker with
+                                        back = [ { directory = "/"; highlighted = None } ]
+                                        forward =
+                                            [ { directory = "/project/src"
+                                                highlighted = None } ] }
+
+                                { panel with
+                                    state = PanelState.PathPicker withHistory }
+                            | _ -> panel)
+
+                    for kind, button, action, state in
+                        [ PanelKind.Channels,
+                          PanelButton.ManageChannel,
+                          ClientAction.Channel(ChannelAction.Manage "room"),
+                          channels ()
+                          PanelKind.Channels,
+                          PanelButton.MoreResults,
+                          ClientAction.Channel(ChannelAction.ListMore "next"),
+                          channels ()
+                          PanelKind.ChannelDetail,
+                          PanelButton.Coordinator,
+                          ClientAction.Channel(ChannelAction.ToggleCoordinator memberTarget),
+                          manage ()
+                          PanelKind.ChannelDetail,
+                          PanelButton.MuteMember,
+                          ClientAction.Channel(ChannelAction.ToggleMuted memberTarget),
+                          manage ()
+                          PanelKind.ChannelDetail,
+                          PanelButton.TriggerMember,
+                          ClientAction.Channel(ChannelAction.TriggerMember memberTarget),
+                          manage ()
+                          PanelKind.ChannelDetail,
+                          PanelButton.RemoveMember,
+                          ClientAction.Channel(ChannelAction.RemoveMember memberTarget),
+                          manage ()
+                          PanelKind.PathPicker,
+                          PanelButton.PathBack,
+                          ClientAction.PathPicker PathPickerAction.Back,
+                          history
+                          PanelKind.PathPicker,
+                          PanelButton.PathForward,
+                          ClientAction.PathPicker PathPickerAction.Forward,
+                          history ] do
+                        Expect.equal (clickActions 110 (inPanel kind button) state) [ action ] "panel shortcut action"
+
+                for kind, create, slot, field in
                     [ PanelKind.Sessions, sessions, PanelListSlot.Main, PanelField.SessionQuery
                       PanelKind.Tools, tools, PanelListSlot.Capabilities, PanelField.CapabilityQuery
                       PanelKind.PathPicker, picker, PanelListSlot.Main, PanelField.PathFilter
@@ -504,7 +938,7 @@ let tests =
 
                         Expect.stringContains
                             screen
-                            "Tab switch · Enter confirm focused · Esc cancel"
+                            "Tab switch · Enter confirm focused"
                             "keybar describes focused activation"
 
                         let cancelled, effects = routeFocused "Enter" confirmation
@@ -664,7 +1098,7 @@ let tests =
 
                     Expect.stringContains
                         screen
-                        "↑↓ · Enter edit · n new · s start · w folder · d del · / filter · Esc close"
+                        "↑↓ · Enter edit · n new · s start · w folder · d del · / filter"
                         "all profile shortcuts fit on one row"
                 testCase "empty Profiles keeps initial list focus and n opens New profile"
                 <| fun () ->
@@ -1271,6 +1705,9 @@ let tests =
 
                     let state =
                         channels ()
+                        |> fun state ->
+                            { state with
+                                sessions = state.sessions.Add("worker", QueryResponseFixtures.snapshot "worker") }
                         |> apply (ClientAction.Channel(ChannelAction.Create ChannelKind.Group))
                         |> panelState (
                             PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, [ spec ], None))

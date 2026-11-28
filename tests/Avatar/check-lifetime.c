@@ -5,6 +5,8 @@
 typedef struct Renderer Renderer;
 extern Renderer *avatar_gpu_create(const char *, int, int,
                                       const char *, char *, int);
+extern const char *avatar_gpu_description(Renderer *);
+extern const char *avatar_gpu_error(Renderer *);
 extern void avatar_gpu_destroy(Renderer *);
 extern int avatar_gpu_lighting(Renderer *, const float *);
 
@@ -32,12 +34,10 @@ static void *run(void *argument) {
   }
   if(lit) { lighting[6]=0.f;lit=avatar_gpu_lighting(renderer,lighting); }
   if(lit) { lighting[6]=0.65f;lighting[13]=0.2f;lit=avatar_gpu_lighting(renderer,lighting); }
+  if (lit) printf("Adapter: %s\n", avatar_gpu_description(renderer));
+  else fprintf(stderr, "Studio lighting transition failed: %s\n", avatar_gpu_error(renderer));
   avatar_gpu_destroy(renderer);
-  if (!lit) {
-    fputs("Studio lighting allocation or transition failed\n", stderr);
-    return NULL;
-  }
-  check->succeeded = 1;
+  check->succeeded = lit;
   return NULL;
 }
 
@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   for (int attempt = 0; attempt < 2; ++attempt) {
-    Check check = {argv[1], argc == 3 ? argv[2] : "auto", 0};
+    Check check = {argv[1], argc == 3 ? argv[2] : NULL, 0};
     pthread_t thread;
     if (pthread_create(&thread, NULL, run, &check) != 0 ||
         pthread_join(thread, NULL) != 0 || !check.succeeded)

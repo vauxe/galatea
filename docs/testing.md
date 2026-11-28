@@ -73,7 +73,7 @@ Cover these invariants through pure-transition unit tests, fake-protocol e2e sui
 
 ### Layout and shell fixtures
 
-- Exercise layouts at `120×40`, `80×24`, `60×40`, `160×16`, and `40×12`, plus both sides of the Live Rack threshold, covering docked `Question` vs compact fallback, top-edge transcript, horizon bar, supporting footer, two-column `/` and `Ctrl+P` cards, and focus return after `Alt+P`, `Ctrl+R`, `/cd`, and `Shift+Tab`.
+- Exercise layouts at `120×40`, `80×24`, `60×40`, `160×16`, and `40×12`, covering docked `Question` and its compact fallback, full-width transcript with and without the navigation strip, horizon bar, supporting footer, two-column `/` and `Ctrl+P` cards, and focus return after `Alt+P`, `Ctrl+R`, `/cd`, and `Shift+Tab`.
 - Verify composer height stability across focus changes, identical editor width measurement between transitions and rendering, and deferred projection for hidden conversations.
 - Exercise shell previews at 10, 60, and 1,000 lines plus long unbroken lines at 40/80 columns (stdout/stderr and capture caps), keeping compact previews within 6 wrapped rows without rerunning commands on expand or select.
 
