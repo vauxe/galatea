@@ -9,7 +9,7 @@ open Galatea.Tui
 open Galatea.TestSupport
 
 let private act action state =
-    ClientTransition.update (ClientEvent.Act action) state
+    ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private apply action state = act action state |> fst
 
@@ -19,7 +19,7 @@ let private set field value =
 let private initial () =
     { ClientState.create "/project" "root" with
         connected = true }
-    |> ClientTransition.update (ClientEvent.Received(Notification.Session(QueryResponseFixtures.snapshot "root")))
+    |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session(QueryResponseFixtures.snapshot "root")))
     |> fst
 
 let private openPanel kind = apply (ClientAction.OpenPanel kind)
@@ -47,9 +47,9 @@ let private render width height dispatch state =
           palette = palette
           pulse = 0
           dispatch = dispatch
-          copy = ignore
-          currentReader = state.interaction.reader
-          prepareReader = (fun _ _ -> ())
+
+
+
           terminalLink = None
           nextCompanionDisplay = fun display -> display.Next
           renderAvatar =
@@ -368,6 +368,7 @@ let private channelsWith snapshots =
             | _ -> None)
 
     ClientTransition.update
+        0L
         (ClientEvent.Received(Notification.Channel(id, ChannelReply.Listed(snapshots, Some "next"))))
         state
     |> fst
@@ -391,6 +392,7 @@ let private picker () =
             | _ -> None)
 
     ClientTransition.update
+        0L
         (ClientEvent.PathPickerRead(
             id,
             Ok(
@@ -417,14 +419,14 @@ let private question () =
           options = [ "Approve once"; "Always allow"; "Deny" ] }
 
     initial ()
-    |> ClientTransition.update (
-        ClientEvent.Received(
+    |> ClientTransition.update
+        0L
+        (ClientEvent.Received(
             Notification.Session
                 { root with
                     question = Some q
                     state = SessionRunState.Waiting }
-        )
-    )
+        ))
     |> fst
 
 let private rewind () =
@@ -432,18 +434,19 @@ let private rewind () =
     |> openPanel PanelKind.Rewind
     |> ClientConversations.change "root" (fun view ->
         ConversationItems.put
-            { ClientConversations.item
-                  "input:prompt"
-                  ItemKind.User
-                  "You"
-                  "Original prompt"
-                  (ClientItemSource.Record 1L)
-                  ItemState.Included with
-                record = Some(RecordId.create "prompt")
-                metadata =
-                    Some
-                        { ItemMetadata.empty with
-                            starts_turn = Some true } }
+            ({ ClientConversations.item
+                   "input:prompt"
+                   ItemKind.User
+                   "You"
+                   "Original prompt"
+                   (ClientItemSource.Record 1L)
+                   ItemState.Included with
+                record = Some(RecordId.create "prompt") }
+             |> ClientItem.metadata (
+                 Some
+                     { ItemMetadata.empty with
+                         starts_turn = Some true }
+             ))
             { view with cursor = Some "older" })
 
 let tests =
@@ -1014,6 +1017,7 @@ let tests =
                                 let id, _, _ = picker.reading.Value
 
                                 ClientTransition.update
+                                    0L
                                     (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
                                     next
                                 |> fst
@@ -1083,6 +1087,7 @@ let tests =
 
                         let deleted =
                             ClientTransition.update
+                                0L
                                 (ClientEvent.Received(Notification.Profile(id, ProfileReply.Deleted "reviewer")))
                                 deleting
                             |> fst
@@ -1138,6 +1143,7 @@ let tests =
                         if loading then
                             let replied, _ =
                                 ClientTransition.update
+                                    0L
                                     (ClientEvent.Received(
                                         Notification.Profile(
                                             state.panel.Value.request.Value,
@@ -1189,6 +1195,7 @@ let tests =
                             if loading then
                                 let replied, _ =
                                     ClientTransition.update
+                                        0L
                                         (ClientEvent.Received(
                                             Notification.Channel(
                                                 state.panel.Value.request.Value,
@@ -1320,6 +1327,7 @@ let tests =
 
                         let deleted, _ =
                             ClientTransition.update
+                                0L
                                 (ClientEvent.Received(Notification.Profile(id, ProfileReply.Deleted "reviewer")))
                                 waiting
 
@@ -1368,6 +1376,7 @@ let tests =
 
                     let rewinding, effects =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(
                                 Notification.History(
                                     id,
@@ -1404,6 +1413,7 @@ let tests =
 
                     let replied, effects =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(
                                 Notification.Capabilities(
                                     id,
@@ -1479,6 +1489,7 @@ let tests =
 
                         let loaded, _ =
                             ClientTransition.update
+                                0L
                                 (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Directory(listing, None))))
                                 cleared
 
@@ -1521,6 +1532,7 @@ let tests =
 
                     let replied, effects =
                         ClientTransition.update
+                            0L
                             (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
                             cleared
 
@@ -1540,6 +1552,7 @@ let tests =
 
                         let state =
                             ClientTransition.update
+                                0L
                                 (ClientEvent.Received(
                                     Notification.Session
                                         { root with

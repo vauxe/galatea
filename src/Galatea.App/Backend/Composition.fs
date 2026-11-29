@@ -14,10 +14,7 @@ open Galatea.App.Tools
 type internal Services =
     {
         model: Settings -> ModelAdapter
-        tools: ToolAdapter list
-        planTools: ToolAdapter list
-        childTools: ToolAdapter list
-        writableChildTools: ToolAdapter list
+        toolSnapshot: ToolSnapshot
         liveTools: ToolSet option
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         fileTracker: FileTracker
@@ -93,6 +90,8 @@ module internal Composition =
 
                 let profile =
                     Config.sessionModel binding
+                    |> Result.toOption
+                    |> Option.flatten
                     |> Option.bind _.keyEnvironment
                     |> Option.map (fun name -> name.ToUpperInvariant())
                     |> Option.toList
@@ -107,6 +106,7 @@ module internal Composition =
                 | Ok shell ->
                     let options =
                         { shell = shell
+                          allowUnsandboxed = fun () -> settings.Current.permissions.allowUnsandboxed
                           shellEnvironment = shellEnvironment
                           mcpEnvironment =
                             fun passed ->
@@ -135,7 +135,11 @@ module internal Composition =
                             >> Result.map (fun image -> image.mediaType, image.bytes)
                           hooks = fun () -> settings.Current.hooks
                           mcp = startup.mcp
-                          providerName = Config.sessionModel >> Option.map _.provider
+                          providerName =
+                            Config.sessionModel
+                            >> Result.toOption
+                            >> Option.flatten
+                            >> Option.map _.provider
                           profileNames = fun () -> Profiles.list directory
                           skillDirectories = [ Path.Combine(directory, "skills") ] }
 
@@ -146,17 +150,28 @@ module internal Composition =
                         |> Result.map (fun toolSet ->
                             let model settings =
                                 match Config.sessionModel settings with
-                                | Some configured ->
-                                    ProviderScope(configured, sessionFiles directory, registrations).Adapter settings
-                                | None -> unconfigured settings
+                                | Ok(Some configured) ->
+                                    ProviderScope.createWithSources
+                                        configured
+                                        (sessionFiles directory)
+                                        registrations
+                                        settings
+                                | Ok None -> unconfigured settings
+                                | Error detail ->
+                                    { stream =
+                                        fun _ _ _ ->
+                                            Task.FromResult(
+                                                Error
+                                                    { kind = ProviderErrorKind.InvalidRequest
+                                                      message = detail
+                                                      started = false
+                                                      retryAfter = None }
+                                            ) }
 
                             settings.MarkMcpLoaded startup.mcp
 
                             { model = model
-                              tools = toolSet.tools
-                              planTools = toolSet.planTools
-                              childTools = toolSet.childTools
-                              writableChildTools = toolSet.writableChildTools
+                              toolSnapshot = toolSet.snapshot ()
                               liveTools = Some toolSet
                               stop =
                                 fun session text cancellation ->

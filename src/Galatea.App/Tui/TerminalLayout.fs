@@ -8,8 +8,7 @@ type PanelSurface =
     | InlineShortcuts
 
 type TerminalLayout =
-    { headerRows: int
-      composerRows: int
+    { composerRows: int
       composerGapRows: int
       attachmentRows: int
       shortcutRows: int
@@ -77,8 +76,7 @@ module TerminalLayout =
         let composerRows = max 1 (min (min 6 draftRows) (available - 4))
         let workRows = max 0 (available - composerRows)
 
-        { headerRows = 0
-          composerRows = composerRows
+        { composerRows = composerRows
           composerGapRows = composerGapRows
           attachmentRows = 0
           shortcutRows = 0

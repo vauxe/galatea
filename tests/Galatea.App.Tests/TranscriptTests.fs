@@ -44,13 +44,34 @@ let tests =
         "transcript"
         [ testList
               "unit"
-              [ testCase "code copies strip only consistent increasing line-number gutters"
+              [ testCase "user and shell CRLF lines preserve source offsets without replacement glyphs"
+                <| fun () ->
+                    for kind in [ TranscriptKind.UserMessage; TranscriptKind.Shell ] do
+                        let source =
+                            { entry "crlf" "one\r\ntwo\r\n" with
+                                kind = kind }
+
+                        let view = state 80 20 [ source ]
+                        let rows = view.VisibleRows |> Array.filter (fun row -> row.entryId = source.id)
+                        Expect.equal rows[0].sourceEnd 3 "first content ends before CR"
+                        Expect.equal rows[1].sourceStart 5 "second line keeps its original source offset"
+
+                        for row in rows do
+                            for cell in row.VisibleCells(0, 80) |> Seq.map snd do
+                                Expect.isFalse (cell.text.Contains "�") "CR is never a replacement glyph"
+
+                        let copied = select view (position source.id 5) (position source.id 8)
+                        Expect.equal copied.SelectedText "two" "selection maps to exact original source"
+
+                testCase "code copies strip only consistent increasing line-number gutters"
                 <| fun () ->
                     for body, expected in
                         [ "    12\tlet x = 1\n    13\tlet y = 2", "let x = 1\nlet y = 2"
                           "    12\tlet x = 1", "let x = 1"
                           "12 │ let x = 1\n\n14 │ let y = 2", "let x = 1\n\nlet y = 2"
                           "12 | let x = 1\n13 | let y = 2", "let x = 1\nlet y = 2"
+                          "1 | 2\n3 | 4", "1 | 2\n3 | 4"
+                          "12 │ first\n14 │ second", "12 │ first\n14 │ second"
                           "42 | flags", "42 | flags"
                           "42 | flags\nlet x = 1", "42 | flags\nlet x = 1"
                           "12 | first\n12 | second", "12 | first\n12 | second"
@@ -75,6 +96,31 @@ let tests =
                             selected.CodeBlockAtCursor
                             (Some expected)
                             "copy-code follows the same block contract"
+
+                testCase "double click selects Unicode words at whole grapheme boundaries"
+                <| fun () ->
+                    for word in [ "cafe\u0301"; "𠀀𠀁" ] do
+                        let source = "(" + word + ")"
+
+                        let view =
+                            state
+                                80
+                                20
+                                [ { entry "word" source with
+                                      kind = TranscriptKind.UserMessage } ]
+
+                        for offset in 1 .. word.Length do
+                            let selected = view.SelectWordAt(TranscriptPosition.Text(position "word" offset))
+
+                            Expect.equal
+                                selected.SelectedText
+                                word
+                                "letters, surrogate pairs and combining marks stay together"
+
+                            Expect.equal
+                                (selectedBodyRanges selected)
+                                [ "word", (1, word.Length + 1) ]
+                                "whole grapheme endpoints"
 
                 testCase "summary punctuation stays inside its semantic part"
                 <| fun () ->
@@ -841,6 +887,171 @@ let tests =
                     view <- select view (position "mixed" 0) (position "mixed" mixed.Length)
 
                     Expect.equal view.SelectedText mixed "fallback wrapping keeps all source text"
+                testCase "BeginDrag accepts streaming appended before pointer dispatch with or without prior selection"
+                <| fun () ->
+                    for priorSelection in [ false; true ] do
+                        let shown = state 80 10 [ entry "stream" "hello world" ]
+
+                        let pointer displayed column : ReaderPointer =
+                            { displayed = displayed
+                              column = column
+                              row = 0
+                              width = 80
+                              height = 10
+                              screenPoint = struct (column, 0) }
+
+                        let live =
+                            if priorSelection then
+                                select shown (position "stream" 6) (position "stream" 11)
+                            else
+                                shown
+
+                        let live = live.SetEntries [ entry "stream" "hello world more" ]
+                        let origin = pointer shown 0
+                        let started, signals = ReaderInteraction.update (ReaderAction.BeginDrag origin) live
+                        Expect.isEmpty signals "starting the drag does not copy"
+
+                        Expect.equal
+                            started.DragPoint
+                            (Some origin.screenPoint)
+                            "the preserved anchor starts a new drag"
+
+                        let moved, _ =
+                            ReaderInteraction.update (ReaderAction.Drag(origin, pointer shown 4)) started
+
+                        Expect.equal moved.SelectedText "hello" "the new anchor replaces any prior selection"
+
+                        let released, signals =
+                            ReaderInteraction.update (ReaderAction.FinishDrag(origin, pointer shown 10)) moved
+
+                        Expect.equal released.SelectedText "hello world" "release extends from the accepted anchor"
+                        Expect.equal signals [ ReaderSignal.Copy "hello world" ] "release copies the new selection once"
+                        Expect.isNone released.DragPoint "release clears the drag marker"
+
+                testCase "rejected BeginDrag after line shift cannot hijack or copy an existing selection"
+                <| fun () ->
+                    let shown = state 80 10 [ entry "before" "first"; entry "selected" "hello world" ]
+                    let row = shown.VisibleRows |> Array.findIndex (fun row -> row.entryId = "selected")
+
+                    let pointer displayed column : ReaderPointer =
+                        { displayed = displayed
+                          column = column
+                          row = row
+                          width = 80
+                          height = 10
+                          screenPoint = struct (column, row) }
+
+                    let prior =
+                        (select shown (position "selected" 6) (position "selected" 11))
+                            .WithDragPoint(Some(struct (0, row)))
+
+                    let live =
+                        prior.SetEntries [ entry "before" "first\n\nsecond"; entry "selected" "hello world" ]
+
+                    let origin = pointer shown 0
+                    Expect.notEqual (live.HitTest(0, row)) (shown.HitTest(0, row)) "the displayed line has shifted"
+
+                    let rejected, signals =
+                        ReaderInteraction.update (ReaderAction.BeginDrag origin) live
+
+                    Expect.isEmpty signals "rejected start does not copy"
+                    Expect.isNone rejected.DragPoint "a rejected start leaves no active drag"
+                    Expect.equal rejected.Selection live.Selection "the prior selection survives the rejected start"
+
+                    let moved, signals =
+                        ReaderInteraction.update (ReaderAction.Drag(origin, pointer shown 4)) rejected
+
+                    Expect.isEmpty signals "movement after rejection does nothing"
+                    Expect.equal moved.Selection live.Selection "movement cannot extend the prior selection"
+                    Expect.isNone moved.DragPoint "movement cannot start a rejected drag"
+
+                    let released, signals =
+                        ReaderInteraction.update (ReaderAction.FinishDrag(origin, pointer shown 4)) moved
+
+                    Expect.isEmpty signals "release cannot copy the prior selection"
+                    Expect.equal released.SelectedText live.SelectedText "release preserves the prior text"
+                    Expect.isNone released.DragPoint "release stays inactive"
+
+                testCase "drag cancels when another selection replaces its original anchor"
+                <| fun () ->
+                    let shown = state 80 10 [ entry "stream" "hello world" ]
+
+                    let pointer column : ReaderPointer =
+                        { displayed = shown
+                          column = column
+                          row = 0
+                          width = 80
+                          height = 10
+                          screenPoint = struct (column, 0) }
+
+                    let origin = pointer 0
+                    let started, _ = ReaderInteraction.update (ReaderAction.BeginDrag origin) shown
+
+                    let replaced =
+                        (select started (position "stream" 6) (position "stream" 11))
+                            .WithDragPoint(Some origin.screenPoint)
+
+                    let stationary, stationarySignals =
+                        ReaderInteraction.update (ReaderAction.FinishDrag(origin, origin)) replaced
+
+                    Expect.isNone stationary.Selection "stationary release rejects the replaced anchor"
+                    Expect.isNone stationary.DragPoint "stationary release clears the drag marker"
+                    Expect.isEmpty stationarySignals "stationary release cannot copy a replacement selection"
+
+                    let cancelled, signals =
+                        ReaderInteraction.update (ReaderAction.Drag(origin, pointer 4)) replaced
+
+                    Expect.isNone cancelled.Selection "a different selection anchor cannot continue the drag"
+                    Expect.isNone cancelled.DragPoint "cancellation releases the drag marker"
+                    Expect.isEmpty signals "cancellation does not copy"
+
+                    let _, signals =
+                        ReaderInteraction.update (ReaderAction.FinishDrag(origin, pointer 4)) cancelled
+
+                    Expect.isEmpty signals "release after cancellation does not copy"
+
+                testCase "active drag survives append-only streaming before movement and release"
+                <| fun () ->
+                    let shown = state 80 10 [ entry "stream" "hello world" ]
+
+                    let pointer displayed column : ReaderPointer =
+                        { displayed = displayed
+                          column = column
+                          row = 0
+                          width = 80
+                          height = 10
+                          screenPoint = struct (column, 0) }
+
+                    let origin = pointer shown 0
+                    let started, _ = ReaderInteraction.update (ReaderAction.BeginDrag origin) shown
+                    let grown = started.SetEntries [ entry "stream" "hello world more" ]
+
+                    let moved, signals =
+                        ReaderInteraction.update (ReaderAction.Drag(origin, pointer grown 4)) grown
+
+                    Expect.isEmpty signals "movement does not copy"
+                    Expect.equal moved.SelectedText "hello" "the original anchor survives the append"
+
+                    let grownAgain = moved.SetEntries [ entry "stream" "hello world more text" ]
+
+                    let released, signals =
+                        ReaderInteraction.update (ReaderAction.FinishDrag(origin, pointer grownAgain 10)) grownAgain
+
+                    Expect.equal released.SelectedText "hello world" "release extends from the original anchor"
+                    Expect.equal signals [ ReaderSignal.Copy "hello world" ] "release copies once"
+
+                    let replaced = started.SetEntries [ entry "stream" "hello there" ]
+
+                    let cancelled, _ =
+                        ReaderInteraction.update (ReaderAction.Drag(origin, pointer replaced 4)) replaced
+
+                    let _, signals =
+                        ReaderInteraction.update (ReaderAction.FinishDrag(origin, pointer replaced 4)) cancelled
+
+                    Expect.isNone cancelled.DragPoint "cancelling the selection also ends the drag"
+                    Expect.equal cancelled.SelectedText "" "rewriting the original prefix still cancels the drag"
+                    Expect.isEmpty signals "a cancelled drag never copies"
+
                 testCase "selection survives append and reflow under a stable entry ID"
                 <| fun _ ->
                     let mutable view = state 5 3 [ entry "stream" "hello" ]

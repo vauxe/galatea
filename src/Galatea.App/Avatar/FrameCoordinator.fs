@@ -21,20 +21,22 @@ type AnimationTime =
                float (timestamp - this.Anchor) / float Stopwatch.Frequency)
 
 /// Owned by the UI thread. Pause/resume publishes a replacement anchor.
-type AnimationClock() =
+type AnimationClock(?getTimestamp: unit -> int64) =
+    let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
+
     let mutable current =
-        { Anchor = Stopwatch.GetTimestamp()
+        { Anchor = getTimestamp ()
           Seconds = 0.
           Paused = false }
 
     member _.Snapshot = current
-    member _.Time = current.At(Stopwatch.GetTimestamp())
+    member _.Time = current.At(getTimestamp ())
 
     member _.Paused
         with get () = current.Paused
         and set value =
             if value <> current.Paused then
-                let now = Stopwatch.GetTimestamp()
+                let now = getTimestamp ()
 
                 current <-
                     { Anchor = now
@@ -101,7 +103,7 @@ type RenderInputs
           Scrims = []
           AgentActive = false
           MotionUntil = Double.NegativeInfinity
-          ChangedAt = Stopwatch.GetTimestamp() }
+          ChangedAt = getTimestamp () }
 
     member _.Publish
         (
@@ -138,7 +140,7 @@ type RenderInputs
         then
             false
         else
-            let changedAt = max (Stopwatch.GetTimestamp()) (old.ChangedAt + 1L)
+            let changedAt = max (getTimestamp ()) (old.ChangedAt + 1L)
 
             let motionChanged =
                 old.State.Yaw <> state.Yaw

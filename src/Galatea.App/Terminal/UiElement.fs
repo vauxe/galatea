@@ -105,6 +105,13 @@ type BindingRole =
     | Activate
     | Newline
 
+[<RequireQualifiedAccess>]
+type PointerHit =
+    | Content of key: string * source: string * offset: int
+    | Header of key: string * source: string * offset: int
+    | Action of key: string * source: string * offset: int
+    | Empty
+
 /// Input handling for one element. Controls install their defaults first; the
 /// element's configurators then add, replace, or remove bindings.
 type Bindings(focus: IFocusControl, ?bounds: Rect) =
@@ -416,12 +423,12 @@ type Element =
         PointerTransparent: bool
         NoSelect: bool
         PointerRowKeys: string option list
+        PointerHit: (Rect -> int -> int -> PointerHit) option
         /// Exclude from `FocusVertical` unless no other target exists in that direction.
         SkipVerticalNavigation: bool
         Width: Size
         Height: Size
         Configure: (Bindings -> unit) list
-        PrepareCanvas: (Rect -> (Painter -> unit) * (Bindings -> unit)) option
     }
 
 and Layer =
@@ -475,11 +482,11 @@ module Ui =
           PointerTransparent = false
           NoSelect = false
           PointerRowKeys = []
+          PointerHit = None
           SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
-          Configure = []
-          PrepareCanvas = None }
+          Configure = [] }
 
     let empty = element Empty
 
@@ -494,6 +501,8 @@ module Ui =
           NoSelect = true }
 
     let noSelect (element: Element) = { element with NoSelect = true }
+
+    let internal pointerHit hit element = { element with PointerHit = Some hit }
 
     let internal pointerRows keys element = { element with PointerRowKeys = keys }
 
@@ -627,8 +636,3 @@ module Ui =
     let bind configure (element: Element) =
         { element with
             Configure = element.Configure @ [ configure ] }
-
-
-    let internal prepareCanvas prepare (element: Element) =
-        { element with
-            PrepareCanvas = Some prepare }

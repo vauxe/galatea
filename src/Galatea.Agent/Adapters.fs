@@ -71,10 +71,25 @@ type ToolContext =
         else
             Error "The calling turn is no longer active."
 
+[<RequireQualifiedAccess>]
+type ToolSource =
+    | Local of label: string
+    | External of group: string * label: string
+
+    member this.Label =
+        match this with
+        | ToolSource.Local label
+        | ToolSource.External(_, label) -> label
+
+    member this.Group =
+        match this with
+        | ToolSource.Local _ -> None
+        | ToolSource.External(group, _) -> Some group
+
 type ToolAdapter =
     {
         spec: ToolSpec
-        source: string
+        source: ToolSource
         kind: ToolKind
         /// How long the final tool batch waits for the result before the call continues in the background.
         inlineWait: string -> TimeSpan
@@ -82,19 +97,6 @@ type ToolAdapter =
         target: ToolScope -> string -> Result<Target, string>
         run: ToolContext -> string -> CancellationToken -> Task<Outcome>
     }
-
-module ToolAdapter =
-    let private mcpMarker = "MCP ("
-
-    let mcpSource prefix = mcpMarker + prefix + ")"
-
-    let internal mcpPrefix (adapter: ToolAdapter) =
-        let source = adapter.source
-
-        if source.StartsWith(mcpMarker, StringComparison.Ordinal) && source.EndsWith(')') then
-            Some(source.Substring(mcpMarker.Length, source.Length - mcpMarker.Length - 1))
-        else
-            None
 
 [<RequireQualifiedAccess>]
 type Verdict =
@@ -125,19 +127,26 @@ type ToolSnapshot =
       childTools: ToolAdapter list
       writableChildTools: ToolAdapter list }
 
+module ToolSnapshot =
+    let defaults tools =
+        let readers = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
+
+        { tools = tools
+          planTools = readers
+          childTools = readers
+          writableChildTools = [] }
+
 type HostConfig =
     {
         model: Settings -> ModelAdapter
-        loadedSkill: ToolCall -> string option
-        tools: ToolAdapter list
-        planTools: ToolAdapter list
-        childTools: ToolAdapter list
-        writableChildTools: ToolAdapter list
-        toolSnapshot: (unit -> ToolSnapshot) option
+        retainedResult: ToolCall -> string option
+        retentionHeading: string
+        toolSnapshot: unit -> ToolSnapshot
         childDirectory: string -> string -> Result<string, string>
         instructions: Session -> Set<string> -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         permissionScope: Scope -> Result<Scope, string>
+        allowUnsandboxed: unit -> bool
         rules: unit -> Rules
         classifier: Classifier option
         contextWindow: Settings -> int64
@@ -159,17 +168,17 @@ type HostConfig =
 
 module HostConfig =
     let defaults model tools =
+        let snapshot = ToolSnapshot.defaults tools
+
         { model = model
-          loadedSkill = fun _ -> None
-          tools = tools
-          planTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
-          childTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
-          writableChildTools = []
-          toolSnapshot = None
+          retainedResult = fun _ -> None
+          retentionHeading = "Pinned tool results:"
+          toolSnapshot = fun () -> snapshot
           childDirectory = fun _ _ -> Error "Writable child Sessions are unavailable."
           instructions = fun _ _ -> ""
           stop = fun _ _ _ -> Task.FromResult(Ok())
           permissionScope = Ok
+          allowUnsandboxed = fun () -> true
           rules = fun () -> Permissions.empty
           classifier = None
           contextWindow = fun _ -> 200_000L

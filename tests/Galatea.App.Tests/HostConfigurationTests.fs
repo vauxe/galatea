@@ -14,10 +14,88 @@ let tests =
         "host configuration"
         [ testList
               "unit"
-              [ testCase "fixed host limits use their constants"
+              [ testCase "Session model resolution refuses invalid profiles and retains each binding"
+                <| fun () ->
+                    let settings: Galatea.Agent.Settings =
+                        { providerProfile = Some "invalid JSON"
+                          instructions = None
+                          model = "first"
+                          effort = Some "low"
+                          directory = "/tmp"
+                          tools = Set.empty
+                          mode = Galatea.Agent.PermissionMode.Auto }
+
+                    Expect.isError (Config.sessionModel settings) "malformed storage is a refusal"
+
+                    let config =
+                        Config.parse
+                            """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"default"}}"""
+                        |> ok
+
+                    let profile = Config.snapshotModel config.model
+
+                    let first =
+                        { settings with
+                            providerProfile = profile }
+
+                    let second =
+                        { first with
+                            model = "second"
+                            effort = Some "high" }
+
+                    let resolve settings =
+                        Config.sessionModel settings |> ok |> Option.get
+
+                    Expect.equal
+                        ((resolve first).model, (resolve first).reasoningEffort)
+                        ("first", Some "low")
+                        "first binding"
+
+                    Expect.equal
+                        ((resolve second).model, (resolve second).reasoningEffort)
+                        ("second", Some "high")
+                        "shared profile retains new overrides"
+
+                testCase "fixed host limits use their constants"
                 <| fun () ->
                     let config = Config.parse """{}""" |> ok
                     Expect.equal config.maxClients HostLimits.maxClients "client bound"
+                testCase "unsandboxed command policy accepts strict booleans and reloads in existing settings"
+                <| fun () ->
+                    for source in
+                        [ "{}"
+                          """{"permissions":{}}"""
+                          """{"permissions":{"allow_unsandboxed":true}}""" ] do
+                        Expect.isTrue (Config.parse source |> ok).permissions.allowUnsandboxed source
+
+                    let disabled = """{"permissions":{"allow_unsandboxed":false}}"""
+                    Expect.isFalse (Config.parse disabled |> ok).permissions.allowUnsandboxed "explicitly disabled"
+
+                    for invalid in [ "null"; "0"; "\"false\""; "[]"; "{}" ] do
+                        Expect.isError
+                            (Config.parse ("""{"permissions":{"allow_unsandboxed":""" + invalid + "}}"))
+                            invalid
+
+                    Fixtures.withDirectorySync "galatea-command-scope-" (fun data ->
+                        let state = ClientSettings.State(data, Config.parse "{}" |> ok)
+
+                        let save (text: string) =
+                            File.WriteAllText(Path.Combine(data, "config.json"), text)
+
+                        save disabled
+                        state.Reload() |> ok |> ignore
+
+                        Expect.isFalse
+                            state.Current.permissions.allowUnsandboxed
+                            "live snapshot reflects the strict switch"
+
+                        save "{}"
+                        state.Reload() |> ok |> ignore
+
+                        Expect.isTrue
+                            state.Current.permissions.allowUnsandboxed
+                            "removing the switch restores its default")
+
                 testCase "user hook lists default to empty and accept only the lifecycle fields"
                 <| fun () ->
                     Expect.equal (Config.parse "{}" |> ok).hooks HooksConfiguration.empty "default hooks"

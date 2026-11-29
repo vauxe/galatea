@@ -10,10 +10,12 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private apply event state =
-    ClientTransition.update event state |> fst
+    ClientTransition.update 0L event state |> fst
 
 let private act action = apply (ClientEvent.Act action)
-let private clock now = apply (ClientEvent.ClockAdvanced now)
+
+let private clock now state =
+    ClientTransition.update now ClientEvent.Tick state |> fst
 
 let private note notification =
     apply (ClientEvent.Received notification)
@@ -86,9 +88,9 @@ let private renderWith dispatch width height avatar (state: ClientSnapshot) =
               palette = palette
               pulse = 0
               dispatch = dispatch
-              copy = ignore
-              currentReader = fun key -> state.interaction.reader key
-              prepareReader = fun _ _ -> ()
+
+
+
               terminalLink = None
               nextCompanionDisplay = fun display -> display.Next
               renderAvatar =
@@ -157,13 +159,14 @@ let private textEntry text =
       expanded = true }
 
 let private tool id name subject =
-    { ClientConversations.item id ItemKind.Tool name "output" ClientItemSource.Local ItemState.Complete with
-        tool = Some name
-        summary =
-            Some
-                { action = name
-                  subject = Some subject
-                  outcome = None } }
+    ((ClientConversations.item id ItemKind.Tool name "output" ClientItemSource.Local ItemState.Complete)
+     |> ClientItem.toolIdentity (Some(ToolIdentity.ofName name))
+     |> ClientItem.summary (
+         Some
+             { action = name
+               subject = Some subject
+               outcome = None }
+     ))
 
 let tests =
     testList
@@ -234,7 +237,7 @@ let tests =
                     Expect.isSome ((matches typed).Head.disabledReason) "explicit search explains the prerequisite"
 
                     let refused, effects =
-                        ClientTransition.update (ClientEvent.Act ClientAction.ComposerEnter) typed
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter) typed
 
                     Expect.equal (ClientState.composerEditor refused).Text "/stop" "refusal preserves exact input"
                     Expect.isSome refused.notice "the refusal is visible"
@@ -287,7 +290,7 @@ let tests =
                     let typed = typeText "/btw why this design?" prefilled
 
                     let sent, effects =
-                        ClientTransition.update (ClientEvent.Act ClientAction.ComposerEnter) typed
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter) typed
 
                     Expect.equal (ClientState.composerEditor sent).Text "" "sending clears only the accepted draft"
 
@@ -667,6 +670,42 @@ let tests =
                         [ ClientAction.OpenPanel PanelKind.Notice ]
                         "details remains actionable"
 
+                testCase "empty draft retains the landing hero under slash and omni overlays"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "draft"
+
+                    for shown in
+                        [ initial |> act ClientAction.ToggleOmniPalette
+                          initial
+                          |> act (ClientAction.SetEditor(EditorKey.Message "draft", TextEditor "/")) ] do
+                        let _, tree = render 100 40 false shown
+
+                        let rec conversation (node: Arranged) =
+                            if node.Element.Key = "conversation" then
+                                Some node
+                            else
+                                node.Children |> List.tryPick conversation
+
+                        let node =
+                            conversation tree
+                            |> Option.defaultWith (fun () -> failtest "missing conversation")
+
+                        let buffer = CellBuffer(100, 40)
+
+                        match node.Element.Node with
+                        | Canvas spec -> spec.Draw(Painter(buffer, node.Bounds, node.Bounds))
+                        | _ -> failtest "expected the landing canvas"
+
+                        let screen =
+                            [ for y in 0 .. buffer.Height - 1 -> buffer.RowText y ] |> String.concat "\n"
+
+                        Expect.stringContains
+                            screen
+                            "/ commands · @ files · ! shell · ? shortcuts"
+                            "current landing hints survive overlays"
+
+                        Expect.isFalse (screen.Contains "@ reference") "obsolete sigil hints are absent"
+
                 testCase "empty landing remains above inline shortcuts with a framed datum"
                 <| fun () ->
                     let state =
@@ -907,11 +946,12 @@ let tests =
                 testCase "mutation headers expose tabular added and removed line counts"
                 <| fun () ->
                     let item =
-                        { tool "edit" "edit" "a.fs" with
-                            diff =
-                                Some
-                                    { text = "--- a\n+++ b\n-old\n+new\n+next\n"
-                                      complete = true } }
+                        tool "edit" "edit" "a.fs"
+                        |> ClientItem.diff (
+                            Some
+                                { text = "--- a\n+++ b\n-old\n+new\n+next\n"
+                                  complete = true }
+                        )
 
                     let state =
                         ready ()
@@ -968,7 +1008,7 @@ let tests =
                 testCase "unfocused notifications require five seconds unless input is needed"
                 <| fun () ->
                     let notify snapshot state =
-                        ClientTransition.update (ClientEvent.Received(Notification.Session snapshot)) state
+                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) state
                         |> snd
                         |> List.exists (function
                             | ClientEffect.NotifyAttention _ -> true

@@ -136,7 +136,7 @@ Microcompaction pins its cutoff in memory to preserve the model request prefix a
 
 ## Permissions
 
-Tools declare their kind and target, and shell calls explicitly declare whether they require network access. Static deny rules apply in every mode. In `Plan`, edits and network-enabled shell calls are denied, writable child delegation is refused, and external tools always require one-time approval. `Bypass` allows every call that passes deny rules and the tool's own boundary. In `Auto`, `Ask`, and `Plan`, explicit ask and allow rules apply before the mode default.
+Tools declare their kind and target. A command target carries its execution scope through permission review. The built-in shell emits offline sandbox, network-enabled sandbox, or—for root Sessions when `permissions.allow_unsandboxed` is enabled—unsandboxed host command targets. Static deny rules apply in every mode. In `Plan`, edits and shell targets outside the offline sandbox are denied, writable child delegation is refused, and external tools always require one-time approval. `Bypass` allows every call that passes deny rules and the tool's own boundary. In `Auto`, `Ask`, and `Plan`, explicit ask and allow rules apply before the mode default.
 
 `Auto` and `Ask` allow in-scope file operations and offline sandboxed shell calls by default. Outside that scope, `Auto` runs the model classifier and falls back to the user on a block or failure, whereas `Ask` prompts the user directly. Project files can never grant authority.
 
@@ -203,12 +203,12 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 | `src/Galatea.App/Media` | Image detection and preparation |
 | `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT OAuth credentials |
 | `src/Galatea.App/Tools` | File tools, `web_fetch`, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
-| `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and in-process client connections |
+| `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and client transport boundaries |
 | `src/Galatea.App/Backend` | Profiles, channel persistence and routing, and client projection on the core host |
 | `src/Galatea.App` | Configuration, settings, maintenance, auth commands, print client, host supervision, and CLI entry |
 | `src/Galatea.App/Protocol` | Client wire types and JSON codecs |
-| `src/Galatea.App/Terminal` | Input decoding, editing, layout, cell drawing, frame output, and bounded output capture |
-| `src/Galatea.App/Tui` | MVU client state, conversation presentation, and panels |
+| `src/Galatea.App/Terminal` | Input decoding, editing, layout, cell drawing, and differential frame output |
+| `src/Galatea.App/Tui` | MVU client state, conversation presentation, panels, and bounded subprocess output capture |
 | `src/Galatea.App/Avatar` | Optional PMX assets, animation, GPU rendering, and renderer worker ownership |
 
 App delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC JWT verification to `Microsoft.IdentityModel.JsonWebTokens`, while owning mount config, resource bounds, and ChatGPT registration checks.

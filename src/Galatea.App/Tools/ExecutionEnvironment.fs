@@ -3,12 +3,21 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
+
+[<RequireQualifiedAccess>]
+type internal ShellLaunch =
+    | Sandboxed of ShellAccess
+    | Unsandboxed
+
 type internal CommandPlan =
     { program: string
       arguments: string list
       hostWorkingDirectory: string
       keepEnvironment: (string -> bool) option
       additionalEnvironment: (string * string) list
+      processGroup: bool
       seccomp: byte array option }
 
 module internal ExecutionEnvironment =
@@ -85,8 +94,7 @@ module internal ExecutionEnvironment =
         passed |> Set.contains name
         || (not (Set.contains key excluded) && developmentEnvironment.Contains name)
 
-    let private shellInvocation passed command =
-        let invocation = [ shell (); "-c"; command ]
+    let private shellInvocation passed invocation =
         let prefix = "GALATEA_SHELL_" + Guid.NewGuid().ToString("N") + "_"
 
         let environment =
@@ -112,20 +120,64 @@ module internal ExecutionEnvironment =
             [ "/bin/sh"; "-c"; restore; "galatea-shell" ] @ invocation,
             (environment |> List.map (fun (_, alias, value) -> alias, value))
 
-    let plan sandbox access (excluded, passed) (workingDirectory: string) tempDirectory command =
-        if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
-            Error $"The working directory does not exist: %s{workingDirectory}"
-        else
+    let resolveSetsid isExecutable (path: string) =
+        seq {
+            yield "/usr/bin/setsid"
+
+            for directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) do
+                yield Path.GetFullPath(Path.Combine(directory, "setsid"))
+        }
+        |> Seq.tryFind isExecutable
+        |> ofOption "setsid is required for unsandboxed commands on Linux and WSL2."
+
+    let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory command =
+        result {
+            do!
+                check
+                    (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory)
+                    $"The working directory does not exist: %s{workingDirectory}"
+
             let tempVariables = [ "TMPDIR"; "TMP"; "TEMP" ]
 
-            let invocation, additional =
-                shellInvocation (Set.difference passed (Set.ofList tempVariables)) command
-
-            Sandbox.command sandbox access workingDirectory tempDirectory invocation
-            |> Result.map (fun (program, arguments, realWorkdir, filter) ->
-                { program = program
-                  arguments = arguments
-                  hostWorkingDirectory = realWorkdir
+            let basePlan =
+                { program = shell ()
+                  arguments = [ "-c"; command ]
+                  hostWorkingDirectory = workingDirectory
                   keepEnvironment = Some(keepEnvironment excluded Set.empty)
-                  additionalEnvironment = additional @ (tempVariables |> List.map (fun name -> name, tempDirectory))
-                  seccomp = filter })
+                  additionalEnvironment = tempVariables |> List.map (fun name -> name, tempDirectory)
+                  processGroup = false
+                  seccomp = None }
+
+            match launch with
+            | ShellLaunch.Sandboxed access ->
+                let invocation, additional =
+                    shellInvocation
+                        (Set.difference passed (Set.ofList tempVariables))
+                        (basePlan.program :: basePlan.arguments)
+
+                let! program, arguments, realWorkdir, filter =
+                    Sandbox.command sandbox access workingDirectory tempDirectory invocation
+
+                return
+                    { basePlan with
+                        program = program
+                        arguments = arguments
+                        hostWorkingDirectory = realWorkdir
+                        additionalEnvironment = additional @ basePlan.additionalEnvironment
+                        seccomp = filter }
+            | ShellLaunch.Unsandboxed when OperatingSystem.IsLinux() ->
+                let path =
+                    Environment.GetEnvironmentVariable "PATH"
+                    |> Option.ofObj
+                    |> Option.defaultValue ""
+
+                let! setsid = resolveSetsid HostFilePath.linuxExecutable path
+
+                return
+                    { basePlan with
+                        program = setsid
+                        arguments = "--" :: basePlan.program :: basePlan.arguments
+                        processGroup = true }
+            | ShellLaunch.Unsandboxed when OperatingSystem.IsMacOS() -> return basePlan
+            | ShellLaunch.Unsandboxed -> return! Error "Unsandboxed commands require Linux, WSL2, or macOS."
+        }

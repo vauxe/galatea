@@ -21,11 +21,11 @@ let private start mode root =
 
 let tryRun argv =
     match argv with
-    | args when Array.tryHead args = Some "--suite-fixture" ->
+    | args when AppContext.TryGetSwitch("Galatea.TestSuiteFixture") = (true, true) ->
         let failed = testCase "fixture failure" (fun () -> failtest "intentional failure")
 
         runTests
-            args[1..]
+            args
             (testList
                 "fixture"
                 [ testList "unit" [ failed ]
@@ -284,19 +284,85 @@ let tests =
                         "pending cases and separated labels remain discoverable") ]
           testList
               "integration"
-              [ testCase "suite runner retains every report and summarizes the failed suites" (fun () ->
+              [ testCaseTask "closing a test process kills background descendants after the leader exits"
+                <| fun () ->
+                    task {
+                        if OperatingSystem.IsLinux() && File.Exists "/usr/bin/setsid" then
+                            let info = ProcessStartInfo("/bin/sh")
+
+                            for argument in [ "-c"; "sleep 20 & echo $!" ] do
+                                info.ArgumentList.Add argument
+
+                            let owner = TestProcess.start info
+
+                            let! pid =
+                                task {
+                                    try
+                                        let! line =
+                                            owner.child.StandardOutput
+                                                .ReadLineAsync()
+                                                .WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                        let pid = Int32.Parse(nonNull line)
+
+                                        let! exited =
+                                            TestWait.Until((fun () -> owner.child.HasExited), TimeSpan.FromSeconds 5.)
+
+                                        Expect.isTrue exited "shell leader has exited before cleanup"
+                                        return pid
+                                    finally
+                                        owner.close ()
+                                }
+
+                            let stopped () =
+                                let stat = $"/proc/{pid}/stat"
+
+                                if not (File.Exists stat) then
+                                    true
+                                else
+                                    try
+                                        let fields = (File.ReadAllText stat).Split ')'
+
+                                        fields.Length > 1
+                                        && fields[1].TrimStart().StartsWith("Z", StringComparison.Ordinal)
+                                    with
+                                    | :? FileNotFoundException
+                                    | :? DirectoryNotFoundException
+                                    | :? IOException -> true
+
+                            let! stopped = TestWait.Until(stopped, TimeSpan.FromSeconds 5.)
+                            Expect.isTrue stopped "background descendant cannot survive close"
+                    }
+
+                testCase "suite runner retains every report and summarizes the failed suites" (fun () ->
                     temporary (fun (root: string) ->
                         let project = "Fixture.fsproj"
 
-                        let assembly =
-                            Security.SecurityElement.Escape(Assembly.GetExecutingAssembly().Location)
+                        let assembly = Assembly.GetExecutingAssembly().Location
+                        let fixtureDirectory = Path.Combine(root, "bin", "Debug", "net10.0")
+                        Directory.CreateDirectory fixtureDirectory |> ignore
+                        let source = Path.GetDirectoryName assembly |> nonNull
+
+                        for file in Directory.EnumerateFiles source do
+                            File.Copy(file, Path.Combine(fixtureDirectory, Path.GetFileName file |> nonNull), false)
+
+                        let name = Path.GetFileNameWithoutExtension assembly |> nonNull
+
+                        for suffix in [ ".dll"; ".deps.json"; ".runtimeconfig.json" ] do
+                            File.Copy(
+                                Path.Combine(source, name + suffix),
+                                Path.Combine(fixtureDirectory, "Fixture" + suffix)
+                            )
 
                         File.WriteAllText(
-                            Path.Combine(root, project),
-                            $"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
-<TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType>
-<RunCommand>dotnet</RunCommand><RunArguments>"{assembly}" --suite-fixture</RunArguments>
-</PropertyGroup></Project>"""
+                            Path.Combine(fixtureDirectory, "Fixture.runtimeconfig.json"),
+                            System.Text.Json.JsonSerializer.Serialize
+                                {| runtimeOptions =
+                                    {| tfm = "net10.0"
+                                       framework =
+                                        {| name = "Microsoft.NETCore.App"
+                                           version = "10.0.0" |}
+                                       configProperties = dict [ "Galatea.TestSuiteFixture", true ] |} |}
                         )
 
                         let kinds = [ "unit"; "integration"; "e2e" ]

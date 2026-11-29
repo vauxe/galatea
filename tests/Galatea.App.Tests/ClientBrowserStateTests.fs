@@ -14,7 +14,7 @@ open Galatea.TestSupport
 
 let private json value = HostJson.serializeToElement value
 
-let private transition event state = ClientTransition.update event state
+let private transition event state = ClientTransition.update 0L event state
 
 let private act action state =
     transition (ClientEvent.Act action) state
@@ -290,8 +290,6 @@ let tests =
                                 notice = Some "Snapshot copy" }
                             68
                             18
-                            (fun key -> state.interaction.reader key)
-                            (fun _ _ -> ())
                         |> fun element ->
                             let bounds =
                                 { X = 0
@@ -513,8 +511,8 @@ let tests =
                           terminalLink = None
                           width = 76
                           height = 24
-                          prepareReader = fun _ _ -> ()
-                          currentReader = fun key -> opened.interaction.reader key
+
+
                           palette = TerminalTheme.createForBackground None
                           dispatch = ignore }
 
@@ -628,8 +626,7 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "draft",
-                                    { initial.conversations["draft"] with
-                                        session = Some session.session }
+                                    ((initial.conversations["draft"]) |> ConversationState.bind (session.session))
                                 ) }
 
                     let browser = initial |> act (ClientAction.OpenPanel PanelKind.Sessions) |> fst
@@ -879,6 +876,7 @@ let tests =
 
                     let loaded, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(
                                 Notification.Sessions(
                                     opened.panel.Value.request.Value,

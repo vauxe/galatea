@@ -82,8 +82,7 @@ let json (overrides: string) =
     use document = JsonDocument.Parse overrides
     HostJson.serialize (snapshot document.RootElement)
 
-let internal update (snapshot: SettingsSnapshot) edits =
-    let sections = SettingFields.patch snapshot edits |> Result.defaultWith failwith
+let internal update (snapshot: SettingsSnapshot) sections =
     SettingsRequest.Update(snapshot.version, sections)
 
 let handle directory startup request =

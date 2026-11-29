@@ -9,7 +9,7 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update) (ClientEvent.Act action) state
+    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private withEditor key editor state =
     { state with
@@ -72,14 +72,78 @@ let private historyPage id boundary cursor positions state =
                entries = positions |> List.map historyItem
                cursor = cursor |}
 
-    (ClientTransition.update) (ClientEvent.Received(HistoryResponseFixtures.notification (id, data))) state
+    (ClientTransition.update 0L) (ClientEvent.Received(HistoryResponseFixtures.notification (id, data))) state
 
 let tests =
     testList
         "client transitions"
         [ testList
               "unit"
-              [ testCase "composer Tab completes a slash command and a second Tab accepts it"
+              [ testCase "Settings and QuickSetup opened from a Channel return to the Session composer"
+                <| fun () ->
+                    for kind in [ PanelKind.Settings; PanelKind.QuickSetup ] do
+                        let initial = ClientState.create (absolutePath "/project") "main"
+
+                        let channel =
+                            { initial with
+                                active = ActiveSurface.Channel "room"
+                                interaction =
+                                    { initial.interaction with
+                                        terminal =
+                                            { initial.interaction.terminal with
+                                                FocusedKey = "channel:room:message"
+                                                FocusedRegion = FocusRegion.Composer.key } } }
+
+                        let opened, _ = apply (ClientAction.OpenPanel kind) channel
+
+                        Expect.equal
+                            opened.active
+                            (ActiveSurface.Session initial.lastSession)
+                            "settings switches to the private Session"
+
+                        let closed, _ = apply ClientAction.ClosePanel opened
+
+                        Expect.equal
+                            closed.interaction.terminal.FocusedRegion
+                            FocusRegion.Composer.key
+                            "closing settings returns to the Session composer region"
+
+                        Expect.equal
+                            closed.interaction.terminal.FocusedKey
+                            ""
+                            "the Channel composer key does not leak into the Session"
+
+                testCase "clock advancement returns metadata effects for every admitted pending request"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+
+                    let initial =
+                        { initial with
+                            connected = true
+                            metadataRefresh = [ "main" ]
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    ((initial.conversations["main"]) |> ConversationState.bind ("session"))
+                                ) }
+
+                    let next, effects = ClientTransition.update 1234L ClientEvent.Tick initial
+
+                    let sent =
+                        effects
+                        |> List.choose (function
+                            | ClientEffect.Send request -> Some(Request.id request)
+                            | _ -> None)
+                        |> Set.ofList
+
+                    Expect.isNonEmpty sent "clock transitions may produce outgoing metadata requests"
+
+                    Expect.equal
+                        (next.pending |> Map.keys |> Set.ofSeq)
+                        sent
+                        "none of those effects may be dropped by the runtime"
+
+                testCase "composer Tab completes a slash command and a second Tab accepts it"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let draft = withEditor (EditorKey.Message "main") (TextEditor("/he")) initial
@@ -146,7 +210,7 @@ let tests =
                 <| fun () ->
                     let attached =
                         ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update (ClientEvent.Received(Notification.Session session))
+                        |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session session))
                         |> fst
 
                     let applyTo state action = apply action state |> fst
@@ -185,7 +249,7 @@ let tests =
                 testCase "side answers, disconnects and late refusals stay with the requesting panel"
                 <| fun () ->
                     let receive value =
-                        ClientTransition.update (ClientEvent.Received value)
+                        ClientTransition.update 0L (ClientEvent.Received value)
 
                     let attached =
                         ClientState.create (absolutePath "/project") "main"
@@ -224,10 +288,10 @@ let tests =
                         "late error does not become shared feedback"
 
                     let disconnected, _ =
-                        ClientTransition.update (ClientEvent.Disconnected "lost") opened
+                        ClientTransition.update 0L (ClientEvent.Disconnected "lost") opened
 
                     Expect.isSome disconnected.panel.Value.notice "pending side request reports disconnect"
-                    let _, effects = ClientTransition.update ClientEvent.Reconnected disconnected
+                    let _, effects = ClientTransition.update 0L ClientEvent.Reconnected disconnected
 
                     Expect.isFalse
                         (effects
@@ -280,7 +344,7 @@ let tests =
 
                 testCase "a head that moves back reloads history, ignores an older in-flight page, and keeps the draft"
                 <| fun () ->
-                    let step event state = ClientTransition.update event state
+                    let step event state = ClientTransition.update 0L event state
 
                     let at head =
                         ClientEvent.Received(Notification.Session { session with head = Some head })
@@ -356,6 +420,7 @@ let tests =
                 <| fun () ->
                     let initial, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create (absolutePath "/project") "main")
 
@@ -406,7 +471,7 @@ let tests =
                 <| fun () ->
                     let select snapshot =
                         ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update (ClientEvent.Received(Notification.Session snapshot))
+                        |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot))
                         |> fst
 
                     let background =
@@ -445,7 +510,7 @@ let tests =
                 <| fun () ->
                     let old =
                         ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update (ClientEvent.Received(Notification.Session session))
+                        |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session session))
                         |> fst
 
                     let cached, noRead = apply ClientAction.RefreshSelectedSessionMetadata old
@@ -497,6 +562,7 @@ let tests =
 
                     let updated, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.ExternalEditFinished(
                                 ExternalEditTarget.Composer key,
                                 original.Version,
@@ -541,6 +607,7 @@ let tests =
 
                     let updated, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.ExternalEditFinished(
                                 ExternalEditTarget.Composer key,
                                 original.Version,
@@ -555,7 +622,7 @@ let tests =
                 testCase "Context refreshes after Manage tools and keeps its latest read through compaction"
                 <| fun () ->
                     let receive notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state
+                        ClientTransition.update 0L (ClientEvent.Received notification) state
 
                     let readId effects =
                         effects
@@ -656,6 +723,7 @@ let tests =
 
                     let next, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
                             pending
 
@@ -703,6 +771,7 @@ let tests =
 
                     let accepted, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Accepted("send", session.session, "input", 1L)))
                             pending
 
@@ -712,7 +781,7 @@ let tests =
                         "accepted draft still displays Plan"
 
                     let observed, _ =
-                        ClientTransition.update (ClientEvent.Received(Notification.Session session)) accepted
+                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) accepted
 
                     Expect.equal
                         (ClientState.permissionMode None observed)
@@ -725,14 +794,23 @@ let tests =
 
                 testCase "rewind preparation restores complete input only after acceptance and keeps newer drafts"
                 <| fun () ->
-                    let step event state = ClientTransition.update event state
+                    let step event state = ClientTransition.update 0L event state
 
                     let initial, _ =
                         step
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create (absolutePath "/project") "main")
 
-                    let initial = { initial with connected = true }
+                    let initial =
+                        { initial with
+                            connected = true
+                            interaction =
+                                { initial.interaction with
+                                    terminal =
+                                        { initial.interaction.terminal with
+                                            FocusedKey = "conversation-item"
+                                            FocusedRegion = "conversation" } } }
+
                     let opened, _ = apply (ClientAction.OpenPanel PanelKind.Rewind) initial
                     let preparing, effects = apply (ClientAction.RewindPrompt "turn-input") opened
 
@@ -779,6 +857,14 @@ let tests =
                         FocusRegion.Composer
                         "composer receives focus"
 
+                    Expect.isNone
+                        (FocusReturns.surface accepted.interaction.focusReturns)
+                        "rewind consumes the transcript return"
+
+                    let reopenedPanel, _ = apply (ClientAction.OpenPanel PanelKind.Settings) accepted
+                    let returned, _ = apply ClientAction.ClosePanel reopenedPanel
+                    Expect.isTrue (ClientState.composerFocused returned) "later panels also return to composer"
+
                     let closed, _ = apply ClientAction.ClosePanel preparing
                     let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Rewind) closed
 
@@ -824,7 +910,7 @@ let tests =
                 testCase "reference entry and dismissal are complete client transitions"
                 <| fun () ->
                     let step action state =
-                        ClientTransition.update (ClientEvent.Act action) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Act action) state |> fst
 
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let opened = initial |> step (ClientAction.InsertComposerText "@")
@@ -864,7 +950,7 @@ let tests =
                 testCase "queued input joins the path after the turn it followed and is not a rewind"
                 <| fun () ->
                     let receive notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let message record state =
                         receive (Notification.Message record) state
@@ -922,7 +1008,7 @@ let tests =
                 testCase "an abandoned branch read after reconnecting leaves the path and its rows disappear"
                 <| fun () ->
                     let receive notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let message record state =
                         receive (Notification.Message record) state
@@ -971,6 +1057,7 @@ let tests =
 
                     let initial, effects =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Session { session with head = Some "a" }))
                             (ClientState.create (absolutePath "/project") "main")
 
@@ -980,6 +1067,7 @@ let tests =
 
                     let loaded, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(
                                 Notification.History(id, HistoryResponseFixtures.page [ assistant ] [ waiting ] None)
                             ))
@@ -1010,13 +1098,13 @@ let tests =
                         HistoryResponseFixtures.task "s" "new-task" "same" "run" TaskRunState.Waiting
 
                     let receive notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let state, effects =
                         ClientState.create "/project" "main"
-                        |> ClientTransition.update (
-                            ClientEvent.Received(Notification.Session { session with head = Some "new" })
-                        )
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Session { session with head = Some "new" }))
 
                     let id, _ = historyRequest effects
 
@@ -1055,7 +1143,7 @@ let tests =
                 testCase "leaving a shared host with running work asks whether to keep or stop it"
                 <| fun () ->
                     let receive notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let attached mode state =
                         state
@@ -1113,7 +1201,7 @@ let tests =
                 testCase "an excerpt reaches the draft after the Item panel returns to a covered page"
                 <| fun () ->
                     let step action state =
-                        ClientTransition.update (ClientEvent.Act action) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Act action) state |> fst
 
                     let item =
                         ClientState.create (absolutePath "/project") "main"
@@ -1143,7 +1231,7 @@ let tests =
 
                 testCase "reference completion searches locally and inserts the chosen path as text"
                 <| fun () ->
-                    let step event state = ClientTransition.update event state
+                    let step event state = ClientTransition.update 0L event state
 
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
@@ -1220,7 +1308,7 @@ let tests =
 
                 testCase "reference completion restores the covered docked gate"
                 <| fun () ->
-                    let step event state = ClientTransition.update event state
+                    let step event state = ClientTransition.update 0L event state
 
                     let act action = step (ClientEvent.Act action)
                     let initial = ClientState.create (absolutePath "/project") "main"
@@ -1288,10 +1376,11 @@ let tests =
                 testCase "search reveal and return preserve the originating panel and draft without host callbacks"
                 <| fun () ->
                     let step action state =
-                        ClientTransition.update (ClientEvent.Act action) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Act action) state |> fst
 
                     let initial, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create (absolutePath "/project") "main")
 
@@ -1337,7 +1426,7 @@ let tests =
                     let state = ClientState.create (absolutePath "/project") "main"
 
                     let state, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Session
                                     { session with
@@ -1370,11 +1459,13 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let seeded, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
-                    let offline, _ = (ClientTransition.update) (ClientEvent.Disconnected "gap") seeded
+                    let offline, _ =
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "gap") seeded
 
-                    let reconnect, requests = (ClientTransition.update) ClientEvent.Reconnected offline
+                    let reconnect, requests =
+                        (ClientTransition.update 0L) ClientEvent.Reconnected offline
 
                     let id =
                         requests
@@ -1387,7 +1478,7 @@ let tests =
                             state = SessionRunState.Running }
 
                     let withLive, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session live)) reconnect
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session live)) reconnect
 
                     let newest =
                         { live with
@@ -1396,7 +1487,7 @@ let tests =
                     let response = HostJson.serializeToElement {| entries = [| newest |] |}
 
                     let updated, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, response)))
                             withLive
 
@@ -1410,23 +1501,23 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let seeded, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let streamed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "before")))
                             seeded
 
                     let offline, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost") streamed
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") streamed
 
                     let partial = offline.conversations["main"].items["stream:turn"]
                     Expect.equal partial.availability (Some ContentAvailability.Partial) "loss is explicit"
                     Expect.stringContains partial.label "incomplete" "the visible label identifies the gap"
-                    let online, _ = (ClientTransition.update) ClientEvent.Reconnected offline
+                    let online, _ = (ClientTransition.update 0L) ClientEvent.Reconnected offline
 
                     let late, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "after")))
                             online
 
@@ -1436,7 +1527,7 @@ let tests =
                         "disjoint fragments are not joined"
 
                     let complete, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 10L "before missing after"))
                             late
 
@@ -1534,7 +1625,7 @@ let tests =
                                             FocusedKey = "main:message"
                                             FocusedRegion = "composer" } } }
 
-                    let transition event state = ClientTransition.update event state
+                    let transition event state = ClientTransition.update 0L event state
 
                     let opened, _ =
                         transition (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) initial
@@ -1626,7 +1717,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let online, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session running)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session running)) initial
 
                     let requested, effects = apply ClientAction.StopAgent online
 
@@ -1641,14 +1732,14 @@ let tests =
                     Expect.isEmpty repeated "repeated interruption does not duplicate pending admission"
 
                     let accepted, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted(id, "s", "cancel-input", 1L)))
                             requested
 
                     Expect.isFalse (ClientState.hasPendingCancel "main" accepted) "receipt retires admission tracking"
 
                     let offline, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "cancel send lost") requested
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "cancel send lost") requested
 
                     let offlineObservation, noSend = apply ClientAction.StopAgent offline
                     Expect.isEmpty noSend "disconnected interruption sends nothing"
@@ -1658,10 +1749,10 @@ let tests =
                         "a refused local send cannot latch cancellation"
 
                     let reconnected, _ =
-                        (ClientTransition.update) ClientEvent.Reconnected offlineObservation
+                        (ClientTransition.update 0L) ClientEvent.Reconnected offlineObservation
 
                     let refreshed, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session running)) reconnected
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session running)) reconnected
 
                     let _, retry = apply ClientAction.StopAgent refreshed
 
@@ -1681,7 +1772,7 @@ let tests =
                         |> withEditor (EditorKey.Message "main") editor
 
                     let disconnected, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost") initial
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") initial
 
                     let rejected, effects =
                         ClientDrafts.submitDraft
@@ -1760,7 +1851,7 @@ let tests =
                     let typing = submitted |> withEditor (EditorKey.Message "main") fresh
 
                     let disconnected, effects =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost") typing
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") typing
 
                     Expect.isEmpty effects "recovery is a pure state transition"
 
@@ -1796,7 +1887,7 @@ let tests =
                     let typing = submitted |> withEditor (EditorKey.Message "main") fresh
 
                     let refused, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -1846,7 +1937,7 @@ let tests =
                         "newer draft is untouched"
 
                     let refused, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -1878,7 +1969,7 @@ let tests =
                             initial
 
                     let refused, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -1915,14 +2006,14 @@ let tests =
                             initial
 
                     let offline, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost") submitted
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") submitted
 
                     let retrying, effects = apply (ClientAction.RetryPending "id") offline
                     Expect.isEmpty effects "offline retry does not transmit"
                     Expect.stringContains retrying.notice.Value "Reconnect" "prerequisite is explicit"
 
                     let reconnected, effects =
-                        (ClientTransition.update) ClientEvent.Reconnected retrying
+                        (ClientTransition.update 0L) ClientEvent.Reconnected retrying
 
                     Expect.isFalse
                         (effects
@@ -1941,8 +2032,7 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "main",
-                                    { initial.conversations["main"] with
-                                        session = Some "s" }
+                                    ((initial.conversations["main"]) |> ConversationState.bind ("s"))
                                 ) }
 
                     let first, effects = apply (ClientAction.RefreshCapabilities("", None)) initial
@@ -1966,7 +2056,7 @@ let tests =
                             """{"session_id":"s","entries":[{"name":"old","description":"","source":"Galatea","selected":false}],"cursor":"next"}"""
 
                     let stale, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", firstId, oldPage.RootElement)
                             ))
@@ -1983,7 +2073,7 @@ let tests =
                             """{"session_id":"s","entries":[{"name":"new","description":"","source":"Galatea","selected":false}],"cursor":"next"}"""
 
                     let loaded, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", newerId, newPage.RootElement)
                             ))
@@ -2005,7 +2095,7 @@ let tests =
                             """{"session_id":"other","entries":[{"name":"other","description":"","source":"Galatea","selected":false}]}"""
 
                     let rejected, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", pageId, changed.RootElement)
                             ))
@@ -2036,8 +2126,7 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "main",
-                                    { initial.conversations["main"] with
-                                        session = Some "s"
+                                    ({ initial.conversations["main"] with
                                         capabilities =
                                             Some
                                                 { query = ""
@@ -2046,6 +2135,7 @@ let tests =
                                                   sessionId = "s"
                                                   status = CapabilityStatus.Ready
                                                   notice = None } }
+                                     |> ConversationState.bind ("s"))
                                 ) }
 
                     let pending, effects =
@@ -2061,7 +2151,7 @@ let tests =
                         JsonDocument.Parse """{"session_id":"s","version":"v1","entries":[]} """
 
                     let failed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification ("settings", requestId, malformed.RootElement)
                             ))
@@ -2174,7 +2264,7 @@ let tests =
                     let response = HostJson.serializeToElement {| entries = [| archived |] |}
 
                     let hydrated, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", requestId, response)))
                             refused
 
@@ -2224,7 +2314,7 @@ let tests =
                         entry
 
                     let accepted, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 QueryResponseFixtures.notification (
                                     "sessions",
@@ -2246,7 +2336,7 @@ let tests =
                             JsonFixture.objectValue [ "entries", HostJson.serializeToElement [| entry |] ]
 
                         let rejected, effects =
-                            (ClientTransition.update)
+                            (ClientTransition.update 0L)
                                 (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, response)))
                                 selected
 
@@ -2260,7 +2350,7 @@ let tests =
                 testCase "visiting a child source routes by identity and Back returns to the originating Session"
                 <| fun _ ->
                     let initial, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create (absolutePath "/project") "main")
 
@@ -2273,7 +2363,7 @@ let tests =
                             head = None }
 
                     let initial, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session child)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session child)) initial
 
                     let origin, _ = apply (ClientAction.OpenPanel PanelKind.Status) initial
 
@@ -2285,6 +2375,101 @@ let tests =
 
                     let closed, _ = apply ClientAction.ClosePanel visited
                     Expect.equal closed.selected "main" "Back restores the original Session before panel navigation"
+
+                testCase "cross-session Settings returns focus to the covered Status panel"
+                <| fun () ->
+                    for close in [ ClientAction.Escape; ClientAction.ClosePanel ] do
+                        let initial = ClientState.create (absolutePath "/project") "main"
+
+                        let initial =
+                            { initial with
+                                interaction =
+                                    { initial.interaction with
+                                        terminal =
+                                            { initial.interaction.terminal with
+                                                FocusedKey = "conversation-item"
+                                                FocusedRegion = "conversation" } } }
+
+                        let status, _ = apply (ClientAction.OpenPanel PanelKind.Status) initial
+
+                        let visited, _ =
+                            apply
+                                (ClientAction.VisitSession("child", SessionDestination.Panel PanelKind.Settings))
+                                status
+
+                        Expect.isNone
+                            (FocusReturns.surface visited.interaction.focusReturns)
+                            "a new Session consumes the old surface"
+
+                        let restored, _ = apply close visited
+                        Expect.equal restored.selected "main" "the covered Session is restored"
+                        Expect.equal restored.panel.Value.name PanelKind.Status "Status is restored"
+                        Expect.equal restored.focusOrigin status.focusOrigin "focus returns to the covered panel"
+                        let closed, _ = apply close restored
+                        Expect.isNone closed.panel "the restored Status closes"
+                        Expect.isTrue (ClientState.composerFocused closed) "the new surface returns to composer"
+
+                        Expect.isNone
+                            (FocusReturns.surface closed.interaction.focusReturns)
+                            "the surface return is consumed"
+
+                testCase "deleting the active Session from transcript-opened Sessions focuses the fresh composer"
+                <| fun () ->
+                    let initial, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let initial =
+                        { initial with
+                            connected = true
+                            interaction =
+                                { initial.interaction with
+                                    terminal =
+                                        { initial.interaction.terminal with
+                                            FocusedKey = "conversation-item"
+                                            FocusedRegion = "conversation" } } }
+
+                    let loading, effects = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
+
+                    let query =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
+
+                    let opened, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Sessions(query, { entries = []; cursor = None })))
+                            loading
+
+                    let confirming, _ =
+                        apply (ClientAction.Detail(DetailAction.ConfirmSessionDelete session.session)) opened
+
+                    let deleting, effects =
+                        apply (ClientAction.Detail DetailAction.DeleteSession) confirming
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.DeleteSession(id, _, _)) -> Some id
+                            | _ -> None)
+
+                    let deleted, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Deleted(id, session.session, 1)))
+                            deleting
+
+                    Expect.notEqual deleted.selected "main" "deletion opens a fresh draft"
+                    Expect.isNone deleted.panel "Sessions closes"
+                    Expect.isEmpty deleted.coveredPanels "deletion consumes the panel stack"
+                    Expect.isTrue (ClientState.composerFocused deleted) "the fresh composer receives focus"
+                    Expect.isNone (FocusReturns.surface deleted.interaction.focusReturns) "no transcript return leaks"
+                    let typed, _ = apply (ClientAction.TypeComposerText "fresh draft") deleted
+                    Expect.equal (ClientState.composerEditor typed).Text "fresh draft" "typing reaches the new draft"
 
                 testCase "panel focus intent and origin are restored by pure navigation"
                 <| fun _ ->
@@ -2314,6 +2499,33 @@ let tests =
                     Expect.equal closed.interaction.terminal.FocusedKey "conversation-item" "origin key restored"
                     Expect.equal closed.interaction.terminal.FocusedRegion "conversation" "origin region restored"
                     Expect.isNone (FocusReturns.surface closed.interaction.focusReturns) "saved origin consumed"
+
+                testCase "switching or creating a session from Sessions focuses the composer"
+                <| fun () ->
+                    for action, target in
+                        [ ClientAction.SelectSession "other", "other"
+                          ClientAction.NewSession "new", "new" ] do
+                        let initial = ClientState.create (absolutePath "/project") "main"
+
+                        let initial =
+                            { initial with
+                                interaction =
+                                    { initial.interaction with
+                                        terminal =
+                                            { initial.interaction.terminal with
+                                                FocusedKey = "conversation"
+                                                FocusedRegion = "conversation" } } }
+
+                        let opened, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
+                        let selected, _ = apply action opened
+
+                        Expect.equal selected.selected target "the destination is selected"
+                        Expect.isNone selected.panel "Sessions closes"
+                        Expect.isTrue (ClientState.composerFocused selected) "typing reaches the destination composer"
+                        Expect.isNone (FocusReturns.surface selected.interaction.focusReturns) "old focus is consumed"
+
+                        let typed, _ = apply (ClientAction.TypeComposerText "draft") selected
+                        Expect.equal (ClientState.composerEditor typed).Text "draft" "the destination accepts typing"
 
                 testCase "utility and settings return to the originating browser and focus"
                 <| fun _ ->
@@ -2345,7 +2557,7 @@ let tests =
                             )
                         )
 
-                    let received, _ = (ClientTransition.update) response status
+                    let received, _ = (ClientTransition.update 0L) response status
 
                     Expect.equal
                         received.panel.Value.name
@@ -2412,7 +2624,7 @@ let tests =
                         |> step (ClientAction.OpenPanel PanelKind.Help)
                         |> step (ClientAction.OpenPanel PanelKind.Status)
 
-                    let received, _ = (ClientTransition.update) response covered
+                    let received, _ = (ClientTransition.update 0L) response covered
                     let afterStatus = step ClientAction.ClosePanel received
 
                     Expect.equal
@@ -2513,14 +2725,14 @@ let tests =
                     Expect.isFalse (firstId = secondId) "binding change starts a distinct read"
 
                     let afterOld, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.GitBranchRead("main", firstId, (absolutePath "/project"), Some "old"))
                             refreshed
 
                     Expect.isNone (ClientState.gitBranch afterOld) "old directory result cannot apply"
 
                     let afterNew, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.GitBranchRead("main", secondId, (absolutePath "/other"), Some "topic"))
                             afterOld
 
@@ -2539,10 +2751,10 @@ let tests =
                             | _ -> None)
 
                     let bound, boundEffects =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) pending
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) pending
 
                     let late, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.GitBranchRead("main", id, (absolutePath "/project"), Some "old"))
                             bound
 

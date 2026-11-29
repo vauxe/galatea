@@ -4,25 +4,16 @@ open System.Text.Json.Serialization
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ProviderKind =
-    | Anthropic
-    | OpenAi
-    | OpenAiCompat
-    | ChatGpt
+    | [<WireName("anthropic")>] Anthropic
+    | [<WireName("openai")>] OpenAi
+    | [<WireName("openai-compat")>] OpenAiCompat
+    | [<WireName("chatgpt")>] ChatGpt
 
-    member this.key =
-        match this with
-        | ProviderKind.Anthropic -> "anthropic"
-        | ProviderKind.OpenAi -> "openai"
-        | ProviderKind.OpenAiCompat -> "openai-compat"
-        | ProviderKind.ChatGpt -> "chatgpt"
+    member this.key = WireValues.key this
 
     static member tryParse value =
-        match value with
-        | "anthropic" -> Ok ProviderKind.Anthropic
-        | "openai" -> Ok ProviderKind.OpenAi
-        | "openai-compat" -> Ok ProviderKind.OpenAiCompat
-        | "chatgpt" -> Ok ProviderKind.ChatGpt
-        | _ -> Error "Unknown model dialect."
+        WireValues.tryParse<ProviderKind> value
+        |> ResultWorkflow.ofOption "Unknown model dialect."
 
     interface IWireValue<ProviderKind> with
         member this.key = this.key

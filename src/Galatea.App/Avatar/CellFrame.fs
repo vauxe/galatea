@@ -5,6 +5,17 @@ open System.Buffers
 open System.Text
 open Galatea.Terminal
 
+[<Struct>]
+type private GraphicsPayload =
+    | NoGraphics
+    | Text of text: string
+    | Utf8 of bytes: byte array * length: int * cached: string option
+
+[<Struct>]
+type private FrameState =
+    | Disposed
+    | Owned of cells: uint32 array * graphics: GraphicsPayload
+
 /// Exclusive ownership of packed GPU output. Dispose after consumption or replacement.
 /// The five words per cell match Cell in adaptive.wgsl: glyph, FG, BG, material, height.
 type CellFrame
@@ -17,62 +28,66 @@ type CellFrame
         ?pooledPngBase64Utf8Length: int,
         ?graphicsFormat: GraphicsFormat
     ) =
-    let mutable disposed = false
-    let mutable buffer = ArrayPool<uint32>.Shared.Rent(columns * rows * 5)
-    let mutable utf8Buf = defaultArg pooledPngBase64Utf8 Array.empty
-    let mutable utf8Len = defaultArg pooledPngBase64Utf8Length 0
-    let mutable cachedPayload = graphicsPngBase64
+    let mutable state =
+        let graphics =
+            match pooledPngBase64Utf8, pooledPngBase64Utf8Length, graphicsPngBase64 with
+            | Some bytes, Some length, cached -> Utf8(bytes, length, cached)
+            | _, _, Some text -> Text text
+            | _ -> NoGraphics
+
+        Owned(ArrayPool<uint32>.Shared.Rent(columns * rows * 5), graphics)
+
     let format = defaultArg graphicsFormat GraphicsFormat.KittyPng
+
+    let owned () =
+        match state with
+        | Owned(cells, graphics) -> struct (cells, graphics)
+        | Disposed -> raise (ObjectDisposedException "CellFrame")
 
     member _.Columns = columns
     member _.Rows = rows
     member _.GraphicsFormat = format
 
     member internal _.SetGraphicsUtf8(bytes, length) =
-        utf8Buf <- bytes
-        utf8Len <- length
+        let struct (cells, previous) = owned ()
+
+        match previous with
+        | Utf8(buffer, _, _) -> ArrayPool<byte>.Shared.Return buffer
+        | _ -> ()
+
+        state <- Owned(cells, Utf8(bytes, length, None))
 
     member internal _.TryGetGraphicsUtf8() =
-        ObjectDisposedException.ThrowIf(disposed, "CellFrame")
-
-        if utf8Len > 0 then
-            ValueSome(struct (utf8Buf, utf8Len))
-        else
-            ValueNone
+        match owned () with
+        | struct (_, Utf8(bytes, length, _)) when length > 0 -> ValueSome(struct (bytes, length))
+        | _ -> ValueNone
 
     member _.GraphicsPayload =
-        ObjectDisposedException.ThrowIf(disposed, "CellFrame")
+        let struct (cells, graphics) = owned ()
 
-        match cachedPayload with
-        | Some s -> Some s
-        | None ->
-            if utf8Len > 0 then
-                let s = Encoding.ASCII.GetString(utf8Buf, 0, utf8Len)
-                cachedPayload <- Some s
-                Some s
-            else
-                None
-
-    member this.GraphicsPngBase64 =
-        if format = GraphicsFormat.KittyPng then
-            this.GraphicsPayload
-        else
-            ObjectDisposedException.ThrowIf(disposed, "CellFrame")
-            None
+        match graphics with
+        | Text text
+        | Utf8(_, _, Some text) -> Some text
+        | Utf8(bytes, length, None) when length > 0 ->
+            let text = Encoding.ASCII.GetString(bytes, 0, length)
+            state <- Owned(cells, Utf8(bytes, length, Some text))
+            Some text
+        | _ -> None
 
     member internal _.Buffer =
-        ObjectDisposedException.ThrowIf(disposed, "CellFrame")
-        buffer
+        let struct (cells, _) = owned ()
+        cells
 
     member this.Words = ReadOnlySpan<uint32>(this.Buffer, 0, columns * rows * 5)
 
     interface IDisposable with
         member _.Dispose() =
-            if not disposed then
-                disposed <- true
-                ArrayPool<uint32>.Shared.Return buffer
-                buffer <- Array.empty
+            match state with
+            | Disposed -> ()
+            | Owned(cells, graphics) ->
+                state <- Disposed
+                ArrayPool<uint32>.Shared.Return cells
 
-                if utf8Buf.Length > 0 then
-                    ArrayPool<byte>.Shared.Return utf8Buf
-                    utf8Buf <- Array.empty
+                match graphics with
+                | Utf8(bytes, _, _) -> ArrayPool<byte>.Shared.Return bytes
+                | _ -> ()

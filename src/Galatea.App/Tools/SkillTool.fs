@@ -53,7 +53,7 @@ module SkillTool =
         |> String.concat "\n"
 
     let private loadFile name (path: string) =
-        try
+        BoundedIO.tryFile (fun () ->
             if HostFilePath.containsLink path then
                 Error $"%s{path}: SKILL.md path must not contain links."
             else
@@ -63,16 +63,13 @@ module SkillTool =
                 let body = Utf8.decode bytes
 
                 Ok
-                    $"Skill %s{name}\nDirectory: %s{(Path.GetDirectoryName path)}\nRead files it mentions relative to that directory.\n\n%s{body}"
-        with
-        | :? DecoderFallbackException -> Error $"%s{path} is not UTF-8 text."
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> Error $"%s{path} no longer exists."
-        | :? InvalidDataException as failure -> Error $"%s{path}: %s{failure.Message}"
-        | :? IOException as failure -> Error $"%s{path}: %s{failure.Message}"
-        | :? NotSupportedException as failure -> Error $"%s{path}: %s{failure.Message}"
-        | :? UnauthorizedAccessException as failure -> Error $"%s{path}: %s{failure.Message}"
-
+                    $"Skill %s{name}\nDirectory: %s{(Path.GetDirectoryName path)}\nRead files it mentions relative to that directory.\n\n%s{body}")
+        |> Result.mapError (fun failure ->
+            match failure with
+            | :? DecoderFallbackException -> $"%s{path} is not UTF-8 text."
+            | _ when BoundedIO.isMissing failure -> $"%s{path} no longer exists."
+            | _ -> $"%s{path}: %s{failure.Message}")
+        |> Result.bind id
 
     let private parse arguments =
         ToolJson.parseObject [ "name" ] arguments
@@ -100,7 +97,7 @@ module SkillTool =
                 + listed
               schema =
                 """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list available Skills."}},"additionalProperties":false}""" }
-          source = "Galatea"
+          source = ToolSource.Local "Galatea"
           kind = ToolKind.Harness
           inlineWait = fun _ -> TimeSpan.FromSeconds 30.
           target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)

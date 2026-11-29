@@ -124,7 +124,11 @@ let page fileLength offset (preview: RequestPreview) =
         { session = BackendProjection.sessionText current.id
           head = Option.map BackendProjection.messageText current.head
           model = current.settings.model
-          provider = Config.sessionModel current.settings |> Option.map _.provider
+          provider =
+            Config.sessionModel current.settings
+            |> Result.toOption
+            |> Option.flatten
+            |> Option.map _.provider
           permission_mode = PermissionModes.ofCore current.settings.mode
           summary_boundary = Option.map BackendProjection.messageText preview.summaryBoundary
           prefix_frozen = preview.frozen

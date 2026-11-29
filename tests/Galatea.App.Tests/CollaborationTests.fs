@@ -476,6 +476,41 @@ let private targetTests =
               Expect.equal (worker "plain") [ "alpha" ] "worker replies return implicitly"
               Expect.equal (worker "@all @gamma @beta") [ "alpha" ] "prose mentions cannot change worker routing" ]
 
+let private turnStateTests =
+    testList
+        "channel turn lifecycle/unit"
+        [ testCase "public replies require attachment and explicit posts survive notices"
+          <| fun () ->
+              let pending = ChannelTurnState.Pending ReplyAudience.Channel
+              Expect.equal (ChannelTurnState.assistant (Some "private") pending) pending "unattached text stays private"
+              let active = ChannelTurnState.attach pending
+              let final = ChannelTurnState.assistant (Some "reply") active
+              Expect.equal (ChannelTurnState.reply final) (Some "reply") "attached reply can be published"
+              let posted = final |> ChannelTurnState.posted |> ChannelTurnState.assistant None
+              Expect.isFalse (ChannelTurnState.streams posted) "explicit posts suppress further public deltas"
+              Expect.isFalse (ChannelTurnState.needsReply posted) "a notice cannot undo an explicit post"
+
+              let revoked =
+                  final |> ChannelTurnState.revoke |> ChannelTurnState.assistant (Some "late")
+
+              Expect.isTrue (ChannelTurnState.attached revoked) "revoked turns retain relay attachment"
+              Expect.isFalse (ChannelTurnState.needsReply revoked) "revoked turns publish no reply or fallback"
+              Expect.isFalse (ChannelTurnState.streams revoked) "revoked turns cannot stream"
+          testCase "revocation before input and coordinator attachment never enable public output"
+          <| fun () ->
+              let revoked =
+                  ChannelTurnState.Pending ReplyAudience.Channel
+                  |> ChannelTurnState.revoke
+                  |> ChannelTurnState.attach
+
+              let coordinator =
+                  ChannelTurnState.Pending ReplyAudience.Coordinator |> ChannelTurnState.attach
+
+              for state in [ revoked; coordinator ] do
+                  Expect.isTrue (ChannelTurnState.attached state) "receipt is attached"
+                  Expect.isFalse (ChannelTurnState.streams state) "public deltas remain disabled"
+                  Expect.isFalse (ChannelTurnState.needsReply state) "public fallback remains disabled" ]
+
 type private RoutingFixture(directory, sessions: string list) =
     let gate = obj ()
     let store = ChannelStore.Open directory
@@ -499,46 +534,48 @@ type private RoutingFixture(directory, sessions: string list) =
     let driver =
         { send =
             fun session input ->
-                attempts <- attempts + 1
+                lock gate (fun () ->
+                    attempts <- attempts + 1
 
-                if rejectNext then
-                    rejectNext <- false
+                    if rejectNext then
+                        rejectNext <- false
 
-                    states[session] <-
-                        { idle with
-                            state = SessionRunState.Running
-                            stepping = true }
+                        states[session] <-
+                            { idle with
+                                state = SessionRunState.Running
+                                stepping = true }
 
-                    Error IsolatedSendError.Busy
-                else
-                    let receipt = Guid.NewGuid().ToString("N")
+                        Error IsolatedSendError.Busy
+                    else
+                        let receipt = Guid.NewGuid().ToString("N")
 
-                    states[session] <-
-                        { idle with
-                            state = SessionRunState.Running
-                            stepping = true
-                            isolatedInput = Some receipt }
+                        states[session] <-
+                            { idle with
+                                state = SessionRunState.Running
+                                stepping = true
+                                isolatedInput = Some receipt }
 
-                    starts.Enqueue(session, receipt, input)
-                    Ok receipt
+                        starts.Enqueue(session, receipt, input)
+                        Ok receipt)
           status =
             fun session ->
-                match states.TryGetValue session with
-                | true, status -> Some status
-                | _ -> None
+                lock gate (fun () ->
+                    match states.TryGetValue session with
+                    | true, status -> Some status
+                    | _ -> None)
           isolatedInput =
             fun session ->
-                match states.TryGetValue session with
-                | true, status -> status.isolatedInput
-                | _ -> None }
+                lock gate (fun () ->
+                    match states.TryGetValue session with
+                    | true, status -> status.isolatedInput
+                    | _ -> None) }
 
     let router =
         new ChannelRouter(
             store,
-            gate,
             driver,
             notices.Enqueue,
-            (fun session -> if states.ContainsKey session then Some session else None),
+            (fun session -> lock gate (fun () -> if states.ContainsKey session then Some session else None)),
             (fun _ -> []),
             raise
         )
@@ -565,9 +602,9 @@ type private RoutingFixture(directory, sessions: string list) =
         lock gate (fun () ->
             states[session] <-
                 { idle with
-                    state = defaultArg state SessionRunState.Idle }
+                    state = defaultArg state SessionRunState.Idle })
 
-            this.Event session ChannelMemberEvent.StateChanged)
+        this.Event session ChannelMemberEvent.StateChanged
 
     member _.TryRequest request =
         router.Request(
@@ -610,7 +647,109 @@ let private routerTests =
 
     testList
         "channel worker/integration"
-        [ testCaseTask "busy admission retries the queue head and later skips covered mentions"
+        [ testCaseTask "member creation releases routing ownership and revalidates before commit"
+          <| fun () ->
+              withDirectory "channel-member-race-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "agent" ])
+                      let ch = create f ChannelKind.Group "Room" 6 [ human "user" ]
+
+                      let entered =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      use release = new ManualResetEventSlim()
+                      let mutable published = 0
+                      let mutable rolledBack = 0
+                      let spec = ChannelMemberSpec.Profile("editor", root, Some "agent", None, None, None)
+
+                      let prepare _ =
+                          Ok(
+                              NewSession(
+                                  session "agent",
+                                  fun () ->
+                                      entered.SetResult()
+
+                                      if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                          failtest "member creation was not released"
+
+                                      Ok
+                                          { publish = fun () -> Interlocked.Increment(&published) |> ignore
+                                            rollback = fun () -> Interlocked.Increment(&rolledBack) |> ignore }
+                              )
+                          )
+
+                      let creating =
+                          Task.Run(fun () -> f.Router.Request(ChannelRequest.AddMember(ch, spec), prepare))
+
+                      try
+                          do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+
+                          let competing =
+                              Task.Run(fun () ->
+                                  f.TryRequest(ChannelRequest.AddMember(ch, ChannelMemberSpec.Human "agent")))
+
+                          let! added = competing.WaitAsync(TimeSpan.FromSeconds 3.)
+                          Expect.isOk added "another member request progresses while a creation callback is blocked"
+                      finally
+                          release.Set()
+
+                      let! result = creating.WaitAsync(TimeSpan.FromSeconds 3.)
+                      Expect.isError result "the new duplicate handle is rejected at commit"
+                      Expect.equal published 0 "the rejected Session is never published"
+                      Expect.equal rolledBack 1 "the created Session is rolled back once"
+                      Expect.equal (f.Store.Get ch).Value.members.Length 2 "the concurrent membership survives"
+                  })
+          testCaseTask "routing shutdown drains member creation and rollback before releasing resources"
+          <| fun () ->
+              withDirectory "channel-member-stop-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "agent" ])
+                      let ch = create f ChannelKind.Group "Room" 6 [ human "user" ]
+
+                      let entered =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      use release = new ManualResetEventSlim()
+                      let mutable published = 0
+                      let mutable rolledBack = 0
+                      let spec = ChannelMemberSpec.Profile("editor", root, Some "agent", None, None, None)
+
+                      let prepare _ =
+                          Ok(
+                              NewSession(
+                                  session "agent",
+                                  fun () ->
+                                      entered.SetResult()
+
+                                      if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                          failtest "member creation was not released"
+
+                                      Ok
+                                          { publish = fun () -> Interlocked.Increment(&published) |> ignore
+                                            rollback = fun () -> Interlocked.Increment(&rolledBack) |> ignore }
+                              )
+                          )
+
+                      let creating =
+                          Task.Run(fun () -> f.Router.Request(ChannelRequest.AddMember(ch, spec), prepare))
+
+                      let mutable drain = Task.CompletedTask
+
+                      try
+                          do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                          drain <- f.Router.Stop()
+                          Expect.isFalse drain.IsCompleted "shutdown retains the member request's resources"
+                      finally
+                          release.Set()
+
+                      let! result = creating.WaitAsync(TimeSpan.FromSeconds 3.)
+                      do! drain.WaitAsync(TimeSpan.FromSeconds 3.)
+                      Expect.isError result "stopping refuses the pending membership commit"
+                      Expect.equal published 0 "stopping publishes no new Session"
+                      Expect.equal rolledBack 1 "rollback finishes before the shutdown drain"
+                      Expect.equal (f.Store.Get ch).Value.members.Length 1 "the channel keeps its original membership"
+                  })
+          testCaseTask "busy admission retries the queue head and later skips covered mentions"
           <| fun () ->
               withDirectory "channel-retry-" (fun root ->
                   task {
@@ -862,7 +1001,7 @@ let private routerTests =
                           ChannelActorKind.System
                           "the retained prefix is entirely whitespace"
 
-                      f.Router.Stop()
+                      do! f.Router.Stop()
                       Expect.isError (f.Router.Send("agent", "#" + ch, "late tool call")) "stopped router refuses send"
 
                       Expect.isError
@@ -1468,10 +1607,11 @@ let private factory tools responder : ServiceFactory =
         Task.FromResult(
             Ok
                 { model = fun _ -> { stream = responder }
-                  tools = tools
-                  planTools = []
-                  childTools = []
-                  writableChildTools = []
+                  toolSnapshot =
+                    { tools = tools
+                      planTools = []
+                      childTools = []
+                      writableChildTools = [] }
                   stop = fun _ _ _ -> Task.FromResult(Ok())
                   liveTools = None
                   fileTracker = FileTracker()
@@ -1479,7 +1619,7 @@ let private factory tools responder : ServiceFactory =
                   close = fun () -> Task.CompletedTask }
         )
 
-let private withProfileService body =
+let private withProfileServiceUsing configure body =
     withDirectorySync "profile-service-" (fun root ->
         let config = Config.parse "{}" |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
@@ -1497,20 +1637,416 @@ let private withProfileService body =
             |> fun created -> created.GetAwaiter().GetResult() |> ok
 
         use service =
-            new AgentService(root, configuration, store, transport, services, raise)
+            new AgentService(root, configuration, store, transport, configure services, raise)
 
         body service transport)
+
+let private withProfileService body = withProfileServiceUsing id body
 
 let private profileServiceTests =
     testList
         "profile service/unit"
-        [ testCase "profile CRUD progresses while another thread owns the publication gate"
+        [ testCase "fork holds exclusive Session access before creating its destination"
+          <| fun () ->
+              withProfileService (fun service _ ->
+                  let settings: Settings =
+                      { providerProfile = None
+                        instructions = None
+                        model = ""
+                        effort = None
+                        directory = service.Directory
+                        tools = Set.empty
+                        mode = PermissionMode.Ask }
+
+                  let source = service.Host.CreateSession(settings) |> ok
+
+                  service.Store.Append(
+                      source.id,
+                      MessageBody.Input(Source.User, [ Part.Text "kept" ]),
+                      DateTimeOffset.UtcNow
+                  )
+                  |> ignore
+
+                  use entered = new ManualResetEventSlim()
+                  use release = new ManualResetEventSlim()
+
+                  let reader =
+                      Task.Run(fun () ->
+                          service.ChangeSession(fun () ->
+                              entered.Set()
+                              release.Wait(TimeSpan.FromSeconds 5.) |> ignore))
+
+                  Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.)) "a message admission holds shared access"
+
+                  let pending =
+                      AgentRequests.handle
+                          service
+                          (Request.Control(
+                              "fork",
+                              ControlRequest.Fork(BackendProjection.sessionText source.id, "exclusive-fork", None)
+                          ))
+                          CancellationToken.None
+
+                  try
+                      Expect.isFalse
+                          (pending.Wait(TimeSpan.FromMilliseconds 200.))
+                          "fork waits for shared admissions to leave"
+
+                      Expect.isNone
+                          (service.Store.Session(Selectors.session "exclusive-fork"))
+                          "no destination is exposed while fork waits"
+                  finally
+                      release.Set()
+                      reader.GetAwaiter().GetResult()
+
+                  Expect.isOk (pending.GetAwaiter().GetResult()) "fork completes after the admission releases"
+
+                  Expect.equal
+                      (service.Store.Path(Selectors.session "exclusive-fork") |> List.map _.body)
+                      (service.Store.Path source.id |> List.map _.body)
+                      "the completed destination has its entire history")
+
+          testCase "forking a child inherits its root profile and raw prompt mode"
+          <| fun () ->
+              withProfileService (fun service _ ->
+                  let settings: Settings =
+                      { providerProfile = None
+                        instructions = Some "literal prompt"
+                        model = ""
+                        effort = None
+                        directory = service.Directory
+                        tools = Set.empty
+                        mode = PermissionMode.Ask }
+
+                  let binding =
+                      { name = Some "reviewer"
+                        rawPrompt = true }
+
+                  let create, _ =
+                      service.PrepareRootSession(
+                          settings,
+                          Some binding,
+                          SessionId "profile-root",
+                          "profile-root",
+                          None,
+                          (fun _ -> failtest "fresh root")
+                      )
+
+                  let root = create () |> ok
+
+                  let child =
+                      service.Store.CreateSession(settings, Some root.id, None, DateTimeOffset.UtcNow)
+                      |> ok
+
+                  service.Store.Append(
+                      child.id,
+                      MessageBody.Input(Source.User, [ Part.Text "kept" ]),
+                      DateTimeOffset.UtcNow
+                  )
+                  |> ignore
+
+                  Expect.isNone (service.SessionProfile child.id) "child has no separate profile record"
+
+                  let result =
+                      AgentRequests.handle
+                          service
+                          (Request.Control(
+                              "fork-child",
+                              ControlRequest.Fork(BackendProjection.sessionText child.id, "child-fork", None)
+                          ))
+                          CancellationToken.None
+                      |> fun work -> work.GetAwaiter().GetResult()
+
+                  Expect.isOk result "child fork succeeds"
+                  let fork = service.Store.Session(Selectors.session "child-fork") |> Option.get
+
+                  Expect.equal
+                      (service.SessionProfile fork.id)
+                      (Some binding)
+                      "fork keeps the effective root profile and raw mode"
+
+                  Expect.equal fork.settings.instructions settings.instructions "fork keeps the inherited prompt")
+
+          testCase "fork failures roll back copied files and history before publishing"
+          <| fun () ->
+              for fault in [ "copy"; "append" ] do
+                  withProfileService (fun service _ ->
+                      let settings: Settings =
+                          { providerProfile = None
+                            instructions = None
+                            model = ""
+                            effort = None
+                            directory = service.Directory
+                            tools = Set.empty
+                            mode = PermissionMode.Ask }
+
+                      let source = service.Host.CreateSession(settings) |> ok
+
+                      service.Store.Append(
+                          source.id,
+                          MessageBody.Input(Source.User, [ Part.Text "kept" ]),
+                          DateTimeOffset.UtcNow
+                      )
+                      |> ignore
+
+                      service.PublishSession source.id
+                      let target = Selectors.session "forked"
+
+                      let files =
+                          Directory
+                              .CreateDirectory(Path.Combine(service.Store.SessionDirectory source.id, "files"))
+                              .FullName
+
+                      File.WriteAllText(Path.Combine(files, "kept"), "copied")
+
+                      use connection =
+                          new SqliteConnection(
+                              "Data Source="
+                              + Path.Combine(service.Store.Directory, "agent.sqlite")
+                              + ";Pooling=False"
+                          )
+
+                      connection.Open()
+                      use command = connection.CreateCommand()
+
+                      if fault = "copy" then
+                          File.CreateSymbolicLink(
+                              Path.Combine(files, "broken"),
+                              Path.Combine(service.Directory, "missing")
+                          )
+                          |> ignore
+                      else
+                          let (SessionId id) = target
+
+                          command.CommandText <-
+                              $"CREATE TRIGGER refuse_fork BEFORE INSERT ON messages WHEN NEW.session_id = '{id}' BEGIN SELECT RAISE(ABORT, 'refuse copied message'); END;"
+
+                          command.ExecuteNonQuery() |> ignore
+
+                      let fork () =
+                          AgentRequests.handle
+                              service
+                              (Request.Control(
+                                  "fork",
+                                  ControlRequest.Fork(BackendProjection.sessionText source.id, "forked", None)
+                              ))
+                              CancellationToken.None
+                          |> fun work -> work.GetAwaiter().GetResult()
+
+                      if fault = "copy" then
+                          Expect.throwsT<FileNotFoundException> (fun () -> fork () |> ignore) "copy fails"
+                      else
+                          Expect.throwsT<SqliteException> (fun () -> fork () |> ignore) "history commit fails"
+
+                      Expect.isNone (service.Store.Session target) "no orphan Session"
+                      Expect.isFalse (Directory.Exists(service.Store.SessionDirectory target)) "no orphan files"
+
+                      Expect.isFalse
+                          (service.OpenSessionSnapshots()
+                           |> List.exists (function
+                               | Notification.Session snapshot ->
+                                   snapshot.session = BackendProjection.sessionText target
+                               | _ -> false))
+                          "no orphan publication"
+
+                      if fault = "copy" then
+                          File.Delete(Path.Combine(files, "broken"))
+                      else
+                          command.CommandText <- "DROP TRIGGER refuse_fork;"
+                          command.ExecuteNonQuery() |> ignore
+
+                      Expect.isOk (fork ()) "retry reuses the selector"
+
+                      Expect.equal
+                          (service.Store.Path target |> List.map _.body)
+                          (service.Store.Path source.id |> List.map _.body)
+                          "history copied before publication"
+
+                      Expect.equal
+                          (File.ReadAllText(Path.Combine(service.Store.SessionDirectory target, "files", "kept")))
+                          "copied"
+                          "files copied")
+
+          testCaseTask "service shutdown retains channel and session locks until slow workers finish"
+          <| fun () ->
+              withDirectory "service-drain-" (fun root ->
+                  task {
+                      let config = Config.parse "{}" |> ok
+                      File.WriteAllText(Path.Combine(root, "config.json"), "{}")
+                      use store = Store.Open(Config.storeDirectory root)
+                      use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                      let configuration = ClientSettings.State(root, config)
+
+                      let entered =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let canceled =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let release =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let mutable owner: AgentService option = None
+                      let mutable checkedResources = false
+
+                      let tool: ToolAdapter =
+                          { spec =
+                              { name = "slow"
+                                description = "fixture"
+                                schema = "{}" }
+                            source = ToolSource.Local "fixture"
+                            kind = ToolKind.Read
+                            inlineWait = fun _ -> TimeSpan.Zero
+                            target = fun _ _ -> Ok(Target.Path root)
+                            run =
+                              fun context _ token ->
+                                  task {
+                                      use _registration = token.Register(fun () -> canceled.TrySetResult() |> ignore)
+                                      entered.SetResult()
+                                      do! release.Task
+                                      let service = owner.Value
+                                      service.SessionProfile context.session |> ignore
+                                      service.ChangeSession(ignore) |> ignore
+                                      checkedResources <- true
+                                      return Outcome.Returned []
+                                  } }
+
+                      let mutable requests = 0
+
+                      let responder (_: ModelRequest) _ _ =
+                          let calls =
+                              if Interlocked.Increment(&requests) = 1 then
+                                  [ { id = "slow"
+                                      name = "slow"
+                                      arguments = "{}" } ]
+                              else
+                                  []
+
+                          Task.FromResult(
+                              Ok
+                                  { model = ""
+                                    parts = [ Part.Text "fixture" ]
+                                    calls = calls
+                                    reasoning = None
+                                    native = None
+                                    usage = Usage.zero
+                                    stop =
+                                      if calls.IsEmpty then
+                                          StopReason.Natural
+                                      else
+                                          StopReason.ToolUse }
+                          )
+
+                      let! services = factory [ tool ] responder root configuration CancellationToken.None
+
+                      let service =
+                          new AgentService(root, configuration, store, transport, services |> ok, raise)
+
+                      owner <- Some service
+
+                      let settings: Settings =
+                          { providerProfile = None
+                            instructions = None
+                            model = ""
+                            effort = None
+                            directory = root
+                            tools = Set.singleton "slow"
+                            mode = PermissionMode.Ask }
+
+                      let session = service.Host.CreateSession(settings) |> ok
+                      service.Host.Send(session.id, [ Part.Text "start" ]) |> ok |> ignore
+                      do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                      let closing = (service :> IAsyncDisposable).DisposeAsync().AsTask()
+
+                      try
+                          do! canceled.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                          let! early = Task.WhenAny(closing, Task.Delay(TimeSpan.FromSeconds 5.2))
+
+                          Expect.isFalse
+                              (obj.ReferenceEquals(early, closing))
+                              "the bounded Host wait cannot dispose worker dependencies"
+                      finally
+                          release.TrySetResult() |> ignore
+
+                      do! closing.WaitAsync(TimeSpan.FromSeconds 5.)
+                      Expect.isTrue checkedResources "the late worker used live channel storage and session locks"
+                  })
+
+          testCase "settings requests after service shutdown return a clean refusal"
+          <| fun () ->
+              withProfileService (fun service _ ->
+                  (service :> IDisposable).Dispose()
+
+                  Expect.equal
+                      (service.ReloadSettings(CancellationToken.None).GetAwaiter().GetResult())
+                      (Error "The host is stopping.")
+                      "reload refusal"
+
+                  Expect.equal
+                      (service.UpdateSettings("stale", [], CancellationToken.None).GetAwaiter().GetResult())
+                      (Error "The host is stopping.")
+                      "update refusal")
+
+          testCase "committed settings refresh the shell after a canceled MCP reload"
+          <| fun () ->
+              for operation in [ "update"; "reload" ] do
+                  use caller = new CancellationTokenSource()
+                  let mutable refreshed = false
+
+                  let configure (services: Services) =
+                      let tools: ToolSet =
+                          { snapshot =
+                              fun () ->
+                                  { tools = []
+                                    planTools = []
+                                    childTools = []
+                                    writableChildTools = [] }
+                            getNotices = fun () -> []
+                            fileTracker = services.fileTracker
+                            reload =
+                              fun _ _ token ->
+                                  caller.Cancel()
+                                  Task.FromCanceled<Result<string list, string>>(token)
+                            refreshShell =
+                              fun _ token ->
+                                  Expect.isFalse
+                                      token.IsCancellationRequested
+                                      "committed refresh does not inherit client cancellation"
+
+                                  refreshed <- true
+                                  Task.FromResult()
+                            close = fun () -> Task.CompletedTask }
+
+                      { services with liveTools = Some tools }
+
+                  withProfileServiceUsing configure (fun service _ ->
+                      let current = service.Configuration.Get None |> ok
+
+                      let running =
+                          if operation = "reload" then
+                              service.ReloadSettings caller.Token
+                          else
+                              service.UpdateSettings(
+                                  current.version,
+                                  [ ConfigurationSection.Mcp(Some []) ],
+                                  caller.Token
+                              )
+
+                      try
+                          running.GetAwaiter().GetResult() |> ignore
+                          failtest "caller cancellation is preserved"
+                      with :? OperationCanceledException ->
+                          ()
+
+                      Expect.isTrue refreshed "the shell catalog is synchronized after commit")
+
+          testCase "profile CRUD progresses while another thread owns the publication gate"
           <| fun () ->
               withProfileService (fun service transport ->
                   let role = profile "editor" "Review changes."
 
                   let replies =
-                      lock transport.PublicationGate (fun () ->
+                      transport.ReadPublication(fun () ->
                           let request =
                               Task.Run(fun () ->
                                   [ ProfileRequest.Save role
@@ -1534,6 +2070,275 @@ let private profileServiceTests =
                         ProfileReply.Deleted role.name
                         ProfileReply.Listed [] ]
                       "profile CRUD preserves the existing replies")
+
+          testCaseTask
+              "provisional profile Sessions cannot receive DMs before membership commits or survive rollback stepping"
+          <| fun () ->
+              task {
+                  for outcome in [ "creation failure"; "commit failure"; "commit exception"; "success" ] do
+                      do!
+                          withDirectory "provisional-channel-" (fun root ->
+                              task {
+                                  let config = Config.parse "{}" |> ok
+                                  File.WriteAllText(Path.Combine(root, "config.json"), "{}")
+                                  use store = Store.Open(Config.storeDirectory root)
+                                  use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                                  let configuration = ClientSettings.State(root, config)
+                                  let mutable modelStarts = 0
+
+                                  let responder _ _ _ =
+                                      Interlocked.Increment(&modelStarts) |> ignore
+
+                                      Task.FromResult(
+                                          Ok
+                                              { model = "fixture"
+                                                parts = [ Part.Text "done" ]
+                                                calls = []
+                                                reasoning = None
+                                                native = None
+                                                usage = Usage.zero
+                                                stop = StopReason.Natural }
+                                      )
+
+                                  let! services = factory [] responder root configuration CancellationToken.None
+
+                                  use service =
+                                      new AgentService(root, configuration, store, transport, ok services, raise)
+
+                                  let settings: Settings =
+                                      { providerProfile = None
+                                        instructions = None
+                                        model = "fixture"
+                                        effort = None
+                                        directory = service.Directory
+                                        tools = Set.empty
+                                        mode = PermissionMode.Ask }
+
+                                  let sender =
+                                      service.Host.CreateSession(
+                                          settings,
+                                          id = SessionId "sender",
+                                          selector = "sender"
+                                      )
+                                      |> ok
+
+                                  let entered =
+                                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                  use release = new ManualResetEventSlim()
+
+                                  let binding =
+                                      Some
+                                          { name = Some "editor"
+                                            rawPrompt = true }
+
+                                  let mutable rolledBack = 0
+
+                                  let prepare =
+                                      function
+                                      | ChannelMemberSpec.Profile(_, _, Some handle, _, _, _) ->
+                                          let id = SessionId handle
+
+                                          let create, publish =
+                                              service.PrepareRootSession(
+                                                  settings,
+                                                  binding,
+                                                  id,
+                                                  handle,
+                                                  None,
+                                                  (fun _ -> Error "Exists."),
+                                                  publishImmediately = false
+                                              )
+
+                                          Ok(
+                                              NewSession(
+                                                  ChannelRouting.memberOf ChannelActorKind.Session handle handle,
+                                                  fun () ->
+                                                      if handle = "second" then
+                                                          entered.SetResult()
+
+                                                          if not (release.Wait(TimeSpan.FromSeconds 10.)) then
+                                                              failtest "member creation was not released"
+
+                                                      if handle = "second" && outcome = "creation failure" then
+                                                          Error "Refused second Session."
+                                                      else
+                                                          create ()
+                                                          |> Result.map (fun _ ->
+                                                              { publish = publish
+                                                                rollback =
+                                                                  fun () ->
+                                                                      Expect.isFalse
+                                                                          (service.Host.IsStepping id)
+                                                                          "rollback never deletes a stepping model"
+
+                                                                      Interlocked.Increment(&rolledBack) |> ignore
+                                                                      service.DiscardNewRootSession id })
+                                              )
+                                          )
+                                      | ChannelMemberSpec.Session(id, _) ->
+                                          Ok(ExistingMember(ChannelRouting.memberOf ChannelActorKind.Session id id))
+                                      | _ -> failtest "Expected a profile member."
+
+                                  let spec handle =
+                                      ChannelMemberSpec.Profile("editor", root, Some handle, None, None, None)
+
+                                  let request =
+                                      ChannelRequest.Create(
+                                          ChannelKind.Group,
+                                          "Review",
+                                          6,
+                                          [ ChannelMemberSpec.Session("sender", None); spec "first"; spec "second" ],
+                                          None
+                                      )
+
+                                  use channels = ChannelStore.Open store.Directory
+
+                                  use connection =
+                                      new SqliteConnection(
+                                          "Data Source="
+                                          + Path.Combine(store.Directory, "channels.sqlite")
+                                          + ";Pooling=False"
+                                      )
+
+                                  connection.Open()
+                                  use command = connection.CreateCommand()
+
+                                  if outcome = "commit exception" then
+                                      command.CommandText <-
+                                          "CREATE TRIGGER refuse_member BEFORE INSERT ON channel_members WHEN NEW.handle = 'second' BEGIN SELECT RAISE(ABORT, 'refuse membership'); END;"
+
+                                      command.ExecuteNonQuery() |> ignore
+
+                                  let creating = Task.Run(fun () -> service.ChannelRequest(request, prepare))
+
+                                  try
+                                      do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                      Expect.isSome
+                                          (store.Session(SessionId "first"))
+                                          "the provisional Session exists in agent.sqlite"
+
+                                      for target in [ "@first"; "@editor" ] do
+                                          Expect.isError
+                                              (service.SendChannel(sender.id, target, "wake up"))
+                                              "handle discovery excludes uncommitted Sessions"
+
+                                      let probe =
+                                          service.ChannelRequest(
+                                              ChannelRequest.Create(
+                                                  ChannelKind.Dm,
+                                                  "Probe",
+                                                  6,
+                                                  [ ChannelMemberSpec.Human "user"
+                                                    ChannelMemberSpec.Session("first", None) ],
+                                                  None
+                                              ),
+                                              (function
+                                              | ChannelMemberSpec.Human handle ->
+                                                  Ok(
+                                                      ExistingMember(
+                                                          ChannelRouting.memberOf ChannelActorKind.Human handle handle
+                                                      )
+                                                  )
+                                              | ChannelMemberSpec.Session(id, _) ->
+                                                  Ok(
+                                                      ExistingMember(
+                                                          ChannelRouting.memberOf ChannelActorKind.Session id id
+                                                      )
+                                                  )
+                                              | _ -> failtest "unexpected probe member")
+                                          )
+
+                                      Expect.isError
+                                          probe
+                                          "a provisional Session cannot join another channel for relays"
+
+                                      Expect.equal modelStarts 0 "no model was started during creation"
+
+                                      Expect.isFalse
+                                          (service.Host.IsStepping(SessionId "first"))
+                                          "the provisional model stays idle"
+
+                                      Expect.isEmpty (channels.List(None, 10)) "failed DMs leave no channel behind"
+
+                                      if outcome = "commit failure" then
+                                          service.Host.Close(SessionId "sender")
+                                  finally
+                                      release.Set()
+
+                                  if outcome = "commit exception" then
+                                      let! failure =
+                                          task {
+                                              try
+                                                  let! _ = creating.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                  return false
+                                              with :? SqliteException ->
+                                                  return true
+                                          }
+
+                                      Expect.isTrue failure "membership storage failure propagates"
+                                  else
+                                      let! result = creating.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                      if outcome = "success" then
+                                          Expect.isOk result "membership commits"
+                                      else
+                                          Expect.isError result "later creation failure rolls back"
+
+                                  if outcome <> "success" then
+                                      Expect.isGreaterThan rolledBack 0 "created Sessions were rolled back"
+
+                                      Expect.isNone
+                                          (store.Session(SessionId "first"))
+                                          "rollback deletes the provisional Session"
+
+                                      Expect.isNone (channels.Profile "first") "rollback deletes the profile binding"
+
+                                      Expect.isFalse
+                                          (Directory.Exists(store.SessionDirectory(SessionId "first")))
+                                          "rollback deletes the Session directory"
+
+                                      Expect.equal modelStarts 0 "rollback leaves no running model"
+
+                                      let recreate, _ =
+                                          service.PrepareRootSession(
+                                              settings,
+                                              None,
+                                              SessionId "first",
+                                              "first",
+                                              None,
+                                              (fun _ -> Error "Exists.")
+                                          )
+
+                                      recreate () |> ok |> ignore
+
+                                      let probe =
+                                          service.Host.CreateSession(
+                                              settings,
+                                              id = SessionId "probe",
+                                              selector = "probe"
+                                          )
+                                          |> ok
+
+                                      Expect.isOk
+                                          (service.SendChannel(probe.id, "@first", "after rollback"))
+                                          "finally releases the rolled-back identity"
+                                  else
+                                      Expect.equal rolledBack 0 "committed Sessions are retained"
+
+                                      Expect.isOk
+                                          (service.SendChannel(SessionId "first", "@second", "after commit"))
+                                          "committed Sessions become routable"
+
+                                  do!
+                                      eventually 4. "a released Session can start a model turn" (fun () ->
+                                          Volatile.Read(&modelStarts) > 0)
+
+                                  let! idle = service.Host.WhenIdle(TimeSpan.FromSeconds 5.)
+                                  Expect.isTrue idle "all model work drains before fixture cleanup"
+                              })
+              }
 
           testCase "failed channel member creation rolls back new Sessions and profile bindings"
           <| fun () ->
@@ -1589,6 +2394,10 @@ let private profileServiceTests =
                                   >> Result.map (fun _ ->
                                       { publish =
                                           fun () ->
+                                              Expect.isNonEmpty
+                                                  (channels.SessionChannels handle)
+                                                  "membership commits before Session publication"
+
                                               published.Add handle
                                               publish ()
                                         rollback = fun () -> service.DiscardNewRootSession id })
@@ -1626,8 +2435,70 @@ let private profileServiceTests =
 
                   verifyRollback ()
 
+                  use channelConnection =
+                      new SqliteConnection(
+                          "Data Source="
+                          + Path.Combine(service.Store.Directory, "channels.sqlite")
+                          + ";Pooling=False"
+                      )
+
+                  channelConnection.Open()
+                  use channelCommand = channelConnection.CreateCommand()
+
+                  channelCommand.CommandText <-
+                      "CREATE TRIGGER refuse_member BEFORE INSERT ON channel_members WHEN NEW.handle = 'second' BEGIN SELECT RAISE(ABORT, 'refuse membership'); END;"
+
+                  channelCommand.ExecuteNonQuery() |> ignore
+
+                  Expect.throwsT<SqliteException>
+                      (fun () -> create "second" |> ignore)
+                      "channel commit failure propagates"
+
+                  verifyRollback ()
+                  channelCommand.CommandText <- "DROP TRIGGER refuse_member;"
+                  channelCommand.ExecuteNonQuery() |> ignore
+
                   Expect.isOk (create "second") "a retry can reuse the rolled-back identity"
-                  Expect.equal (List.ofSeq published) [ "first"; "second" ] "successful Sessions are published") ]
+                  Expect.equal (List.ofSeq published) [ "first"; "second" ] "successful Sessions are published"
+                  let channel = channels.List(None, 10) |> List.exactlyOne
+
+                  channelCommand.CommandText <-
+                      "CREATE TRIGGER refuse_added_member BEFORE INSERT ON channel_members WHEN NEW.handle = 'third' BEGIN SELECT RAISE(ABORT, 'refuse membership'); END;"
+
+                  channelCommand.ExecuteNonQuery() |> ignore
+
+                  let add () =
+                      service.ChangeSession(
+                          (fun () ->
+                              service.ChannelRequest(
+                                  ChannelRequest.AddMember(
+                                      channel.channel_id,
+                                      ChannelMemberSpec.Profile(
+                                          "editor",
+                                          service.Directory,
+                                          Some "third",
+                                          None,
+                                          None,
+                                          None
+                                      )
+                                  ),
+                                  prepare
+                              )),
+                          exclusive = true
+                      )
+
+                  Expect.throwsT<SqliteException> (fun () -> add () |> ignore) "add-member commit failure propagates"
+                  Expect.isNone (service.Store.Session(SessionId "third")) "failed addition rolls back its Session"
+                  Expect.isNone (channels.Profile "third") "failed addition rolls back its profile binding"
+                  Expect.equal (List.ofSeq published) [ "first"; "second" ] "failed addition was never published"
+                  channelCommand.CommandText <- "DROP TRIGGER refuse_added_member;"
+                  channelCommand.ExecuteNonQuery() |> ignore
+                  Expect.isOk (add ()) "add-member retry succeeds"
+
+                  Expect.equal
+                      (List.ofSeq published)
+                      [ "first"; "second"; "third" ]
+                      "successful addition publishes after membership") ]
 
 let private withHostTools directory tools responder body =
     task {
@@ -1761,7 +2632,7 @@ let private coordinatorRoundTrips =
                       description = "Hold tool settlement."
                       schema = "{}" }
                   kind = ToolKind.Harness
-                  source = "fixture"
+                  source = ToolSource.Local "fixture"
                   inlineWait = fun _ -> Timeout.InfiniteTimeSpan
                   target = fun _ _ -> Ok Target.Nothing
                   run =
@@ -2407,7 +3278,7 @@ let private groupTests =
                             description = "A background tool for the test."
                             schema = "{}" }
                         kind = ToolKind.Harness
-                        source = "fixture"
+                        source = ToolSource.Local "fixture"
                         target = fun _ _ -> Ok Target.Nothing
                         inlineWait = fun _ -> TimeSpan.Zero
                         run =
@@ -2825,10 +3696,10 @@ let private terminalTests =
                           { name = "review"
                             description = "Record a review"
                             schema = """{"type":"object"}""" }
-                        source = "Fixture"
+                        source = ToolSource.Local "Fixture"
                         kind = ToolKind.External
                         inlineWait = fun _ -> TimeSpan.FromSeconds 1.
-                        target = fun _ arguments -> Ok(Target.Command arguments)
+                        target = fun _ arguments -> Ok(Target.Command(CommandScope.OfflineSandbox, arguments))
                         run =
                           fun _ args _ ->
                               toolRuns.Enqueue args
@@ -2958,6 +3829,7 @@ let tests =
         [ profileTests
           wireTests
           targetTests
+          turnStateTests
           routerTests
           coordinatorTests
           channelStoreTests

@@ -344,27 +344,47 @@ module internal ChatGptOAuth =
                   scopes = granted }
         }
 
-    let getJsonWith (headers: (string * string) list) defaultFailure (url: string) cancellation =
+    let internal getJsonUsing
+        (client: HttpClient)
+        (headers: (string * string) list)
+        defaultFailure
+        (url: string)
+        cancellation
+        =
         task {
-            use request = new HttpRequestMessage(HttpMethod.Get, url)
+            try
+                use request = new HttpRequestMessage(HttpMethod.Get, url)
 
-            for name, value in headers do
-                request.Headers.Add(name, value)
+                for name, value in headers do
+                    request.Headers.Add(name, value)
 
-            use! response =
-                ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+                use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
-            if not response.IsSuccessStatusCode then
-                let! body =
-                    match defaultFailure with
-                    | Some text -> System.Threading.Tasks.Task.FromResult text
-                    | None -> HttpBody.readUtf8 limit response.Content cancellation
+                if not response.IsSuccessStatusCode then
+                    let! body =
+                        match defaultFailure with
+                        | Some text -> System.Threading.Tasks.Task.FromResult text
+                        | None -> HttpBody.readUtf8 limit response.Content cancellation
 
-                return Error(ProviderErrors.credentialFailure response body)
-            else
-                let! body = HttpBody.readUtf8 limit response.Content cancellation
-                return objectOf body |> Result.mapError localError
+                    return Error(ProviderErrors.credentialFailure response body)
+                else
+                    let! body = HttpBody.readUtf8 limit response.Content cancellation
+                    return objectOf body |> Result.mapError localError
+            with
+            | :? HttpRequestException
+            | :? System.Net.Sockets.SocketException
+            | :? System.IO.IOException
+            | :? System.IO.InvalidDataException
+            | :? OperationCanceledException ->
+                return
+                    Error(
+                        ProviderErrors.notSentError (HttpRequestException "ChatGPT authentication transport failed."),
+                        None
+                    )
         }
+
+    let getJsonWith headers defaultFailure url cancellation =
+        getJsonUsing ProviderClient.http headers defaultFailure url cancellation
 
     let getJson url cancellation =
         getJsonWith [] (Some "ChatGPT authentication discovery failed.") url cancellation
@@ -378,6 +398,7 @@ module internal ChatGptOAuth =
         | Rejected of error: Galatea.Agent.ProviderError * code: string option
         /// The request failed before its form body was sent, so the server cannot have consumed the grant.
         | NotSent of Galatea.Agent.ProviderError
+        | Uncertain of Galatea.Agent.ProviderError
 
     /// Records whether serialization of the request body began. Until then, no credential in the body was sent.
     type private SendTrackingContent(pairs: (string * string) list) =
@@ -396,51 +417,73 @@ module internal ChatGptOAuth =
             this.Started <- true
             base.SerializeToStream(stream, context, cancellation)
 
-    let grant pairs cancellation =
+    let internal grantUsing (client: HttpClient) pairs cancellation =
         task {
             let content = new SendTrackingContent(pairs)
 
             use request =
                 new HttpRequestMessage(HttpMethod.Post, issuer + "/api/accounts/oauth/token", Content = content)
 
-            let! sent =
-                task {
-                    try
-                        let! response =
-                            ProviderClient.http.SendAsync(
-                                request,
-                                HttpCompletionOption.ResponseHeadersRead,
-                                cancellation
-                            )
+            try
+                let! sent =
+                    task {
+                        try
+                            let! response =
+                                client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
-                        return Ok response
-                    with
-                    | :? HttpRequestException
-                    | :? OperationCanceledException as failure when not content.Started ->
-                        return Error(ProviderErrors.notSentError failure)
-                }
+                            return Ok response
+                        with
+                        | :? HttpRequestException
+                        | :? System.Net.Sockets.SocketException
+                        | :? System.IO.IOException
+                        | :? OperationCanceledException as failure when not content.Started ->
+                            return Error(ProviderErrors.notSentError failure)
+                    }
 
-            match sent with
-            | Error failure -> return NotSent failure
-            | Ok response ->
-                use response = response
-                let! body = HttpBody.readUtf8 limit response.Content cancellation
+                match sent with
+                | Error failure -> return NotSent failure
+                | Ok response ->
+                    use response = response
+                    let! body = HttpBody.readUtf8 limit response.Content cancellation
 
-                if response.IsSuccessStatusCode then
-                    return
-                        match objectOf body with
-                        | Ok root -> Granted root
-                        | Error reason -> InvalidReply reason
-                else
-                    // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
-                    let code =
-                        StrictJson.parseObject "ChatGPT authentication" body
-                        |> Result.toOption
-                        |> Option.bind (ProviderJson.peekText "error")
-                        |> Option.filter (fun c ->
-                            c.Length <= 80
-                            && Seq.forall (fun ch -> Char.IsAsciiLetterOrDigit ch || ch = '_') c)
-                        |> Option.defaultValue "unknown_error"
+                    if response.IsSuccessStatusCode then
+                        return
+                            match objectOf body with
+                            | Ok root -> Granted root
+                            | Error reason -> InvalidReply reason
+                    else
+                        // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
+                        let code =
+                            StrictJson.parseObject "ChatGPT authentication" body
+                            |> Result.toOption
+                            |> Option.bind (ProviderJson.peekText "error")
+                            |> Option.filter (fun c ->
+                                c.Length <= 80
+                                && Seq.forall (fun ch -> Char.IsAsciiLetterOrDigit ch || ch = '_') c)
+                            |> Option.defaultValue "unknown_error"
 
-                    return Rejected(ProviderErrors.oauthError response code)
+                        let error = ProviderErrors.oauthError response code
+
+                        return
+                            if
+                                response.StatusCode = System.Net.HttpStatusCode.RequestTimeout
+                                || response.StatusCode = System.Net.HttpStatusCode.TooManyRequests
+                                || int response.StatusCode >= 500
+                            then
+                                Uncertain(fst error)
+                            else
+                                Rejected error
+            with
+            | :? HttpRequestException
+            | :? System.Net.Sockets.SocketException
+            | :? System.IO.IOException
+            | :? System.IO.InvalidDataException
+            | :? OperationCanceledException ->
+                return
+                    Uncertain(
+                        ProviderErrors.notSentError (HttpRequestException "ChatGPT token exchange did not finish.")
+                    )
         }
+
+    let grant pairs cancellation =
+        grantUsing ProviderClient.http pairs cancellation

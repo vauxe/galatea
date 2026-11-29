@@ -58,9 +58,6 @@ Remaining tasks in order.
 
 Keep exact file paths, identifiers, commands, and short code snippets where they matter. Respond with the summary text only and do not call any tools."""
 
-    let internal formatTranscript messages =
-        Transcript.formatMessages false None messages
-
     let textOf parts =
         parts
         |> List.choose (function
@@ -176,10 +173,30 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | Outcome.Cancelled -> [ header; Part.Text "Cancelled before it started." ]
         | Outcome.Unknown text -> [ header; Part.Text("Result unknown: " + text) ]
 
+    let callFreeCompletion stop =
+        match stop with
+        | StopReason.Natural -> Ok()
+        | StopReason.ToolUse -> Error "The model turn stopped incomplete with tool use but no calls."
+        | StopReason.OutputLimit -> Error "The model turn stopped incomplete because it reached the output limit."
+        | StopReason.ContextLimit -> Error "The model turn stopped incomplete because it reached the context limit."
+        | StopReason.Other reason -> Error("The model turn stopped incomplete: " + reason + ".")
+
     /// A finished child Session's answer, from the last message of its path.
     let childOutcome (last: MessageBody option) =
         match last with
-        | Some(MessageBody.Assistant turn) -> Outcome.Returned [ Part.Text(textOf turn.parts) ]
+        | Some(MessageBody.Assistant turn) ->
+            match callFreeCompletion turn.stop with
+            | Ok() -> Outcome.Returned [ Part.Text(textOf turn.parts) ]
+            | Error reason ->
+                let partial = textOf turn.parts
+
+                Outcome.Failed(
+                    reason
+                    + (if String.IsNullOrWhiteSpace partial then
+                           ""
+                       else
+                           "\n\n" + partial)
+                )
         | Some(MessageBody.Notice text) -> Outcome.Failed text
         | _ -> Outcome.Failed "The child agent stopped without an answer."
 

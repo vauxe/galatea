@@ -107,12 +107,12 @@ let private directorTests =
               let edge, s = at 20. thinking s
               Expect.isTrue edge.DeepConcentration "20 is still deep concentration"
               let waiting, s = at 20.01 thinking s
-              Expect.isTrue waiting.WaitingOnProvider "provider waiting"
               Expect.equal waiting.Emote EmoteOverlay.Sweatdrop "waiting cue"
               Expect.equal (AvatarDirector.toPmxDirective waiting).Expression Expression.Troubled "never blushing"
               let _, s = at 21. input s
               let reset, _ = at 22. thinking s
-              Expect.isFalse reset.WaitingOnProvider "new thinking arc"
+              Expect.isFalse reset.DeepConcentration "new thinking arc"
+              Expect.equal reset.Emote EmoteOverlay.NoEmote "waiting cue resets"
           testList
               "context"
               [ for pressure, pose, emotion, fatigue in

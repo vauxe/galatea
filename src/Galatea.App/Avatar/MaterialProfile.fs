@@ -29,6 +29,94 @@ module MaterialProfile =
         | Role.Cloth -> 5
         | Role.Metal -> 6
 
+    type private RoleDefaults =
+        { Role: Role
+          SeeThrough: float32
+          Roughness: float32
+          Metalness: float32
+          Reflectance: float32
+          Wrap: float32
+          AuthoredBlend: float32
+          Anisotropy: float32
+          Coat: float32
+          NormalSmooth: float32
+          SelfShadow: float32
+          OutlineTint: float32
+          IrisDepth: float32
+          Subsurface: float32
+          Sheen: float32
+          HairSpec: float32
+          HairShift: float32
+          Toon: float32 array }
+
+    let private roleDefaults role =
+        let baseline =
+            { Role = role
+              SeeThrough = 0.f
+              Roughness = 0.5f
+              Metalness = 0.f
+              Reflectance = 0.04f
+              Wrap = 0.f
+              AuthoredBlend = 0.25f
+              Anisotropy = 0.f
+              Coat = 0.f
+              NormalSmooth = 0.f
+              SelfShadow = 1.f
+              OutlineTint = 0.f
+              IrisDepth = 0.f
+              Subsurface = 0.f
+              Sheen = 0.f
+              HairSpec = 0.f
+              HairShift = 0.12f
+              Toon = Array.zeroCreate 8 }
+
+        match role with
+        | Role.Face ->
+            { baseline with
+                Roughness = 0.55f
+                Reflectance = 0.03f
+                Wrap = 0.2f
+                AuthoredBlend = 0.15f
+                NormalSmooth = 0.88f
+                Subsurface = 0.32f
+                OutlineTint = 0.65f }
+        | Role.Skin ->
+            { baseline with
+                Roughness = 0.55f
+                Reflectance = 0.03f
+                Wrap = 0.2f
+                AuthoredBlend = 0.15f
+                Subsurface = 0.28f
+                OutlineTint = 0.60f }
+        | Role.Eye ->
+            { baseline with
+                Roughness = 0.2f
+                AuthoredBlend = 0.65f
+                Coat = 0.5f
+                IrisDepth = 0.24f
+                OutlineTint = 0.35f }
+        | Role.Hair ->
+            { baseline with
+                Roughness = 0.4f
+                AuthoredBlend = 0.1f
+                Anisotropy = 0.6f
+                Coat = 0.2f
+                HairSpec = 0.78f
+                OutlineTint = 0.55f }
+        | Role.Cloth ->
+            { baseline with
+                Roughness = 0.72f
+                Reflectance = 0.035f
+                AuthoredBlend = 0.1f
+                Sheen = 0.22f
+                OutlineTint = 0.50f }
+        | Role.Metal ->
+            { baseline with
+                Roughness = 0.3f
+                Metalness = 1.f
+                AuthoredBlend = 0.f }
+        | Role.Generic -> baseline
+
     type RoughnessMap =
         { Width: int
           Height: int
@@ -305,16 +393,7 @@ module MaterialProfile =
                 | "metal" -> Role.Metal
                 | _ -> invalidArg "materialProfile" "Unknown material role."
 
-            // Author-selected roles supply explicit starting values, not name heuristics.
-            let roughness, metalness, reflectance, wrap, authored, anisotropy, coat =
-                match role with
-                | Role.Face
-                | Role.Skin -> 0.55f, 0.f, 0.03f, 0.2f, 0.15f, 0.f, 0.f
-                | Role.Eye -> 0.2f, 0.f, 0.04f, 0.f, 0.65f, 0.f, 0.5f
-                | Role.Hair -> 0.4f, 0.f, 0.04f, 0.f, 0.1f, 0.6f, 0.2f
-                | Role.Cloth -> 0.72f, 0.f, 0.035f, 0.f, 0.1f, 0.f, 0.f
-                | Role.Metal -> 0.3f, 1.f, 0.04f, 0.f, 0.f, 0.f, 0.f
-                | Role.Generic -> 0.5f, 0.f, 0.04f, 0.f, 0.25f, 0.f, 0.f
+            let defaults = roleDefaults role
 
             let optional name fallback =
                 match entry.TryGetProperty(name: string) with
@@ -330,12 +409,12 @@ module MaterialProfile =
                 v
 
             let values =
-                [| optional "roughness" roughness
-                   optional "metalness" metalness
-                   optional "reflectance" reflectance
-                   optional "wrap" wrap
+                [| optional "roughness" defaults.Roughness
+                   optional "metalness" defaults.Metalness
+                   optional "reflectance" defaults.Reflectance
+                   optional "wrap" defaults.Wrap
                    0.f
-                   optional "authoredBlend" authored
+                   optional "authoredBlend" defaults.AuthoredBlend
                    1.f
                    0.f |]
 
@@ -432,9 +511,9 @@ module MaterialProfile =
                 | _ -> Array.zeroCreate 8
 
             let layers =
-                [| optional "anisotropy" anisotropy
+                [| optional "anisotropy" defaults.Anisotropy
                    optional "anisotropyRotation" 0.f
-                   optional "clearCoat" coat
+                   optional "clearCoat" defaults.Coat
                    optional "clearCoatRoughness" 0.2f
                    yield! paint |]
 
@@ -451,16 +530,6 @@ module MaterialProfile =
                 || layers[3] > 1.f
             then
                 invalidArg "materialProfile" "Invalid anisotropy or coat settings."
-
-            let defaultNormalSmooth, defaultSubsurface, defaultSheen, defaultHairSpec, defaultIris, defaultOutlineTint =
-                match role with
-                | Role.Face -> 0.88f, 0.32f, 0.f, 0.f, 0.f, 0.65f
-                | Role.Skin -> 0.f, 0.28f, 0.f, 0.f, 0.f, 0.60f
-                | Role.Hair -> 0.f, 0.f, 0.f, 0.78f, 0.f, 0.55f
-                | Role.Eye -> 0.f, 0.f, 0.f, 0.f, 0.24f, 0.35f
-                | Role.Cloth -> 0.f, 0.f, 0.22f, 0.f, 0.f, 0.50f
-                | Role.Metal
-                | Role.Generic -> 0.f, 0.f, 0.f, 0.f, 0.f, 0.f
 
             let sssColor =
                 match entry.TryGetProperty "subsurfaceColor" with
@@ -497,19 +566,19 @@ module MaterialProfile =
                 | _ -> 0.f
 
             let anime =
-                [| boundedOptional "normalSmooth" 0.f 1.f defaultNormalSmooth
+                [| boundedOptional "normalSmooth" 0.f 1.f defaults.NormalSmooth
                    boundedOptional "selfShadow" 0.f 1.f 1.f
-                   boundedOptional "outlineTint" 0.f 1.f defaultOutlineTint
-                   boundedOptional "irisDepth" 0.f 0.5f defaultIris
-                   boundedOptional "subsurface" 0.f 1.f defaultSubsurface
+                   boundedOptional "outlineTint" 0.f 1.f defaults.OutlineTint
+                   boundedOptional "irisDepth" 0.f 0.5f defaults.IrisDepth
+                   boundedOptional "subsurface" 0.f 1.f defaults.Subsurface
                    sssColor[0]
                    sssColor[1]
                    sssColor[2]
-                   boundedOptional "sheen" 0.f 1.f defaultSheen
+                   boundedOptional "sheen" 0.f 1.f defaults.Sheen
                    sheenColor[0]
                    sheenColor[1]
                    sheenColor[2]
-                   boundedOptional "hairSpecular" 0.f 2.f defaultHairSpec
+                   boundedOptional "hairSpecular" 0.f 2.f defaults.HairSpec
                    boundedOptional "hairShift" -1.f 1.f 0.12f
                    normalStrength
                    float32 (roleCode role) |]
@@ -644,13 +713,13 @@ module MaterialProfile =
         let isUpperFaceMorphVertex = Array.zeroCreate<bool> model.Vertices.Length
 
         for m in model.Morphs do
-            if m.Offsets.Length > 0 then
+            if (Morph.vertices m).Length > 0 then
                 let mutable minY = Single.PositiveInfinity
                 let mutable maxY = Single.NegativeInfinity
                 let mutable sumZ = 0.f
                 let mutable moved = 0
 
-                for vIdx, delta in m.Offsets do
+                for vIdx, delta in (Morph.vertices m) do
                     if vIdx >= 0 && vIdx < model.Vertices.Length && delta.LengthSquared() > 1e-7f then
                         let p = model.Vertices[vIdx].Position
                         minY <- min minY p.Y
@@ -665,7 +734,7 @@ module MaterialProfile =
                     && maxY <= eyeCenter.Y + headSize * 0.38f
                     && (sumZ / float32 moved) <= headPos.Z + headSize * 0.08f
                 then
-                    for vIdx, delta in m.Offsets do
+                    for vIdx, delta in (Morph.vertices m) do
                         if vIdx >= 0 && vIdx < model.Vertices.Length && delta.LengthSquared() > 1e-7f then
                             let y = model.Vertices[vIdx].Position.Y
 
@@ -679,55 +748,43 @@ module MaterialProfile =
                 let f = u - MathF.Floor u
                 if f < 0.f then f + 1.f else f
 
-        let makeEntry
-            index
-            role
-            seeThrough
-            roughness
-            metalness
-            reflectance
-            wrap
-            authoredBlend
-            anisotropy
-            coat
-            normalSmooth
-            selfShadow
-            outlineTint
-            irisDepth
-            subsurface
-            sheen
-            hairSpec
-            hairShift
-            (toon: float32 array)
-            =
+        let makeEntry index (defaults: RoleDefaults) =
             { Index = index
-              Role = role
-              SeeThrough = seeThrough
-              Surface = [| roughness; metalness; reflectance; wrap; 0.f; authoredBlend; 1.f; 0.f |]
-              Layers = [| anisotropy; 0.f; coat; 0.2f; 0.f; 0.f; 0.f; 0.f |]
+              Role = defaults.Role
+              SeeThrough = defaults.SeeThrough
+              Surface =
+                [| defaults.Roughness
+                   defaults.Metalness
+                   defaults.Reflectance
+                   defaults.Wrap
+                   0.f
+                   defaults.AuthoredBlend
+                   1.f
+                   0.f |]
+              Layers = [| defaults.Anisotropy; 0.f; defaults.Coat; 0.2f; 0.f; 0.f; 0.f; 0.f |]
               // An authored PMX Toon texture owns the diffuse ramp; inferred bands only cover untextured materials.
               Toon =
                 if model.Materials[index].ToonTexture >= 0 then
                     Array.zeroCreate 8
                 else
-                    toon
+                    defaults.Toon
               Anime =
-                [| normalSmooth
-                   selfShadow
-                   outlineTint
-                   irisDepth
-                   subsurface
+                [| defaults.NormalSmooth
+                   defaults.SelfShadow
+                   defaults.OutlineTint
+                   defaults.IrisDepth
+                   defaults.Subsurface
                    0.94f
                    0.30f
                    0.24f
-                   sheen
+                   defaults.Sheen
                    0.92f
                    0.94f
                    1.0f
-                   hairSpec
-                   hairShift
+                   defaults.HairSpec
+                   defaults.HairShift
                    0.f
-                   float32 (roleCode role) |]
+                   float32 (roleCode defaults.Role) |]
               Roughness = None
               Normal = None
               Sdf = None }
@@ -739,24 +796,8 @@ module MaterialProfile =
                 if mat.Count <= 0 then
                     makeEntry
                         i
-                        Role.Generic
-                        0.f
-                        0.5f
-                        0.f
-                        0.04f
-                        0.f
-                        0.25f
-                        0.f
-                        0.f
-                        0.f
-                        1.f
-                        0.5f
-                        0.f
-                        0.f
-                        0.f
-                        0.f
-                        0.12f
-                        (Array.zeroCreate 8)
+                        { roleDefaults Role.Generic with
+                            OutlineTint = 0.5f }
                 else
                     let stride = max 1 (mat.Count / 768)
                     let mutable minP = Vector3(Single.PositiveInfinity)
@@ -949,178 +990,96 @@ module MaterialProfile =
 
                         makeEntry
                             i
-                            Role.Eye
-                            0.f
-                            0.14f
-                            0.f
-                            0.04f
-                            0.f
-                            blend
-                            0.f
-                            0.55f
-                            0.f
-                            0.05f
-                            0.35f
-                            iris
-                            0.f
-                            0.f
-                            0.f
-                            0.12f
-                            (Array.zeroCreate 8)
+                            { roleDefaults Role.Eye with
+                                Roughness = 0.14f
+                                AuthoredBlend = blend
+                                Coat = 0.55f
+                                SelfShadow = 0.05f
+                                IrisDepth = iris }
                     elif isHairMesh then
                         let hairToon = [| 0.72f; 0.70f; 0.82f; 0.52f; 0.04f; 0.22f; 0.f; 0.f |]
 
                         makeEntry
                             i
-                            Role.Hair
-                            0.f
-                            0.38f
-                            0.f
-                            0.04f
-                            0.f
-                            0.14f
-                            0.65f
-                            0.22f
-                            0.f
-                            0.72f
-                            0.62f
-                            0.f
-                            0.f
-                            0.f
-                            0.88f
-                            0.13f
-                            hairToon
+                            { roleDefaults Role.Hair with
+                                Roughness = 0.38f
+                                AuthoredBlend = 0.14f
+                                Anisotropy = 0.65f
+                                Coat = 0.22f
+                                SelfShadow = 0.72f
+                                OutlineTint = 0.62f
+                                HairSpec = 0.88f
+                                HairShift = 0.13f
+                                Toon = hairToon }
                     elif isBrowOrLash then
                         makeEntry
                             i
-                            Role.Generic
-                            0.28f
-                            0.48f
-                            0.f
-                            0.03f
-                            0.f
-                            0.45f
-                            0.f
-                            0.f
-                            0.f
-                            0.10f
-                            0.55f
-                            0.f
-                            0.f
-                            0.f
-                            0.f
-                            0.12f
-                            (Array.zeroCreate 8)
+                            { roleDefaults Role.Generic with
+                                SeeThrough = 0.28f
+                                Roughness = 0.48f
+                                Reflectance = 0.03f
+                                AuthoredBlend = 0.45f
+                                SelfShadow = 0.10f
+                                OutlineTint = 0.55f }
                     elif isFaceRegion then
                         if isTranslucentDecal then
                             makeEntry
                                 i
-                                Role.Generic
-                                0.f
-                                0.65f
-                                0.f
-                                0.02f
-                                0.15f
-                                0.78f
-                                0.f
-                                0.f
-                                0.f
-                                0.f
-                                0.50f
-                                0.f
-                                0.f
-                                0.f
-                                0.f
-                                0.12f
-                                (Array.zeroCreate 8)
+                                { roleDefaults Role.Generic with
+                                    Roughness = 0.65f
+                                    Reflectance = 0.02f
+                                    Wrap = 0.15f
+                                    AuthoredBlend = 0.78f
+                                    SelfShadow = 0.f
+                                    OutlineTint = 0.50f }
                         elif not isWarmSkinTone && span.Y < headSize * 0.28f && center.Y < eyeCenter.Y then
                             makeEntry
                                 i
-                                Role.Generic
-                                0.f
-                                0.48f
-                                0.f
-                                0.03f
-                                0.15f
-                                0.55f
-                                0.f
-                                0.f
-                                0.f
-                                0.f
-                                0.50f
-                                0.f
-                                0.f
-                                0.f
-                                0.f
-                                0.12f
-                                (Array.zeroCreate 8)
+                                { roleDefaults Role.Generic with
+                                    Roughness = 0.48f
+                                    Reflectance = 0.03f
+                                    Wrap = 0.15f
+                                    AuthoredBlend = 0.55f
+                                    SelfShadow = 0.f
+                                    OutlineTint = 0.50f }
                         else
                             let faceToon = [| 0.88f; 0.70f; 0.72f; 0.88f; 0.02f; 0.15f; 0.f; 0.f |]
 
                             makeEntry
                                 i
-                                Role.Face
-                                0.f
-                                0.54f
-                                0.f
-                                0.03f
-                                0.22f
-                                0.14f
-                                0.f
-                                0.f
-                                0.90f
-                                0.08f
-                                0.74f
-                                0.f
-                                0.36f
-                                0.f
-                                0.f
-                                0.12f
-                                faceToon
+                                { roleDefaults Role.Face with
+                                    Roughness = 0.54f
+                                    Wrap = 0.22f
+                                    AuthoredBlend = 0.14f
+                                    NormalSmooth = 0.90f
+                                    SelfShadow = 0.08f
+                                    OutlineTint = 0.74f
+                                    Subsurface = 0.36f
+                                    Toon = faceToon }
                     elif isMetalMesh then
                         makeEntry
                             i
-                            Role.Metal
-                            0.f
-                            0.24f
-                            0.88f
-                            0.06f
-                            0.f
-                            0.18f
-                            0.f
-                            0.35f
-                            0.f
-                            0.80f
-                            0.45f
-                            0.f
-                            0.f
-                            0.f
-                            0.f
-                            0.12f
-                            (Array.zeroCreate 8)
+                            { roleDefaults Role.Metal with
+                                Roughness = 0.24f
+                                Metalness = 0.88f
+                                Reflectance = 0.06f
+                                AuthoredBlend = 0.18f
+                                Coat = 0.35f
+                                SelfShadow = 0.80f
+                                OutlineTint = 0.45f }
                     elif isBodySkin then
                         let skinToon = [| 0.87f; 0.69f; 0.71f; 0.76f; 0.02f; 0.18f; 0.f; 0.f |]
 
                         makeEntry
                             i
-                            Role.Skin
-                            0.f
-                            0.54f
-                            0.f
-                            0.03f
-                            0.22f
-                            0.14f
-                            0.f
-                            0.f
-                            0.f
-                            0.65f
-                            0.70f
-                            0.f
-                            0.32f
-                            0.f
-                            0.f
-                            0.12f
-                            skinToon
+                            { roleDefaults Role.Skin with
+                                Roughness = 0.54f
+                                Wrap = 0.22f
+                                AuthoredBlend = 0.14f
+                                SelfShadow = 0.65f
+                                OutlineTint = 0.70f
+                                Subsurface = 0.32f
+                                Toon = skinToon }
                     else
                         let clothRough =
                             if mat.SphereMode > 0 || mat.Shininess >= 20.f then
@@ -1140,24 +1099,15 @@ module MaterialProfile =
 
                         makeEntry
                             i
-                            Role.Cloth
-                            0.f
-                            clothRough
-                            0.f
-                            0.035f
-                            0.08f
-                            clothBlend
-                            0.f
-                            clothCoat
-                            0.f
-                            clothShadow
-                            0.62f
-                            0.f
-                            0.f
-                            0.34f
-                            0.f
-                            0.12f
-                            clothToon)
+                            { roleDefaults Role.Cloth with
+                                Roughness = clothRough
+                                Wrap = 0.08f
+                                AuthoredBlend = clothBlend
+                                Coat = clothCoat
+                                SelfShadow = clothShadow
+                                OutlineTint = 0.62f
+                                Sheen = 0.34f
+                                Toon = clothToon })
 
         { Lighting =
             Array.concat

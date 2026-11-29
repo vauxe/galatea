@@ -314,12 +314,12 @@ module StrictJson =
         let shapeOf (target: Type) =
             shapes.GetOrAdd(target, Func<Type, Shape>(buildShape unionFormat []))
 
-        member _.Decode<'T>(element: JsonElement) : Result<'T, string> =
-            match validate shapeOf "$" element (shapeOf typeof<'T>) with
+        member _.Decode(target: Type, element: JsonElement) : Result<obj | null, string> =
+            match validate shapeOf "$" element (shapeOf target) with
             | Some message -> Error message
             | None ->
                 try
-                    Ok(JsonSerializer.Deserialize(element, typeof<'T>, options) |> unbox<'T>)
+                    Ok(JsonSerializer.Deserialize(element, target, options))
                 with :? JsonException as failure ->
                     let path = failure.Path |> Option.ofObj |> Option.defaultValue "$"
 
@@ -329,6 +329,9 @@ module StrictJson =
                     with
                     | Some reason -> Error(path + " " + reason)
                     | None -> Error(path + " has the wrong value type")
+
+        member this.Decode<'T>(element: JsonElement) : Result<'T, string> =
+            this.Decode(typeof<'T>, element) |> Result.map unbox<'T>
 
     let private decoder = Decoder options
 
@@ -366,28 +369,6 @@ module StrictJson =
                 Ok root
             else
                 Error(kind + " must be a JSON object"))
-
-    /// Decode a Base64-encoded JSON cursor under a byte limit.
-    let decodeCursor<'T> (maximumBytes: int) (name: string) (value: string) : Result<'T, string> =
-        if Encoding.UTF8.GetByteCount value > maximumBytes then
-            Error(name + " cursor is too large.")
-        else
-            let invalid () =
-                Error("Invalid " + name.ToLowerInvariant() + " cursor.")
-
-            let buffer = Array.zeroCreate<byte> ((value.Length * 3) / 4 + 4)
-            let mutable written = 0
-
-            if not (Convert.TryFromBase64String(value, Span buffer, &written)) then
-                invalid ()
-            else
-                try
-                    use document = JsonDocument.Parse(ReadOnlyMemory(buffer, 0, written))
-
-                    decodeElement<'T> document.RootElement
-                    |> Result.mapError (fun _ -> "Invalid " + name.ToLowerInvariant() + " cursor.")
-                with :? JsonException ->
-                    invalid ()
 
     /// Dispatch an already parsed object on its string member `tag`.
     /// Each case decoder receives the whole object, so its record includes the tag member.

@@ -33,6 +33,11 @@ type internal CliInvocation =
     | Print of PrintOptions
 
 module internal CliArgs =
+    let isHelp (arguments: string array) =
+        arguments
+        |> Array.takeWhile ((<>) "--")
+        |> Array.exists (fun argument -> argument = "--help" || argument = "-h")
+
     type private Parsed =
         { print: bool
           continuing: bool

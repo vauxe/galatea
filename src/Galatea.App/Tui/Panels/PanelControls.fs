@@ -100,11 +100,6 @@ module internal PanelControls =
 
         TerminalKeys.configurePointerCopy (ClientAction.Copy >> renderDispatch frame) bindings
 
-    let renderReplaceReader (frame: PanelRenderFrame) key reader =
-        let dispatch = renderDispatch frame
-
-        dispatch (ClientAction.SetReader(key, reader))
-
     let renderChangePage (frame: PanelRenderFrame) action =
         let dispatch = renderDispatch frame
         dispatch (ClientAction.UpdatePanel(PanelOwner.Active, action))
@@ -138,7 +133,8 @@ module internal PanelControls =
     let buttons values = Ui.flow values
 
     let renderActions (frame: PanelRenderFrame) controls =
-        buttons controls |> Ui.key (frame.panel.name.key + ":actions")
+        { PanelContent.empty with
+            footer = [ buttons controls |> Ui.key (frame.panel.name.key + ":actions") ] }
 
     let renderHintButton = ClientChrome.hintControl
 
@@ -185,7 +181,10 @@ module internal PanelControls =
             elif isSearchLike then "Type to filter…"
             else ""
 
-        let innerPrompt = if isSearchLike then " ⌕ " else " ▸ "
+        let innerPrompt =
+            if frame.panel.name = PanelKind.QuickSetup then "▸ "
+            elif isSearchLike then " ⌕ "
+            else " ▸ "
 
         let editorElement =
             Ui.editor
@@ -210,7 +209,9 @@ module internal PanelControls =
                 bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1))
 
         let labelWidth =
-            if width < 40 then
+            if frame.panel.name = PanelKind.QuickSetup then
+                min 28 (max 14 (width / 3))
+            elif width < 40 then
                 max 1 (width / 3)
             else
                 min 28 (max 24 (width / 3))
@@ -227,9 +228,6 @@ module internal PanelControls =
 
     let renderEntryAccept frame label field value onAccept =
         renderField frame (Some onAccept) label field value
-
-    let renderEntry frame label field value =
-        renderField frame None label field value
 
     let renderPanelEntry (frame: PanelRenderFrame) label field value onAccept =
         let editor = ClientEditors.pageEditor frame.panel field value
@@ -431,10 +429,8 @@ module internal PanelControls =
         let panel = frame.panel
         let width = frame.width
         let height = frame.height
-        let prepareReader = frame.prepareReader
         let palette = frame.palette
         let dispatch = renderDispatch frame
-        let replaceReader = renderReplaceReader frame
         let contextId = panel.inspection.itemId
         let slotOpt = Some slot
         let displayKey = PanelControlKey.display panel.name slotOpt
@@ -462,46 +458,38 @@ module internal PanelControls =
 
         let available = max 1 (height - 4)
         let layout = snapshot.Layout(width, available)
-        prepareReader key layout
 
-        let reader () = frame.currentReader key
+        let read action =
+            dispatch (ClientAction.Reader(key, action))
 
-        ConversationView.elementFromSnapshot
-            displayKey
-            palette
-            layout
-            reader
-            (replaceReader key)
-            (ClientAction.Copy >> dispatch)
-            ignore
-            ignore
-            (ClientAction.OpenLink >> dispatch)
-            ignore
-            (fun bindings ->
-                TerminalKeys.configureNavigation bindings
-                bindings.Remove(KeyPress.Of Key.Space)
-                bindings.Remove(KeyPress.Of Key.Escape)
+        ConversationView.elementFromSnapshot displayKey palette layout read (fun bindings ->
+            TerminalKeys.configureNavigation bindings
+            bindings.Remove(KeyPress.Of Key.Space)
+            bindings.Remove(KeyPress.Of Key.Escape)
 
-                TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
-                    renderDispatch frame ClientAction.Escape)
+            TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
+                renderDispatch frame ClientAction.Escape)
 
-                for keyPress, delta in [ Key.Up, -1; Key.Down, 1 ] do
-                    bindings.Bind(
-                        KeyPress.Of keyPress,
-                        fun () ->
-                            let before = (reader ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
-                            let after = before.MoveCursor(delta, false)
+            for keyPress, delta in [ Key.Up, -1; Key.Down, 1 ] do
+                bindings.Bind(
+                    KeyPress.Of keyPress,
+                    fun () ->
+                        let before = layout.Layout(bindings.Bounds.Width, bindings.Bounds.Height)
+                        let after = before.MoveCursor(delta, false)
 
-                            if before.Bookmark() = after.Bookmark() then
-                                bindings.Focus.FocusVertical delta
-                            else
-                                replaceReader key after
-                    )
+                        if before.Bookmark() = after.Bookmark() then
+                            bindings.Focus.FocusVertical delta
+                        else
+                            read (ReaderAction.MoveCursor(delta, false))
+                )
 
-                if snapshot.Selection.IsSome then
-                    TerminalKeys.bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
-                        replaceReader key ((reader ()).ClearSelection())))
-        |> fun widget -> widget.FixedHeight(max 1 (min available layout.Rows.Length))
+            if snapshot.Selection.IsSome then
+                TerminalKeys.bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
+                    read ReaderAction.ClearSelection))
+        |> fun widget ->
+            { PanelContent.empty with
+                body = [ widget.FixedHeight(max 1 (min available layout.Rows.Length)) ]
+                readers = Map.ofList [ key, layout ] }
 
     let renderMissingMetadata (frame: PanelRenderFrame) =
         let state = frame.state
@@ -663,7 +651,145 @@ module internal PanelControls =
 
         visible |> Option.exists QuestionSnapshot.isApproval
 
-    let renderHeading (frame: PanelRenderFrame) =
+    let panelTitle (frame: PanelRenderFrame) =
+        let state, panel = frame.state, frame.panel
+
+        let title =
+            match panel.name with
+            | PanelKind.QuickSetup -> "Quick setup"
+            | PanelKind.Settings -> "Config"
+            | PanelKind.SettingsDetail ->
+                match panel.state with
+                | PanelState.SettingsDetail(detail, _) ->
+                    match detail with
+                    | SettingsDetail.Collection SettingsCollection.Providers -> "Providers"
+                    | SettingsDetail.Collection SettingsCollection.Mcp -> "MCP mounts"
+                    | SettingsDetail.Collection(SettingsCollection.Hooks group)
+                    | SettingsDetail.Hook(group, _) -> group.key + " hooks"
+                    | SettingsDetail.Provider name -> defaultArg name "New provider"
+                    | SettingsDetail.Mount _ -> "MCP mount"
+                    | SettingsDetail.Model false -> "Default model"
+                    | SettingsDetail.Model true -> "Classifier model"
+                    | SettingsDetail.TokenBudget -> "Token budget"
+                    | SettingsDetail.Rules group -> group.key + " rules"
+                    | SettingsDetail.Shell -> "Shell pass_env"
+                    | SettingsDetail.SessionProfile _ -> "Choose a profile"
+                    | SettingsDetail.Instructions -> "Draft instructions"
+                    | SettingsDetail.SessionTools -> "Draft allowed tools"
+                | _ -> "Config"
+            | PanelKind.Channels -> "Channels"
+            | PanelKind.ChannelDetail ->
+                match panel.state with
+                | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, _, _)) -> "New group"
+                | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Dm, _, _)) -> "New DM"
+                | PanelState.ChannelDetail(ChannelDetail.Add _) -> "Add channel member"
+                | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> "Delete channel"
+                | _ -> "Manage channel"
+            | PanelKind.Profiles -> "Profiles"
+            | PanelKind.ProfileDetail ->
+                match panel.state with
+                | PanelState.ProfileDetail ProfileDetail.New -> "New profile"
+                | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit name | ProfileDetail.ConfirmDelete name) ->
+                    name
+                | _ -> "Profile"
+            | PanelKind.Sessions -> "Sessions"
+            | PanelKind.Tools ->
+                let count =
+                    ClientState.selectedSession state
+                    |> Option.map (fun session -> (ClientState.allowedTools session state).Length)
+
+                match count with
+                | Some count -> sprintf "Allowed tools · %d selected" count
+                | None -> "Allowed tools"
+            | PanelKind.ModelPicker ->
+                let view = ClientState.conversation state
+                let scope = if view.session.IsSome then "Session" else "Draft"
+                let chat = scope + " · " + defaultArg view.model "Default"
+
+                match panel.state with
+                | PanelState.ModelPicker(ModelPickerDestination.DefaultOnly, _, _, _) ->
+                    let model, _ = ClientState.modelPickerBinding panel state
+                    "Config · Default model · " + defaultArg model "Unset"
+                | PanelState.ModelPicker(ModelPickerDestination.SessionOnly, _, _, _) ->
+                    "Config · Session model · " + chat
+                | _ -> "Select model · " + chat
+            | PanelKind.PathPicker ->
+                match panel.state with
+                | PanelState.PathPicker picker -> "Choose " + picker.target.label
+                | _ -> "Choose path"
+            | PanelKind.Context ->
+                match panel.state with
+                | PanelState.Context(Some value) ->
+                    let input = max 0L value.estimated_input
+                    let usable = max 0L value.usable_window
+
+                    let percent =
+                        if usable > 0L then
+                            100M * decimal input / decimal usable
+                        else
+                            0M
+
+                    "Context · "
+                    + percent.ToString("0.#", Globalization.CultureInfo.InvariantCulture)
+                    + "% ("
+                    + string<int64> input
+                    + " / "
+                    + string<int64> usable
+                    + " usable)"
+                | _ -> "Context"
+            | PanelKind.Question ->
+                let question =
+                    match panel.state with
+                    | PanelState.Question question -> question
+                    | _ -> None
+
+                let visible =
+                    if state.activeChannel.IsSome then
+                        ClientChannels.currentQuestion state |> Option.map (fun (_, _, q) -> q)
+                    else
+                        question
+
+                match visible with
+                | Some question when QuestionSnapshot.isApproval question ->
+                    let call =
+                        match state.active with
+                        | ActiveSurface.Channel _ ->
+                            ClientChannels.currentQuestion state
+                            |> Option.bind (fun (sid, _, _) ->
+                                ClientState.blockedCalls sid state
+                                |> List.tryFind (fun call -> call.call = question.id))
+                        | ActiveSurface.Session _ -> ClientState.userApprovalCall question.id state
+
+                    "Approval required"
+                    + (call
+                       |> Option.map (fun c ->
+                           " · "
+                           + c.target.name
+                           + (c.summary
+                              |> Option.bind _.subject
+                              |> Option.map ((+) " · ")
+                              |> Option.defaultValue ""))
+                       |> Option.defaultValue "")
+                | _ -> "Question"
+            | PanelKind.Notice -> "Alerts"
+            | PanelKind.Btw -> "Side question"
+            | PanelKind.Help -> "Shortcuts"
+            | PanelKind.Close -> "Close session"
+            | PanelKind.Leave -> "Leave"
+            | PanelKind.Item -> "Message actions"
+            | PanelKind.Call -> "Tool call"
+            | PanelKind.Rewind -> "Rewind prompt"
+            | _ -> panel.name.key.Substring(0, 1).ToUpperInvariant() + panel.name.key.Substring(1)
+
+        let title =
+            match state.coveredPanels |> List.tryHead with
+            | Some(parent, _) when parent.name = PanelKind.Settings && panel.name <> PanelKind.ModelPicker ->
+                "Config · " + title
+            | _ -> title
+
+        title
+
+    let renderHeading (frame: PanelRenderFrame) title =
         let state = frame.state
         let panel = frame.panel
         let palette = frame.palette
@@ -695,139 +821,6 @@ module internal PanelControls =
                 | _ -> loadingSpans
 
         [ if panel.name <> PanelKind.Reference then
-              let title =
-                  match panel.name with
-                  | PanelKind.QuickSetup -> "Quick setup"
-                  | PanelKind.Settings -> "Config"
-                  | PanelKind.SettingsDetail ->
-                      match panel.state with
-                      | PanelState.SettingsDetail(detail, _) ->
-                          match detail with
-                          | SettingsDetail.Collection SettingsCollection.Providers -> "Providers"
-                          | SettingsDetail.Collection SettingsCollection.Mcp -> "MCP mounts"
-                          | SettingsDetail.Collection(SettingsCollection.Hooks group)
-                          | SettingsDetail.Hook(group, _) -> group.key + " hooks"
-                          | SettingsDetail.Provider name -> defaultArg name "New provider"
-                          | SettingsDetail.Mount _ -> "MCP mount"
-                          | SettingsDetail.Model false -> "Default model"
-                          | SettingsDetail.Model true -> "Classifier model"
-                          | SettingsDetail.TokenBudget -> "Token budget"
-                          | SettingsDetail.Rules group -> group.key + " rules"
-                          | SettingsDetail.Shell -> "Shell pass_env"
-                          | SettingsDetail.SessionProfile _ -> "Choose a profile"
-                          | SettingsDetail.Instructions -> "Draft instructions"
-                          | SettingsDetail.SessionTools -> "Draft allowed tools"
-                      | _ -> "Config"
-                  | PanelKind.Channels -> "Channels"
-                  | PanelKind.ChannelDetail ->
-                      match panel.state with
-                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, _, _)) -> "New group"
-                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Dm, _, _)) -> "New DM"
-                      | PanelState.ChannelDetail(ChannelDetail.Add _) -> "Add channel member"
-                      | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> "Delete channel"
-                      | _ -> "Manage channel"
-                  | PanelKind.Profiles -> "Profiles"
-                  | PanelKind.ProfileDetail ->
-                      match panel.state with
-                      | PanelState.ProfileDetail ProfileDetail.New -> "New profile"
-                      | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit name | ProfileDetail.ConfirmDelete name) ->
-                          name
-                      | _ -> "Profile"
-                  | PanelKind.Sessions -> "Sessions"
-                  | PanelKind.Tools ->
-                      let count =
-                          ClientState.selectedSession state
-                          |> Option.map (fun session -> (ClientState.allowedTools session state).Length)
-
-                      match count with
-                      | Some count -> sprintf "Allowed tools · %d selected" count
-                      | None -> "Allowed tools"
-                  | PanelKind.ModelPicker ->
-                      let view = ClientState.conversation state
-                      let scope = if view.session.IsSome then "Session" else "Draft"
-                      let chat = scope + " · " + defaultArg view.model "Default"
-
-                      match panel.state with
-                      | PanelState.ModelPicker(ModelPickerDestination.DefaultOnly, _, _, _) ->
-                          let model, _ = ClientState.modelPickerBinding panel state
-                          "Config · Default model · " + defaultArg model "Unset"
-                      | PanelState.ModelPicker(ModelPickerDestination.SessionOnly, _, _, _) ->
-                          "Config · Session model · " + chat
-                      | _ -> "Select model · " + chat
-                  | PanelKind.PathPicker ->
-                      match panel.state with
-                      | PanelState.PathPicker picker -> "Choose " + picker.target.label
-                      | _ -> "Choose path"
-                  | PanelKind.Context ->
-                      match panel.state with
-                      | PanelState.Context(Some value) ->
-                          let input = max 0L value.estimated_input
-                          let usable = max 0L value.usable_window
-
-                          let percent =
-                              if usable > 0L then
-                                  100M * decimal input / decimal usable
-                              else
-                                  0M
-
-                          "Context · "
-                          + percent.ToString("0.#", Globalization.CultureInfo.InvariantCulture)
-                          + "% ("
-                          + string<int64> input
-                          + " / "
-                          + string<int64> usable
-                          + " usable)"
-                      | _ -> "Context"
-                  | PanelKind.Question ->
-                      let question =
-                          match panel.state with
-                          | PanelState.Question question -> question
-                          | _ -> None
-
-                      let visible =
-                          if state.activeChannel.IsSome then
-                              ClientChannels.currentQuestion state |> Option.map (fun (_, _, q) -> q)
-                          else
-                              question
-
-                      match visible with
-                      | Some question when QuestionSnapshot.isApproval question ->
-                          let call =
-                              match state.active with
-                              | ActiveSurface.Channel _ ->
-                                  ClientChannels.currentQuestion state
-                                  |> Option.bind (fun (sid, _, _) ->
-                                      ClientState.blockedCalls sid state
-                                      |> List.tryFind (fun call -> call.call = question.id))
-                              | ActiveSurface.Session _ -> ClientState.userApprovalCall question.id state
-
-                          "Approval required"
-                          + (call
-                             |> Option.map (fun c ->
-                                 " · "
-                                 + c.target.name
-                                 + (c.summary
-                                    |> Option.bind _.subject
-                                    |> Option.map ((+) " · ")
-                                    |> Option.defaultValue ""))
-                             |> Option.defaultValue "")
-                      | _ -> "Question"
-                  | PanelKind.Notice -> "Alerts"
-                  | PanelKind.Btw -> "Side question"
-                  | PanelKind.Help -> "Shortcuts"
-                  | PanelKind.Close -> "Close session"
-                  | PanelKind.Leave -> "Leave"
-                  | PanelKind.Item -> "Message actions"
-                  | PanelKind.Call -> "Tool call"
-                  | PanelKind.Rewind -> "Rewind prompt"
-                  | _ -> panel.name.key.Substring(0, 1).ToUpperInvariant() + panel.name.key.Substring(1)
-
-              let title =
-                  match state.coveredPanels |> List.tryHead with
-                  | Some(parent, _) when parent.name = PanelKind.Settings && panel.name <> PanelKind.ModelPicker ->
-                      "Config · " + title
-                  | _ -> title
-
               let loading =
                   if panel.request.IsSome then
                       [ TerminalTheme.secondary palette " · Loading…" ]
@@ -950,10 +943,13 @@ module internal PanelControls =
                                         (TerminalTheme.foreground (valueColor frame.palette value.tone)) ] ]
                             |> Ui.fillWidth ] ]
 
-    let renderMenuHint (frame: PanelRenderFrame) (hint: string) =
+    let renderInlineHint (frame: PanelRenderFrame) hint =
         Ui.spans Ellipsis [ [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ] ]
         |> Ui.fixedHeight 1
-        |> Ui.key (frame.panel.name.key + ":keybar-hint")
+
+    let renderMenuHint (_frame: PanelRenderFrame) hint =
+        { PanelContent.empty with
+            hint = Some(safeDisplay hint) }
 
     let renderBlastRadiusBanner (frame: PanelRenderFrame) (headline: string) (detail: string) =
         let palette = frame.palette

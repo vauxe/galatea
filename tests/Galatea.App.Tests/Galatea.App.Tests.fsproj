@@ -16,7 +16,10 @@
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />
     <Compile Include="ClientPresentationFixture.fs" />
+    <Compile Include="InProcessTestTransport.fs" />
+    <Compile Include="TestAgentBackend.fs" />
     <Compile Include="BackendFixture.fs" />
+    <Compile Include="BoundedIOTests.fs" />
     <Compile Include="HostConfigurationTests.fs" />
     <Compile Include="AgentDirectoryTests.fs" />
     <Compile Include="ProjectConfigurationTests.fs" />
@@ -74,6 +77,7 @@
     <Compile Include="ClientBrowserStateTests.fs" />
     <Compile Include="GlyphAtlasTests.fs" />
     <Compile Include="MilestoneFiveAvatarTests.fs" />
+    <Compile Include="AvatarDirectorFixture.fs" />
     <Compile Include="AvatarTests.fs" />
     <Compile Include="AvatarWorkerTests.fs" />
     <Compile Include="QuestionInteractionTests.fs" />

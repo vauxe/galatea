@@ -6,14 +6,14 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update) (ClientEvent.Act action) state
+    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private seeded key session =
     let state = ClientState.create "/project" key
     let view = state.conversations[key]
 
     { state with
-        conversations = state.conversations.Add(key, { view with session = Some session }) }
+        conversations = state.conversations.Add(key, (view |> ConversationState.bind (session))) }
 
 let private sentHistory effects =
     effects
@@ -22,7 +22,7 @@ let private sentHistory effects =
         | _ -> None)
 
 let private answer id state =
-    (ClientTransition.update)
+    (ClientTransition.update 0L)
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
@@ -40,7 +40,7 @@ let private answerWithEntry id state =
               sequence = 1L
               state = "complete" |} |]
 
-    (ClientTransition.update)
+    (ClientTransition.update 0L)
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
@@ -50,7 +50,7 @@ let private answerWithEntry id state =
         state
 
 let private receive notification state =
-    (ClientTransition.update) (ClientEvent.Received notification) state |> fst
+    (ClientTransition.update 0L) (ClientEvent.Received notification) state |> fst
 
 let private projectedIds state =
     let presented = ClientPresentationFixture.initialize 100 40 state
@@ -235,7 +235,7 @@ let tests =
                             loading
 
                     let following, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some first
@@ -249,7 +249,7 @@ let tests =
                     Expect.equal around "record" "queued jump runs despite page failure"
 
                     let failed, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some second
@@ -325,14 +325,14 @@ let tests =
                             loading
 
                     let disconnected, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost") queued
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") queued
 
                     Expect.isNone disconnected.conversations["main"].historyRequest "disconnect clears active request"
                     Expect.isNone disconnected.conversations["main"].desiredHistoryTarget "disconnect clears jump"
                     let afterLate, effects = answer first disconnected
                     Expect.isEmpty effects "stale reply is ignored"
 
-                    let _, effects = (ClientTransition.update) ClientEvent.Reconnected afterLate
+                    let _, effects = (ClientTransition.update 0L) ClientEvent.Reconnected afterLate
 
                     Expect.isFalse
                         (effects

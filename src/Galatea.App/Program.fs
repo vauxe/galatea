@@ -145,13 +145,12 @@ let private finish (execution: Task<Result<unit, string>>) =
         2
 
 let private attachSelected selection =
-    let selected =
+    let resolved =
         withShutdown (fun cancellation ->
-            (withHost true cancellation (fun connection -> PrintClient.resolve connection cancellation selection))
-                .GetAwaiter()
-                .GetResult())
+            withHost true cancellation (fun connection -> PrintClient.resolve connection cancellation selection)
+            |> fun pending -> pending.GetAwaiter().GetResult())
 
-    match selected with
+    match resolved with
     | Error reason -> finish (Task.FromResult(Error reason))
     | Ok session ->
         let workdir =
@@ -159,6 +158,7 @@ let private attachSelected selection =
             | SessionSelection.ContinueWorkdir path -> path
             | _ -> Directory.GetCurrentDirectory()
 
+        // A fresh connection preserves the host greeting and startup notices.
         let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
 
         withHost true CancellationToken.None (fun connection ->
@@ -417,8 +417,10 @@ let private run arguments =
     | [| "--help" |]
     | [| "-h" |]
     | [| "help" |]
-    | [| "auth" |]
-    | [| ("auth" | "attach" | "stop" | "backup" | "restore"); ("--help" | "-h") |] ->
+    | [| "auth" |] ->
+        usage Console.Out
+        0
+    | args when CliArgs.isHelp args ->
         usage Console.Out
         0
     | [| "auth"; action |] -> AuthCommands.run action None |> complete

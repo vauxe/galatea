@@ -3,7 +3,9 @@ module Galatea.Agent.StoreTests
 open System
 open System.Diagnostics
 open System.IO
+open System.Threading
 open System.Threading.Tasks
+open System.Text.Json
 open Expecto
 open Microsoft.Data.Sqlite
 open Galatea.Agent
@@ -81,22 +83,31 @@ let private created (store: Store) (settings, parent, title, now, id) =
     | Ok session -> session
     | Error message -> failtest message
 
-let private allMessages =
-    { sessionFilter = fun _ -> true
-      includeClosed = true
-      rootsOnly = false
-      kinds = None
-      errorsOnly = false
-      since = None
-      until = None
-      query = "" }
-
 let runHotWalWriter directory =
     use store = Store.Open directory
     let session = SessionId "hot-wal"
     store.Append(session, user "only in WAL", now) |> ignore
     Environment.Exit 0
     0
+
+let private historyScan =
+    "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) SELECT max(x) FROM r"
+
+let private startHistory (store: Store) session sql cancellation =
+    use started = new ManualResetEventSlim()
+
+    let work =
+        Task.Factory.StartNew(
+            (fun () ->
+                started.Set()
+                store.QueryHistory(session, sql, 30000, cancellation)),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default
+        )
+
+    started.Wait()
+    work
 
 let private storageRegressions =
     [ testCaseTask "backup includes a committed hot WAL after the writer exits"
@@ -393,73 +404,415 @@ let tests =
                         store.MoveHead(session.id, Some opening.message.id) |> ignore
                         Expect.isNone (store.ReadRecord(session.id, turn.message.id)) "a rewound record is unavailable")
 
-                testCaseTask "WAL readers hold a snapshot while the same Store commits writes"
+                testCase "historical call results cannot leak from a reused call ID in a later turn"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let request = call "reused"
+                        let first = store.Append(session.id, assistant [ request ], now)
+
+                        let pending =
+                            store.CreateTask(session.id, request, TaskState.Running, first.message.id)
+
+                        store.Append(
+                            session.id,
+                            MessageBody.Result(request.id, TaskReply.Started(pending.id, pending.output)),
+                            now
+                        )
+                        |> ignore
+
+                        let second = store.Append(session.id, assistant [ request ], now)
+                        let returned = Outcome.Returned [ Part.Text "later answer" ]
+
+                        store.Append(session.id, MessageBody.Result(request.id, TaskReply.Finished returned), now)
+                        |> ignore
+
+                        Expect.equal
+                            (store.ReadRecord(session.id, first.message.id, callId = request.id))
+                            (Some(first, None))
+                            "unfinished original remains unfinished"
+
+                        Expect.equal
+                            (store.ReadRecord(session.id, second.message.id, callId = request.id))
+                            (Some(second, Some returned))
+                            "later call owns its answer"
+
+                        store.SetTaskState(
+                            pending.id,
+                            TaskState.Done(Outcome.Returned [ Part.Text "original answer" ]),
+                            now
+                        )
+                        |> ignore
+
+                        Expect.equal
+                            (store.ReadRecord(session.id, first.message.id, callId = request.id)
+                             |> Option.bind snd)
+                            (Some(Outcome.Returned [ Part.Text "original answer" ]))
+                            "background completion follows explicit task identity")
+
+                testCase "history SQL queries real rows, typed values and the trigram index"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let root = created store (settings, None, None, now, Some(SessionId "root"))
+                        let child = created store (settings, Some root.id, None, now, None)
+
+                        let append session text =
+                            store.Append(session, user text, now).sequence
+
+                        let both = append root.id "timeout retry"
+                        let one = append child.id "retry only"
+                        let unicode = append root.id "性能 F# é ꭰ"
+                        let pending = issueTask store root.id (call "work") TaskState.Pending
+
+                        let query sql =
+                            let json =
+                                store.QueryHistory(root, sql, 30000, CancellationToken.None)
+                                |> Result.defaultWith failtest
+                                |> Json.read<JsonElement>
+
+                            json.GetProperty("rows").GetRawText()
+
+                        Expect.equal
+                            (query
+                                "SELECT $session_id, $workdir, json_extract(settings,'$.model'), json_extract(spent,'$.input'), NULL, 1.25, -9223372036854775808 FROM sessions WHERE id=$session_id")
+                            """[["root","/work","m",0,null,1.25,-9223372036854775808]]"""
+                            "bindings and JSON types"
+
+                        Expect.equal
+                            (query
+                                "SELECT seq FROM messages WHERE session_id=$session_id AND kind='user' ORDER BY seq DESC LIMIT 1")
+                            $"[[%d{unicode}]]"
+                            "recent messages"
+
+                        for sql, expected in
+                            [ "SELECT COUNT(*) FROM MESSAGES", "[[4]]"
+                              "SELECT 1 FROM MAIN.SeSsIoNs", "[[1],[1]]"
+                              "WITH cte AS (SELECT 1 FROM SESSIONS) SELECT * FROM cte", "[[1],[1]]" ] do
+                            Expect.equal (query sql) expected sql
+
+                        Expect.isNonEmpty (query "PRAGMA MAIN.DATA_VERSION") "case-insensitive read-only pragma"
+
+                        let fts expression =
+                            query
+                                $"SELECT m.seq FROM messages_fts JOIN messages m ON m.seq=messages_fts.rowid WHERE messages_fts MATCH '%s{expression}' ORDER BY m.seq"
+
+                        Expect.equal (fts "\"timeout\" OR \"retry\"") $"[[%d{both}],[%d{one}]]" "cross-session FTS OR"
+                        Expect.equal (fts "timeout AND retry") $"[[%d{both}]]" "FTS AND"
+
+                        Expect.equal
+                            (query
+                                "SELECT count(bm) FROM (SELECT bm25(messages_fts) AS bm FROM messages_fts WHERE messages_fts MATCH 'retry' LIMIT 2)")
+                            "[[2]]"
+                            "FTS scoring"
+
+                        let marked =
+                            query
+                                "SELECT highlight(messages_fts,0,'[',']'), snippet(messages_fts,0,'[',']','...',8) FROM messages_fts WHERE messages_fts MATCH 'timeout'"
+
+                        Expect.stringContains marked "[timeout]" "FTS highlighting and snippets"
+
+                        Expect.equal
+                            (query
+                                """SELECT settings ->> 'model', (spent -> 'input') + 1 FROM sessions WHERE id = $session_id""")
+                            """[["m",1]]"""
+                            "JSON operators"
+
+                        for literal in [ "性"; "f#"; "É"; "Ꭰ" ] do
+                            Expect.equal
+                                (query $"SELECT rowid FROM messages_fts WHERE contains_ci(body_text,'%s{literal}')")
+                                $"[[%d{unicode}]]"
+                                literal
+
+                        Expect.equal
+                            (query
+                                "SELECT 'file-12' REGEXP '^file-[0-9]+$', 'no' REGEXP '^file', contains_ci(NULL,'x'), regexp('x',NULL)")
+                            "[[1,0,null,null]]"
+                            "regex and SQL nulls"
+
+                        Expect.equal
+                            (query "SELECT session_id, count(*) FROM tasks WHERE done=0 GROUP BY session_id")
+                            """[["root",1]]"""
+                            "per-session task counts"
+
+                        let (TaskId taskId) = pending.id
+                        Expect.equal (query "SELECT id FROM tasks") $"[[\"%s{taskId}\"]]" "task ID"
+                        Expect.equal (query "SELECT 42; -- SELECT 2\n /* SELECT 3 */") "[[42]]" "trailing comments"
+
+                        Expect.equal
+                            (query "SELECT 'x' || CAST(X'00' AS TEXT) || 'y'")
+                            """[["x\u0000y"]]"""
+                            "embedded NUL in stored text"
+
+                        Expect.equal
+                            (query
+                                "WITH t(s) AS (SELECT 'x' || CAST(X'00' AS TEXT) || 'y') SELECT contains_ci(s,'Y'), s REGEXP 'y$' FROM t")
+                            "[[1,1]]"
+                            "both predicates search past an embedded NUL"
+
+                        store.Delete root.id |> ignore
+
+                        Expect.equal
+                            (query "SELECT count(*) FROM messages_fts")
+                            "[[0]]"
+                            "subtree deletion removes FTS rows")
+
+                testCase "history SQL pages and searches a stored message larger than one MiB"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let content = String('a', 1_048_576) + "Needle"
+                        store.Append(session.id, user content, now) |> ignore
+
+                        let sql =
+                            """SELECT substr(body_text, 1, 50), length(body_text),
+                                      substr(json_extract(body, '$.Input[1][0].Text[0]'), -6),
+                                      contains_ci(body_text, 'needle'), body_text REGEXP 'Needle$'
+                               FROM messages JOIN messages_fts ON messages_fts.rowid = messages.seq"""
+
+                        let result =
+                            store.QueryHistory(session, sql, 30000, CancellationToken.None)
+                            |> Result.defaultWith failtest
+                            |> Json.read<JsonElement>
+
+                        Expect.equal
+                            (result.GetProperty("rows").GetRawText())
+                            ($"""[["{content.Substring(0, 50)}",{content.Length},"Needle",1,1]]""")
+                            "both the stored JSON and the trigram content remain queryable"
+
+                        Expect.isFalse (result.GetProperty("truncated").GetBoolean()) "complete page")
+
+                testCase "history SQL budgets readable Unicode columns and cells"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let text = String.replicate 6000 "中文"
+                        store.Append(session.id, user text, now) |> ignore
+
+                        let sql =
+                            """SELECT body_text AS "文字😀", '😀\uD83D\uDE00' AS sample FROM messages_fts"""
+
+                        let result =
+                            store.QueryHistory(session, sql, 30000, CancellationToken.None)
+                            |> Result.defaultWith failtest
+
+                        Expect.stringContains result "\"文字😀\"" "readable column name"
+                        Expect.stringContains result text "12,000 readable Chinese characters fit inline"
+                        let data = Json.read<JsonElement> result
+                        let row = data.GetProperty("rows").[0]
+                        Expect.equal (row.[1].GetString()) @"😀\uD83D\uDE00" "literal escapes survive"
+                        Expect.isFalse (data.GetProperty("truncated").GetBoolean()) "complete row")
+
+                testCase "history SQL refuses unauthorized statements, parameters, values and functions"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+
+                        let query sql =
+                            store.QueryHistory(session, sql, 30000, CancellationToken.None)
+
+                        for sql in
+                            [ "UPDATE sessions SET closed=1"
+                              "INSERT INTO sessions DEFAULT VALUES"
+                              "DELETE FROM messages"
+                              "CREATE TEMP VIEW v AS SELECT 1"
+                              "DROP TABLE tasks"
+                              "ATTACH ':memory:' AS other"
+                              "BEGIN"
+                              "COMMIT"
+                              "VACUUM"
+                              "PRAGMA user_version"
+                              "PRAGMA query_only=OFF"
+                              "PRAGMA main.data_version=1"
+                              "EXPLAIN SELECT 1"
+                              "EXPLAIN QUERY PLAN SELECT * FROM sessions"
+                              "SELECT name FROM sqlite_master"
+                              "SELECT count(*) FROM sqlite_schema"
+                              "SELECT * FROM sqlite_sequence"
+                              "SELECT value FROM json_each('[1]')"
+                              "SELECT name FROM temp.sqlite_master"
+                              "SELECT sqlite_version()"
+                              "SELECT load_extension('unused')"
+                              "SELECT zeroblob(8)"
+                              "SELECT randomblob(1)"
+                              "SELECT fts5_source_id()"
+                              "SELECT 1; /* comment */ SELECT 2"
+                              "SELECT 1; -- line\n SELECT 2"
+                              "-- only a comment"
+                              " ; "
+                              "SELECT ?"
+                              "SELECT ?1"
+                              "SELECT $other"
+                              "SELECT :session_id"
+                              "SELECT @workdir"
+                              "SELECT $session_id, ?"
+                              "SELECT X'1234'"
+                              "SELECT 1e999"
+                              "SELECT 'x' REGEXP '['"
+                              "SELECT 'x' REGEXP '(?=x)'"
+                              "SELECT regexp(printf('%0513d',1),'x')"
+                              "SELECT 'x' LIKE printf('%0257d',1)"
+                              "SELECT printf('%033554433d',1)"
+                              "WITH t(n) AS (VALUES(1),(2)) SELECT group_concat(printf('%016777216d', n)) FROM t"
+                              "SELECT " + String.concat "," (List.replicate 65 "1")
+                              String.concat " UNION ALL " (List.replicate 17 "SELECT 1")
+                              "SELECT " + String.concat "+" (List.replicate 65 "1") ] do
+                            Expect.isError (query sql) sql
+
+                        Expect.isFalse (store.Session(session.id).Value.closed) "the stored Session remains open"
+                        Expect.isOk (query "SELECT 1") "new connection after refusals")
+
+                testCase "history SQL bounds complete rows, encoded cells, column names and lookahead"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+
+                        let query limit sql =
+                            store.QueryHistory(session, sql, limit, CancellationToken.None)
+
+                        let read limit sql =
+                            let text = query limit sql |> Result.defaultWith failtest
+                            Expect.isLessThanOrEqual text.Length limit "entire encoded envelope"
+                            Json.read<JsonElement> text
+
+                        let verify limit sql count truncated =
+                            let result = read limit sql
+
+                            Expect.equal
+                                (result.GetProperty("rows").GetArrayLength(),
+                                 result.GetProperty("truncated").GetBoolean())
+                                (count, truncated)
+                                sql
+
+                        let series n =
+                            $"WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<%d{n}) SELECT x FROM r"
+
+                        verify 30000 (series 200) 200 false
+                        verify 30000 (series 201) 200 true
+                        let sql = "SELECT '😀' AS value UNION ALL SELECT '界'"
+                        let full = (read 30000 sql).GetRawText()
+                        verify full.Length sql 2 false
+                        verify (full.Length - 1) sql 1 true
+                        verify 100 "SELECT 1 AS value UNION ALL SELECT printf('%01000000d',1)" 1 true
+                        verify 100 "SELECT printf('%01000000d',1) AS value" 0 true
+                        verify 100 "SELECT 1 AS value WHERE 0" 0 false
+                        Expect.isError (query 1 "SELECT 1") "empty envelope too big"
+                        Expect.isError (query 60 ("SELECT 1 AS " + String('a', 100))) "columns exceed budget")
+
+                testCaseTask "history SQL queues readers, interrupts scans and permits WAL commits"
                 <| fun () ->
                     task {
                         let directory = temporaryDirectory ()
-                        let timeout = TimeSpan.FromSeconds 5.
-
-                        let reading =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let resume =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         try
                             use store = Store.Open directory
                             let session = created store (settings, None, None, now, None)
-                            let first = store.Append(session.id, user "first", now).message
+                            use first = new CancellationTokenSource()
+                            let interrupted = Error "History query interrupted."
 
-                            let reader =
-                                Task.Run(fun () ->
-                                    store.SearchMessages(
-                                        allMessages,
-                                        (fun message ->
-                                            reading.TrySetResult() |> ignore
-                                            resume.Task.WaitAsync(timeout + timeout).GetAwaiter().GetResult()
-                                            Some message.id),
-                                        10
-                                    ))
+                            Expect.equal
+                                (store.QueryHistory(session, "SELECT 1", 30000, CancellationToken(true)))
+                                interrupted
+                                "already cancelled before admission"
 
-                            try
-                                do! reading.Task.WaitAsync timeout
+                            let cancelled = startHistory store session historyScan first.Token
+                            let timed = startHistory store session historyScan CancellationToken.None
+                            let count = "SELECT count(*) FROM messages"
+                            let queued = startHistory store session count CancellationToken.None
+                            do! Task.Delay 100
+                            Expect.isFalse queued.IsCompleted "a third reader waits for a permit"
+                            store.Append(session.id, user "concurrent", now) |> ignore
+                            Expect.isFalse timed.IsCompleted "WAL writer committed during the scan"
 
-                                let writer =
-                                    Task.Run(fun () ->
-                                        let next =
-                                            store
-                                                .Append(session.id, assistant [ call "next" ], now.AddSeconds 1.)
-                                                .message
+                            use waiting = new CancellationTokenSource()
+                            let cancelledWait = startHistory store session count waiting.Token
+                            waiting.Cancel()
+                            let! result = cancelledWait.WaitAsync(TimeSpan.FromSeconds 1.)
+                            Expect.equal result interrupted "caller cancellation while both permits are held"
 
-                                        let pending =
-                                            store.CreateTask(session.id, call "next", TaskState.Pending, next.id)
+                            first.Cancel()
+                            let! result = cancelled.WaitAsync(TimeSpan.FromSeconds 1.)
+                            Expect.equal result interrupted "caller cancellation while executing"
+                            let! result = queued.WaitAsync(TimeSpan.FromSeconds 1.)
 
-                                        next, pending)
+                            Expect.equal
+                                result
+                                (Ok """{"columns":["count(*)"],"rows":[[1]],"truncated":false}""")
+                                "the queued query reads the new commit"
 
-                                let! next, pending = writer.WaitAsync timeout
-                                resume.SetResult()
-                                let! held, more = reader.WaitAsync timeout
+                            let! result = timed.WaitAsync(TimeSpan.FromSeconds 3.)
+                            Expect.equal result interrupted "two-second deadline for an unbounded scan"
+                        finally
+                            cleanDirectory directory
+                    }
 
-                                Expect.equal
-                                    (held |> List.map (fun (_, _, id) -> id))
-                                    [ first.id ]
-                                    "the held snapshot is stable"
+                testCaseTask "queued history scans share one deadline for admission and execution"
+                <| fun () ->
+                    task {
+                        let directory = temporaryDirectory ()
 
-                                Expect.isFalse more "the held snapshot has only one message"
+                        try
+                            use store = Store.Open directory
+                            let session = created store (settings, None, None, now, None)
 
-                                let summary = store.ObserveSummaries() |> List.exactlyOne
-                                Expect.equal summary.session.head (Some next.id) "a new metadata read sees the append"
-                                Expect.equal summary.unfinishedTasks [ pending ] "a new metadata read sees the task"
+                            let scans =
+                                [| for _ in 1..3 -> startHistory store session historyScan CancellationToken.None |]
 
-                                let hits, _ =
-                                    store.SearchMessages(allMessages, (fun message -> Some message.id), 10)
+                            let! results = Task.WhenAll(scans).WaitAsync(TimeSpan.FromSeconds 3.5)
 
-                                Expect.equal
-                                    (hits |> List.map (fun (_, _, id) -> id))
-                                    [ next.id; first.id ]
-                                    "a new search sees the append"
-                            finally
-                                resume.TrySetResult() |> ignore
+                            Expect.all
+                                results
+                                ((=) (Error "History query interrupted."))
+                                "waiting does not restart the deadline"
+                        finally
+                            cleanDirectory directory
+                    }
+
+                testCaseTask "disposing the store interrupts active and queued history readers"
+                <| fun () ->
+                    task {
+                        let directory = temporaryDirectory ()
+
+                        try
+                            use store = Store.Open directory
+                            let session = created store (settings, None, None, now, None)
+
+                            let readers =
+                                [| for _ in 1..4 -> startHistory store session historyScan CancellationToken.None |]
+
+                            do! Task.Delay 100
+
+                            Expect.isTrue
+                                (readers |> Array.forall (fun reader -> not reader.IsCompleted))
+                                "all calls in flight"
+
+                            (store :> IDisposable).Dispose()
+
+                            use exclusive =
+                                File.Open(
+                                    Path.Combine(directory, "store.lock"),
+                                    FileMode.Open,
+                                    FileAccess.ReadWrite,
+                                    FileShare.None
+                                )
+
+                            Expect.isTrue exclusive.CanRead "exclusive maintenance can acquire store.lock"
+                            let! results = Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds 1.)
+
+                            Expect.all
+                                results
+                                ((=) (Error "History query interrupted."))
+                                "shutdown drained every reader"
+
+                            Expect.equal
+                                (store.QueryHistory(session, "SELECT 1", 30000, CancellationToken.None))
+                                (Error "Store is closed.")
+                                "calls after disposal are refused"
                         finally
                             cleanDirectory directory
                     }
@@ -592,7 +945,15 @@ let tests =
                         store.Append(session.id, user "edited", now) |> ignore
 
                         Expect.equal (bodies (store.Path session.id)) [ user "one"; user "edited" ] "new branch"
-                        Expect.equal (store.Messages session.id).Count 3 "old branch retained")
+
+                        Expect.equal
+                            ((store.Log session.id
+                              |> List.filter (fun stored -> not stored.queued)
+                              |> List.map (fun stored -> stored.message.id, stored.message)
+                              |> Map.ofList))
+                                .Count
+                            3
+                            "old branch retained")
 
                 testCase "branch membership follows the head through parents"
                 <| fun () ->
@@ -751,7 +1112,10 @@ let tests =
                         Expect.isTrue (store.HasQueued root.id) "queued message is visible"
 
                         Expect.equal
-                            (store.Messages root.id)
+                            ((store.Log root.id
+                              |> List.filter (fun stored -> not stored.queued)
+                              |> List.map (fun stored -> stored.message.id, stored.message)
+                              |> Map.ofList))
                             (Map.ofList [ message.message.id, message.message ])
                             "messages are visible"
 
@@ -1299,118 +1663,6 @@ let tests =
                             [ root.id; child.id; other.id ]
                             "closed Sessions are omitted")
 
-                testCase "trigram search indexes literal visible bodies and applies storage filters"
-                <| fun () ->
-                    withDirectory (fun directory ->
-                        use store = Store.Open directory
-                        let root = created store (settings, None, None, now, None)
-                        let child = created store (settings, Some root.id, None, now, None)
-
-                        let append (s: Session) seconds body =
-                            store.Append(s.id, body, now.AddSeconds seconds).message
-
-                        let input =
-                            append
-                                root
-                                1.
-                                (user "SocketException (13) \"quoted\" a-b:c* 跨会话检索 ok 查 😀x ꭰꭱꭲ alpha\000beta")
-
-                        let result seconds outcome =
-                            append root seconds (MessageBody.Result("call", TaskReply.Finished outcome))
-
-                        let failed = result 2. (Outcome.Failed "SocketException (13)")
-                        let denied = result 3. (Outcome.Denied "SocketException (13)")
-                        let unknown = result 4. (Outcome.Unknown "SocketException (13)")
-                        result 5. Outcome.Cancelled |> ignore
-                        let peer = append child 6. (user "SocketException (13)")
-
-                        let search filter =
-                            store.SearchMessages(filter, SessionHistory.tryMatchMessage filter.query, 50)
-                            |> fst
-                            |> List.map (fun (_, message, _) -> message.id)
-
-                        let filter =
-                            { allMessages with
-                                query = "socketexception (13)" }
-
-                        Expect.equal
-                            (search filter)
-                            [ peer.id; unknown.id; denied.id; failed.id; input.id ]
-                            "arrival order"
-
-                        for literal in [ "\"quoted\""; "a-b:c*"; "跨会话检索"; "ok"; "查"; "😀x"; "ᎠᎡᎢ"; "a\000b"; "beta" ] do
-                            Expect.equal (search { filter with query = literal }) [ input.id ] literal
-
-                        Expect.equal
-                            (search
-                                { filter with
-                                    kinds = Some [ MessageKind.User; MessageKind.Assistant ] })
-                            [ peer.id; input.id ]
-                            "kinds"
-
-                        Expect.equal
-                            (search { filter with errorsOnly = true })
-                            [ unknown.id; denied.id; failed.id ]
-                            "errors"
-
-                        Expect.equal
-                            (search { filter with rootsOnly = true })
-                            [ unknown.id; denied.id; failed.id; input.id ]
-                            "roots"
-
-                        store.MoveHead(root.id, Some input.id)
-                        Expect.equal (store.ActiveBranch root.id |> List.map _.id) [ input.id ] "rewound branch"
-
-                        let range =
-                            { filter with
-                                since = Some(now.AddSeconds(2.).AddTicks(1L))
-                                until = Some(now.AddSeconds 4.) }
-
-                        Expect.equal (search range) [ unknown.id; denied.id ] "inclusive dates on abandoned branches"
-
-                        let queued =
-                            store.Queue(root.id, user "queued-marker", now) |> Result.defaultWith failtest
-
-                        Expect.isEmpty (search { filter with query = "queued-marker" }) "queued index row is hidden"
-                        store.AttachQueued root.id |> ignore
-
-                        Expect.equal
-                            (search { filter with query = "queued-marker" })
-                            [ queued.message.id ]
-                            "attached without reindexing"
-
-                        use connection =
-                            new SqliteConnection(
-                                "Data Source=" + Path.Combine(directory, "agent.sqlite") + ";Pooling=False"
-                            )
-
-                        connection.Open()
-                        use command = connection.CreateCommand()
-                        let _, sql = MessageSearch.sql filter
-                        command.CommandText <- "EXPLAIN QUERY PLAN " + sql
-                        command.Parameters.AddWithValue("@sessions", "[]") |> ignore
-
-                        command.Parameters.AddWithValue("@ftsQuery", "\"socketexception (13)\"")
-                        |> ignore
-
-                        let plan =
-                            use reader = command.ExecuteReader()
-
-                            [ while reader.Read() do
-                                  reader.GetString 3 ]
-
-                        Expect.isTrue
-                            (plan
-                             |> List.exists (fun line ->
-                                 line.Contains("messages_fts VIRTUAL TABLE INDEX", StringComparison.Ordinal)))
-                            (String.concat "\n" plan)
-
-                        store.Delete root.id |> ignore
-                        command.Parameters.Clear()
-                        command.CommandText <- "SELECT count(*) FROM messages_fts;"
-                        Expect.equal (command.ExecuteScalar() :?> int64) 0L "subtree deletion removed the index rows"
-                        Expect.isEmpty (search filter) "deleted messages no longer match")
-
                 testCase "the persisted user preview follows attached, rewound, forked, and compacted branches"
                 <| fun () ->
                     withDirectory (fun directory ->
@@ -1471,30 +1723,6 @@ let tests =
                             (reopened.ObserveActive(root.id).Value |> fst).firstUserParts
                             second
                             "preview persisted")
-
-                testCase "short literal search filters the indexed body before JSON decoding"
-                <| fun () ->
-                    withDirectory (fun directory ->
-                        use store = Store.Open directory
-                        let session = created store (settings, None, None, now, None)
-                        let irrelevant = store.Append(session.id, user "unrelated content", now)
-                        let matching = store.Append(session.id, user "性能 F# é", now)
-                        invalidateBody directory irrelevant.message.id
-
-                        for literal in [ "性"; "性能"; "f#"; "É" ] do
-                            let hits, more =
-                                store.SearchMessages(
-                                    { allMessages with query = literal },
-                                    SessionHistory.tryMatchMessage literal,
-                                    10
-                                )
-
-                            Expect.equal
-                                (hits |> List.map (fun (_, message, _) -> message.id))
-                                [ matching.message.id ]
-                                literal
-
-                            Expect.isFalse more "one indexed candidate")
 
                 testCase "clean marking agrees with full recovery across an older background handle and rewinds"
                 <| fun () ->

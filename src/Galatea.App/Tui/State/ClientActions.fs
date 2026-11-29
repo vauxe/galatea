@@ -57,6 +57,9 @@ module internal ClientActions =
         let next =
             { state with
                 active = ActiveSurface.Session id
+                interaction =
+                    { state.interaction with
+                        focusIntent = FocusIntent.Composer }
                 lastSession = id
                 channelReturn = None
                 conversations = state.conversations.Add(id, draft state state.workdir)
@@ -213,7 +216,10 @@ module internal ClientActions =
             | (PanelKind.Settings | PanelKind.QuickSetup), ActiveSurface.Channel _ ->
                 { state with
                     active = ActiveSurface.Session state.lastSession
-                    channelReturn = None }
+                    channelReturn = None
+                    interaction =
+                        { state.interaction with
+                            focusIntent = FocusIntent.Composer } }
                 |> ClientPanels.showConversation
             | _ -> state
 
@@ -370,7 +376,11 @@ module internal ClientActions =
                 coveredPanels = covered.coveredPanels
                 interaction =
                     { selected.interaction with
-                        focusReturns = covered.interaction.focusReturns } }
+                        focusReturns =
+                            if selected.active <> covered.active then
+                                FocusReturns.setSurface None covered.interaction.focusReturns
+                            else
+                                covered.interaction.focusReturns } }
             |> ClientPanels.restoreReaders covered
 
         let arrived, nextEffects =
@@ -850,7 +860,14 @@ module internal ClientActions =
             | Ok _, _ -> notice "The draft changed while the editor was open. Kept the current draft." state, []
 
     let actSetShellMode enabled (state: ClientSnapshot) =
-        change state.selected (fun view -> { view with shellMode = enabled }) state, []
+        let next =
+            change state.selected (fun view -> { view with shellMode = enabled }) state
+
+        { next with
+            interaction =
+                { next.interaction with
+                    focusIntent = FocusIntent.ComposerMode } },
+        []
 
     /// Replaces the `@query` being typed with `@path `; the agent reads the file itself.
     let actCompleteReference path (state: ClientSnapshot) =
@@ -959,11 +976,12 @@ module internal ClientActions =
                     state
                 |> add
                     state.selected
-                    { item ("shell:" + id) ItemKind.Shell "User shell" "" ClientItemSource.Local ItemState.Running with
-                        metadata =
-                            Some
-                                { ItemMetadata.empty with
-                                    shell = Some(ShellMetadata.Running command) } }
+                    ((item ("shell:" + id) ItemKind.Shell "User shell" "" ClientItemSource.Local ItemState.Running)
+                     |> ClientItem.metadata (
+                         Some
+                             { ItemMetadata.empty with
+                                 shell = Some(ShellMetadata.Running command) }
+                     ))
 
             change
                 state.selected
@@ -1116,7 +1134,8 @@ module internal ClientActions =
                 { state with
                     interaction =
                         { state.interaction with
-                            omniPalette = None } },
+                            omniPalette = None
+                            focusIntent = FocusIntent.OmniClosed } },
                 []
             )
         | None,
@@ -1217,7 +1236,8 @@ module internal ClientActions =
             { unprimed with
                 interaction =
                     { unprimed.interaction with
-                        omniPalette = None } },
+                        omniPalette = None
+                        focusIntent = FocusIntent.OmniClosed } },
             []
         elif
             convReader.Selection.IsSome

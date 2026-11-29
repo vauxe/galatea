@@ -201,7 +201,46 @@ let tests =
         "avatar worker"
         [ testList
               "unit"
-              [ testCase "active and calm pacing respect renderer and user caps"
+              [ testCase "camera cursor rejects every truncated prefix and trailing data" (fun () ->
+                    let camera: WorkerCamera =
+                        { Description = "fixture"
+                          IsSoftware = false
+                          Face = Vector3.One
+                          Height = 2.f
+                          Bounds = Array.create 8 Vector3.Zero }
+
+                    let bytes = WorkerProtocol.encodeCamera camera
+                    Expect.equal (WorkerProtocol.decodeCamera bytes) camera "sequential fields round trip"
+
+                    for length in 0 .. bytes.Length - 1 do
+                        Expect.throwsT<EndOfStreamException>
+                            (fun () -> WorkerProtocol.decodeCamera bytes[.. length - 1] |> ignore)
+                            "each field is bounded by the remaining bytes"
+
+                    Expect.throwsT<InvalidDataException>
+                        (fun () -> WorkerProtocol.decodeCamera (Array.append bytes [| 0uy |]) |> ignore)
+                        "camera bodies have no trailing fields")
+                testCase "cell response framing rejects every control message kind" (fun () ->
+                    use frame = new CellFrame(1, 1)
+                    frame.Buffer.AsSpan(0, 5).Clear()
+                    frame.Buffer[0] <- 0x20u
+                    let bytes = WorkerProtocol.encodeFrame frame
+                    use decoded = WorkerProtocol.decodeFrame 1 1 bytes
+                    Expect.sequenceEqual (decoded.Words.ToArray()) (frame.Words.ToArray()) "cell kind preserves words"
+
+                    for kind in
+                        [ WorkerProtocol.initialize
+                          WorkerProtocol.camera
+                          WorkerProtocol.error
+                          WorkerProtocol.render
+                          WorkerProtocol.stop
+                          255uy ] do
+                        Expect.throwsT<InvalidDataException>
+                            (fun () ->
+                                use _decoded = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory bytes) in
+                                ())
+                            "a control message cannot be interpreted as a frame")
+                testCase "active and calm pacing respect renderer and user caps"
                 <| fun () ->
                     for mode in CellDisplay.Ordered do
                         let mode = AvatarRenderMode.Cell mode

@@ -161,19 +161,49 @@ module ClientChrome =
         else
             agent
 
+    [<RequireQualifiedAccess>]
+    type ActivityState =
+        | Working
+        | WaitingForModel
+        | Shell of stopping: bool
+        | Tool of string
+        | Channel of int
+
+    type Activity =
+        { id: string
+          state: ActivityState
+          additional: int }
+
+        member this.description =
+            let description =
+                match this.state with
+                | ActivityState.Working -> "Working"
+                | ActivityState.WaitingForModel -> "Waiting for model"
+                | ActivityState.Shell true -> "Stopping shell"
+                | ActivityState.Shell false -> "Running local shell"
+                | ActivityState.Tool name -> "Running " + singleLine name
+                | ActivityState.Channel count -> sprintf "%d working" count
+
+            description
+            + (if this.additional > 0 then
+                   sprintf " (+%d)" this.additional
+               else
+                   "")
+
+        member this.thinking =
+            this.additional = 0
+            && (this.state = ActivityState.Working || this.state = ActivityState.WaitingForModel)
+
     /// The activity identity changes only when the observed work changes, not on each delta.
     let private sessionActivity (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
         match view.shellRunning with
         | Some id ->
-            Some(
-                "shell:" + id,
-                if view.shellPending then
-                    "Stopping shell"
-                else
-                    "Running local shell"
-            )
+            Some
+                { id = "shell:" + id
+                  state = ActivityState.Shell view.shellPending
+                  additional = 0 }
         | None ->
             let active =
                 view.session
@@ -185,23 +215,21 @@ module ClientChrome =
 
             match active with
             | call :: _ ->
-                let name =
-                    if call.target.isModel then
-                        "Waiting for model"
-                    else
-                        "Running " + singleLine call.target.name
-
-                let extra =
-                    if active.Length > 1 then
-                        sprintf " (+%d)" (active.Length - 1)
-                    else
-                        ""
-
-                Some(call.call, name + extra)
+                Some
+                    { id = call.call
+                      state =
+                        if call.target.isModel then
+                            ActivityState.WaitingForModel
+                        else
+                            ActivityState.Tool call.target.name
+                      additional = active.Length - 1 }
             | [] ->
                 match selected state with
                 | Some session when session.state = SessionRunState.Running ->
-                    Some("session:" + session.session, "Working")
+                    Some
+                        { id = "session:" + session.session
+                          state = ActivityState.Working
+                          additional = 0 }
                 | _ -> None
 
     /// Keep the last path component recognizable without claiming the shortened value is exact.
@@ -243,7 +271,11 @@ module ClientChrome =
         | Some view ->
             match ClientState.runningChannelMembers state with
             | [] -> None
-            | running -> Some(view.snapshot.channel_id, sprintf "%d working" running.Length)
+            | running ->
+                Some
+                    { id = view.snapshot.channel_id
+                      state = ActivityState.Channel running.Length
+                      additional = 0 }
         | None -> sessionActivity state
 
     [<RequireQualifiedAccess>]
@@ -439,7 +471,7 @@ module ClientChrome =
                 let timing = conversation.session |> Option.bind state.turnTimings.TryFind
 
                 match activity state, timing with
-                | Some(_, description), Some timing when state.nowMs - timing.startedMs >= 2000L ->
+                | Some activity, Some timing when state.nowMs - timing.startedMs >= 2000L ->
                     let seconds = (state.nowMs - timing.startedMs) / 1000L
 
                     let provider =
@@ -451,10 +483,10 @@ module ClientChrome =
                     let label =
                         if not timing.firstByteReceived && seconds >= 12L then
                             "waiting on " + singleLine provider
-                        elif description = "Working" || description = "Waiting for model" then
+                        elif activity.thinking then
                             "thinking"
                         else
-                            description
+                            activity.description
 
                     Some(sprintf "%s %s · %ds" (pulseGlyph pulseFrame) label seconds)
                 | _ -> None

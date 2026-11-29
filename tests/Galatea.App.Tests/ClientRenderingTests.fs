@@ -66,10 +66,9 @@ let private makeState (session: SessionSnapshot) (items: ClientItem list) =
         conversations =
             baseState.conversations.Add(
                 "main",
-                { conversation with
-                    session = Some session.session
-                    modelChoice = BindingChoice.Inherited(Some session.binding.model)
-                    items = itemMap }
+                ({ conversation with items = itemMap }
+                 |> ConversationState.bind (session.session)
+                 |> ConversationState.modelChoice (BindingChoice.Inherited(Some session.binding.model)))
             ) }
 
 let private toolEntry id action subject outcome body =
@@ -147,7 +146,7 @@ let tests =
                         HistoryResponseFixtures.finished session.session "result" (Some "write-turn") 2L "call" outcome
 
                     let apply notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let next =
                         ClientState.create session.binding.workdir session.selector
@@ -158,7 +157,7 @@ let tests =
                     let item = $"call:%s{assistant.id}/%s{call.id}"
 
                     let expanded, _ =
-                        ClientTransition.update (ClientEvent.Act(ClientAction.ToggleDetails item)) next
+                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.ToggleDetails item)) next
 
                     let rows = (expanded.interaction.reader expanded.readerKey).Layout(100, 24).Rows
 
@@ -180,7 +179,7 @@ let tests =
                             stepping = false }
 
                     let notify session state =
-                        ClientTransition.update (ClientEvent.Received(Notification.Session session)) state
+                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) state
 
                     let attention effects =
                         effects
@@ -191,13 +190,12 @@ let tests =
                     let blank = ClientState.create running.binding.workdir running.selector
 
                     let unfocused, _ =
-                        ClientTransition.update (ClientEvent.TerminalFocusChanged false) blank
+                        ClientTransition.update 0L (ClientEvent.TerminalFocusChanged false) blank
 
                     let baseline, initial = notify running unfocused
                     Expect.isEmpty (attention initial) "first snapshot establishes a baseline"
 
-                    let elapsed =
-                        ClientTransition.update (ClientEvent.ClockAdvanced 5000L) baseline |> fst
+                    let elapsed = ClientTransition.update 5000L ClientEvent.Tick baseline |> fst
 
                     let _, finish = notify idle elapsed
 
@@ -224,7 +222,7 @@ let tests =
                     Expect.isEmpty (attention (notify idle focused |> snd)) "viewing the active Session is silent"
 
                     let background, _ =
-                        ClientTransition.update (ClientEvent.Act(ClientAction.NewSession "other")) focused
+                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.NewSession "other")) focused
 
                     Expect.equal background.active (ActiveSurface.Session "other") "another Session is selected"
 
@@ -240,7 +238,7 @@ let tests =
 
                     Expect.isEmpty (attention (notify waiting off |> snd)) "Off suppresses attention"
 
-                    let reconnected, _ = ClientTransition.update ClientEvent.Reconnected baseline
+                    let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected baseline
                     Expect.isEmpty (attention (notify idle reconnected |> snd)) "reconnect hydration is silent"
 
                 testCase "zero-width transcript glyphs display as one column and retain their source"
@@ -393,21 +391,7 @@ let tests =
 
                     let renderBuffer palette rewind =
                         let element =
-                            ConversationView.elementWithChrome
-                                "markdown"
-                                palette
-                                reader
-                                (fun () -> reader)
-                                ignore
-                                ignore
-                                ignore
-                                ignore
-                                ignore
-                                ignore
-                                ignore
-                                None
-                                None
-                                rewind
+                            ConversationView.elementWithChrome "markdown" palette reader ignore ignore None rewind
 
                         let buffer = CellBuffer(bounds.Width, bounds.Height)
 
@@ -568,9 +552,11 @@ let tests =
                                     complete = true
                                     expanded = true } ]
 
-                        let stale = source "Unprepared source"
                         let dirty = source "**Prepared source**"
-                        let mutable current = initial
+
+                        let mutable current =
+                            initial |> ClientTransition.commitReaders (Map.ofList [ key, dirty ])
+
                         let mutable arranged = Rect.Empty
                         let presentation = TestPresentation(80, 10)
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
@@ -579,16 +565,9 @@ let tests =
                             ConversationView.elementWithChrome
                                 "conversation"
                                 palette
-                                stale
-                                (fun () -> current.interaction.reader key)
+                                (current.interaction.reader key)
                                 ignore
                                 ignore
-                                ignore
-                                ignore
-                                ignore
-                                ignore
-                                ignore
-                                None
                                 (Some [ Ui.span "Activity tip" Style.Default ])
                                 None
                             |> Ui.fill
@@ -890,11 +869,12 @@ let tests =
 
                     let drafted, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "unsent draft")))
                             initial
 
                     let opened, _ =
-                        ClientTransition.update (ClientEvent.Act ClientAction.OpenOmniPalette) drafted
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.OpenOmniPalette) drafted
 
                     Expect.isSome opened.interaction.omniPalette "Ctrl+P opens omniPalette"
 
@@ -906,7 +886,7 @@ let tests =
                         "opening omni-palette leaves composer draft untouched"
 
                     let closed, _ =
-                        ClientTransition.update (ClientEvent.Act ClientAction.CloseOmniPalette) opened
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.CloseOmniPalette) opened
 
                     Expect.isNone closed.interaction.omniPalette "closing clears omniPalette"
                     Expect.equal closed.focusOrigin.region FocusRegion.Composer "closing restores composer focus"
@@ -918,12 +898,12 @@ let tests =
 
                     let literalState, _ =
                         makeState (makeSession SessionRunState.Idle 0L None None None 200000L) []
-                        |> ClientTransition.update (
-                            ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "/etc/hosts\\"))
-                        )
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "/etc/hosts\\")))
 
                     let afterSubmit, submitEffects =
-                        ClientTransition.update (ClientEvent.Act ClientAction.ComposerEnter) literalState
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter) literalState
 
                     Expect.equal
                         (ClientEditors.editor key "" afterSubmit).Text

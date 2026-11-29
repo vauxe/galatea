@@ -24,13 +24,8 @@ module internal ClientNotifications =
             change
                 key
                 (fun v ->
-                    { v with
-                        session = Some snapshot.session
-                        setup = DraftSetup.empty
+                    ({ v with
                         workdir = snapshot.binding.workdir
-                        providerChoice = BindingChoice.Inherited snapshot.binding.provider
-                        modelChoice = BindingChoice.Inherited(Some snapshot.binding.model)
-                        effortChoice = BindingChoice.Inherited snapshot.binding.reasoning_effort
                         historyThrough =
                             if v.session = Some snapshot.session then
                                 v.historyThrough
@@ -46,7 +41,12 @@ module internal ClientNotifications =
                                 v.desiredHistoryTarget
                             else
                                 None
-                        reveal = if v.session = Some snapshot.session then v.reveal else None })
+                        reveal = if v.session = Some snapshot.session then v.reveal else None }
+                     |> ConversationState.bind (snapshot.session)
+                     |> ConversationState.setup (DraftSetup.empty)
+                     |> ConversationState.providerChoice (BindingChoice.Inherited snapshot.binding.provider)
+                     |> ConversationState.modelChoice (BindingChoice.Inherited(Some snapshot.binding.model))
+                     |> ConversationState.effortChoice (BindingChoice.Inherited snapshot.binding.reasoning_effort)))
                 next
 
         next
@@ -346,11 +346,12 @@ module internal ClientNotifications =
                         else
                             v
 
-                    { ConversationItems.rename ("pending:" + id) confirmedId v with
-                        session = Some session
-                        setup =
-                            { DraftSetup.empty with
-                                permissionMode = v.setup.permissionMode } })
+                    ((ConversationItems.rename ("pending:" + id) confirmedId v)
+                     |> ConversationState.bind (session)
+                     |> ConversationState.setup (
+                         { DraftSetup.empty with
+                             permissionMode = v.setup.permissionMode }
+                     )))
                 next
 
         let next =
@@ -433,17 +434,11 @@ module internal ClientNotifications =
                         next
 
                 if next.selected = pending.target && active then
-                    let next = ClientPanels.showConversation next
-
                     { next with
                         interaction =
                             { next.interaction with
-                                focusReturns =
-                                    FocusReturns.setSurface
-                                        (Some
-                                            { key = None
-                                              region = FocusRegion.Composer })
-                                        next.interaction.focusReturns } }
+                                focusIntent = FocusIntent.Composer } }
+                    |> ClientPanels.showConversation
                 else
                     next
             | _ -> next
@@ -573,10 +568,10 @@ module internal ClientNotifications =
                     change
                         request.target
                         (fun v ->
-                            { v with
-                                providerChoice = v.providerChoice.withDefault None
-                                modelChoice = v.modelChoice.withDefault None
-                                effortChoice = v.effortChoice.withDefault None })
+                            (v
+                             |> ConversationState.providerChoice (v.providerChoice.withDefault None)
+                             |> ConversationState.modelChoice (v.modelChoice.withDefault None)
+                             |> ConversationState.effortChoice (v.effortChoice.withDefault None)))
                         next
                 else
                     next
@@ -699,10 +694,12 @@ module internal ClientNotifications =
                                 else
                                     let defaults = draft configured view.workdir
 
-                                    { view with
-                                        providerChoice = view.providerChoice.withDefault defaults.provider
-                                        modelChoice = view.modelChoice.withDefault defaults.model
-                                        effortChoice = view.effortChoice.withDefault defaults.effort })
+                                    (view
+                                     |> ConversationState.providerChoice (
+                                         view.providerChoice.withDefault defaults.provider
+                                     )
+                                     |> ConversationState.modelChoice (view.modelChoice.withDefault defaults.model)
+                                     |> ConversationState.effortChoice (view.effortChoice.withDefault defaults.effort)))
                             configured
 
                     { next with
@@ -712,7 +709,7 @@ module internal ClientNotifications =
                                 && pending.target = next.selected
                                 && next.feedback.transient.IsNone
                             then
-                                ClientFeedback.progress ClientFeedback.unconfiguredModelHint next.feedback
+                                ClientFeedback.attention ClientFeedback.unconfiguredModelHint next.feedback
                             else
                                 next.feedback },
                     []
@@ -780,10 +777,10 @@ module internal ClientNotifications =
                         else
                             let defaults = draft configured view.workdir
 
-                            { view with
-                                providerChoice = view.providerChoice.withDefault defaults.provider
-                                modelChoice = view.modelChoice.withDefault defaults.model
-                                effortChoice = view.effortChoice.withDefault defaults.effort })
+                            (view
+                             |> ConversationState.providerChoice (view.providerChoice.withDefault defaults.provider)
+                             |> ConversationState.modelChoice (view.modelChoice.withDefault defaults.model)
+                             |> ConversationState.effortChoice (view.effortChoice.withDefault defaults.effort)))
 
                 let saved =
                     { configured with
@@ -812,10 +809,10 @@ module internal ClientNotifications =
                         change
                             pending.target
                             (fun view ->
-                                { view with
-                                    providerChoice = BindingChoice.Explicit provider
-                                    modelChoice = BindingChoice.Explicit model
-                                    effortChoice = BindingChoice.Inherited None })
+                                (view
+                                 |> ConversationState.providerChoice (BindingChoice.Explicit provider)
+                                 |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                                 |> ConversationState.effortChoice (BindingChoice.Inherited None)))
                             saved,
                         []
                     | Some session ->

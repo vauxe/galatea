@@ -151,7 +151,6 @@ type DirectorOutput =
       FaceKey: string
       ContextFatigue: float32
       DeepConcentration: bool
-      WaitingOnProvider: bool
       Action: Galatea.Avatar.Action option
       Speaking: bool }
 
@@ -462,9 +461,6 @@ module AvatarDirector =
             && thinkingTime >= 8.
             && thinkingTime <= 20.
 
-        let waiting =
-            chosen.Pose = PoseSlot.Ponder && input.IsThinking && thinkingTime > 20.
-
         let blink =
             if chosen.Pose = PoseSlot.Doze || deep then
                 BlinkPhase.Closed
@@ -532,7 +528,6 @@ module AvatarDirector =
               FaceKey = faceKey
               ContextFatigue = fatigue input.ContextPressure
               DeepConcentration = deep
-              WaitingOnProvider = waiting
               Action = chosen.Action
               Speaking = speaking }
 

@@ -32,40 +32,20 @@ type internal ToolCatalog(config: HostConfig) =
          childAdapters false snapshot.childTools,
          childAdapters true snapshot.writableChildTools)
 
-    let current =
-        match config.toolSnapshot with
-        | None ->
-            let _, maps =
-                derive
-                    { tools = config.tools
-                      planTools = config.planTools
-                      childTools = config.childTools
-                      writableChildTools = config.writableChildTools }
+    let gate = obj ()
+    let mutable cached = derive (config.toolSnapshot ())
 
-            fun () -> maps
-        | Some read ->
-            let gate = obj ()
-            let mutable cached = derive (read ())
+    let current () =
+        lock gate (fun () ->
+            let next = config.toolSnapshot ()
+            let previous, maps = cached
 
-            let refresh () =
-                lock gate (fun () ->
-                    let next = read ()
-                    let previous, maps = cached
-
-                    if obj.ReferenceEquals(next, previous) then
-                        maps
-                    else
-                        let entry = derive next
-                        Volatile.Write(&cached, entry)
-                        snd entry)
-
-            fun () ->
-                let previous, maps = Volatile.Read(&cached)
-
-                if obj.ReferenceEquals(read (), previous) then
-                    maps
-                else
-                    refresh ()
+            if obj.ReferenceEquals(next, previous) then
+                maps
+            else
+                let entry = derive next
+                cached <- entry
+                snd entry)
 
     static member Find(adapters: Map<string, ToolAdapter>, name) =
         match name with
@@ -211,6 +191,14 @@ module internal HostTools =
                 stream.Write bytes
                 FileRef relative }
 
+    let hostScopeDisabled config target =
+        match target with
+        | Target.Command(CommandScope.Unsandboxed, _) -> not (config.allowUnsandboxed ())
+        | _ -> false
+
+    let hostScopeDisabledReason =
+        "Unsandboxed commands are disabled by permissions.allow_unsandboxed."
+
     let decide
         (store: Store)
         (config: HostConfig)
@@ -249,20 +237,20 @@ module internal HostTools =
                           target = target })
 
             match subject with
-            | Error message -> return Decision.Deny message, None, None
+            | Error message -> return Decision.Deny message, None, Target.Nothing
             | Ok _ when not (current.settings.tools.Contains call.name) ->
-                return Decision.Deny "This tool is not selected for the Session.", None, None
+                return Decision.Deny "This tool is not selected for the Session.", None, Target.Nothing
             | Ok _ when call.name = BuiltInTool.Agent && depth () >= config.maxDepth ->
-                return Decision.Deny "The child agent depth limit has been reached.", None, None
-            | Ok { target = Target.NetworkCommand _ } when current.parent.IsSome ->
-                return Decision.Deny "Child sessions cannot use network-enabled shell.", None, None
+                return Decision.Deny "The child agent depth limit has been reached.", None, Target.Nothing
+            | Ok { target = Target.Command(CommandScope.Unsandboxed, _) } when current.parent.IsSome ->
+                return Decision.Deny "Child sessions cannot use unsandboxed shell.", None, Target.Nothing
+            | Ok { target = Target.Command(CommandScope.NetworkSandbox, _) } when current.parent.IsSome ->
+                return Decision.Deny "Child sessions cannot use network-enabled shell.", None, Target.Nothing
             | Ok { target = Target.Url _ } when current.parent.IsSome ->
-                return Decision.Deny "Child Sessions cannot fetch URLs.", None, None
+                return Decision.Deny "Child Sessions cannot fetch URLs.", None, Target.Nothing
+            | Ok subject when hostScopeDisabled config subject.target ->
+                return Decision.Deny hostScopeDisabledReason, None, subject.target
             | Ok subject ->
-                let reviewedPath =
-                    match subject.target with
-                    | Target.Path path -> Some path
-                    | _ -> None
 
                 let! decision, usage =
                     task {
@@ -313,7 +301,7 @@ module internal HostTools =
                         | Error reason, _ -> return Decision.Deny reason, None
                     }
 
-                return decision, usage, reviewedPath
+                return decision, usage, subject.target
         }
 
     /// Waits for completion, the inline deadline, or an interrupt, then answers the call exactly once.

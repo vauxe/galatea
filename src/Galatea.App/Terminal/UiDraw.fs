@@ -1,0 +1,407 @@
+namespace Galatea.Terminal
+
+open System
+open System.Collections.Generic
+
+/// Drawing of arranged elements.
+module internal UiDraw =
+    let private resolve (inherited: Style) (style: Style) =
+        { style with
+            Foreground =
+                if style.Foreground = Default then
+                    inherited.Foreground
+                else
+                    style.Foreground
+            Background =
+                if style.Background = Default then
+                    inherited.Background
+                else
+                    style.Background }
+
+    let private borderGlyphs = "╭", "╮", "╰", "╯", "─", "│"
+
+    let private fittingPrefix (text: string) limit =
+        let mutable finish = 0
+        let mutable used = 0
+        let mutable fitting = true
+
+        while fitting && finish < text.Length do
+            let length = Globalization.StringInfo.GetNextTextElementLength(text, finish)
+            let size = TextWidth.cluster text finish length
+
+            if used + size <= limit then
+                finish <- finish + length
+                used <- used + size
+            else
+                fitting <- false
+
+        struct (finish, used)
+
+    let private ellipsize (line: Span list) width =
+        if UiLayout.lineWidth line <= width then
+            UiLayout.graphemeSpans line
+        else
+            let marker = if width > 0 then "…" else ""
+            let mutable remaining = max 0 (width - TextWidth.measure marker)
+
+            let kept =
+                [ for part in UiLayout.graphemeSpans line do
+                      if remaining > 0 then
+                          let struct (finish, used) = fittingPrefix part.Text remaining
+
+                          if finish = part.Text.Length then
+                              remaining <- remaining - used
+
+                              if finish > 0 then
+                                  yield part
+                          else
+                              remaining <- 0
+
+                              if finish > 0 then
+                                  yield
+                                      { part with
+                                          Text = part.Text.Substring(0, finish) } ]
+
+            let style =
+                match List.tryLast line with
+                | Some part -> part.Style
+                | None -> Style.Default
+
+            if marker <> "" then
+                kept @ [ Ui.span marker style ]
+            else
+                kept
+
+    /// Draw the tree. Returns the terminal cursor position for a focused editor.
+    let rec draw
+        (theme: Theme)
+        (state: UiViewState)
+        (focused: string)
+        (focusWithin: HashSet<Arranged>)
+        (hover: struct (int * int) voption)
+        (inherited: Style)
+        (buffer: CellBuffer)
+        (arranged: Arranged)
+        : struct (int * int) voption =
+        let element = arranged.Element
+        let painter = Painter(buffer, arranged.Bounds, arranged.Clip)
+
+        let hovered =
+            hover |> ValueOption.exists (fun struct (x, y) -> arranged.Clip.Contains(x, y))
+
+        let isFocused = element.Key <> "" && element.Key = focused
+
+        let children inheritedStyle =
+            arranged.Children
+            |> List.fold
+                (fun cursor child ->
+                    match draw theme state focused focusWithin hover inheritedStyle buffer child with
+                    | ValueSome position -> ValueSome position
+                    | ValueNone -> cursor)
+                ValueNone
+
+        match element.Node with
+        | Empty -> ValueNone
+        | Label(lines, mode) ->
+            let writeRow y (softWrap: int voption) (line: Span list) =
+                let mutable x = 0
+
+                for part in line do
+                    x <- painter.Write(x, y, part.Text, resolve inherited part.Style, noSelect = part.NoSelect)
+
+                match softWrap with
+                | ValueSome spaces when x > 0 -> painter.MarkSoftWrap(x - 1, y, spaces)
+                | _ when
+                    buffer.HasBackdrop
+                    && not element.NoSelect
+                    && (line |> List.forall (fun span -> String.IsNullOrWhiteSpace span.Text))
+                    ->
+                    painter.MarkBlankLine y
+                | _ -> ()
+
+            match mode with
+            | Wrap ->
+                UiLayout.wrappedLines lines painter.Width
+                |> List.iteri (fun y (line, softWrap) -> writeRow y softWrap line)
+            | Ellipsis ->
+                lines
+                |> List.iteri (fun y line -> ellipsize line painter.Width |> writeRow y ValueNone)
+            | Clip ->
+                lines
+                |> List.iteri (fun y line -> writeRow y ValueNone (UiLayout.graphemeSpans line))
+
+            if element.NoSelect then
+                painter.MarkNoSelect()
+
+            ValueNone
+        | Painted(style, _) ->
+            let style = resolve inherited style
+            painter.FillAll style
+            children style
+        | FrostedScrim(tint, amount, _) ->
+            let area = arranged.Clip
+            buffer.DimRect(area.X, area.Y, area.Width, area.Height, tint, amount)
+            children inherited
+        | Bordered(spec, _) ->
+            let style =
+                match spec.FocusedStyle with
+                | Some focusedStyle when focusWithin.Contains arranged -> focusedStyle
+                | _ -> spec.Style
+                |> resolve inherited
+
+            let topLeft, topRight, bottomLeft, bottomRight, horizontal, vertical = borderGlyphs
+
+            let width, height = painter.Width, painter.Height
+
+            if width >= 2 && height >= 2 then
+                let line = String.replicate (width - 2) horizontal
+                painter.Write(0, 0, topLeft + line + topRight, style, noSelect = true) |> ignore
+
+                painter.Write(0, height - 1, bottomLeft + line + bottomRight, style, noSelect = true)
+                |> ignore
+
+                for y = 1 to height - 2 do
+                    painter.Write(0, y, vertical, style, noSelect = true) |> ignore
+                    painter.Write(width - 1, y, vertical, style, noSelect = true) |> ignore
+
+                if spec.Title <> "" && width > 4 then
+                    let title = ellipsize [ Ui.span (" " + spec.Title + " ") style ] (width - 4)
+
+                    let mutable x = 2
+
+                    for part in title do
+                        x <- painter.Write(x, 0, part.Text, style)
+
+            children inherited
+        | Button spec ->
+            if isFocused then
+                let style = resolve inherited theme.Selected
+
+                let label =
+                    if theme.Surface <> Default then
+                        " " + spec.Label + " "
+                    else
+                        UiLayout.buttonText spec.Label
+
+                painter.Write(0, 0, label, style) |> ignore
+            elif hovered then
+                let style = resolve inherited theme.Hover
+                painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
+            elif theme.Accent.Foreground <> Default then
+                let labelStyle = defaultArg spec.Style theme.Text |> resolve inherited
+                let bracketStyle = resolve inherited theme.Muted
+
+                let col1 = painter.Write(0, 0, "[", bracketStyle)
+                let col2 = painter.Write(col1, 0, spec.Label, labelStyle)
+                painter.Write(col2, 0, "]", bracketStyle) |> ignore
+            else
+                let style = defaultArg spec.Style theme.Text |> resolve inherited
+                painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
+
+            ValueNone
+        | ListBox spec ->
+            let count = spec.Items.Length
+            let current = state.ListIndex(element.Key, spec)
+            let height = max 1 painter.Height
+
+            let top =
+                state.Scrolls
+                |> Map.tryFind (spec.StateKey element.Key)
+                |> Option.defaultValue 0
+
+            for y = 0 to height - 1 do
+                let index = top + y
+
+                if index < count && spec.Dividers.Contains index then
+                    painter.Write(
+                        0,
+                        y,
+                        String.replicate painter.Width "─",
+                        resolve inherited theme.Border,
+                        noSelect = true
+                    )
+                    |> ignore
+                elif index < count then
+                    let header = spec.SectionHeaders.Contains index
+                    let selected = not header && index = current
+
+                    let rowHovered =
+                        not header
+                        && (hover
+                            |> ValueOption.exists (fun struct (x, row) ->
+                                arranged.Clip.Contains(x, row) && row = arranged.Bounds.Y + y))
+
+                    let style =
+                        if header then
+                            { theme.Muted with
+                                Attributes = theme.Muted.Attributes ||| TextAttributes.Bold }
+                        elif selected && isFocused then
+                            theme.ListSelected
+                        elif rowHovered then
+                            theme.Hover
+                        elif selected then
+                            Style.withAttributes TextAttributes.Bold theme.Text
+                        else
+                            theme.Text
+                        |> resolve inherited
+
+                    if (selected && isFocused || rowHovered) && style.Background <> Default then
+                        painter.Fill(0, y, painter.Width, 1, style)
+
+                    let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
+
+                    let marker =
+                        if not selected then "  "
+                        elif showActiveBeam then "❯ "
+                        else "• "
+
+                    painter.Write(
+                        0,
+                        y,
+                        marker,
+                        { style with
+                            Foreground = theme.Accent.Foreground
+                            Attributes = style.Attributes &&& ~~~TextAttributes.Reverse }
+                    )
+                    |> ignore
+
+                    let itemText = spec.Items[index]
+
+                    let valueSplit = spec.ValueColumns |> List.tryItem index |> Option.flatten
+
+                    match valueSplit with
+                    | Some(valStart, tone) when
+                        valStart > 0 && valStart < itemText.Length && theme.Accent.Foreground <> Default
+                        ->
+                        let leftPart = itemText.Substring(0, valStart)
+                        let valPart = itemText.Substring valStart
+
+                        let valStyle =
+                            if selected && isFocused then
+                                if style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse then
+                                    style
+                                elif tone = ListValueTone.Attention then
+                                    { (resolve inherited theme.Attention) with
+                                        Attributes = TextAttributes.Bold }
+                                elif theme.SecondaryAccent.Foreground <> Default then
+                                    { (resolve inherited theme.SecondaryAccent) with
+                                        Attributes = TextAttributes.Bold }
+                                else
+                                    style
+                            elif rowHovered then
+                                style
+                            else
+                                match tone with
+                                | ListValueTone.Attention -> resolve inherited theme.Attention
+                                | ListValueTone.Muted -> resolve inherited theme.Muted
+                                | ListValueTone.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
+                                    resolve inherited theme.SecondaryAccent
+                                | _ -> resolve inherited theme.Accent
+
+                        let x1 = painter.Write(2, y, leftPart, style)
+                        painter.Write(x1, y, valPart, valStyle) |> ignore
+                    | _ -> painter.Write(2, y, itemText, style) |> ignore
+
+            ValueNone
+        | Edit spec ->
+            let editor = spec.Editor
+            let text = editor.Text
+            let promptWidth = TextWidth.measure spec.Prompt
+            let columns = max 1 (painter.Width - promptWidth)
+            let geometry = EditorLayout.geometry text columns spec.Wrap
+            let rows = geometry.Rows
+            let height = max 1 painter.Height
+            let cursorRow = EditorLayout.rowOf rows editor.Cursor
+            let cursorColumn = EditorLayout.columnAt geometry cursorRow editor.Cursor text
+            let top = state.Scrolls |> Map.tryFind element.Key |> Option.defaultValue 0
+            let left = state.Horizontal |> Map.tryFind element.Key |> Option.defaultValue 0
+
+            let textStyle = resolve inherited theme.Text
+
+            painter.FillAll
+                { textStyle with
+                    Attributes = TextAttributes.None }
+
+            painter.Write(0, 0, spec.Prompt, resolve inherited spec.PromptStyle) |> ignore
+            let struct (selectionStart, selectionEnd) = editor.Selection
+            let selectedStyle = resolve inherited theme.Selected
+
+            for y = 0 to height - 1 do
+                let index = top + y
+
+                if index < rows.Length then
+                    let row = rows[index]
+                    let struct (positionStart, cells) = EditorLayout.visibleStart geometry index left
+                    let mutable x = promptWidth + cells - left
+                    let mutable position = positionStart
+
+                    while position < row.Finish && x < painter.Width do
+                        let length =
+                            min
+                                (row.Finish - position)
+                                (Globalization.StringInfo.GetNextTextElementLength(text, position))
+
+                        let style =
+                            if position >= selectionStart && position < selectionEnd then
+                                selectedStyle
+                            else
+                                textStyle
+
+                        let cluster = text.Substring(position, length)
+
+                        if x >= promptWidth then
+                            x <- painter.Write(x, y, cluster, style)
+                        else
+                            x <- x + max 1 (TextWidth.measure cluster)
+
+                        position <- position + length
+
+            if text = "" && spec.Placeholder <> "" && columns > 1 then
+                let struct (finish, _) = fittingPrefix spec.Placeholder columns
+                let hint = spec.Placeholder.Substring(0, finish)
+
+                painter.Write(promptWidth, 0, hint, resolve inherited theme.Placeholder)
+                |> ignore
+
+            if isFocused && cursorRow >= top && cursorRow < top + height then
+                let x = arranged.Bounds.X + promptWidth + cursorColumn - left
+                let y = arranged.Bounds.Y + cursorRow - top
+
+                if
+                    arranged.Clip.Contains(x, y)
+                    || (x = arranged.Clip.Right && arranged.Clip.Contains(x - 1, y))
+                then
+                    ValueSome(struct (min x (buffer.Width - 1), y))
+                else
+                    ValueNone
+            else
+                ValueNone
+        | Canvas spec ->
+            spec.Draw painter
+
+            if element.NoSelect then
+                painter.MarkNoSelect()
+
+            ValueNone
+        | Layers layers ->
+            List.zip layers arranged.Children
+            |> List.fold
+                (fun cursor (layer, child) ->
+                    if layer.Modal && not buffer.HasBackdrop then
+                        buffer.Dim(theme.Scrim, 0.52)
+
+                    let position = draw theme state focused focusWithin hover inherited buffer child
+
+                    match layer.Kind with
+                    | LayerKind.Backdrop -> buffer.CaptureBackdrop()
+                    | _ -> ()
+
+                    match position with
+                    | ValueSome _ -> position
+                    | ValueNone -> cursor)
+                ValueNone
+        | Stack _
+        | Flow _
+        | Padded _
+        | Scroll _
+        | Placed _ -> children inherited

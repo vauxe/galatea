@@ -16,6 +16,7 @@ let main argv =
               TextEditorTests.tests
               UiLayoutTests.tests
               TerminalFlowTests.tests
+              TerminalDeviceTests.tests
               UiAppTests.tests
               UiMailboxTests.tests
               CommandProcessTests.tests

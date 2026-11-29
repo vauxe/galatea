@@ -81,52 +81,55 @@ module internal RewindPanel =
             else
                 "Restore a prior prompt to the composer"
 
-        [ if compact then
-              yield text headline
-              yield mutedNote frame description
-          else
-              yield renderBlastRadiusBanner frame headline description
-              yield renderSectionHeader frame "Select a prompt"
+        PanelContent.build {
 
-          yield
-              (list (
-                  candidates
-                  |> List.map (fun (input, text) ->
-                      let marker =
-                          if (selectedCandidate |> Option.map fst) = Some input then
-                              "◉ "
-                          else
-                              "○ "
+            if compact then
+                yield text headline
+                yield mutedNote frame description
+            else
+                yield renderBlastRadiusBanner frame headline description
+                yield renderSectionHeader frame "Select a prompt"
 
-                      input, marker + text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
-              ))
-              |> Ui.bind (fun bindings ->
-                  if not busy then
-                      bindings.Bind(
-                          "F",
-                          fun () ->
-                              bindings.SelectedListIndex()
-                              |> Option.bind (fun index -> List.tryItem index candidates)
-                              |> Option.iter (fun (input, _) -> fork input ())
-                      )
+            yield
+                (list (
+                    candidates
+                    |> List.map (fun (input, text) ->
+                        let marker =
+                            if (selectedCandidate |> Option.map fst) = Some input then
+                                "◉ "
+                            else
+                                "○ "
 
-                      for cursor in Option.toList view.cursor do
-                          bindings.Bind("L", older cursor))
+                        input, marker + text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
+                ))
+                |> Ui.bind (fun bindings ->
+                    if not busy then
+                        bindings.Bind(
+                            "F",
+                            fun () ->
+                                bindings.SelectedListIndex()
+                                |> Option.bind (fun index -> List.tryItem index candidates)
+                                |> Option.iter (fun (input, _) -> fork input ())
+                        )
 
-          if not busy && (selectedCandidate.IsSome || view.cursor.IsSome) then
-              yield
-                  renderActions
-                      frame
-                      [ for input, _ in Option.toList selectedCandidate do
-                            yield renderButton frame PanelButton.Fork "Fork" (fork input)
                         for cursor in Option.toList view.cursor do
-                            yield renderButton frame PanelButton.MoreResults "Older" (older cursor) ]
+                            bindings.Bind("L", older cursor))
 
-          yield
-              renderMenuHint
-                  frame
-                  (if busy then
-                       "Enter rewind · Esc cancel"
-                   else
-                       "↑↓ prompt · Enter rewind · f fork · Esc cancel"
-                       + (if view.cursor.IsSome then " · l older" else "")) ]
+            if not busy && (selectedCandidate.IsSome || view.cursor.IsSome) then
+                yield
+                    renderActions
+                        frame
+                        [ for input, _ in Option.toList selectedCandidate do
+                              yield renderButton frame PanelButton.Fork "Fork" (fork input)
+                          for cursor in Option.toList view.cursor do
+                              yield renderButton frame PanelButton.MoreResults "Older" (older cursor) ]
+
+            yield
+                renderMenuHint
+                    frame
+                    (if busy then
+                         "Enter rewind · Esc cancel"
+                     else
+                         "↑↓ prompt · Enter rewind · f fork · Esc cancel"
+                         + (if view.cursor.IsSome then " · l older" else ""))
+        }

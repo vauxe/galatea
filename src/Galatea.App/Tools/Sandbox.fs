@@ -126,6 +126,52 @@ module Sandbox =
                   "--" ] ]
         @ invocation
 
+    type private FilterInstruction =
+        | Label of string
+        | Statement of uint16 * uint32
+        | Branch of code: uint16 * value: uint32 * yes: string * no: string
+
+    let private assembleFilter instructions =
+        let labels = Collections.Generic.Dictionary<string, int>()
+        let mutable position = 0
+
+        for instruction in instructions do
+            match instruction with
+            | Label name -> labels.Add(name, position)
+            | _ -> position <- position + 1
+
+        let bytes = Array.zeroCreate<byte> (position * 8)
+        let count = position
+        position <- 0
+
+        let jump target =
+            let destination = labels[target]
+            let distance = destination - position - 1
+
+            if destination >= count || distance < 0 || distance > int Byte.MaxValue then
+                invalidOp $"Invalid seccomp jump to %s{target}."
+
+            byte distance
+
+        for instruction in instructions do
+            match instruction with
+            | Label _ -> ()
+            | _ ->
+                let code, yes, no, value =
+                    match instruction with
+                    | Statement(code, value) -> code, 0uy, 0uy, value
+                    | Branch(code, value, yes, no) -> code, jump yes, jump no, value
+                    | Label _ -> invalidOp "Labels do not emit instructions."
+
+                let offset = position * 8
+                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(offset), code)
+                bytes[offset + 2] <- yes
+                bytes[offset + 3] <- no
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset + 4), value)
+                position <- position + 1
+
+        bytes
+
     let private offlineFilter () =
         // seccomp_data supplies the audit architecture and syscall number before the syscall runs.
         let abi =
@@ -143,35 +189,35 @@ module Sandbox =
             let denied = 0x00050001u
             let allowed = 0x7FFF0000u
 
-            let instructions =
-                [| loadWord, 0uy, 0uy, 4u
-                   jumpEqual, 0uy, 13uy, architecture
-                   loadWord, 0uy, 0uy, 0u
-                   jumpAtLeast, 11uy, 0uy, 0x40000000u
-                   jumpEqual, 10uy, 0uy, 425u // io_uring_setup
-                   jumpEqual, 9uy, 0uy, 426u // io_uring_enter
-                   jumpEqual, 8uy, 0uy, 427u // io_uring_register
-                   jumpEqual, 0uy, 6uy, socket
-                   // Only allow socket families and protocols confined to the private network namespace.
-                   loadWord, 0uy, 0uy, 16u
-                   jumpEqual, 4uy, 0uy, 2u // AF_INET
-                   jumpEqual, 3uy, 0uy, 10u // AF_INET6
-                   jumpEqual, 0uy, 3uy, 16u // AF_NETLINK
-                   loadWord, 0uy, 0uy, 32u
-                   jumpEqual, 0uy, 1uy, 0u // NETLINK_ROUTE
-                   ret, 0uy, 0uy, allowed
-                   ret, 0uy, 0uy, denied |]
-
-            let bytes = Array.zeroCreate<byte> (instructions.Length * 8)
-
-            for index, (code, yes, no, value) in Array.indexed instructions do
-                let offset = index * 8
-                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(offset), code)
-                bytes[offset + 2] <- yes
-                bytes[offset + 3] <- no
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset + 4), value)
-
-            bytes)
+            assembleFilter
+                [ Statement(loadWord, 4u)
+                  Branch(jumpEqual, architecture, "syscall", "deny")
+                  Label "syscall"
+                  Statement(loadWord, 0u)
+                  Branch(jumpAtLeast, 0x40000000u, "deny", "uringSetup")
+                  Label "uringSetup"
+                  Branch(jumpEqual, 425u, "deny", "uringEnter")
+                  Label "uringEnter"
+                  Branch(jumpEqual, 426u, "deny", "uringRegister")
+                  Label "uringRegister"
+                  Branch(jumpEqual, 427u, "deny", "socket")
+                  Label "socket"
+                  Branch(jumpEqual, socket, "family", "allow")
+                  // Only allow socket families and protocols confined to the private network namespace.
+                  Label "family"
+                  Statement(loadWord, 16u)
+                  Branch(jumpEqual, 2u, "allow", "inet6")
+                  Label "inet6"
+                  Branch(jumpEqual, 10u, "allow", "netlink")
+                  Label "netlink"
+                  Branch(jumpEqual, 16u, "protocol", "deny")
+                  Label "protocol"
+                  Statement(loadWord, 32u)
+                  Branch(jumpEqual, 0u, "allow", "deny")
+                  Label "allow"
+                  Statement(ret, allowed)
+                  Label "deny"
+                  Statement(ret, denied) ])
 
     let internal seatbeltProfile (policy: SandboxPolicy) =
         let pathFilter kind (path: string) =

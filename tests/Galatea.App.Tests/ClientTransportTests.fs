@@ -120,7 +120,7 @@ let tests =
                               code = ProblemCode.InvalidRequest
                               text = "$.extra is not a known field" })
                         "unknown fields are rejected"
-                testCaseTask "bad frames drain to the next line without corrupting it"
+                testCaseTask "buffered invalid frames leave the next line intact"
                 <| fun () ->
                     task {
                         use input =
@@ -880,7 +880,7 @@ let tests =
                                                     let! awaited33 = lookup "without-ended" false
 
                                                     Expect.equal
-                                                        ((awaited33).GetProperty("entries").GetArrayLength())
+                                                        (awaited33.GetProperty("entries").GetArrayLength())
                                                         0
                                                         "default list visibility still excludes ended Sessions"
 
@@ -1034,7 +1034,7 @@ let tests =
 
                                                             let _, effects =
                                                                 ClientState.create root "draft"
-                                                                |> (ClientTransition.update) (
+                                                                |> (ClientTransition.update 0L) (
                                                                     ClientEvent.Act(
                                                                         ClientAction.OpenPanel PanelKind.Sessions
                                                                     )

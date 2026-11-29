@@ -13,25 +13,19 @@ open Galatea.App.ClientPresentationFixture
 open Galatea.Terminal
 
 let private item id kind text availability =
-    { id = id
-      kind = kind
-      label = "Agent"
-      tool = None
-      textContent = ClientText.ofString text
-      source = ClientItemSource.Record 1L
-      state = ItemState.Complete
-      call = None
-      turn = None
-
-      record = Some(RecordId.create ("record:" + id))
-      arguments = None
-      summary = None
-      parts = []
-      availability = availability
-      partCount = None
-      diff = None
-      fullText = Map.empty
-      metadata = None }
+    ({ id = id
+       label = "Agent"
+       textContent = ClientText.ofString text
+       source = ClientItemSource.Record 1L
+       state = ItemState.Complete
+       call = None
+       turn = None
+       record = Some(RecordId.create ("record:" + id))
+       parts = []
+       availability = availability
+       partCount = None
+       fullText = Map.empty
+       body = ClientItemBody.create kind text })
 
 let private waitUntil (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
     task {
@@ -65,12 +59,11 @@ let private withItemMenu source selected contextText code check =
         let initial = ClientState.create "/project" "draft"
         let conversation = ClientState.conversation initial |> ConversationItems.put source
 
-        let conversation =
-            { conversation with
-                session = Some "session" }
+        let conversation = (conversation |> ConversationState.bind ("session"))
 
         let panel =
             ClientPanel.create
+                (PanelId 0L)
                 initial.selected
                 (PanelState.Item
                     { ItemInspectionState.empty with
@@ -94,7 +87,7 @@ let private withItemMenu source selected contextText code check =
             seen.Enqueue action
 
             lock gate (fun () ->
-                let next, emitted = ClientTransition.update (ClientEvent.Act action) state
+                let next, emitted = ClientTransition.update 0L (ClientEvent.Act action) state
                 state <- next
 
                 for effect in emitted do
@@ -161,12 +154,13 @@ let tests =
                     task {
                         for fork in [ false; true ] do
                             let source =
-                                { item "input:display" ItemKind.User "original prompt" None with
-                                    record = Some(RecordId.create "retained-input")
-                                    metadata =
-                                        Some
-                                            { ItemMetadata.empty with
-                                                starts_turn = Some true } }
+                                ({ item "input:display" ItemKind.User "original prompt" None with
+                                    record = Some(RecordId.create "retained-input") }
+                                 |> ClientItem.metadata (
+                                     Some
+                                         { ItemMetadata.empty with
+                                             starts_turn = Some true }
+                                 ))
 
                             do!
                                 withItemMenu

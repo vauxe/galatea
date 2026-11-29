@@ -109,35 +109,39 @@ module internal ModelPickerPanel =
                     ))
 
 
-        [ if noProviders then
-              yield
-                  renderList
-                      frame
-                      [ "quick-setup",
-                        "Quick setup…",
-                        fun () -> renderDispatch frame (ClientAction.OpenPanel PanelKind.QuickSetup)
-                        if destination = ModelPickerDestination.DefaultOnly then
-                            "advanced",
-                            "Model limits & advanced…",
-                            fun () ->
-                                renderDispatch
-                                    frame
-                                    (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ]
-          else
-              yield modelList
+        PanelContent.build {
 
-          if editing then
-              let custom = ClientEditors.pageText panel PanelField.CustomModel ""
 
-              yield
-                  renderPageEntryAccept frame "Custom model ID" PanelField.CustomModel "" (fun () ->
-                      act (ModelPickerAction.ApplyProvider(customProvider, custom)))
+            if noProviders then
+                yield
+                    renderList
+                        frame
+                        [ "quick-setup",
+                          "Quick setup…",
+                          fun () -> renderDispatch frame (ClientAction.OpenPanel PanelKind.QuickSetup)
+                          if destination = ModelPickerDestination.DefaultOnly then
+                              "advanced",
+                              "Model limits & advanced…",
+                              fun () ->
+                                  renderDispatch
+                                      frame
+                                      (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ]
+            else
+                yield modelList
 
-          yield
-              renderMenuHint
-                  frame
-                  (match destination with
-                   | ModelPickerDestination.Interactive ->
-                       "↑↓ model · ←→ effort · Enter save default · s this session · Esc cancel"
-                   | ModelPickerDestination.SessionOnly -> "↑↓ model · ←→ effort · Enter apply to chat · Esc back"
-                   | ModelPickerDestination.DefaultOnly -> "↑↓ model · ←→ effort · Enter save default · Esc back") ]
+            if editing then
+                let custom = ClientEditors.pageText panel PanelField.CustomModel ""
+
+                yield
+                    renderPageEntryAccept frame "Custom model ID" PanelField.CustomModel "" (fun () ->
+                        act (ModelPickerAction.ApplyProvider(customProvider, custom)))
+
+            yield
+                renderMenuHint
+                    frame
+                    (match destination with
+                     | ModelPickerDestination.Interactive ->
+                         "↑↓ model · ←→ effort · Enter save default · s this session · Esc cancel"
+                     | ModelPickerDestination.SessionOnly -> "↑↓ model · ←→ effort · Enter apply to chat · Esc back"
+                     | ModelPickerDestination.DefaultOnly -> "↑↓ model · ←→ effort · Enter save default · Esc back")
+        }

@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open Galatea.Avatar
 open System
 open Galatea.Terminal
 
@@ -199,6 +198,30 @@ module TerminalTheme =
               RemovedBackground = removedBackground
               Hunk = accent }
 
+    let private lightStage struct (r: byte, g: byte, b: byte) =
+        let linear channel =
+            let value = float32 channel / 255.f
+
+            if value <= 0.04045f then
+                value / 12.92f
+            else
+                MathF.Pow((value + 0.055f) / 1.055f, 2.4f)
+
+        let rgb = Numerics.Vector3(linear r, linear g, linear b)
+
+        let root a b c =
+            MathF.Cbrt(Numerics.Vector3.Dot(rgb, Numerics.Vector3(a, b, c)))
+
+        let lms =
+            Numerics.Vector3(
+                root 0.4122214708f 0.5363325363f 0.0514459929f,
+                root 0.2119034982f 0.6806995451f 0.1073969566f,
+                root 0.0883024619f 0.2817188376f 0.6299787005f
+            )
+
+        Numerics.Vector3.Dot(lms, Numerics.Vector3(0.2104542553f, 0.7936177850f, -0.0040720468f))
+        >= 0.5f
+
     let stageColors (palette: TerminalPalette) =
         let backdrop =
             match palette.RecessedWell with
@@ -208,8 +231,7 @@ module TerminalTheme =
         let foreground =
             match palette.Foreground with
             | Rgb(r, g, b) -> struct (r, g, b)
-            | _ when (GlyphFitter.rgbWord backdrop |> GlyphFitter.unpackLab).X >= 0.5f ->
-                struct (0x10uy, 0x18uy, 0x1Buy)
+            | _ when lightStage backdrop -> struct (0x10uy, 0x18uy, 0x1Buy)
             | _ -> struct (0xE8uy, 0xF6uy, 0xF5uy)
 
         struct (backdrop, foreground)
@@ -351,14 +373,6 @@ module TerminalTheme =
                 foreground palette.Muted
 
         Ui.span text style
-
-    /// A subtly shaded surface for input, cards, and drawers.
-    let raised palette child =
-        Ui.paint (Style.Default |> Style.withBackground palette.Surface) child
-
-    /// An elevated surface for centered scrim modals and command palettes.
-    let floating palette child =
-        Ui.paint (Style.Default |> Style.withBackground palette.FloatingSurface) child
 
     /// The editor occupies the same footprint with or without focus.
     let composer child = Ui.paint Style.Default child

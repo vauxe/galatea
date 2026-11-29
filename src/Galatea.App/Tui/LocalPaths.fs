@@ -16,7 +16,7 @@ module internal LocalPaths =
 
     /// Relative paths under `directory` that contain `query` (case-insensitive), breadth-first and bounded.
     /// An unreadable directory contributes nothing.
-    let private findUnder (directory: string) (query: string) (cancellation: CancellationToken) =
+    let internal findUnder enumerate (directory: string) (query: string) (cancellation: CancellationToken) =
         let results = ResizeArray<string>()
         let pending = Collections.Generic.Queue<string>()
         let mutable visited = 0
@@ -31,20 +31,21 @@ module internal LocalPaths =
 
             let entries =
                 try
-                    Directory.EnumerateFileSystemEntries current
+                    enumerate current
+                    |> Seq.truncate (maximumVisited - visited)
                     |> Seq.map (fun entry ->
                         cancellation.ThrowIfCancellationRequested()
+                        visited <- visited + 1
                         entry)
-                    |> Seq.sort
                     |> Seq.toArray
+                    |> Array.sort
                 with
                 | :? IOException
                 | :? UnauthorizedAccessException -> [||]
 
             for entry in entries do
-                if visited < maximumVisited && results.Count < maximumResults then
+                if results.Count < maximumResults then
                     cancellation.ThrowIfCancellationRequested()
-                    visited <- visited + 1
                     let name = Path.GetFileName entry |> Option.ofObj |> Option.defaultValue ""
                     let isDirectory = Directory.Exists entry
                     let path = relative entry + (if isDirectory then "/" else "")
@@ -65,7 +66,7 @@ module internal LocalPaths =
         then
             []
         else
-            findUnder directory query cancellation
+            findUnder Directory.EnumerateFileSystemEntries directory query cancellation
 
 module internal PathPickerIO =
     let private home () =

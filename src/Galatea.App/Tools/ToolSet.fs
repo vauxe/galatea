@@ -11,6 +11,7 @@ open Galatea.App.Common
 type internal ToolSetOptions =
     {
         shell: Sandbox
+        allowUnsandboxed: unit -> bool
         shellEnvironment: Settings -> Set<string> * Set<string>
         mcpEnvironment: Set<string> -> string -> bool
         /// The `read` adapter with the host's image support.
@@ -35,6 +36,7 @@ type internal ToolSet =
               -> (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task)
               -> CancellationToken
               -> Task<Result<string list, string>>
+      refreshShell: (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) -> CancellationToken -> Task<unit>
       close: unit -> Task }
 
     member this.tools = (this.snapshot ()).tools
@@ -48,7 +50,9 @@ type internal ToolSet =
 
 module internal ToolSet =
     type private Active =
-        { snapshot: ToolSnapshot
+        { build: bool -> ToolSnapshot
+          allowUnsandboxed: bool
+          snapshot: ToolSnapshot
           mounts: Map<McpMountOptions, McpToolAdapters.Mount>
           notices: string list }
 
@@ -76,40 +80,46 @@ module internal ToolSet =
 
         let web = WebFetchTool.create options.webRedirectDecision
 
-        let shell =
-            ShellTool.create options.shell options.shellEnvironment (ShellAccess.Workspace NetworkAccess.Offline)
+        let scopedShell =
+            ShellTool.create options.shell options.shellEnvironment options.allowUnsandboxed
 
-        let offline =
-            ShellTool.create options.shell options.shellEnvironment ShellAccess.ReadOnly
+        let offline = scopedShell ShellAccess.ReadOnly
+        let writable = scopedShell ShellAccess.ChildWorkspace
 
-        let writable =
-            ShellTool.create options.shell options.shellEnvironment ShellAccess.ChildWorkspace
+        let build skills external offered =
+            let shell =
+                ShellTool.createWithPolicy
+                    offered
+                    options.shell
+                    options.shellEnvironment
+                    options.allowUnsandboxed
+                    (ShellAccess.Workspace NetworkAccess.Offline)
 
-        let build skill external =
-            let skills = [ skill ]
             let tools = files @ [ web; shell ] @ skills @ external
 
-            match
-                (tools |> List.map _.spec) @ Host.BuiltInTools
-                |> List.countBy _.name
-                |> List.tryFind (fun (_, count) -> count > 1)
-            with
-            | Some(name, _) -> Error $"Two tools are named %s{name}."
-            | None ->
-                let decorate adapter =
-                    { adapter with
-                        run =
-                            fun context arguments cancellation ->
-                                (HookRunner.decorate (options.hooks ()) adapter).run context arguments cancellation }
+            let decorate adapter =
+                { adapter with
+                    run =
+                        fun context arguments cancellation ->
+                            (HookRunner.decorate (options.hooks ()) adapter).run context arguments cancellation }
 
-                Ok
-                    { tools = List.map decorate tools
-                      planTools = readers @ [ web; offline ] @ skills @ external
-                      childTools = readers @ [ offline ] @ skills
-                      writableChildTools = files @ [ writable ] @ skills }
+            { tools = List.map decorate tools
+              planTools = readers @ [ web; offline ] @ skills @ external
+              childTools = readers @ [ offline ] @ skills
+              writableChildTools = files @ [ writable ] @ skills }
+
+        let validate next =
+            (next.snapshot.tools |> List.map _.spec) @ Host.BuiltInTools
+            |> List.countBy _.name
+            |> List.tryFind (fun (_, count) -> count > 1)
+            |> function
+                | Some(name, _) -> Error $"Two tools are named %s{name}."
+                | None -> Ok next
 
         let mutable active =
-            { snapshot =
+            { build = build [] []
+              allowUnsandboxed = false
+              snapshot =
                 { tools = []
                   planTools = []
                   childTools = []
@@ -182,11 +192,17 @@ module internal ToolSet =
                                             (mounts |> List.map (fst >> _.prefix))
                                             options.skillDirectories
                                         |> Result.bind (fun (skill, skillNotices) ->
-                                            build skill (mounts |> List.rev |> List.collect (snd >> _.tools))
-                                            |> Result.map (fun snapshot ->
-                                                { snapshot = snapshot
+                                            let rebuild =
+                                                build [ skill ] (mounts |> List.rev |> List.collect (snd >> _.tools))
+
+                                            let offered = options.allowUnsandboxed ()
+
+                                            validate
+                                                { snapshot = rebuild offered
+                                                  allowUnsandboxed = offered
+                                                  build = rebuild
                                                   mounts = Map.ofList mounts
-                                                  notices = skillNotices @ mcpNotices }))
+                                                  notices = skillNotices @ mcpNotices })
                             }
 
                         let! outcome =
@@ -240,6 +256,24 @@ module internal ToolSet =
                     }
             )
 
+        let refreshShell (publish: ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) cancellation =
+            reloadGate.Run(
+                cancellation,
+                fun _ ->
+                    task {
+                        let previous = read ()
+                        let offered = options.allowUnsandboxed ()
+
+                        if offered <> previous.allowUnsandboxed then
+                            let next =
+                                { previous with
+                                    snapshot = previous.build offered
+                                    allowUnsandboxed = offered }
+
+                            do! publish [] next.snapshot (fun () -> Volatile.Write(&active, next))
+                    }
+            )
+
         let closing =
             lazy
                 (task {
@@ -284,5 +318,6 @@ module internal ToolSet =
                           getNotices = fun () -> (read ()).notices
                           fileTracker = tracker
                           reload = reload
+                          refreshShell = refreshShell
                           close = fun () -> closing.Value }
         }

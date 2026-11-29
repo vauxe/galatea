@@ -41,7 +41,7 @@ module Scene =
         let mutable anyMorph = false
 
         for m in 0 .. model.Morphs.Length - 1 do
-            if weights[m] > 0.f && model.Morphs[m].Offsets.Length > 0 then
+            if weights[m] > 0.f && (Morph.vertices model.Morphs[m]).Length > 0 then
                 anyMorph <- true
 
         let morphMap =
@@ -54,7 +54,7 @@ module Scene =
                     let w = weights[m]
 
                     if w > 0.f then
-                        for i, delta in model.Morphs[m].Offsets do
+                        for i, delta in (Morph.vertices model.Morphs[m]) do
                             match d.TryGetValue i with
                             | true, cur -> d[i] <- cur + delta * w
                             | _ -> d[i] <- model.Vertices[i].Position + delta * w

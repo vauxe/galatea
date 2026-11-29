@@ -59,6 +59,7 @@ module internal ConfigForms =
 
     let emptyPermissions =
         { mode = None
+          allow_unsandboxed = None
           allow = None
           ask = None
           deny = None }
@@ -121,7 +122,10 @@ module internal ConfigForms =
               text (modelField ModelField.ContextWindow) "Context window"
               text (modelField ModelField.MaxTokens) "Max output tokens" ]
         | SettingsDetail.TokenBudget -> [ text DetailFieldId.TokenBudget "Total token limit" ]
-        | SettingsDetail.Rules _ -> [ multiline DetailFieldId.Rules "Rules · one per line" ]
+        | SettingsDetail.Rules group ->
+            [ multiline DetailFieldId.Rules "Rules · one per line"
+              if group = RuleGroup.Allow then
+                  toggle DetailFieldId.AllowUnsandboxed "Allow unsandboxed commands" ]
         | SettingsDetail.Shell -> [ multiline DetailFieldId.ShellPassEnv "Environment names · one per line" ]
         | SettingsDetail.Mount _ ->
             [ text (mount MountField.Prefix) "Prefix"
@@ -208,7 +212,13 @@ module internal ConfigForms =
               modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
               modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number) ]
         | SettingsDetail.Rules group, Some config ->
-            [ DetailFieldId.Rules, (config.permissions |> Option.bind (rules group) |> listText) ]
+            [ DetailFieldId.Rules, (config.permissions |> Option.bind (rules group) |> listText)
+              if group = RuleGroup.Allow then
+                  DetailFieldId.AllowUnsandboxed,
+                  (config.permissions
+                   |> Option.bind _.allow_unsandboxed
+                   |> Option.defaultValue true
+                   |> boolText) ]
         | SettingsDetail.Shell, Some config ->
             [ DetailFieldId.ShellPassEnv, (config.shell |> Option.bind _.pass_env |> listText) ]
         | SettingsDetail.Mount index, Some config ->
@@ -388,12 +398,24 @@ module internal ConfigForms =
             model config read
             |> Result.map (fun dto -> [ modelSection classifier (Some dto) ])
         | SettingsDetail.Rules group ->
+            let current = defaultArg config.permissions emptyPermissions
+            let updated = setRules group (Some(entries (read DetailFieldId.Rules))) current
+
+            let policy =
+                if group = RuleGroup.Allow then
+                    let enabled = read DetailFieldId.AllowUnsandboxed = "true"
+
+                    if enabled = defaultArg current.allow_unsandboxed true then
+                        current.allow_unsandboxed
+                    else
+                        Some enabled
+                else
+                    current.allow_unsandboxed
+
             single
                 ConfigurationSection.Permissions
-                (setRules
-                    group
-                    (Some(entries (read DetailFieldId.Rules)))
-                    (defaultArg config.permissions emptyPermissions))
+                { updated with
+                    allow_unsandboxed = policy }
         | SettingsDetail.Shell ->
             single ConfigurationSection.Shell { pass_env = Some(entries (read DetailFieldId.ShellPassEnv)) }
         | SettingsDetail.Mount index ->

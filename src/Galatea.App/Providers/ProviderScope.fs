@@ -90,8 +90,8 @@ module internal Credentials =
 
 module internal ImageFiles =
     /// Reads each image the request may present once. An unreadable file becomes a note when rendered.
-    let load (files: SessionId -> FileRef -> byte array) model (request: ModelRequest) : Images =
-        Blocks.references model request
+    let load (files: SessionId -> FileRef -> byte array) (request: ModelRequest) : Images =
+        Blocks.references request
         |> List.map (fun (session, file) ->
             let loaded =
                 try
@@ -123,100 +123,109 @@ type internal RegistrationSources
                     sources.Add(path, value)
                     Ok value)
 
-type ProviderScope
-    internal
-    (configuration: ProviderConfiguration, files: SessionId -> FileRef -> byte array, sources: RegistrationSources) =
-    let authorize (cancellation: CancellationToken) : Task<Result<(string * string) list, ProviderError>> =
-        match configuration.auth with
-        | ProviderAuth.ChatGptAuthFile path ->
-            match sources.Get path with
-            | Error error -> Task.FromResult(Error error)
-            | Ok source ->
-                task {
-                    let! headers = source.authorize cancellation
-                    return headers |> Result.mapError (fun (error, _) -> { error with started = false })
-                }
-        | ProviderAuth.ApiKeyEnv name ->
-            match Environment.GetEnvironmentVariable name with
-            | NonNull key when not (String.IsNullOrWhiteSpace key) ->
-                Task.FromResult(Ok(Credentials.apiKeyHeaders configuration.kind key))
-            | _ -> Task.FromResult(Error(Credentials.missingKey name))
-
-    /// The imperative shell of one request: credentials, image files, transport, and delta delivery.
-    let native
-        dialect
-        model
-        (request: ModelRequest)
-        (onDelta: bool -> string -> unit)
-        (cancellation: CancellationToken)
+module ProviderScope =
+    let internal createWithSources
+        (configuration: ProviderConfiguration)
+        (files: SessionId -> FileRef -> byte array)
+        (sources: RegistrationSources)
         =
-        task {
-            // Owned by this request: the decoder state the transport's events advance.
-            let state = ref (Exchange.initial dialect)
+        let authorize (cancellation: CancellationToken) : Task<Result<(string * string) list, ProviderError>> =
+            match configuration.auth with
+            | ProviderAuth.ChatGptAuthFile path ->
+                match sources.Get path with
+                | Error error -> Task.FromResult(Error error)
+                | Ok source ->
+                    task {
+                        let! headers = source.authorize cancellation
+                        return headers |> Result.mapError (fun (error, _) -> { error with started = false })
+                    }
+            | ProviderAuth.ApiKeyEnv name ->
+                match Environment.GetEnvironmentVariable name with
+                | NonNull key when not (String.IsNullOrWhiteSpace key) ->
+                    Task.FromResult(Ok(Credentials.apiKeyHeaders configuration.kind key))
+                | _ -> Task.FromResult(Error(Credentials.missingKey name))
 
-            let onEvent event =
-                match Exchange.step model state.Value event with
-                | Ok(next, deltas) ->
-                    state.Value <- next
+        /// The imperative shell of one request: credentials, image files, transport, and delta delivery.
+        let native
+            dialect
+            model
+            (request: ModelRequest)
+            (onDelta: bool -> string -> unit)
+            (cancellation: CancellationToken)
+            =
+            task {
+                // Owned by this request: the decoder state the transport's events advance.
+                let state = ref (Exchange.initial dialect)
 
-                    for delta in deltas do
-                        onDelta delta.reasoning delta.text
+                let onEvent event =
+                    match Exchange.step model state.Value event with
+                    | Ok(next, deltas) ->
+                        state.Value <- next
 
-                    if Exchange.isTerminal next.decoder then
-                        Next.Stop
-                    else
-                        Next.Continue
-                | Error(next, failure) ->
-                    state.Value <- next
-                    Next.Fail failure
+                        for delta in deltas do
+                            onDelta delta.reasoning delta.text
 
-            try
-                cancellation.ThrowIfCancellationRequested()
+                        if Exchange.isTerminal next.decoder then
+                            Next.Stop
+                        else
+                            Next.Continue
+                    | Error(next, failure) ->
+                        state.Value <- next
+                        Next.Fail failure
 
-                match! authorize cancellation with
-                | Error error -> return Error error
-                | Ok headers ->
-                    let images = ImageFiles.load files model request
+                try
+                    cancellation.ThrowIfCancellationRequested()
 
-                    let render =
-                        match dialect with
-                        | ProviderDialect.Responses -> ResponsesDialect.render
-                        | ProviderDialect.Messages -> MessagesDialect.render
-                        | ProviderDialect.Chat -> ChatDialect.render
+                    match! authorize cancellation with
+                    | Error error -> return Error error
+                    | Ok headers ->
+                        let images = ImageFiles.load files request
 
-                    let! transported =
-                        ProviderHttpStream.read
-                            model
-                            (RequestModel.endpoint model (ProviderDialect.path dialect))
-                            headers
-                            (render model images request)
-                            onEvent
-                            cancellation
+                        let render =
+                            match dialect with
+                            | ProviderDialect.Responses -> ResponsesDialect.render
+                            | ProviderDialect.Messages -> MessagesDialect.render
+                            | ProviderDialect.Chat -> ChatDialect.render
 
+                        let! transported =
+                            ProviderHttpStream.read
+                                model
+                                (RequestModel.endpoint model (ProviderDialect.path dialect))
+                                headers
+                                (render model images request)
+                                onEvent
+                                cancellation
+
+                        return
+                            transported
+                            |> Result.bind (fun () -> Exchange.finish model state.Value.decoder)
+                            |> Result.mapError (Fault.toProviderError state.Value.generated)
+                with
+                | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                    return raise (OperationCanceledException cancellation)
+                | ProviderErrors.Failure(error, _) ->
                     return
-                        transported
-                        |> Result.bind (fun () -> Exchange.finish model state.Value.decoder)
-                        |> Result.mapError (Fault.toProviderError state.Value.generated)
-            with
-            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
-                return raise (OperationCanceledException cancellation)
-            | TransportFailure.Recognized failure -> return Error(Fault.toProviderError state.Value.generated failure)
-        }
+                        Error
+                            { error with
+                                started = state.Value.generated }
+                | TransportFailure.Recognized failure ->
+                    return Error(Fault.toProviderError state.Value.generated failure)
+            }
 
-    let stream
-        (settings: Settings)
-        (request: ModelRequest)
-        (onDelta: bool -> string -> unit)
-        (cancellation: CancellationToken)
-        =
-        let model = RequestModel.resolve configuration settings
+        let stream
+            (settings: Settings)
+            (request: ModelRequest)
+            (onDelta: bool -> string -> unit)
+            (cancellation: CancellationToken)
+            =
+            let model = RequestModel.resolve configuration settings
 
-        native (ProviderKinds.dialect configuration.kind) model request onDelta cancellation
+            native (ProviderKinds.dialect configuration.kind) model request onDelta cancellation
 
-    internal new(configuration, files, createSource) =
-        ProviderScope(configuration, files, RegistrationSources createSource)
+        fun settings -> { stream = stream settings }
 
-    new(configuration, files) = ProviderScope(configuration, files, RegistrationSources ChatGptAuth.createSource)
+    let internal createWithSource configuration files createSource =
+        createWithSources configuration files (RegistrationSources createSource)
 
-    /// The adapter for one Session's settings; `settings.model` and `settings.effort` select the model.
-    member _.Adapter(settings: Settings) : ModelAdapter = { stream = stream settings }
+    let create configuration files =
+        createWithSource configuration files ChatGptAuth.createSource

@@ -19,10 +19,11 @@ module internal TranscriptMarkdown =
 
         let numbered =
             gutters
-            |> Array.choose (fun gutter ->
+            |> Array.mapi (fun index gutter -> index, gutter)
+            |> Array.choose (fun (index, gutter) ->
                 if gutter.Success then
                     match Int64.TryParse gutter.Groups[1].Value with
-                    | true, number -> Some(number, gutter.Groups[2].Value.Trim())
+                    | true, number -> Some(number - int64 index, gutter.Groups[2].Value.Trim())
                     | _ -> None
                 else
                     None)
@@ -30,12 +31,10 @@ module internal TranscriptMarkdown =
         let consistent =
             numbered.Length = (lines |> Array.filter (String.IsNullOrWhiteSpace >> not) |> Array.length)
             && match Array.tryHead numbered with
-               | Some(_, separator) ->
+               | Some(offset, separator) ->
                    (separator <> "|" || numbered.Length > 1)
-                   && numbered |> Array.forall (fun (_, next) -> next = separator)
                    && numbered
-                      |> Array.pairwise
-                      |> Array.forall (fun ((first, _), (next, _)) -> first < next)
+                      |> Array.forall (fun (nextOffset, next) -> next = separator && nextOffset = offset)
                | None -> false
 
         gutters |> Array.map (fun gutter -> if consistent then gutter.Length else 0)
@@ -289,6 +288,7 @@ module internal TranscriptMarkdown =
                              sourceEnd = finish
                              emphasis = InlineStyle.None
                              token = Plain
+                             role = CellRole.Source
                              link = "" }
                else
                    yield
@@ -299,6 +299,7 @@ module internal TranscriptMarkdown =
                          sourceEnd = finish
                          emphasis = InlineStyle.None
                          token = Plain
+                         role = CellRole.Source
                          link = "" } |]
 
     /// Cells of a code line with the token of each character.
@@ -653,6 +654,7 @@ module internal TranscriptMarkdown =
                           sourceEnd = absolute + element.Length
                           emphasis = markup.styles[absolute]
                           token = Plain
+                          role = CellRole.Source
                           link = markup.links[absolute] }
 
                 index <- index + element.Length
@@ -668,7 +670,13 @@ module internal TranscriptMarkdown =
                 source[i] = '\n'
                 || (source[i] = '\r' && (i + 1 = source.Length || source[i + 1] <> '\n'))
             then
-                lines.Add(source.Substring(start, i - start), start, true)
+                let ending =
+                    if source[i] = '\n' && i > start && source[i - 1] = '\r' then
+                        i - 1
+                    else
+                        i
+
+                lines.Add(source.Substring(start, ending - start), start, true)
                 start <- i + 1
 
         lines.Add(source.Substring(start), start, false)
@@ -702,6 +710,7 @@ module internal TranscriptMarkdown =
                          sourceEnd = -1
                          emphasis = InlineStyle.None
                          token = Plain
+                         role = CellRole.Source
                          link = "" }
 
                if column + 1 < widths.Length then
@@ -714,6 +723,7 @@ module internal TranscriptMarkdown =
                              sourceEnd = -1
                              emphasis = InlineStyle.None
                              token = Plain
+                             role = CellRole.Source
                              link = "" } |]
 
     type private TablePart =
@@ -773,6 +783,7 @@ module internal TranscriptMarkdown =
               sourceEnd = -1
               emphasis = InlineStyle.None
               token = Plain
+              role = CellRole.Source
               link = "" }
 
         [| for column = 0 to row.columns.Length - 1 do
@@ -1300,22 +1311,17 @@ module internal TranscriptMarkdown =
 
     let prepareEntry previous (entry: TranscriptEntry) =
         if entry.kind = UserMessage || entry.kind = Shell then
-            let lines = entry.text.Split('\n')
-            let mutable offset = 0
-
             let tail =
-                lines
-                |> Array.mapi (fun index line ->
-                    let start = offset
-                    offset <- offset + line.Length + 1
-
+                splitLines entry.text
+                |> List.map (fun (line, start, hardBreak) ->
                     { cells = clusters line start
-                      breakAfter = index < lines.Length - 1
+                      breakAfter = hardBreak
                       horizontal = false
                       style = Prose
                       lineStart = start
                       lineEnd = start + line.Length
                       tableSubRow = None })
+                |> List.toArray
 
             { prefixEnd = 0
               finalized = []

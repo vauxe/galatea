@@ -77,22 +77,18 @@ type internal FileTracker() =
         | None -> Ok None
         | Some _ when not (File.Exists canonicalPath) -> Error deleted
         | Some fingerprint ->
-            try
-                let current =
-                    BoundedIO.readFile FileTracker.maximumTextBytes "text file" canonicalPath
-
+            BoundedIO.tryFile (fun () -> BoundedIO.readFile FileTracker.maximumTextBytes "text file" canonicalPath)
+            |> Result.mapError (fun failure ->
+                match failure with
+                | :? IOException when not (File.Exists canonicalPath) -> deleted
+                | _ -> $"%s{canonicalPath}: %s{failure.Message}")
+            |> Result.bind (fun current ->
                 let hash = SHA256.HashData current
 
                 if CryptographicOperations.FixedTimeEquals(hash.AsSpan(), fingerprint.AsSpan()) then
                     Ok(Some current)
                 else
-                    Error changed
-            with
-            | :? IOException when not (File.Exists canonicalPath) -> Error deleted
-            | :? InvalidDataException as failure -> Error $"%s{canonicalPath}: %s{failure.Message}"
-            | :? IOException as failure -> Error $"%s{canonicalPath}: %s{failure.Message}"
-            | :? NotSupportedException as failure -> Error $"%s{canonicalPath}: %s{failure.Message}"
-            | :? UnauthorizedAccessException as failure -> Error $"%s{canonicalPath}: %s{failure.Message}"
+                    Error changed)
 
     member _.WithPathLock(canonicalPath: string, work: unit -> 'T, ?cancellation: CancellationToken) =
         task {

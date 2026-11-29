@@ -24,3 +24,15 @@ module ContentDigest =
         SHA256.HashData bytes |> Convert.ToHexStringLower |> ContentDigest
 
     let toText (ContentDigest value) = value
+
+module internal TextBoundary =
+    let prefix limit (text: string) =
+        let length = min limit text.Length
+
+        let length =
+            if length > 0 && Char.IsHighSurrogate text[length - 1] then
+                length - 1
+            else
+                length
+
+        text.Substring(0, length)

@@ -112,60 +112,65 @@ module internal HistorySearchPanel =
         let search cursor =
             dispatch (ClientAction.SearchHistory cursor)
 
-        [ yield
-              Ui.horizontal
-                  [ renderPageEntryAccept frame "Find in conversation" PanelField.Query queryText (fun () ->
-                        search None)
-                    |> Ui.fillWidth
-                    renderHintButton
-                        frame.palette
-                        (PanelControlKey.button panel.name PanelButton.Submit)
-                        "Search"
-                        (fun () -> search None) ]
-              |> Ui.fixedHeight 1
+        PanelContent.build {
 
-          if page |> Option.exists (fun page -> page.entries.IsEmpty && page.cursor.IsSome) then
-              yield (text "Search incomplete. Continue to search older history.")
+            yield
+                Ui.horizontal
+                    [ renderPageEntryAccept frame "Find in conversation" PanelField.Query queryText (fun () ->
+                          search None)
+                      |> Ui.fillWidth
+                      renderHintButton
+                          frame.palette
+                          (PanelControlKey.button panel.name PanelButton.Submit)
+                          "Search"
+                          (fun () -> search None) ]
+                |> Ui.fixedHeight 1
 
-          let entries = page |> Option.map _.entries |> Option.defaultValue []
+            if page |> Option.exists (fun page -> page.entries.IsEmpty && page.cursor.IsSome) then
+                yield (text "Search incomplete. Continue to search older history.")
 
-          match page with
-          | None ->
-              yield
-                  (mutedNote
-                      frame
-                      (if panel.request.IsSome then
-                           "Searching conversation…"
-                       else
-                           "Type a keyword and press Enter to search."))
-          | Some _ when entries.IsEmpty -> yield (mutedNote frame "No matching messages.")
-          | Some _ ->
-              yield
-                  (list (
-                      entries
-                      |> List.map (fun result ->
-                          let excerpt = Regex.Replace(result.text, @"\s+", " ").Trim()
+            let entries = page |> Option.map _.entries |> Option.defaultValue []
 
-                          let rowLabel =
-                              if excerpt = "" then
-                                  safeDisplay result.label
-                              else
-                                  safeDisplay result.label + " · " + safeDisplay excerpt
+            match page with
+            | None ->
+                yield
+                    (mutedNote
+                        frame
+                        (if panel.request.IsSome then
+                             "Searching conversation…"
+                         else
+                             "Type a keyword and press Enter to search."))
+            | Some _ when entries.IsEmpty -> yield (mutedNote frame "No matching messages.")
+            | Some _ ->
+                yield
+                    (list (
+                        entries
+                        |> List.map (fun result ->
+                            let excerpt = Regex.Replace(result.text, @"\s+", " ").Trim()
 
-                          result.id,
-                          rowLabel,
-                          fun () ->
-                              match result.record with
-                              | Some record ->
-                                  dispatch (ClientAction.RevealSearchResult(HistoryTarget.displayed record result.id))
-                              | None ->
-                                  dispatch (ClientAction.Notice "The full message for this result is unavailable."))
-                  ))
+                            let rowLabel =
+                                if excerpt = "" then
+                                    safeDisplay result.label
+                                else
+                                    safeDisplay result.label + " · " + safeDisplay excerpt
 
-              for cursor in page |> Option.bind _.cursor |> Option.toList do
-                  yield (button PanelButton.MoreResults "More results" (fun () -> search (Some cursor)))
+                            result.id,
+                            rowLabel,
+                            fun () ->
+                                match result.record with
+                                | Some record ->
+                                    dispatch (
+                                        ClientAction.RevealSearchResult(HistoryTarget.displayed record result.id)
+                                    )
+                                | None ->
+                                    dispatch (ClientAction.Notice "The full message for this result is unavailable."))
+                    ))
 
-          yield renderMenuHint frame "↑↓ select · Enter open · Esc close" ]
+                for cursor in page |> Option.bind _.cursor |> Option.toList do
+                    yield (button PanelButton.MoreResults "More results" (fun () -> search (Some cursor)))
+
+            yield renderMenuHint frame "↑↓ select · Enter open · Esc close"
+        }
 
 module internal PromptHistoryPanel =
     let view (frame: PanelRenderFrame) =
@@ -228,16 +233,20 @@ module internal PromptHistoryPanel =
                 |> Ui.bind TerminalKeys.configureControl
                 |> Ui.fixedHeight (min prompts.Length (max 1 (min 6 (frame.height - 2))))
 
-        [ Ui.horizontal
-              [ filter |> Ui.fillWidth
-                if prompts.Length > 0 then
-                    renderHintButton
-                        frame.palette
-                        (PanelControlKey.button panel.name PanelButton.Submit)
-                        "Use"
-                        (fun () -> usePrompt None) ]
-          results
-          renderMenuHint frame "↑↓ select · Enter use · Esc cancel" ]
+        PanelContent.build {
+
+            Ui.horizontal
+                [ filter |> Ui.fillWidth
+                  if prompts.Length > 0 then
+                      renderHintButton
+                          frame.palette
+                          (PanelControlKey.button panel.name PanelButton.Submit)
+                          "Use"
+                          (fun () -> usePrompt None) ]
+
+            results
+            renderMenuHint frame "↑↓ select · Enter use · Esc cancel"
+        }
 
 module internal ToolsPanel =
     let view (frame: PanelRenderFrame) =
@@ -291,44 +300,45 @@ module internal ToolsPanel =
                     for cursor in Option.toList view.cursor do
                         bindings.Bind("M", fun () -> dispatch (ClientAction.RefreshCapabilities(query, Some cursor)))
 
-        [
+        PanelContent.build {
 
-          if entries.IsEmpty then
-              let notice =
-                  match capabilities with
-                  | Some { notice = Some text } -> text
-                  | Some { status = CapabilityStatus.Ready } -> "No tools match this search."
-                  | _ -> "Loading tools…"
+            if entries.IsEmpty then
+                let notice =
+                    match capabilities with
+                    | Some { notice = Some text } -> text
+                    | Some { status = CapabilityStatus.Ready } -> "No tools match this search."
+                    | _ -> "Loading tools…"
 
-              yield renderMenuHint frame notice
-          else
-              yield
-                  entries
-                  |> List.map (fun item ->
-                      let marker = if allowed.Contains item.name then "[✓] " else "[ ] "
+                yield renderInlineHint frame notice
+            else
+                yield
+                    entries
+                    |> List.map (fun item ->
+                        let marker = if allowed.Contains item.name then "[✓] " else "[ ] "
 
-                      item.name,
-                      marker + item.name,
-                      fun () ->
-                          if canToggle then
-                              dispatch (ClientAction.ToggleTool item.name))
-                  |> renderListNamed frame PanelListSlot.Capabilities
-                  |> Ui.bind (fun bindings ->
-                      configureList bindings
+                        item.name,
+                        marker + item.name,
+                        fun () ->
+                            if canToggle then
+                                dispatch (ClientAction.ToggleTool item.name))
+                    |> renderListNamed frame PanelListSlot.Capabilities
+                    |> Ui.bind (fun bindings ->
+                        configureList bindings
 
-                      bindings.TryFind(KeyPress.Of Key.Enter)
-                      |> Option.iter (TerminalKeys.bindPress bindings (KeyPress.Of Key.Space)))
+                        bindings.TryFind(KeyPress.Of Key.Enter)
+                        |> Option.iter (TerminalKeys.bindPress bindings (KeyPress.Of Key.Space)))
 
-              for item in Option.toList selected do
-                  yield renderMenuHint frame item.description
+                for item in Option.toList selected do
+                    yield renderInlineHint frame item.description
 
-              for view in Option.toList capabilities do
-                  for notice in Option.toList view.notice do
-                      yield renderMenuHint frame notice
+                for view in Option.toList capabilities do
+                    for notice in Option.toList view.notice do
+                        yield renderInlineHint frame notice
 
-          if entries.IsEmpty then
-              yield renderListNamed frame PanelListSlot.Capabilities [] |> Ui.bind configureList
+            if entries.IsEmpty then
+                yield renderListNamed frame PanelListSlot.Capabilities [] |> Ui.bind configureList
 
-              yield renderButton frame PanelButton.RefreshCapabilities "Refresh" refresh
+                yield renderButton frame PanelButton.RefreshCapabilities "Refresh" refresh
 
-          yield renderMenuHint frame "↑↓ choose · Space/Enter toggle · / filter · r refresh · Esc close" ]
+            yield renderMenuHint frame "↑↓ choose · Space/Enter toggle · / filter · r refresh · Esc close"
+        }

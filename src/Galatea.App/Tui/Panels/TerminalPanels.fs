@@ -7,38 +7,7 @@ open Galatea.Protocol
 open PanelControls
 
 module internal TerminalPanels =
-    let rec private listRange (view: UiViewState) width (element: Element) =
-        match element.Node with
-        | ListBox spec ->
-            let rows = UiMeasure.height element width
-
-            if spec.Items.Length > rows then
-                let top = view.ListTop(element.Key, spec, rows)
-                Some(sprintf "%d–%d/%d" (top + 1) (min spec.Items.Length (top + rows)) spec.Items.Length)
-            else
-                None
-        | Stack(_, children)
-        | Flow children -> children |> List.tryPick (listRange view width)
-        | Padded(left, right, _, _, child) -> listRange view (max 1 (width - left - right)) child
-        | Painted(_, child)
-        | Bordered(_, child)
-        | Scroll child -> listRange view width child
-        | _ -> None
-
-    let rec private selectedEditors (element: Element) =
-        match element.Node with
-        | Edit spec when spec.Editor.HasSelection -> [ element.Key, spec.Editor.SelectedText ]
-        | Stack(_, children)
-        | Flow children -> List.collect selectedEditors children
-        | Padded(_, _, _, _, child)
-        | Bordered(_, child)
-        | Painted(_, child)
-        | FrostedScrim(_, _, child)
-        | Scroll child
-        | Placed(_, _, child) -> selectedEditors child
-        | _ -> []
-
-    let render dispatch palette terminalLink state (panel: ClientPanel) width height currentReader prepareReader =
+    let prepare dispatch palette terminalLink state (panel: ClientPanel) width height =
         let bodyWidth =
             if panel.name = PanelKind.Reference then
                 width
@@ -47,25 +16,12 @@ module internal TerminalPanels =
 
         let bodyHeight = max 1 (height - 2)
 
-        let mutable readerSelections = []
-
-        let prepareReader key (reader: TranscriptState) =
-            prepareReader key reader
-
-            match key with
-            | ReaderKey.Panel(_, kind, slot) when reader.Selection.IsSome && reader.SelectedText <> "" ->
-                let control = PanelControlKey.display kind slot
-                readerSelections <- (control, ClientAction.CopySelection key) :: readerSelections
-            | _ -> ()
-
         let frame =
             { state = state
               panel = panel
               terminalLink = terminalLink
               width = bodyWidth
               height = bodyHeight
-              prepareReader = prepareReader
-              currentReader = currentReader
               dispatch = dispatch
               palette = palette }
 
@@ -73,6 +29,45 @@ module internal TerminalPanels =
             { frame with
                 width = width
                 height = height }
+
+        let content =
+            match panel.state with
+            | PanelState.QuickSetup(settings, dialect) ->
+                DetailPanels.quickSetup frame settings dialect |> PanelContent.elements
+            | PanelState.Reference _ -> ReferencePanel.view frame |> PanelContent.elements
+            | PanelState.Question question -> QuestionPanel.view frame question
+            | PanelState.Item _
+            | PanelState.Diagnostics _ -> ItemPanel.view frame
+            | PanelState.Notice -> NoticePanel.view frame
+            | PanelState.Status -> StatusPanel.view frame |> PanelContent.elements
+            | PanelState.Context breakdown -> ContextPanel.view frame breakdown
+            | PanelState.Btw(question, answer) ->
+                PanelContent.elements
+                    [ yield Ui.wrapped (DisplayText.sanitize true None question)
+                      for text in Option.toList answer -> Ui.wrapped (DisplayText.sanitize true None text) ]
+            | PanelState.Help -> PanelContent.empty
+            | PanelState.Rename -> RenamePanel.view frame
+            | PanelState.Sessions browser -> SessionsPanel.view frame browser
+            | PanelState.Search page -> HistorySearchPanel.view frame page
+            | PanelState.PromptHistory -> PromptHistoryPanel.view frame
+            | PanelState.Settings settings -> SettingsPanel.view frame settings
+            | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
+            | PanelState.Channels browser -> ChannelPanels.browser frame browser
+            | PanelState.ChannelDetail detail -> ChannelPanels.detail frame detail
+            | PanelState.Profiles names -> DetailPanels.profiles frame names
+            | PanelState.ProfileDetail detail -> DetailPanels.profile frame detail
+            | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
+            | PanelState.Rewind -> RewindPanel.view frame
+            | PanelState.Close -> ClosePanel.view frame
+            | PanelState.Leave -> LeavePanel.view frame
+            | PanelState.Call id -> CallPanel.view frame id
+            | PanelState.ModelPicker(destination, _, _, customProvider) ->
+                ModelPickerPanel.view frame destination customProvider
+            | PanelState.Tools -> ToolsPanel.view frame
+
+        let view =
+            { title = panelTitle frame
+              presentation = content }
 
         let header =
             if panel.name = PanelKind.Reference then
@@ -138,46 +133,34 @@ module internal TerminalPanels =
                           "/ filter"
                           (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main))
                           PanelListSlot.Main ]
-                | _ -> renderHeading chrome
+                | _ -> renderHeading chrome view.title
 
-        let body =
-            match panel.state with
-            | PanelState.QuickSetup(settings, dialect) -> DetailPanels.quickSetup frame settings dialect
-            | PanelState.Reference _ -> ReferencePanel.view frame
-            | PanelState.Question question -> QuestionPanel.view frame question
-            | PanelState.Item _
-            | PanelState.Diagnostics _ -> ItemPanel.view frame
-            | PanelState.Notice -> NoticePanel.view frame
-            | PanelState.Status -> StatusPanel.view frame
-            | PanelState.Context breakdown -> ContextPanel.view frame breakdown
-            | PanelState.Btw(question, answer) ->
-                [ yield Ui.wrapped (DisplayText.sanitize true None question)
-                  for text in Option.toList answer -> Ui.wrapped (DisplayText.sanitize true None text) ]
-            | PanelState.Help -> []
-            | PanelState.Rename -> RenamePanel.view frame
-            | PanelState.Sessions browser -> SessionsPanel.view frame browser
-            | PanelState.Search page -> HistorySearchPanel.view frame page
-            | PanelState.PromptHistory -> PromptHistoryPanel.view frame
-            | PanelState.Settings settings -> SettingsPanel.view frame settings
-            | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
-            | PanelState.Channels browser -> ChannelPanels.browser frame browser
-            | PanelState.ChannelDetail detail -> ChannelPanels.detail frame detail
-            | PanelState.Profiles names -> DetailPanels.profiles frame names
-            | PanelState.ProfileDetail detail -> DetailPanels.profile frame detail
-            | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
-            | PanelState.Rewind -> RewindPanel.view frame
-            | PanelState.Close -> ClosePanel.view frame
-            | PanelState.Leave -> LeavePanel.view frame
-            | PanelState.Call id -> CallPanel.view frame id
-            | PanelState.ModelPicker(destination, _, _, customProvider) ->
-                ModelPickerPanel.view frame destination customProvider
-            | PanelState.Tools -> ToolsPanel.view frame
+        let metadata =
+            let bounds =
+                { Rect.Empty with
+                    Width = bodyWidth
+                    Height = bodyHeight }
+
+            let terminal = state.interaction.terminal
+
+            UiLayout.arrange
+                terminal.View
+                terminal.FocusedKey
+                (Ui.vertical (header @ view.presentation.body))
+                bounds
+                bounds
+            |> UiLayout.controlMetadata terminal.View
 
         let copy =
             let selections =
-                [ for key, text in List.collect selectedEditors (header @ body) do
+                [ for key, text in snd metadata do
                       yield key, ClientAction.Copy text
-                  yield! List.rev readerSelections ]
+                  for KeyValue(key, reader) in view.presentation.readers do
+                      if reader.Selection.IsSome && reader.SelectedText <> "" then
+                          match key with
+                          | ReaderKey.Panel(_, kind, slot) ->
+                              yield PanelControlKey.display kind slot, ClientAction.CopySelection key
+                          | _ -> () ]
 
             selections
             |> List.tryFind (fun (key, _) -> state.focusOrigin.key = Some key)
@@ -197,28 +180,22 @@ module internal TerminalPanels =
             else
                 UiMeasure.height wrappedControls width
 
-        let reference = body
-        let hintKey = panel.name.key + ":keybar-hint"
+        let reference = view.presentation.body
+        let body = view.presentation.body
+        let actions = view.presentation.footer
 
-        let body, hint =
-            match List.tryLast body with
-            | Some { Key = key; Node = Label(lines, _) } when key = hintKey ->
-                List.take (body.Length - 1) body, (lines |> List.collect id |> List.map _.Text |> String.concat "")
-            | _ ->
-                body,
-                (match panel.name with
-                 | PanelKind.Context -> "c compact now · t manage tools · Esc close"
-                 | PanelKind.QuickSetup -> "↑↓ field · ←→ dialect · Enter/Ctrl+S save · Esc cancel"
-                 | PanelKind.Btw -> "Esc close"
-                 | PanelKind.Question -> "↑↓ select · Enter answer · Esc cancel"
-                 | PanelKind.Rewind -> "↑↓ prompt · Enter rewind · Esc cancel"
-                 | PanelKind.Rename -> "Enter rename · Esc cancel"
-                 | _ -> "↑↓ select · Enter open · Esc close")
-
-        let body, actions =
-            match List.tryLast body with
-            | Some bar when bar.Key = panel.name.key + ":actions" -> List.take (body.Length - 1) body, [ bar ]
-            | _ -> body, []
+        let hint =
+            view.presentation.hint
+            |> Option.defaultValue (
+                match panel.name with
+                | PanelKind.Context -> "c compact now · t manage tools · Esc close"
+                | PanelKind.QuickSetup -> "↑↓ field · ←→ dialect · Enter/Ctrl+S save · Esc cancel"
+                | PanelKind.Btw -> "Esc close"
+                | PanelKind.Question -> "↑↓ select · Enter answer · Esc cancel"
+                | PanelKind.Rewind -> "↑↓ prompt · Enter rewind · Esc cancel"
+                | PanelKind.Rename -> "Enter rename · Esc cancel"
+                | _ -> "↑↓ select · Enter open · Esc close"
+            )
 
         let inset content =
             content
@@ -323,58 +300,70 @@ module internal TerminalPanels =
                 let top = arranged.Bounds.Y - arranged.Children.Head.Bounds.Y
                 sprintf "%d–%d/%d" (top + 1) (min total (top + bodyHeight)) total
             else
-                listRange state.interaction.terminal.View width body |> Option.defaultValue ""
+                fst metadata
+                |> List.tryHead
+                |> Option.map (fun (first, last, count) -> sprintf "%d–%d/%d" first last count)
+                |> Option.defaultValue ""
 
-        if panel.name = PanelKind.Reference then
-            Ui.vertical
-                [ Ui.vertical reference |> Ui.scroll |> Ui.key key |> Ui.fillHeight
-                  if reserved <= width then
-                      Ui.horizontal controls |> Ui.fixedHeight 1
-                  else
-                      wrappedControls |> Ui.fixedHeight keybarHeight ]
-            |> Ui.fillWidth
-        else
-            Ui.vertical [ yield! header; yield content; yield! actions; yield keybar range ]
-            |> Ui.fixedHeight height
-            |> Ui.inRegion FocusRegion.Panel
-            |> Ui.focusScope
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.configureNavigation bindings
+        let element =
+            if panel.name = PanelKind.Reference then
+                Ui.vertical
+                    [ Ui.vertical reference |> Ui.scroll |> Ui.key key |> Ui.fillHeight
+                      if reserved <= width then
+                          Ui.horizontal controls |> Ui.fixedHeight 1
+                      else
+                          wrappedControls |> Ui.fixedHeight keybarHeight ]
+                |> Ui.fillWidth
+            else
+                Ui.vertical [ yield! header; yield content; yield! actions; yield keybar range ]
+                |> Ui.fixedHeight height
+                |> Ui.inRegion FocusRegion.Panel
+                |> Ui.focusScope
+                |> Ui.bind (fun bindings ->
+                    TerminalKeys.configureNavigation bindings
 
-                TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
-                    renderDispatch frame ClientAction.Escape)
+                    TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
+                        renderDispatch frame ClientAction.Escape)
 
-                match panel.state with
-                | PanelState.Context _ -> ContextPanel.bindControls frame bindings
-                | PanelState.Rename ->
-                    TerminalKeys.bind bindings "Ctrl+S" (fun () ->
-                        renderDispatch frame ClientAction.SubmitSessionTitle)
-                | PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _) ->
-                    TerminalKeys.bind bindings "Ctrl+S" (fun () ->
-                        renderDispatch frame (ClientAction.Channel ChannelAction.Save))
-                | PanelState.QuickSetup _ ->
-                    TerminalKeys.bind bindings "Ctrl+S" (fun () -> renderDispatch frame ClientAction.SaveQuickSetup)
-                | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) -> ()
-                | PanelState.SettingsDetail _
-                | PanelState.ProfileDetail(ProfileDetail.New | ProfileDetail.Edit _) ->
-                    TerminalKeys.bind bindings "Ctrl+S" (fun () ->
-                        renderDispatch frame (ClientAction.Detail DetailAction.Save))
-                | _ -> ()
+                    match panel.state with
+                    | PanelState.Context _ -> ContextPanel.bindControls frame bindings
+                    | PanelState.Rename ->
+                        TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                            renderDispatch frame ClientAction.SubmitSessionTitle)
+                    | PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _ | ChannelDetail.Add _) ->
+                        TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                            renderDispatch frame (ClientAction.Channel ChannelAction.Save))
+                    | PanelState.QuickSetup _ ->
+                        TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                            renderDispatch frame ClientAction.SaveQuickSetup)
+                    | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) ->
+                        ()
+                    | PanelState.SettingsDetail _
+                    | PanelState.ProfileDetail(ProfileDetail.New | ProfileDetail.Edit _) ->
+                        TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                            renderDispatch frame (ClientAction.Detail DetailAction.Save))
+                    | _ -> ()
 
-                if panel.name = PanelKind.Question && (ClientChannels.questions state).Length > 1 then
-                    for key, delta in [ Key.Left, -1; Key.Right, 1 ] do
-                        bindings.Bind(
-                            KeyPress.Of key,
-                            fun () -> renderDispatch frame (ClientAction.ChannelQuestion delta)
-                        )
+                    if panel.name = PanelKind.Question && (ClientChannels.questions state).Length > 1 then
+                        for key, delta in [ Key.Left, -1; Key.Right, 1 ] do
+                            bindings.Bind(
+                                KeyPress.Of key,
+                                fun () -> renderDispatch frame (ClientAction.ChannelQuestion delta)
+                            )
 
-                if panel.name = PanelKind.PathPicker then
-                    for key, action in
-                        [ "Alt+Left", PathPickerAction.Back
-                          "Alt+[", PathPickerAction.Back
-                          "Alt+Right", PathPickerAction.Forward
-                          "Alt+]", PathPickerAction.Forward
-                          "Alt+Home", PathPickerAction.Home
-                          "Alt+H", PathPickerAction.ToggleHidden
-                          "Alt+A", PathPickerAction.ToggleAllFiles ] do
-                        bindings.Bind(key, fun () -> renderDispatch frame (ClientAction.PathPicker action)))
+                    if panel.name = PanelKind.PathPicker then
+                        for key, action in
+                            [ "Alt+Left", PathPickerAction.Back
+                              "Alt+[", PathPickerAction.Back
+                              "Alt+Right", PathPickerAction.Forward
+                              "Alt+]", PathPickerAction.Forward
+                              "Alt+Home", PathPickerAction.Home
+                              "Alt+H", PathPickerAction.ToggleHidden
+                              "Alt+A", PathPickerAction.ToggleAllFiles ] do
+                            bindings.Bind(key, fun () -> renderDispatch frame (ClientAction.PathPicker action)))
+
+        { element = element
+          readers = view.presentation.readers }
+
+    let render dispatch palette terminalLink state panel width height =
+        (prepare dispatch palette terminalLink state panel width height).element

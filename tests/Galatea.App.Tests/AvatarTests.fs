@@ -1,5 +1,6 @@
 module Galatea.App.AvatarTests
 
+open Galatea.App.AvatarDirectorFixture
 open System
 open System.Collections.Concurrent
 open System.Diagnostics
@@ -212,9 +213,10 @@ let private temporary action =
             Directory.Delete(root, true)
     }
 
-let private writePmxFixture
+let private writePmxFixtureWithIk
     (sharedToons: int list)
     (sdef: Sdef option)
+    (ikLimits: (Vector3 * Vector3) option)
     path
     (ranges: int list)
     (morphEntries: int list)
@@ -288,8 +290,22 @@ let private writePmxFixture
     floats [ 0.f; 0.f; 0.f ]
     writer.Write -1
     writer.Write 0
-    writer.Write 0us
+    writer.Write(if ikLimits.IsSome then 32us else 0us)
     floats [ 0.f; 0.f; 0.f ]
+
+    match ikLimits with
+    | Some(lo, hi) ->
+        writer.Write 0
+        writer.Write 40
+        writer.Write 0.5f
+        writer.Write 1
+        writer.Write 0
+        writer.Write 1uy
+
+        for value in [ lo; hi ] do
+            floats [ value.X; value.Y; value.Z ]
+    | None -> ()
+
     writer.Write morphEntries.Length
 
     for count in morphEntries do
@@ -301,6 +317,9 @@ let private writePmxFixture
         writer.BaseStream.Seek(int64 count * 8L, SeekOrigin.Current) |> ignore
 
     writer.Write 0 // Display frames; also completes sparse Morph data.
+
+let private writePmxFixture sharedToons sdef =
+    writePmxFixtureWithIk sharedToons sdef None
 
 let private writePmxWithSdef = writePmxFixture []
 
@@ -499,7 +518,22 @@ let tests =
         [ MilestoneFiveAvatarTests.tests
           testList
               "unit"
-              [ testCase "a reverse-ordered 10000-bone chain evaluates parent first"
+              [ testCase "multiplicative material morphs interpolate diffuse and texture RGB independently"
+                <| fun () ->
+                    let diffuse = Vector4(0.5f, 0.2f, 0.8f, 0.1f)
+                    let texture = Vector4(0.5f, 0.8f, 0.2f, 0.9f)
+                    Expect.equal (GpuRaster.multiplyMorphRgb 0.f diffuse texture) Vector3.One "zero weight is neutral"
+                    let half = GpuRaster.multiplyMorphRgb 0.5f diffuse texture
+                    Expect.floatClose Accuracy.high (float half.X) 0.5625 "two independent half-weight factors"
+                    Expect.floatClose Accuracy.medium (float half.Y) 0.54 "green factors interpolate separately"
+                    Expect.floatClose Accuracy.medium (float half.Z) 0.54 "blue factors interpolate separately"
+
+                    Expect.isLessThan
+                        (Vector3.Distance(GpuRaster.multiplyMorphRgb 1.f diffuse texture, Vector3(0.25f, 0.16f, 0.16f)))
+                        0.000001f
+                        "full weight multiplies both factors"
+
+                testCase "a reverse-ordered 10000-bone chain evaluates parent first"
                 <| fun () ->
                     let last = 9999
 
@@ -641,7 +675,7 @@ let tests =
                 testCase "overlay visibility preserves the draft and Escape restores the UI"
                 <| fun () ->
                     let apply action state =
-                        ClientTransition.update (ClientEvent.Act action) state
+                        ClientTransition.update 0L (ClientEvent.Act action) state
 
                     let hidden (state: ClientSnapshot) = state.interaction.avatar.Value.uiHidden
 
@@ -678,7 +712,7 @@ let tests =
                 testCase "a renderer failure preserves a hidden stage and the covered panel"
                 <| fun () ->
                     let apply action =
-                        ClientTransition.update (ClientEvent.Act action) >> fst
+                        ClientTransition.update 0L (ClientEvent.Act action) >> fst
 
                     let covered =
                         ClientState.create (Path.GetTempPath()) "main"
@@ -705,7 +739,7 @@ let tests =
                 testCase "avatar commands change snapshot diagnostics and camera state"
                 <| fun () ->
                     let apply action state =
-                        ClientTransition.update (ClientEvent.Act action) state
+                        ClientTransition.update 0L (ClientEvent.Act action) state
 
                     let avatar (state: ClientSnapshot) = state.interaction.avatar |> Option.get
 
@@ -1540,6 +1574,50 @@ let tests =
                                 State = { Scene.initial with Yaw = 0.2f }
                                 MotionActive = true })
                         "continuous camera and pacing may lead"
+                testCase "GPU renderer imports keep the SafeHandle alive for every native operation"
+                <| fun () ->
+                    let imports =
+                        typeof<GpuRaster.Capture>.Assembly.GetTypes()
+                        |> Array.collect (fun owner ->
+                            owner.GetMethods(
+                                System.Reflection.BindingFlags.Static
+                                ||| System.Reflection.BindingFlags.NonPublic
+                                ||| System.Reflection.BindingFlags.Public
+                            ))
+                        |> Array.filter (fun method_ ->
+                            method_.Name.StartsWith("avatar_gpu_", StringComparison.Ordinal)
+                            && method_.Name <> "avatar_gpu_create"
+                            && method_.Name <> "avatar_gpu_destroy")
+
+                    Expect.isNonEmpty imports "native GPU methods were found"
+
+                    for method_ in imports do
+                        let parameters = method_.GetParameters()
+
+                        Expect.isTrue
+                            (typeof<System.Runtime.InteropServices.SafeHandle>
+                                .IsAssignableFrom(parameters[0].ParameterType))
+                            method_.Name
+
+                testCase "render input timestamps use the injected clock for initialization and publication"
+                <| fun () ->
+                    let mutable now = 100L
+
+                    let clock =
+                        { Anchor = now
+                          Seconds = 0.
+                          Paused = true }
+
+                    let inputs =
+                        RenderInputs(Scene.initial, clock, 80, 20, getTimestamp = (fun () -> now))
+
+                    Expect.equal (inputs.Capture()).InputChangedAt 100L "initial timestamp"
+                    now <- 200L
+                    inputs.Publish({ Scene.initial with Yaw = 0.1f }, clock, 80, 20) |> ignore
+                    Expect.equal (inputs.Capture()).InputChangedAt 200L "publication timestamp"
+                    inputs.Publish({ Scene.initial with Yaw = 0.2f }, clock, 80, 20) |> ignore
+                    Expect.equal (inputs.Capture()).InputChangedAt 201L "same-tick publications remain ordered"
+
                 testCase "render inputs derive sleep at the published deadline on the animation clock"
                 <| fun () ->
                     let clock =
@@ -1813,7 +1891,7 @@ let tests =
                                 getTimestamp = (fun () -> Volatile.Read(&timestamp))
                             )
 
-                        view.Publish(80, 20, AvatarInteraction.create options, ClientState.create "/tmp" "main")
+                        view.PublishScenario(80, 20, AvatarInteraction.create options, ClientState.create "/tmp" "main")
                         view.Start()
                         Volatile.Write(&timestamp, 3L * Stopwatch.Frequency)
 
@@ -1930,7 +2008,7 @@ let tests =
                                   let interaction = AvatarInteraction.create options
                                   let evaluator = Animator.Evaluator expressionModel
 
-                                  view.Publish(80, 20, interaction, idle)
+                                  view.PublishScenario(80, 20, interaction, idle)
                                   view.Start()
                                   do! frameReady.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
@@ -2069,7 +2147,7 @@ let tests =
                         use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.4)
                         let idle = ClientState.create (Path.GetTempPath()) "main"
                         let interaction = AvatarInteraction.create options
-                        view.Publish(80, 20, interaction, idle)
+                        view.PublishScenario(80, 20, interaction, idle)
                         view.Start()
                         do! waitFor "initial animated frame" (fun () -> renderer.Count > 0)
                         let first = renderer.Request.State
@@ -2085,7 +2163,7 @@ let tests =
 
                         for focused in [ false; true ] do
                             let before = renderer.Request.State.Time
-                            view.Publish(80, 20, interaction, { idle with windowFocused = focused })
+                            view.PublishScenario(80, 20, interaction, { idle with windowFocused = focused })
 
                             do!
                                 waitFor "focus leaves sleeping motion running" (fun () ->
@@ -2121,7 +2199,7 @@ let tests =
                         let idle = ClientState.create (Path.GetTempPath()) "main"
 
                         let update event =
-                            ClientTransition.update event idle |> fst
+                            ClientTransition.update 0L event idle |> fst
 
                         let draft = update (ClientEvent.Act(ClientAction.InsertComposerText "draft"))
 
@@ -2132,7 +2210,7 @@ let tests =
                             update (ClientEvent.Received(Notification.Delta("main", None, false, "hello")))
 
                         let observation, _ =
-                            AvatarDirectorBridge.observe 0. 0 0. 30. streaming AvatarDirectorBridge.initial
+                            AvatarDirectorFixture.observe 0. 0 0. 30. streaming AvatarDirectorFixture.initial
 
                         Expect.isTrue observation.IsStreaming "streaming fixture"
 
@@ -2140,7 +2218,7 @@ let tests =
                             use renderer = new FakeRenderer()
                             use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.)
                             let interaction = AvatarInteraction.create options
-                            view.Publish(80, 20, interaction, snapshot)
+                            view.PublishScenario(80, 20, interaction, snapshot)
                             view.Start()
                             do! waitFor "active startup frame" (fun () -> renderer.Count > 0)
                             let scene = renderer.Request.State
@@ -2188,14 +2266,15 @@ let tests =
 
                     let moveTargetMorph =
                         { Morph.vertex "pullIk" [||] with
-                            BoneOffsets =
-                                [| { Bone = 3
-                                     Translation = Vector3(0.f, -0.5f, 0.4f)
-                                     Rotation = Quaternion.Identity } |] }
+                            Data =
+                                MorphData.Bone
+                                    [| { Bone = 3
+                                         Translation = Vector3(0.f, -0.5f, 0.4f)
+                                         Rotation = Quaternion.Identity } |] }
 
                     let groupMorph =
                         { Morph.vertex "笑い" [||] with
-                            GroupOffsets = [| 0, 1.f |] }
+                            Data = MorphData.Group [| 0, 1.f |] }
 
                     let source =
                         { model with
@@ -2329,14 +2408,15 @@ let tests =
                 <| fun () ->
                     let rotation =
                         { Morph.vertex "turn" [||] with
-                            BoneOffsets =
-                                [| { Bone = 0
-                                     Translation = Vector3.Zero
-                                     Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 4.f) } |] }
+                            Data =
+                                MorphData.Bone
+                                    [| { Bone = 0
+                                         Translation = Vector3.Zero
+                                         Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 4.f) } |] }
 
                     let group =
                         { Morph.vertex "笑い" [||] with
-                            GroupOffsets = [| 0, 2.f |] }
+                            Data = MorphData.Group [| 0, 2.f |] }
 
                     let source =
                         { model with
@@ -2479,7 +2559,8 @@ let tests =
                     use decoded =
                         WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 (ReadOnlyMemory encoded)
 
-                    Expect.equal decoded.GraphicsPngBase64 (Some payload) "PNG base64 payload preserved"
+                    Expect.equal decoded.GraphicsFormat GraphicsFormat.KittyPng "PNG format preserved"
+                    Expect.equal decoded.GraphicsPayload (Some payload) "PNG base64 payload preserved"
                     let image = TerminalFrame.Image decoded
                     let struct (hitMat, hitY) = image.Hit(1, 0)
                     Expect.equal (hitMat, hitY) (1, 1.5f) "cell hit-testing survives alongside Kitty graphics"
@@ -2646,7 +2727,8 @@ let tests =
                         frame.Buffer[i * 5 + 3] <- 2u
                         frame.Buffer[i * 5 + 4] <- BitConverter.SingleToUInt32Bits 4.25f
 
-                    Expect.equal frame.GraphicsPngBase64 None "Sixel frame does not masquerade as Kitty PNG"
+                    Expect.equal frame.GraphicsFormat GraphicsFormat.SixelDcs "Sixel format preserved"
+                    Expect.isSome frame.GraphicsPayload "Sixel payload preserved"
                     let sixelText = frame.GraphicsPayload.Value
 
                     Expect.stringStarts
@@ -2759,7 +2841,55 @@ let tests =
                     Expect.stringContains rendered2 "▀▀▀▀" "uncovered cells repaint to erase Sixel bitmap" ]
           testList
               "integration"
-              [ testCaseTask "authored stage motion uses rigid bodies loaded from PMX"
+              [ testCaseTask "PMX zero-angle IK links remain locked and invalid bounds stay disabled"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "locked.pmx")
+
+                            let load lo hi =
+                                writePmxFixtureWithIk [] None (Some(lo, hi)) path [ 3 ] [] []
+                                (Model.load path).Bones[0].Ik.Value.Links[0]
+
+                            let locked = load Vector3.Zero Vector3.Zero
+                            Expect.isTrue locked.HasLimits "an authored zero range is a lock"
+                            let reversed = load Vector3.One -Vector3.One
+                            Expect.isTrue reversed.HasLimits "finite reversed bounds retain limits"
+                            Expect.equal reversed.MinimumAngle -Vector3.One "reversed minimum is normalized"
+                            Expect.equal reversed.MaximumAngle Vector3.One "reversed maximum is normalized"
+                            let invalid = load (Vector3(Single.NaN, 0.f, 0.f)) Vector3.One
+                            Expect.isFalse invalid.HasLimits "nonfinite bounds disable limits"
+
+                            let evaluate link =
+                                let source =
+                                    { model with
+                                        Bones =
+                                            [| Bone.simple "joint" Vector3.Zero -1
+                                               Bone.simple "effector" Vector3.UnitY 0
+                                               { Bone.simple "goal" Vector3.UnitX -1 with
+                                                   Ik =
+                                                       Some
+                                                           { Target = 1
+                                                             LoopCount = 40
+                                                             LimitAngle = 0.5f
+                                                             Links = [| link |] } } |]
+                                        Morphs = [||] }
+
+                                let pose = (Animator.Evaluator source).Evaluate Scene.initial
+                                Vector3.Transform(Vector3.UnitY, pose.Matrices[1])
+
+                            Expect.isLessThan
+                                (Vector3.Distance(evaluate locked, Vector3.UnitY))
+                                0.0001f
+                                "locked link cannot rotate during CCD"
+
+                            Expect.isLessThan
+                                (Vector3.Distance(evaluate { locked with HasLimits = false }, Vector3.UnitX))
+                                0.01f
+                                "unlocked control reaches the target"
+                        })
+
+                testCaseTask "authored stage motion uses rigid bodies loaded from PMX"
                 <| fun () ->
                     temporary (fun root ->
                         task {
@@ -4384,47 +4514,6 @@ let tests =
                                         (fun () -> MaterialProfile.load loaded (Some profilePath) |> ignore)
                                         "normalStrength requires normalMap"
 
-                                    // Runtime font calibration check when a host TTF is available.
-                                    let defaultAtlas =
-                                        Path.Combine(
-                                            Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../..")),
-                                            "src/Galatea.App/Avatar/Assets/shaders/glyphs.bin"
-                                        )
-
-                                    Expect.throws
-                                        (fun () -> FontAtlas.loadBytes defaultAtlas (Some "relative.ttf") |> ignore)
-                                        "relative font path rejected"
-
-                                    let candidateDirs = [ "/usr/share/fonts"; "/System/Library/Fonts" ]
-
-                                    let hostTtf =
-                                        candidateDirs
-                                        |> List.filter Directory.Exists
-                                        |> Seq.collect (fun dir ->
-                                            Directory.EnumerateFiles(dir, "*.ttf", SearchOption.AllDirectories))
-                                        |> Seq.tryFind (fun f ->
-                                            let fi = FileInfo f
-
-                                            if fi.Length <= 1024L || fi.Length >= 32L * 1024L * 1024L then
-                                                false
-                                            else
-                                                use tf = SkiaSharp.SKTypeface.FromFile f
-
-                                                not (isNull tf)
-                                                && (use fn = new SkiaSharp.SKFont(tf, 16.f)
-                                                    fn.ContainsGlyph(int 'A')))
-
-                                    match hostTtf with
-                                    | Some ttf ->
-                                        let baselineGlyphs = GlyphAtlas.read defaultAtlas
-                                        let bytes = FontAtlas.loadBytes defaultAtlas (Some ttf)
-                                        let glyphs = GlyphAtlas.decode bytes
-                                        Expect.equal glyphs[0].Codepoint 32 "calibrated atlas starts at U+0020 space"
-
-                                        Expect.isTrue
-                                            (glyphs.Length >= 2 && glyphs.Length <= baselineGlyphs.Length)
-                                            "calibrated atlas includes only supported font glyphs without .notdef fallbacks"
-                                    | None -> ()
                                 })
                     }
                 testCaseTask
@@ -4823,7 +4912,7 @@ let tests =
                                     AvatarSettingFields.defaultsForModel (Path.Combine(workdir, "model.pmx"))
 
                                 let act action =
-                                    ClientTransition.update (ClientEvent.Act action)
+                                    ClientTransition.update 0L (ClientEvent.Act action)
 
                                 let config, _ =
                                     act
@@ -4853,7 +4942,7 @@ let tests =
                                                 None
                                             )
 
-                                        ClientTransition.update (ClientEvent.PathPickerRead(id, Ok result)) loading
+                                        ClientTransition.update 0L (ClientEvent.PathPickerRead(id, Ok result)) loading
                                         |> fst
                                     | _ -> failtestf "Expected a picker read, got %A" effects
 

@@ -107,12 +107,11 @@ module internal MessagesDialect =
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            Blocks.ofInput model images message.session message.body
+            Blocks.ofInput images message.session message.body
             |> Option.defaultValue []
             |> List.map (fun value -> "user", block value)
         | MessageBody.Result(callId, reply) ->
-            let content =
-                Blocks.ofReply model images message.session reply |> List.map block |> array
+            let content = Blocks.ofReply images message.session reply |> List.map block |> array
 
             [ "user",
               node
@@ -204,20 +203,20 @@ module internal MessagesDialect =
               | None -> () ]
 
     /// Messages reports uncached input separately; `Usage.input` counts all input tokens.
+    let private tokenUsage read =
+        let cached = read "cache_read_input_tokens"
+        let created = read "cache_creation_input_tokens"
+
+        { input = read "input_tokens" + cached + created
+          output = read "output_tokens"
+          cacheRead = cached
+          cacheWrite = created }
+
     let usage root =
-        match Json.present "usage" root with
-        | None -> Usage.zero
-        | Some value ->
-            let read name =
-                Json.count name value |> Option.defaultValue 0L
-
-            let cached = read "cache_read_input_tokens"
-            let created = read "cache_creation_input_tokens"
-
-            { input = read "input_tokens" + cached + created
-              output = read "output_tokens"
-              cacheRead = cached
-              cacheWrite = created }
+        tokenUsage (fun name ->
+            Json.present "usage" root
+            |> Option.bind (Json.count name)
+            |> Option.defaultValue 0L)
 
     let stopReason =
         function
@@ -252,17 +251,19 @@ module internal MessagesDialect =
         |> Result.defaultWith (fun failure ->
             TurnContribution.Rejected $"a malformed content block was discarded (%s{failure.message})")
 
+    let private toTurn model content observed reason =
+        let acc =
+            content
+            |> List.fold (fun acc item -> TurnAccumulator.add acc (contribution item)) TurnAccumulator.empty
+
+        TurnAccumulator.toTurn model NativeData.MessagesContent [] observed (stopReason reason) acc
+
     let decode (model: RequestModel) (root: JsonElement) =
         result {
             do! ProviderErrors.check root
             let! content = Json.items "content" root
             let! reason = Json.text "stop_reason" root
-
-            let acc =
-                content
-                |> List.fold (fun acc item -> TurnAccumulator.add acc (contribution item)) TurnAccumulator.empty
-
-            return TurnAccumulator.toTurn model NativeData.MessagesContent [] (usage root) (stopReason reason) acc
+            return toTurn model content (usage root) reason
         }
 
     /// One streamed content block. Fragment lists are newest first.
@@ -438,20 +439,16 @@ module internal MessagesDialect =
         | None, _ when not state.stopped -> Error(Fault.malformed "Messages stream ended before message_stop.")
         | None, None -> Error(Fault.malformed "Messages stream has not started.")
         | None, Some message ->
-            let root = objectNode message
+            let field name =
+                state.fields.TryFind name
+                |> Option.orElseWith (fun () -> Json.field name message)
 
-            for KeyValue(name, value) in state.fields do
-                root[name] <- JsonSerializer.SerializeToNode value
-
-            let usageNode =
-                match root["usage"] with
-                | :? JsonObject as existing -> existing
-                | _ -> JsonObject()
-
-            for KeyValue(name, value) in state.usageFields do
-                usageNode[name] <- JsonSerializer.SerializeToNode value
-
-            root["usage"] <- usageNode
+            let observed =
+                tokenUsage (fun name ->
+                    state.usageFields.TryFind name
+                    |> Option.orElseWith (fun () -> field "usage" |> Option.bind (Json.field name))
+                    |> Option.bind Json.countValue
+                    |> Option.defaultValue 0L)
 
             let atLimit =
                 match state.fields.TryFind "stop_reason" with
@@ -463,9 +460,12 @@ module internal MessagesDialect =
             let blocks = state.blocks |> Map.toList |> List.map snd
             let lastIndex = blocks.Length - 1
 
-            root["content"] <-
+            let content =
                 blocks
-                |> List.mapi (fun index block -> completedBlock atLimit (index = lastIndex) block)
-                |> array
+                |> List.mapi (fun index block -> completedBlock atLimit (index = lastIndex) block |> Json.element)
 
-            decode model (Json.element root)
+            result {
+                do! ProviderErrors.checkFields field
+                let! reason = Json.textValue "stop_reason" (field "stop_reason")
+                return toTurn model content observed reason
+            }

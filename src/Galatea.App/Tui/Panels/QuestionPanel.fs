@@ -38,170 +38,179 @@ module internal QuestionPanel =
             | ActiveSurface.Channel _ -> []
             | ActiveSurface.Session _ -> pending
 
-        [ for id, _, question, answer in pendingDisplay do
-              yield
-                  (display
-                      (ReaderSlot.Recovered id)
-                      "Answer awaiting confirmation"
-                      ("Question: " + question + "\n\n" + answer))
+        PanelContent.build {
 
-              yield
-                  (if state.connected then
-                       button (PanelButton.RetryAnswer id) "Retry answer" (fun () ->
-                           dispatch (ClientAction.RetryPending id))
-                   else
-                       button (PanelButton.ReconnectAnswer id) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
+            for id, _, question, answer in pendingDisplay do
+                yield
+                    (display
+                        (ReaderSlot.Recovered id)
+                        "Answer awaiting confirmation"
+                        ("Question: " + question + "\n\n" + answer))
 
-          match target with
-          | Some target ->
-              let session, question, active, channelHandle =
-                  match target with
-                  | ChannelQuestion(session, handle, question) -> session, question, true, Some handle
-                  | SessionQuestion(session, question) ->
-                      let active =
-                          ClientState.selectedSession state
-                          |> Option.bind _.question
-                          |> Option.exists (fun current -> current.id = question.id)
+                yield
+                    (if state.connected then
+                         button (PanelButton.RetryAnswer id) "Retry answer" (fun () ->
+                             dispatch (ClientAction.RetryPending id))
+                     else
+                         button (PanelButton.ReconnectAnswer id) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
 
-                      session, question, active, None
+            match target with
+            | Some target ->
+                let session, question, active, channelHandle =
+                    match target with
+                    | ChannelQuestion(session, handle, question) -> session, question, true, Some handle
+                    | SessionQuestion(session, question) ->
+                        let active =
+                            ClientState.selectedSession state
+                            |> Option.bind _.question
+                            |> Option.exists (fun current -> current.id = question.id)
 
-              let approval = QuestionSnapshot.isApproval question
+                        session, question, active, None
 
-              for name in Option.toList channelHandle do
-                  if waiting.Length > 1 then
-                      let index = waiting |> List.findIndex (fun (sid, _, _) -> sid = session)
+                let approval = QuestionSnapshot.isApproval question
 
-                      yield
-                          buttons
-                              [ button (PanelButton.StepWaitingMember(session, -1)) "‹" (fun () ->
-                                    dispatch (ClientAction.ChannelQuestion -1))
-                                text (sprintf "%d/%d" (index + 1) waiting.Length)
-                                button (PanelButton.StepWaitingMember(session, 1)) "›" (fun () ->
-                                    dispatch (ClientAction.ChannelQuestion 1)) ]
+                for name in Option.toList channelHandle do
+                    if waiting.Length > 1 then
+                        let index = waiting |> List.findIndex (fun (sid, _, _) -> sid = session)
 
-                  let label = "@" + name
+                        yield
+                            buttons
+                                [ button (PanelButton.StepWaitingMember(session, -1)) "‹" (fun () ->
+                                      dispatch (ClientAction.ChannelQuestion -1))
+                                  text (sprintf "%d/%d" (index + 1) waiting.Length)
+                                  button (PanelButton.StepWaitingMember(session, 1)) "›" (fun () ->
+                                      dispatch (ClientAction.ChannelQuestion 1)) ]
 
-                  yield renderSectionHeader frame label
+                    let label = "@" + name
 
-                  yield
-                      buttons
-                          [ button (PanelButton.OpenMemberSession session) ("Open @" + name + " Session") (fun () ->
-                                dispatch (ClientAction.OpenChannelSession session))
-                            button (PanelButton.CancelMemberTurn session) "Cancel turn" (fun () ->
-                                dispatch (ClientAction.CancelChannelMember session)) ]
+                    yield renderSectionHeader frame label
 
-              let choices =
-                  question.options
-                  |> List.mapi (fun index option -> sprintf "%d. %s" (index + 1) option)
+                    yield
+                        buttons
+                            [ button (PanelButton.OpenMemberSession session) ("Open @" + name + " Session") (fun () ->
+                                  dispatch (ClientAction.OpenChannelSession session))
+                              button (PanelButton.CancelMemberTurn session) "Cancel turn" (fun () ->
+                                  dispatch (ClientAction.CancelChannelMember session)) ]
 
-              let includeChoicesInBody =
-                  not active
-                  || (choices
-                      |> List.exists (fun choice -> TextWidth.measure choice > max 1 (frame.width - 4)))
+                let choices =
+                    question.options
+                    |> List.mapi (fun index option -> sprintf "%d. %s" (index + 1) option)
 
-              let bodyText =
-                  if includeChoicesInBody && not choices.IsEmpty then
-                      String.concat "\n\n" (question.text :: choices)
-                  else
-                      question.text
+                let includeChoicesInBody =
+                    not active
+                    || (choices
+                        |> List.exists (fun choice -> TextWidth.measure choice > max 1 (frame.width - 4)))
 
-              yield (display ReaderSlot.Body ("Question " + question.id) bodyText)
+                let bodyText =
+                    if includeChoicesInBody && not choices.IsEmpty then
+                        String.concat "\n\n" (question.text :: choices)
+                    else
+                        question.text
 
-              let submit answer =
-                  dispatch (ClientAction.AnswerQuestion(session, question.id, answer))
+                yield (display ReaderSlot.Body ("Question " + question.id) bodyText)
 
-              if
-                  pending
-                  |> List.exists (fun (_, sid, id, _) -> sid = session && id = question.id)
-              then
-                  ()
-              elif not active then
-                  yield (text "This question was already resolved. Your draft was kept.")
+                let submit answer =
+                    dispatch (ClientAction.AnswerQuestion(session, question.id, answer))
 
-                  if ClientState.selectedSession state |> Option.bind _.question |> Option.isSome then
-                      yield
-                          (button PanelButton.NextQuestion "Next question" (fun () ->
-                              dispatch (ClientAction.OpenPanel PanelKind.Question)))
-              else
-                  if not state.connected then
-                      yield (text "Reconnect to send. Your answer was kept.")
+                if
+                    pending
+                    |> List.exists (fun (_, sid, id, _) -> sid = session && id = question.id)
+                then
+                    ()
+                elif not active then
+                    yield (text "This question was already resolved. Your draft was kept.")
 
-                  let field = PanelField.QuestionAnswer question.id
+                    if ClientState.selectedSession state |> Option.bind _.question |> Option.isSome then
+                        yield
+                            (button PanelButton.NextQuestion "Next question" (fun () ->
+                                dispatch (ClientAction.OpenPanel PanelKind.Question)))
+                else
+                    if not state.connected then
+                        yield (text "Reconnect to send. Your answer was kept.")
 
-                  let appendToAnswer typed =
-                      dispatch (ClientAction.AppendQuestionAnswer(question.id, typed))
+                    let field = PanelField.QuestionAnswer question.id
 
-                  if not question.options.IsEmpty then
-                      let listElement =
-                          listNamed
-                              PanelListSlot.Main
-                              (choices
-                               |> List.mapi (fun index option ->
-                                   session + ":" + question.id + ":" + string<int> index,
-                                   option,
-                                   (fun () -> question.options |> List.tryItem index |> Option.iter submit)))
-                          |> Ui.bind (fun bindings ->
-                              if approval then
-                                  question.options
-                                  |> List.truncate 9
-                                  |> List.iteri (fun index option ->
-                                      bindings.Bind(string<int> (index + 1), fun () -> submit option))
+                    let appendToAnswer typed =
+                        dispatch (ClientAction.AppendQuestionAnswer(question.id, typed))
 
-                              if not approval then
-                                  bindings.Text <-
-                                      Some(fun part ->
-                                          if
-                                              not (String.IsNullOrEmpty part)
-                                              && not (part |> Seq.exists Char.IsControl)
-                                          then
-                                              appendToAnswer part
-                                              bindings.Focus.FocusNext()
-                                              true
-                                          else
-                                              false))
+                    if not question.options.IsEmpty then
+                        let listElement =
+                            listNamed
+                                PanelListSlot.Main
+                                (choices
+                                 |> List.mapi (fun index option ->
+                                     session + ":" + question.id + ":" + string<int> index,
+                                     option,
+                                     (fun () -> question.options |> List.tryItem index |> Option.iter submit)))
+                            |> Ui.bind (fun bindings ->
+                                if approval then
+                                    question.options
+                                    |> List.truncate 9
+                                    |> List.iteri (fun index option ->
+                                        bindings.Bind(string<int> (index + 1), fun () -> submit option))
 
-                      yield listElement
+                                if not approval then
+                                    bindings.Text <-
+                                        Some(fun part ->
+                                            if
+                                                not (String.IsNullOrEmpty part)
+                                                && not (part |> Seq.exists Char.IsControl)
+                                            then
+                                                appendToAnswer part
+                                                bindings.Focus.FocusNext()
+                                                true
+                                            else
+                                                false))
 
-                  let submitAnswer () =
-                      dispatch (ClientAction.SubmitQuestionAnswer(session, question.id))
+                        yield listElement
 
-                  let entryElement =
-                      let answerFrame =
-                          { frame with
-                              panel =
-                                  { frame.panel with
-                                      owner = ClientState.answerOwner session state } }
+                    let submitAnswer () =
+                        dispatch (ClientAction.SubmitQuestionAnswer(session, question.id))
 
-                      renderEntryAccept answerFrame "Your answer" field (renderDraftFor answerFrame field) submitAnswer
+                    let entryElement =
+                        let answerFrame =
+                            { frame with
+                                panel =
+                                    { frame.panel with
+                                        owner = ClientState.answerOwner session state } }
 
-                  yield
-                      Ui.horizontal
-                          [ entryElement |> Ui.fillWidth
-                            button (PanelButton.SubmitAnswer(session, question.id)) "Submit" submitAnswer ]
-                      |> Ui.fixedHeight 1
-          | None when pendingDisplay.IsEmpty ->
-              yield
-                  (text (
-                      if state.activeChannel.IsSome then
-                          "No channel members are waiting for an answer."
-                      else
-                          "There is no unanswered question in this Session."
-                  ))
-          | _ -> ()
-          let visible =
-              match target with
-              | Some(SessionQuestion(_, q) | ChannelQuestion(_, _, q)) -> Some q
-              | None -> None
+                        renderEntryAccept
+                            answerFrame
+                            "Your answer"
+                            field
+                            (renderDraftFor answerFrame field)
+                            submitAnswer
 
-          let hint =
-              match visible with
-              | Some q when QuestionSnapshot.isApproval q && not q.options.IsEmpty ->
-                  let digits =
-                      match min 9 q.options.Length with
-                      | 1 -> "1 choose"
-                      | count -> sprintf "1–%d choose" count
+                    yield
+                        Ui.horizontal
+                            [ entryElement |> Ui.fillWidth
+                              button (PanelButton.SubmitAnswer(session, question.id)) "Submit" submitAnswer ]
+                        |> Ui.fixedHeight 1
+            | None when pendingDisplay.IsEmpty ->
+                yield
+                    (text (
+                        if state.activeChannel.IsSome then
+                            "No channel members are waiting for an answer."
+                        else
+                            "There is no unanswered question in this Session."
+                    ))
+            | _ -> ()
 
-                  "↑↓ select · " + digits + " · Enter confirm · Esc dismiss"
-              | _ -> "↑↓ select · Enter submit · Esc dismiss"
+            let visible =
+                match target with
+                | Some(SessionQuestion(_, q) | ChannelQuestion(_, _, q)) -> Some q
+                | None -> None
 
-          yield renderMenuHint frame hint ]
+            let hint =
+                match visible with
+                | Some q when QuestionSnapshot.isApproval q && not q.options.IsEmpty ->
+                    let digits =
+                        match min 9 q.options.Length with
+                        | 1 -> "1 choose"
+                        | count -> sprintf "1–%d choose" count
+
+                    "↑↓ select · " + digits + " · Enter confirm · Esc dismiss"
+                | _ -> "↑↓ select · Enter submit · Esc dismiss"
+
+            yield renderMenuHint frame hint
+        }

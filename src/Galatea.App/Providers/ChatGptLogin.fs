@@ -185,7 +185,8 @@ module internal ChatGptLogin =
                         code
                     )
             | InvalidReply reason -> return Error(localError reason)
-            | NotSent error -> return Error(error, None)
+            | NotSent error
+            | Uncertain error -> return Error(error, None)
             | Granted root ->
                 match tokens DateTimeOffset.UtcNow None root with
                 | Error reason -> return Error(localError reason)

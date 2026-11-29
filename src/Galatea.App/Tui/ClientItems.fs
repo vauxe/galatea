@@ -108,6 +108,7 @@ type ContentAvailability =
 
 [<RequireQualifiedAccess>]
 type CallRunState =
+    | Unknown
     | Admitted
     | Running
     | Settled
@@ -115,6 +116,7 @@ type CallRunState =
 
     member this.key =
         match this with
+        | CallRunState.Unknown -> "unknown"
         | CallRunState.Admitted -> "queued"
         | CallRunState.Running -> "running"
         | CallRunState.Settled -> "finished"
@@ -123,15 +125,14 @@ type CallRunState =
 [<RequireQualifiedAccess>]
 type CallTargetView =
     | Model
-    | Tool of name: string
+    | Tool of ToolIdentity
 
     member this.name =
         match this with
         | CallTargetView.Model -> "model"
-        | CallTargetView.Tool name -> name
+        | CallTargetView.Tool identity -> identity.name
 
     member this.isModel = this = CallTargetView.Model
-
 
 type ShellCompletion =
     { command: string
@@ -258,11 +259,56 @@ type ClientItemSource =
 /// A displayed entry and the retained record that supplies its content.
 type RetainedEntry = { record: RecordId; entry: string }
 
+[<RequireQualifiedAccess>]
+type ToolOutput =
+    | Text
+    | Shell of ShellMetadata
+
+type ToolItemBody =
+    { identity: ToolIdentity
+      arguments: string option
+      summary: ToolSummary option
+      diff: TextPreview option
+      awaitingApproval: bool
+      output: ToolOutput }
+
+[<RequireQualifiedAccess>]
+type ClientItemBody =
+    | User of startsTurn: bool option
+    | Assistant
+    | Reasoning
+    | Tool of ToolItemBody
+    | Shell of ShellMetadata
+    | CapturedShell of ShellMetadata
+    | Context
+    | Message
+    | Summary
+    | Notice of NoticeDisposition
+
+module ClientItemBody =
+    let create kind text =
+        match kind with
+        | ItemKind.User -> ClientItemBody.User None
+        | ItemKind.Assistant -> ClientItemBody.Assistant
+        | ItemKind.Reasoning -> ClientItemBody.Reasoning
+        | ItemKind.Tool ->
+            ClientItemBody.Tool
+                { identity = ToolIdentity.Unspecified
+                  arguments = None
+                  summary = None
+                  diff = None
+                  awaitingApproval = false
+                  output = ToolOutput.Text }
+        | ItemKind.Shell -> ClientItemBody.Shell(ShellMetadata.Retained None)
+        | ItemKind.Context -> ClientItemBody.Context
+        | ItemKind.Message -> ClientItemBody.Message
+        | ItemKind.Summary -> ClientItemBody.Summary
+        | ItemKind.Notice -> ClientItemBody.Notice(NoticeDisposition.ofText text)
+
 type ClientItem =
     { id: string
-      kind: ItemKind
+      body: ClientItemBody
       label: string
-      tool: string option
       textContent: ClientText
       source: ClientItemSource
       state: ItemState
@@ -270,14 +316,70 @@ type ClientItem =
       turn: string option
 
       record: RecordId option
-      arguments: string option
-      summary: ToolSummary option
-      diff: TextPreview option
       parts: HistoryPart list
       availability: ContentAvailability option
       partCount: int64 option
-      fullText: Map<RecordField, string>
-      metadata: ItemMetadata option }
+      fullText: Map<RecordField, string> }
+
+    member this.kind =
+        match this.body with
+        | ClientItemBody.User _ -> ItemKind.User
+        | ClientItemBody.Assistant -> ItemKind.Assistant
+        | ClientItemBody.Reasoning -> ItemKind.Reasoning
+        | ClientItemBody.Tool _ -> ItemKind.Tool
+        | ClientItemBody.Shell _ -> ItemKind.Shell
+        | ClientItemBody.Context
+        | ClientItemBody.CapturedShell _ -> ItemKind.Context
+        | ClientItemBody.Message -> ItemKind.Message
+        | ClientItemBody.Summary -> ItemKind.Summary
+        | ClientItemBody.Notice _ -> ItemKind.Notice
+
+    member this.toolIdentity =
+        match this.body with
+        | ClientItemBody.Tool { identity = ToolIdentity.Unspecified } -> None
+        | ClientItemBody.Tool tool -> Some tool.identity
+        | _ -> None
+
+    member this.arguments =
+        match this.body with
+        | ClientItemBody.Tool tool -> tool.arguments
+        | _ -> None
+
+    member this.summary =
+        match this.body with
+        | ClientItemBody.Tool tool -> tool.summary
+        | _ -> None
+
+    member this.diff =
+        match this.body with
+        | ClientItemBody.Tool tool -> tool.diff
+        | _ -> None
+
+    member this.metadata =
+        match this.body with
+        | ClientItemBody.User(Some starts) ->
+            Some
+                { ItemMetadata.empty with
+                    starts_turn = Some starts }
+        | ClientItemBody.Tool tool ->
+            match tool.awaitingApproval, tool.output with
+            | false, ToolOutput.Text -> None
+            | awaiting, output ->
+                Some
+                    { ItemMetadata.empty with
+                        awaiting_approval = awaiting
+                        shell =
+                            match output with
+                            | ToolOutput.Shell shell -> Some shell
+                            | ToolOutput.Text -> None }
+        | ClientItemBody.Shell shell
+        | ClientItemBody.CapturedShell shell ->
+            Some
+                { ItemMetadata.empty with
+                    shell = Some shell }
+        | _ -> None
+
+    member this.tool = this.toolIdentity |> Option.map _.name
 
     member this.text = ClientText.materialize this.textContent
 
@@ -290,6 +392,66 @@ type ClientItem =
         | _ -> None
 
 module ClientItem =
+    let private mapTool change (item: ClientItem) =
+        match item.body with
+        | ClientItemBody.Tool tool ->
+            { item with
+                body = ClientItemBody.Tool(change tool) }
+        | _ -> invalidOp "Tool fields require a tool item."
+
+    let toolIdentity value item =
+        match value with
+        | Some identity -> mapTool (fun tool -> { tool with identity = identity }) item
+        | None ->
+            match item.body with
+            | ClientItemBody.Tool _ ->
+                mapTool
+                    (fun tool ->
+                        { tool with
+                            identity = ToolIdentity.Unspecified })
+                    item
+            | _ -> item
+
+    let arguments value =
+        mapTool (fun tool -> { tool with arguments = value })
+
+    let summary value =
+        mapTool (fun tool -> { tool with summary = value })
+
+    let diff value =
+        mapTool (fun tool -> { tool with diff = value })
+
+    let kind value (item: ClientItem) =
+        let body =
+            match value, item.body with
+            | ItemKind.Shell, ClientItemBody.CapturedShell shell -> ClientItemBody.Shell shell
+            | ItemKind.Context, ClientItemBody.Shell shell -> ClientItemBody.CapturedShell shell
+            | _ -> ClientItemBody.create value item.text
+
+        { item with body = body }
+
+    let metadata value (item: ClientItem) =
+        match value with
+        | None -> item
+        | Some metadata ->
+            let body =
+                match item.body, metadata.shell with
+                | ClientItemBody.User _, _ -> ClientItemBody.User metadata.starts_turn
+                | ClientItemBody.Tool tool, _ ->
+                    ClientItemBody.Tool
+                        { tool with
+                            awaitingApproval = metadata.awaiting_approval
+                            output =
+                                metadata.shell
+                                |> Option.map ToolOutput.Shell
+                                |> Option.defaultValue ToolOutput.Text }
+                | ClientItemBody.Shell _, Some shell -> ClientItemBody.Shell shell
+                | ClientItemBody.Context, Some shell
+                | ClientItemBody.CapturedShell _, Some shell -> ClientItemBody.CapturedShell shell
+                | _ -> invalidOp "Metadata does not match the item body."
+
+            { item with body = body }
+
     let textField (item: ClientItem) =
         if item.kind = ItemKind.Reasoning then
             RecordField.Reasoning

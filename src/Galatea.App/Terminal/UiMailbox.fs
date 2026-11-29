@@ -1,7 +1,7 @@
 namespace Galatea.Terminal
 
 open System
-open System.Threading.Channels
+open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
@@ -66,7 +66,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
         if batchLimit < 1 || byteLimit < 1 || actionLimit < 1 then
             invalidArg "capacity" "Mailbox capacities must be positive."
 
-    let queue = Channel.CreateBounded<UiDelivery>(batchLimit + actionLimit)
+    let queue = Queue<UiDelivery>()
 
     let wake () =
         available.TrySetResult() |> ignore
@@ -102,8 +102,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
         else
             actions <- actions + 1
 
-        if not (queue.Writer.TryWrite(new UiDelivery(message, fun () -> release input weight))) then
-            invalidOp "Mailbox accounting exceeded its channel capacity."
+        queue.Enqueue(new UiDelivery(message, fun () -> release input weight))
 
         wake ()
 
@@ -267,27 +266,19 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
             result)
 
     member _.TryTake() =
-        lock gate (fun () ->
-            let mutable delivery = Unchecked.defaultof<UiDelivery>
-
-            if queue.Reader.TryRead(&delivery) then
-                Some delivery
-            else
-                None)
+        lock gate (fun () -> if queue.Count > 0 then Some(queue.Dequeue()) else None)
 
     member _.DrainTo(buffer: Collections.Generic.Queue<UiDelivery>) =
         lock gate (fun () ->
-            let mutable delivery = Unchecked.defaultof<UiDelivery>
-
-            while queue.Reader.TryRead(&delivery) do
-                buffer.Enqueue delivery)
+            while queue.Count > 0 do
+                buffer.Enqueue(queue.Dequeue()))
 
     member _.WaitAsync(cancellation: CancellationToken) =
         let pending =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(closed, "UiMailbox")
 
-                if queue.Reader.Count > 0 || signals <> UiSignal.None then
+                if queue.Count > 0 || signals <> UiSignal.None then
                     Task.CompletedTask
                 else
                     available.Task :> Task)
@@ -300,11 +291,8 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                 closed <- true
                 closeClipboard ()
 
-                queue.Writer.TryComplete() |> ignore
-                let mutable delivery = Unchecked.defaultof<UiDelivery>
-
-                while queue.Reader.TryRead(&delivery) do
-                    (delivery :> IDisposable).Dispose()
+                while queue.Count > 0 do
+                    (queue.Dequeue() :> IDisposable).Dispose()
 
                 space.TrySetResult() |> ignore
                 wake ())

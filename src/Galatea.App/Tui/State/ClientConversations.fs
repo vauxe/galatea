@@ -6,15 +6,17 @@ open Galatea.Protocol
 /// Conversation identity and merging of local, delivered, and retained items.
 module internal ClientConversations =
     let fresh workdir =
-        { session = None
+        { binding =
+            Conversation.Draft
+                { setup = DraftSetup.empty
+                  options =
+                    { provider = BindingChoice.Inherited None
+                      model = BindingChoice.Inherited None
+                      effort = BindingChoice.Inherited None } }
           previousPermissionMode = None
           workdir = workdir
           gitBranchCache = None
           gitBranchRequest = None
-          setup = DraftSetup.empty
-          providerChoice = BindingChoice.Inherited None
-          modelChoice = BindingChoice.Inherited None
-          effortChoice = BindingChoice.Inherited None
           items = Map.empty
           displayOrder = System.Collections.Immutable.ImmutableList<string>.Empty
           cursor = None
@@ -34,7 +36,7 @@ module internal ClientConversations =
           attachments = []
           capabilities = None }
 
-    let change target (transform: Conversation -> Conversation) state =
+    let change target (transform: ConversationState -> ConversationState) state =
         let current =
             state.conversations.TryFind target |> Option.defaultValue (fresh state.workdir)
 
@@ -55,9 +57,9 @@ module internal ClientConversations =
                 conversations = state.conversations.Add(target, changed)
                 presentationUpdates = state.presentationUpdates.Add target }
 
-    let tryItem id (view: Conversation) = view.items.TryFind id
+    let tryItem id (view: ConversationState) = view.items.TryFind id
 
-    let mapItem id changeItem (view: Conversation) =
+    let mapItem id changeItem (view: ConversationState) =
         { view with
             items = view.items |> Map.change id (Option.map changeItem) }
 
@@ -69,25 +71,19 @@ module internal ClientConversations =
         |> Option.defaultValue session
 
     let item id kind label text source state =
-        { id = id
-          kind = kind
-          label = label
-          tool = None
-          textContent = ClientText.ofString text
-          source = source
-          state = state
-          call = None
-          turn = None
-
-          record = None
-          arguments = None
-          summary = None
-          parts = []
-          availability = None
-          partCount = None
-          diff = None
-          fullText = Map.empty
-          metadata = None }
+        ({ id = id
+           label = label
+           textContent = ClientText.ofString text
+           source = source
+           state = state
+           call = None
+           turn = None
+           record = None
+           parts = []
+           availability = None
+           partCount = None
+           fullText = Map.empty
+           body = ClientItemBody.create kind text })
 
     let shellDelivery target origin delivery state =
         match origin with
@@ -102,7 +98,7 @@ module internal ClientConversations =
                             |> Map.change displayId (Option.map (fun item -> { item with state = delivery })) })
                 state
 
-    let sharedShell (view: Conversation) (entry: ClientItem) =
+    let sharedShell (view: ConversationState) (entry: ClientItem) =
         match view.shellInputs.TryFind entry.id with
         | Some displayId ->
             match view.items.TryFind displayId with
@@ -111,11 +107,11 @@ module internal ClientConversations =
                     source = entry.source
                     state = ItemState.Shared }
             | None ->
-                { entry with
+                ({ entry with
                     id = displayId
-                    kind = ItemKind.Shell
                     state = ItemState.Shared
                     label = "User shell" }
+                 |> ClientItem.kind (ItemKind.Shell))
         | None -> entry
 
     let mergeItem (previous: ClientItem option) (entry: ClientItem) =
@@ -143,9 +139,15 @@ module internal ClientConversations =
 
                 let entry =
                     if sameRecord then
-                        { entry with
-                            fullText = prior.fullText
-                            arguments = prior.fullText.TryFind RecordField.Arguments |> Option.orElse entry.arguments }
+                        let next = { entry with fullText = prior.fullText }
+
+                        match next.body with
+                        | ClientItemBody.Tool _ ->
+                            next
+                            |> ClientItem.arguments (
+                                prior.fullText.TryFind RecordField.Arguments |> Option.orElse entry.arguments
+                            )
+                        | _ -> next
                     else
                         entry
 

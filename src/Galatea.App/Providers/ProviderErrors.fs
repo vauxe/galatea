@@ -248,9 +248,9 @@ module internal ProviderErrors =
     let private text name root =
         ProviderJson.peekText name root |> nonBlank
 
-    let private responseStatus root =
+    let private responseStatus (field: string -> JsonElement option) =
         let numeric name =
-            ProviderJson.field name root
+            field name
             |> Option.bind (fun value ->
                 match value.ValueKind with
                 | JsonValueKind.Number ->
@@ -261,28 +261,43 @@ module internal ProviderErrors =
 
         numeric "status" |> Option.orElseWith (fun () -> numeric "status_code")
 
-    let private errorObject root =
+    let private errorObject (field: string -> JsonElement option) =
         let objectField name value =
             ProviderJson.field name value
             |> Option.filter (fun found -> found.ValueKind = JsonValueKind.Object)
 
-        objectField "error" root
-        |> Option.orElseWith (fun () -> objectField "response" root |> Option.bind (objectField "error"))
-        |> Option.orElseWith (fun () -> if text "type" root = Some "error" then Some root else None)
+        field "error"
+        |> Option.filter (fun value -> value.ValueKind = JsonValueKind.Object)
+        |> Option.orElseWith (fun () -> field "response" |> Option.bind (objectField "error"))
+
+
+    let private errorFields field =
+        match errorObject field with
+        | Some error -> Some(fun name -> ProviderJson.field name error)
+        | None when field "type" |> Option.bind StrictJson.text |> nonBlank = Some "error" -> Some field
+        | None -> None
 
     let errorCode root =
-        errorObject root |> Option.bind (text "code")
+        errorFields (fun name -> ProviderJson.field name root)
+        |> Option.bind (fun fields -> fields "code" |> Option.bind StrictJson.text |> nonBlank)
 
-    let private bodyRequestId root error =
-        text "request_id" root
-        |> Option.orElseWith (fun () -> ProviderJson.field "response" root |> Option.bind (text "request_id"))
-        |> Option.orElseWith (fun () -> error |> Option.bind (text "request_id"))
+    let private bodyRequestId field error =
+        field "request_id"
+        |> Option.bind StrictJson.text
+        |> nonBlank
+        |> Option.orElseWith (fun () -> field "response" |> Option.bind (text "request_id"))
+        |> Option.orElseWith (fun () ->
+            error
+            |> Option.bind (fun fields -> fields "request_id" |> Option.bind StrictJson.text |> nonBlank))
 
-    let private fromBody (status: int option) headerId delay fallback root error =
-        let read name = error |> Option.bind (text name)
+    let private fromBody (status: int option) headerId delay fallback field error =
+        let read name =
+            error
+            |> Option.bind (fun fields -> fields name |> Option.bind StrictJson.text |> nonBlank)
+
         let code, kind, detail = read "code", read "type", read "message"
 
-        let requestId = headerId |> Option.orElseWith (fun () -> bodyRequestId root error)
+        let requestId = headerId |> Option.orElseWith (fun () -> bodyRequestId field error)
 
         let failure =
             if
@@ -298,14 +313,17 @@ module internal ProviderErrors =
 
         failure, code
 
-    let check root =
-        match errorObject root with
+    let checkFields field =
+        match errorFields field with
         | Some error ->
             let failure, _ =
-                fromBody (responseStatus root) None None "Provider returned an error." root (Some error)
+                fromBody (responseStatus field) None None "Provider returned an error." field (Some error)
 
             Error failure
         | None -> Ok()
+
+    let check root =
+        checkFields (fun name -> ProviderJson.field name root)
 
     let statusFailure kind (response: HttpResponseMessage) details =
         let status = Some(int response.StatusCode)
@@ -313,7 +331,14 @@ module internal ProviderErrors =
         let delay = responseDelay response.Headers
 
         match StrictJson.parseObject "Provider error" details with
-        | Ok root -> fromBody status requestId delay details root (errorObject root)
+        | Ok root ->
+            fromBody
+                status
+                requestId
+                delay
+                details
+                (fun name -> ProviderJson.field name root)
+                (errorFields (fun name -> ProviderJson.field name root))
         | Error _ -> refusal status None None None requestId delay details, None
 
     /// An unsuccessful credential-service response and its bounded body.

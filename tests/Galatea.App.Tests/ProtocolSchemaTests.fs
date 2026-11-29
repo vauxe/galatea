@@ -9,19 +9,10 @@ open System.Text.Json.Nodes
 open Expecto
 open Microsoft.FSharp.Reflection
 open Galatea.Protocol
+open Galatea.App.Common
 
 let private schemaPath =
     Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/Galatea.App/Protocol/protocol.schema.json"))
-
-let private requestModules =
-    set
-        [ "RequestWire"
-          "ControlWire"
-          "SessionsWire"
-          "HistoryWire"
-          "SettingsWire"
-          "ProfileWire"
-          "ChannelWire" ]
 
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 
@@ -203,6 +194,16 @@ let private generate () =
             reference
 
     and objectShape typeName (fields: PropertyInfo array) tag =
+        objectFields
+            typeName
+            (fields
+             |> Array.map (fun field ->
+                 field.Name,
+                 field.PropertyType,
+                 isOption field.PropertyType || field.PropertyType = typeof<JsonElement>))
+            tag
+
+    and objectFields typeName (fields: (string * Type * bool) array) tag =
         let schema = valueSchema "object"
         let properties = JsonObject()
         let required = ResizeArray<string>()
@@ -213,26 +214,26 @@ let private generate () =
             properties[HostJson.tag] <- constant
             required.Add HostJson.tag
 
-        for field in fields do
-            properties[field.Name] <-
-                match collaborationField typeName field.Name with
+        for name, target, optional in fields do
+            properties[name] <-
+                match collaborationField typeName name with
                 | Some schema -> schema
                 | None ->
-                    let schema = shape field.PropertyType
+                    let schema = shape target
 
-                    if typeName = "ContextBreakdownSnapshot" && field.Name = "top_consumers" then
+                    if typeName = "ContextBreakdownSnapshot" && name = "top_consumers" then
                         schema["maxItems"] <- JsonValue.Create 5
 
                     if
                         typeName = "RequestPreviewSnapshot"
-                        && List.contains field.Name [ "tools"; "messages"; "queued"; "cache_turns" ]
+                        && List.contains name [ "tools"; "messages"; "queued"; "cache_turns" ]
                     then
                         schema["maxItems"] <- JsonValue.Create ClientLimits.requestPreviewPageSize
 
                     schema
 
-            if not (isOption field.PropertyType) && field.PropertyType <> typeof<JsonElement> then
-                required.Add field.Name
+            if not optional then
+                required.Add name
 
         if typeName = "ChannelWire.Create" || typeName = "ChannelSnapshot" then
             let kindField =
@@ -255,17 +256,104 @@ let private generate () =
         schema["additionalProperties"] <- JsonValue.Create false
         schema
 
-    typeof<ProtocolProblem>.Assembly.GetTypes()
-    |> Array.filter (fun target ->
-        not (isNull target.DeclaringType)
-        && requestModules.Contains (nonNull target.DeclaringType).Name
-        && FSharpType.IsRecord(target, flags))
-    |> Array.sortBy (fun target -> (nonNull target.DeclaringType).Name + "." + target.Name)
-    |> Array.iter (fun target ->
-        let name = (nonNull target.DeclaringType).Name + "." + target.Name
-        let definition = objectShape name (FSharpType.GetRecordFields(target, flags)) None
+    let requestShapes =
+        [ "RequestWire.Answer", "answer", None
+          "RequestWire.Btw", "btw", None
+          "RequestWire.DeleteSession", "delete_session", None
+          "RequestWire.HostStatus", "host_status", None
+          "RequestWire.Quit", "quit_agent", None
+          "RequestWire.Rename", "rename", None
+          "RequestWire.Submit", "message", None
+          "RequestWire.Subscribe", "subscribe", None
+          "ControlWire.Session", "control", Some "cancel"
+          "ControlWire.Compact", "control", Some "compact"
+          "ControlWire.Rewind", "control", Some "rewind"
+          "ControlWire.Fork", "control", Some "fork"
+          "ControlWire.Budget", "control", Some "budget"
+          "ControlWire.Bind", "control", Some "bind"
+          "HistoryWire.RequestPreview", "history", Some "request_preview"
+          "HistoryWire.Context", "history", Some "context"
+          "HistoryWire.InputDraft", "history", Some "input_draft"
+          "HistoryWire.RecordText", "history", Some "record_text"
+          "HistoryWire.Conversation", "history", Some "conversation"
+          "SessionsWire.Query", "sessions", None
+          "SettingsWire.Get", "settings", Some "get"
+          "SettingsWire.Update", "settings", Some "update"
+          "SettingsWire.Reload", "settings", Some "reload"
+          "SettingsWire.Capabilities", "settings", Some "capabilities"
+          "ProfileWire.List", "profile", Some "list"
+          "ProfileWire.Named", "profile", Some "get"
+          "ProfileWire.Save", "profile", Some "save"
+          "ChannelWire.List", "channel", Some "list"
+          "ChannelWire.Create", "channel", Some "create"
+          "ChannelWire.Target", "channel", Some "get"
+          "ChannelWire.Update", "channel", Some "update"
+          "ChannelWire.AddMember", "channel", Some "add_member"
+          "ChannelWire.Handle", "channel", Some "remove_member"
+          "ChannelWire.SetMuted", "channel", Some "set_muted"
+          "ChannelWire.Post", "channel", Some "post"
+          "ChannelWire.History", "channel", Some "history"
+          "ChannelWire.Subscribe", "channel", Some "subscribe" ]
 
-        if target = typeof<SettingsWire.Update> then
+    let rec contractFields target selected =
+        let contract = WireContract.describe target
+
+        let cases =
+            match selected with
+            | Some name -> [| contract.cases |> Array.find (fun case -> case.name = name) |]
+            | None -> contract.cases
+
+        [| if contract.tag <> "" then
+               yield contract.tag, typeof<string>, false
+           for case in cases do
+               for field in case.fields do
+                   if field.name = "" then
+                       yield! contractFields field.target None
+                   else
+                       let target =
+                           if field.nullable || field.objectEntries then
+                               typeof<JsonElement>
+                           elif field.name = "state" && target = typeof<SessionsQuery> then
+                               typeof<string>
+                           else
+                               field.target
+
+                       yield
+                           field.name,
+                           target,
+                           (isOption field.target
+                            || field.fallback.IsSome
+                            || field.nullable
+                            || cases.Length > 1) |]
+        |> Array.distinctBy (fun (name, _, _) -> name)
+
+    for name, kind, operation in requestShapes |> List.sortBy (fun (name, _, _) -> name) do
+        let request =
+            (WireContract.describe typeof<Request>).cases
+            |> Array.find (fun case -> case.name = kind)
+
+        let fields =
+            [| yield "kind", typeof<string>, false
+               for field in request.fields do
+                   if field.name = "" then
+                       if kind = "message" || kind = "rename" || kind = "sessions" then
+                           yield! contractFields field.target None
+                       elif kind = "history" then
+                           yield "id", typeof<string>, false
+                           yield "session_id", typeof<string>, false
+                           yield! contractFields typeof<HistoryReadView> operation
+                       else
+                           yield! contractFields field.target operation
+                   else
+                       yield
+                           field.name,
+                           (if field.nullable then typeof<JsonElement> else field.target),
+                           (isOption field.target || field.fallback.IsSome || field.nullable) |]
+            |> Array.distinctBy (fun (name, _, _) -> name)
+
+        let definition = objectFields name fields None
+
+        if name = "SettingsWire.Update" then
             let values =
                 objectShape "ConfigDto" (FSharpType.GetRecordFields(typeof<ConfigDto>, flags)) None
 
@@ -277,9 +365,8 @@ let private generate () =
                 (nonNull values["properties"])[field.Key] <- nullable
 
             (nonNull definition["properties"])["values"] <- values
-            (nonNull definition["required"]).AsArray().Add(JsonValue.Create "values")
 
-        definitions[name] <- definition)
+        definitions[name] <- definition
 
     shape typeof<Notification> |> ignore
 
@@ -419,6 +506,14 @@ let tests =
               Expect.isFalse
                   (containsField "SettingsSnapshot" "local")
                   "settings snapshots omit the local settings object"
+
+              let hostScope =
+                  definitions.GetProperty("PermissionsDto").GetProperty("properties").GetProperty("allow_unsandboxed")
+
+              Expect.equal
+                  (hostScope.GetProperty("type").GetString())
+                  "boolean"
+                  "host permission requires a JSON boolean"
 
               let sections =
                   definitions

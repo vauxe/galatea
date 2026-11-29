@@ -1,16 +1,36 @@
-// IWireValue declares a static abstract member; this file is the only place that declares one.
-#nowarn "3535"
-
 namespace Galatea.App.Common
 
 open System
 open System.Text.Json
 open System.Text.Json.Serialization
+open Microsoft.FSharp.Reflection
 
-/// A protocol value that is written as its `key` text.
-type IWireValue<'T> =
-    abstract key: string
-    static abstract parse: string -> Result<'T, string>
+[<AttributeUsage(AttributeTargets.Method)>]
+type WireNameAttribute(name: string) =
+    inherit Attribute()
+    member _.Name = name
+
+type internal WireValueCases<'T>() =
+    static let cases =
+        FSharpType.GetUnionCases(typeof<'T>, true)
+        |> Array.map (fun case ->
+            let name =
+                case.GetCustomAttributes()
+                |> Array.tryPick (function
+                    | :? WireNameAttribute as name -> Some name.Name
+                    | _ -> None)
+                |> Option.defaultWith (fun () -> JsonNamingPolicy.SnakeCaseLower.ConvertName case.Name)
+
+            name, FSharpValue.MakeUnion(case, [||], true) |> unbox<'T>)
+
+    static let tag = FSharpValue.PreComputeUnionTagReader(typeof<'T>, true)
+    static let byName = Map.ofArray cases
+    static member Key value = fst cases[tag (box value |> nonNull)]
+    static member TryParse value = byName.TryFind value
+
+module internal WireValues =
+    let key (value: 'T) = WireValueCases<'T>.Key value
+    let tryParse<'T> value = WireValueCases<'T>.TryParse value
 
 type internal WireValueJson<'T when 'T :> IWireValue<'T>>() =
     inherit JsonConverter<'T>()
@@ -34,7 +54,6 @@ type WireValueConverter() =
 
     static let flags = Reflection.BindingFlags.Static ||| Reflection.BindingFlags.NonPublic
 
-    // A literal name: Fantomas 7.0.6 rejects `nameof` and `typedefof` beside a static abstract declaration.
     static let createMethod = typeof<WireValueConverter>.GetMethod("Create", flags) |> nonNull
 
     static let wireValueDefinition =

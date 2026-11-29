@@ -25,7 +25,9 @@ module internal CallPanel =
             |> List.map snd
             |> List.filter (fun item -> item.call = Some selectedCall || (item.call.IsSome && item.call = resolvedCall))
 
-        let blocked = call |> Option.exists _.awaitingApproval
+        let unknown =
+            (call |> Option.exists (fun call -> call.state = CallRunState.Unknown))
+            || (retained |> List.exists (fun item -> item.state = ItemState.Unknown))
 
         let targetName =
             call |> Option.map _.target.name |> optionalValue (attention "Unavailable")
@@ -46,47 +48,50 @@ module internal CallPanel =
             |> Option.filter _.awaitingApproval
             |> Option.map (fun _ -> TranscriptPresentation.awaitingApproval)
 
-        [ yield
-              (renderKvGrid
-                  frame
-                  [ yield "Call", emphasized selectedCall
-                    yield "Target", targetName
-                    yield "State", stateValue
-                    yield
-                        "Session",
-                        (call
-                         |> Option.map _.session
-                         |> Option.orElseWith (fun () -> ClientState.selectedSession state |> Option.map _.session)
-                         |> optionalValue (attention "Unavailable"))
-                    match approvalLabel with
-                    | Some label -> yield "Approval", emphasized label
-                    | None -> () ])
+        PanelContent.build {
 
-          yield (renderSectionHeader frame "Details")
+            yield
+                (renderKvGrid
+                    frame
+                    [ yield "Call", emphasized selectedCall
+                      yield "Target", targetName
+                      yield "State", stateValue
+                      yield
+                          "Session",
+                          (call
+                           |> Option.map _.session
+                           |> Option.orElseWith (fun () -> ClientState.selectedSession state |> Option.map _.session)
+                           |> optionalValue (attention "Unavailable"))
+                      match approvalLabel with
+                      | Some label -> yield "Approval", emphasized label
+                      | None -> () ])
 
-          let facts =
-              [ match
-                    call
-                    |> Option.bind _.arguments
-                    |> Option.orElseWith (fun () -> retained |> List.tryPick _.arguments)
-                with
-                | Some arguments -> yield "Arguments: " + arguments
-                | None -> ()
-                match call |> Option.bind _.problem with
-                | Some problem -> yield "Problem: " + problem
-                | None -> ()
-                yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
+            yield (renderSectionHeader frame "Details")
 
-          let retainedText =
-              retained
-              |> List.map (fun item -> item.label + " · " + item.state.key + "\n" + item.text)
+            let facts =
+                [ match
+                      call
+                      |> Option.bind _.arguments
+                      |> Option.orElseWith (fun () -> retained |> List.tryPick _.arguments)
+                  with
+                  | Some arguments -> yield "Arguments: " + arguments
+                  | None -> ()
+                  match call |> Option.bind _.problem with
+                  | Some problem -> yield "Problem: " + problem
+                  | None -> ()
+                  yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
 
-          yield (display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
+            let retainedText =
+                retained
+                |> List.map (fun item -> item.label + " · " + item.state.key + "\n" + item.text)
 
-          if call.IsNone && retained.IsEmpty then
-              yield (text "Waiting for task details.")
+            yield (display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
 
-          if blocked then
-              yield (text "The task outcome is unknown. Tell the agent what you observed or ask it to check again.")
+            if call.IsNone && retained.IsEmpty then
+                yield (text "Waiting for task details.")
 
-          yield renderMenuHint frame "↑↓ scroll · Esc back" ]
+            if unknown then
+                yield (text "The task outcome is unknown. Tell the agent what you observed or ask it to check again.")
+
+            yield renderMenuHint frame "↑↓ scroll · Esc back"
+        }

@@ -214,23 +214,23 @@ module internal ClientReads =
                             if item.retained <> Some read.source then
                                 item
                             else
-                                { item with
+                                ({ item with
                                     textContent =
                                         if field = ClientItem.textField item then
                                             ClientText.ofString combined
                                         else
                                             item.textContent
-                                    arguments =
-                                        if field = RecordField.Arguments then
-                                            Some combined
-                                        else
-                                            item.arguments
                                     availability =
                                         if field = ClientItem.textField item then
                                             Some ContentAvailability.Exact
                                         else
                                             item.availability
-                                    fullText = item.fullText.Add(field, combined) }))
+                                    fullText = item.fullText.Add(field, combined) }
+                                 |> fun next ->
+                                     if field = RecordField.Arguments then
+                                         next |> ClientItem.arguments (Some combined)
+                                     else
+                                         next)))
                         doneState
 
                 match copyField with

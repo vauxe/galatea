@@ -41,16 +41,23 @@ type ProviderAuth =
     | ApiKeyEnv of string
     | ChatGptAuthFile of string
 
+type ProviderDefinition =
+    { kind: ProviderKind
+      baseUrl: string
+      auth: ProviderAuth }
+
 type ProviderConfiguration =
     { provider: string
-      kind: ProviderKind
+      definition: ProviderDefinition
       model: string
-      baseUrl: string
-      auth: ProviderAuth
       maxOutputTokens: int64
       contextWindow: int64
       reasoningEffort: string option
       maxResponseBytes: int }
+
+    member this.kind = this.definition.kind
+    member this.baseUrl = this.definition.baseUrl
+    member this.auth = this.definition.auth
 
     member this.keyEnvironment =
         match this.auth with

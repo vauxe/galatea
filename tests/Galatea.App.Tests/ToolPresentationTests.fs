@@ -10,25 +10,19 @@ let private contains expected actual description =
     Expect.stringContains actual expected description
 
 let private item id kind sequence state text =
-    { id = id
-      kind = kind
-      label = id
-      tool = None
-      textContent = ClientText.ofString text
-      source = ClientItemSource.Record sequence
-      state = state
-      call = Some "call-1"
-      turn = None
-
-      record = Some(RecordId.create ("record:" + id))
-      arguments = None
-      summary = None
-      parts = []
-      availability = None
-      partCount = None
-      diff = None
-      fullText = Map.empty
-      metadata = None }
+    ({ id = id
+       label = id
+       textContent = ClientText.ofString text
+       source = ClientItemSource.Record sequence
+       state = state
+       call = Some "call-1"
+       turn = None
+       record = Some(RecordId.create ("record:" + id))
+       parts = []
+       availability = None
+       partCount = None
+       fullText = Map.empty
+       body = ClientItemBody.create kind text })
 
 let tests =
     testList
@@ -38,12 +32,13 @@ let tests =
               [ testCase "any tool renders a diff fence from preview or fetched text"
                 <| fun () ->
                     let entry =
-                        { item "custom tool" ItemKind.Tool 1L ItemState.Returned "ok" with
-                            tool = Some "custom"
-                            diff =
-                                Some
-                                    { text = "+```preview"
-                                      complete = false } }
+                        ((item "custom tool" ItemKind.Tool 1L ItemState.Returned "ok")
+                         |> ClientItem.toolIdentity (Some(ToolIdentity.ofName "custom"))
+                         |> ClientItem.diff (
+                             Some
+                                 { text = "+```preview"
+                                   complete = false }
+                         ))
 
                     let preview = ToolPresentation.detailText entry
                     contains "````diff\n+```preview\n````" preview "embedded backticks cannot close the fence"
@@ -170,13 +165,13 @@ let tests =
                 testCase "tool diagnostics format retained arguments and the stored outcome"
                 <| fun _ ->
                     let call =
-                        { item
-                              "call:call-1"
-                              ItemKind.Tool
-                              1L
-                              ItemState.Returned
-                              "{\"status\":\"ok\",\"command_state\":\"exited\",\"exit_code\":0}" with
-                            arguments = Some "{\"command\":\"git status\"}" }
+                        item
+                            "call:call-1"
+                            ItemKind.Tool
+                            1L
+                            ItemState.Returned
+                            "{\"status\":\"ok\",\"command_state\":\"exited\",\"exit_code\":0}"
+                        |> ClientItem.arguments (Some "{\"command\":\"git status\"}")
 
                     let returned = ToolPresentation.detailText call
                     contains "git status" returned "arguments remain available"

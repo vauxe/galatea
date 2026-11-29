@@ -33,7 +33,6 @@ module internal PathPickerTarget =
         | PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile) -> target "Auth file" (file [ ".json" ]) true
         | PanelField.Detail(DetailFieldId.Mount MountField.TokenFile) -> target "Token file" (file []) true
         | PanelField.Session SettingField.Workdir -> target SettingField.Workdir.label folder false
-        | PanelField.Default SettingField.AuthFile -> target SettingField.AuthFile.label (file [ ".json" ]) true
         | PanelField.Avatar AvatarSettingField.Model -> target AvatarSettingField.Model.label (file [ ".pmx" ]) true
         | _ -> None
 
@@ -92,7 +91,6 @@ type PathPickerLocation =
 
 type PathPickerState =
     { target: PathPickerTarget
-      settingsVersion: string
       root: PathListing option
       back: PathPickerLocation list
       forward: PathPickerLocation list

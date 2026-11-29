@@ -50,7 +50,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 - Linux offline commands run in a private network namespace and deny `AF_UNIX` `socket` calls via seccomp, so commands that need local pathname Unix sockets require online mode or macOS.
 - macOS Seatbelt permits the host loopback interface, which sandboxed commands share with loopback services.
 - On Linux, the shell sandbox overlays existing `.git/hooks` read-only while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).
-- User `!` commands use `setsid` process-group termination on Linux/WSL2 when available and process-tree fallback on macOS (not yet verified on a macOS host).
+- Unsandboxed `shell` commands require `setsid` process-group termination on Linux/WSL2 and use process-tree termination on macOS; user `!` commands use `setsid` on Linux/WSL2 when available and process-tree fallback on macOS (macOS host runs remain unverified).
 
 ## Verification
 
@@ -59,7 +59,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 | area | current qualification |
 |---|---|
 | Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, and `full`, including real PTY and Unix-socket IPC fixtures); earlier full runs also passed on macOS arm64 and Linux arm64 containers. |
-| Shell sandbox | Bubblewrap mount and PID-namespace isolation verified on Linux/WSL2; macOS Seatbelt requires a host run. |
+| Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt and macOS process-tree termination require a host run. |
 | Native avatar and GPU | Verified on a discrete GPU under Linux/WSL2 (`avatar-native`, `check-renderer`, `check-stability`, `check-glyphs`, `check-lifetime`, `check-studio`) plus Vulkan `llvmpipe`; integrated GPUs and macOS remain unqualified. |
 | Providers | Verified against local fake HTTP/SSE servers and fixtures; live-provider runs predate current code. |
 | Terminal UI | Automated virtual-terminal and Linux PTY journeys pass; real desktop terminal, IME, clipboard, and screen-reader checks remain open (see [real-terminal acceptance](testing.md#real-terminal-acceptance)). |

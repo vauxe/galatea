@@ -260,6 +260,7 @@ module internal ClientSettings =
                     defaultArg
                         saved.document.permissions
                         { mode = None
+                          allow_unsandboxed = None
                           allow = None
                           ask = None
                           deny = None }

@@ -51,10 +51,19 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
         else
             reraise ()
 
-let private invoke repo project arguments timeout log =
+let private invoke repo (project: string) arguments timeout log =
     let start = ProcessStartInfo("dotnet", WorkingDirectory = repo)
 
-    for argument in [ "run"; "--project"; project; "--no-build"; "--" ] @ arguments do
+    let assembly =
+        Path.Combine(
+            Path.GetDirectoryName project |> nonNull,
+            "bin",
+            "Debug",
+            "net10.0",
+            (Path.GetFileNameWithoutExtension project |> nonNull) + ".dll"
+        )
+
+    for argument in assembly :: arguments do
         start.ArgumentList.Add argument
 
     runProcess start timeout log

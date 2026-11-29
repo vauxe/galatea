@@ -37,6 +37,44 @@ module internal TerminalClientRuntime =
                         processing <- false
 
 
+    type internal CompanionDiscovery
+        (
+            discover: unit -> CompanionPack list * string list,
+            enqueue: (unit -> unit) -> Task<unit>,
+            apply: CompanionPack list * string list -> unit,
+            cancellation: CancellationToken
+        ) =
+        let work =
+            Channel.CreateBounded<int64>(BoundedChannelOptions(1, FullMode = BoundedChannelFullMode.DropOldest))
+
+        let mutable version = 0L
+
+        let worker =
+            Task.Run(
+                Func<Task>(fun () ->
+                    task {
+                        try
+                            while not cancellation.IsCancellationRequested do
+                                let! current = work.Reader.ReadAsync cancellation
+                                let catalog = discover ()
+
+                                do!
+                                    enqueue (fun () ->
+                                        if
+                                            not cancellation.IsCancellationRequested
+                                            && current = Interlocked.Read(&version)
+                                        then
+                                            apply catalog)
+                        with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                            ()
+                    })
+            )
+
+        member _.Reload() =
+            work.Writer.TryWrite(Interlocked.Increment(&version)) |> ignore
+
+        member _.Completion = worker
+
     /// Owns one terminal client's mutable state and running effects.
     type ClientRun
         (
@@ -227,7 +265,12 @@ module internal TerminalClientRuntime =
             |> Option.map (fun path -> Path.Combine(Path.GetDirectoryName path |> nonNull, "companions"))
 
         let companion =
-            new CompanionView(companionsDirectory, invalidate, ?glyphAtlas = companionGlyphAtlas)
+            new CompanionView(
+                companionsDirectory,
+                invalidate,
+                discoverOnCreate = false,
+                ?glyphAtlas = companionGlyphAtlas
+            )
 
         let framePalette () =
             let struct (columns, lines) = device.Size
@@ -283,7 +326,7 @@ module internal TerminalClientRuntime =
                 | _ -> None)
 
         let apply event =
-            let next, effects = ClientTransition.update event state
+            let next, effects = ClientTransition.update Environment.TickCount64 event state
             let nextPathRead = pathReadId next
 
             if nextPathRead <> pathReadId state then
@@ -384,9 +427,22 @@ module internal TerminalClientRuntime =
                     companion.Publish(columns, lines, interaction, state)
                 | None -> companion.Suspend()
 
-        let reloadCompanionPacks () =
-            companion.ReloadPacks()
-            post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
+        let companionDiscovery =
+            CompanionDiscovery(
+                (fun () ->
+                    companionsDirectory
+                    |> Option.map CompanionCatalog.discover
+                    |> Option.defaultValue ([], [])),
+                enqueue cancellation,
+                (fun catalog ->
+                    companion.SetPacks catalog
+                    post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))),
+                cancellation
+            )
+
+        do trackBackground companionDiscovery.Completion
+
+        let reloadCompanionPacks () = companionDiscovery.Reload()
 
         let applyAvatar (nextOptions: AvatarOptions option) =
             match nextOptions with
@@ -805,7 +861,11 @@ module internal TerminalClientRuntime =
             | ClientEffect.NotifyAttention message ->
                 app
                 |> Option.iter (fun ui ->
-                    ui.NotifyAttention(message, forceBell = (state.preferences.notifications = NotificationMode.Bell)))
+                    ui.NotifyAttention(
+                        "galatea",
+                        message,
+                        forceBell = (state.preferences.notifications = NotificationMode.Bell)
+                    ))
             | ClientEffect.PanAvatar(width, height, dx, dy) ->
                 match avatar, state.interaction.avatar with
                 | Some(view, _), Some interaction ->
@@ -881,8 +941,6 @@ module internal TerminalClientRuntime =
                         (fun id target -> channelSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
-            apply (ClientEvent.ClockAdvanced Environment.TickCount64) |> ignore
-
             for id, reply in Option.toList shutdownReply do
                 match event with
                 | ClientEvent.Received(Notification.Quitting confirmed) when confirmed = id ->
@@ -949,7 +1007,7 @@ module internal TerminalClientRuntime =
 
             sender <- Some(createSender connection)
             syncSubscription true false
-            post (ClientEvent.CompanionPacksDiscovered(companion.Packs |> List.map _.Id))
+            reloadCompanionPacks ()
 
         member _.LoadPreferences() =
             preferencesPath
@@ -1030,7 +1088,7 @@ module internal TerminalClientRuntime =
                                     )
             }
 
-        member _.PrepareFrame(render) =
+        member private _.PrepareView(render, drawing) =
             preparedReaders <- Map.empty
             let struct (columns, lines) = device.Size
             let stagePalette = framePalette ()
@@ -1038,7 +1096,10 @@ module internal TerminalClientRuntime =
             let companionBackdrop =
                 match state.preferences.avatar, state.interaction.avatar with
                 | None, Some interaction ->
-                    companion.RenderBackdrop(columns, lines, interaction, act, stagePalette)
+                    (if drawing then
+                         companion.RenderBackdrop(columns, lines, interaction, act, stagePalette)
+                     else
+                         companion.LayoutBackdrop(columns, lines, interaction, act))
                     |> Option.map (fun backdrop -> backdrop, companion.RenderDiagnostics(interaction, stagePalette))
                 | _ -> None
 
@@ -1062,6 +1123,11 @@ module internal TerminalClientRuntime =
                     ))
                 |> Option.orElseWith (fun () -> companionBackdrop |> Option.map (fun backdrop _ _ _ -> Some backdrop))
 
+            let companionDisplays =
+                CellDisplay.Ordered
+                |> List.map (fun mode -> mode, companion.NextDisplay mode)
+                |> Map.ofList
+
             let inputs: TerminalClientView.FrameInputs =
                 { columns = columns
                   lines = lines
@@ -1073,21 +1139,25 @@ module internal TerminalClientRuntime =
                     | _ -> None
                   pulse = pulseTick
                   dispatch = act
-                  copy = fun text -> copyWithConfirmation state.active.target None text ignore
-                  currentReader = fun key -> state.interaction.reader key
-                  prepareReader = fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)
-                  nextCompanionDisplay = companion.NextDisplay
+
+                  nextCompanionDisplay = fun mode -> companionDisplays[mode]
                   renderAvatar = renderAvatar }
 
-            render inputs state
+            let prepared = render inputs state
+            preparedReaders <- prepared.readers
+            prepared.element
 
-        member _.CreateUi(view) =
+        member this.PrepareLayout(render) = this.PrepareView(render, false)
+        member this.PrepareFrame(render) = this.PrepareView(render, true)
+
+        member this.CreateUi(render) =
             let mutable firstFrame = true
 
             let ui =
                 UiApp(
                     device,
-                    view,
+                    (fun () -> this.PrepareLayout render),
+                    frameView = (fun () -> this.PrepareFrame render),
                     themeFor =
                         (fun capabilities ->
                             let graphicsChanged =
@@ -1152,7 +1222,7 @@ module internal TerminalClientRuntime =
 
                     if Interlocked.Exchange(&pulsePending, 0) = 1 then
                         pulseTick <- pulseTick + 1
-                        apply (ClientEvent.ClockAdvanced Environment.TickCount64) |> ignore
+                        apply ClientEvent.Tick |> List.iter execute
 
                     publishAvatar ()
 
@@ -1176,7 +1246,7 @@ module internal TerminalClientRuntime =
 
                     let prepared =
                         state
-                        |> TerminalPanelState.commitPrepared preparedReaders
+                        |> ClientTransition.commitPreparedReaders preparedReaders
                         |> ClientPresentation.prepareReaderLayouts
                             (ConversationView.transcriptHeight hasTip)
                             targets
@@ -1248,7 +1318,16 @@ module internal TerminalClientRuntime =
                 | error -> failure <- Some error
 
                 stopped <- true
-                (companion :> IDisposable).Dispose()
+
+                try
+                    do! (companion :> IAsyncDisposable).DisposeAsync().AsTask()
+                with
+                | :? OperationCanceledException -> ()
+                // boundary: Companion shutdown retains its fault while the runtime releases all remaining resources.
+                | error ->
+                    if failure.IsNone then
+                        failure <- Some error
+
                 sender |> Option.iter _.Close()
 
                 lifetime.Cancel()

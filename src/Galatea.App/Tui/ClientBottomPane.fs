@@ -78,8 +78,8 @@ module ClientBottomPane =
                      FooterTone.Quiet
                  elif
                      problem
-                     || notice = ClientFeedback.unconfiguredModelHint
-                     || notice.StartsWith("! ", StringComparison.Ordinal)
+                     || (state.feedback.progress
+                         |> Option.exists (fun progress -> progress.severity = NoticeSeverity.Attention))
                  then
                      FooterTone.Attention
                  else
@@ -88,8 +88,8 @@ module ClientBottomPane =
                      None
                  elif
                      problem
-                     || notice = ClientFeedback.unconfiguredModelHint
-                     || notice.StartsWith("! ", StringComparison.Ordinal)
+                     || (state.feedback.progress
+                         |> Option.exists (fun progress -> progress.severity = NoticeSeverity.Attention))
                      || (state.feedback.progress |> Option.exists _.details)
                  then
                      Some FooterAction.Details
@@ -201,18 +201,8 @@ module ClientBottomPane =
         let left, color =
             match footer.noticeTone with
             | FooterTone.Quiet -> footer.context, palette.Muted
-            | FooterTone.Confirmation ->
-                (if footer.context.StartsWith("✓ ", StringComparison.Ordinal) then
-                     footer.context
-                 else
-                     "✓ " + footer.context),
-                palette.Accent
-            | FooterTone.Attention ->
-                (if footer.context.StartsWith("! ", StringComparison.Ordinal) then
-                     footer.context
-                 else
-                     "! " + footer.context),
-                palette.Attention
+            | FooterTone.Confirmation -> ("✓ " + footer.context), palette.Accent
+            | FooterTone.Attention -> ("! " + footer.context), palette.Attention
 
         let hints =
             if

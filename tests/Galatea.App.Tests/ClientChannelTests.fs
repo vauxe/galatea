@@ -13,12 +13,12 @@ open Galatea.App.TerminalInteractionTests
 open Galatea.TestSupport
 
 let private act action state =
-    ClientTransition.update (ClientEvent.Act action) state
+    ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private apply action = act action >> fst
 
 let private receive message =
-    ClientTransition.update (ClientEvent.Received message)
+    ClientTransition.update 0L (ClientEvent.Received message)
 
 let private note message = receive message >> fst
 let private channel action = act (ClientAction.Channel action)
@@ -241,8 +241,9 @@ let private unitTests =
 
                   let blurred, _ =
                       ClientTransition.update
+                          0L
                           (ClientEvent.TerminalFocusChanged false)
-                          (ClientTransition.update (ClientEvent.ClockAdvanced 5000L) viewing |> fst)
+                          (ClientTransition.update 5000L ClientEvent.Tick viewing |> fst)
 
                   let attention next state =
                       receive (Notification.Session next) state
@@ -369,7 +370,7 @@ let private unitTests =
               let _, copy = act ClientAction.CopyComposerSelection opened
               Expect.contains copy (ClientEffect.Copy("room", "composer selection")) "editor copy targets the room"
 
-              let advance event = ClientTransition.update event >> fst
+              let advance event = ClientTransition.update 0L event >> fst
               let copying = advance (ClientEvent.ClipboardStarted("copy", "room", None)) opened
               Expect.equal copying.notice (Some "Copying...") "channel shows clipboard progress"
 
@@ -402,7 +403,7 @@ let private unitTests =
               let newer = composer "newer draft" submitted
 
               let disconnected, _ =
-                  ClientTransition.update (ClientEvent.Disconnected "went offline") newer
+                  ClientTransition.update 0L (ClientEvent.Disconnected "went offline") newer
 
               for state, admission in
                   [ refusal id "Post refused." newer, AdmissionState.Refused
@@ -528,9 +529,9 @@ let private unitTests =
                         palette = TerminalTheme.createForBackground None
                         pulse = 0
                         dispatch = actions.Enqueue
-                        copy = ignore
-                        currentReader = fun key -> state.interaction.reader key
-                        prepareReader = fun _ _ -> ()
+
+
+
                         terminalLink = None
                         nextCompanionDisplay = fun display -> display.Next
                         renderAvatar = None }
@@ -607,9 +608,9 @@ let private unitTests =
                         palette = TerminalTheme.createForBackground None
                         pulse = 0
                         dispatch = dispatch
-                        copy = ignore
-                        currentReader = fun key -> state.interaction.reader key
-                        prepareReader = fun _ _ -> ()
+
+
+
                         terminalLink = None
                         nextCompanionDisplay = fun display -> display.Next
                         renderAvatar = None }
@@ -662,6 +663,7 @@ let private unitTests =
 
               let refused, _ =
                   ClientTransition.update
+                      0L
                       (ClientEvent.ChannelSubscriptionFailed(
                           "room",
                           { id = Some "subscribe"
@@ -893,7 +895,7 @@ let private unitTests =
               let search = ordinary.panel.Value.referenceSearch.Value.id
 
               let found, _ =
-                  ClientTransition.update (ClientEvent.PathsFound(search, [ "script.fs" ])) ordinary
+                  ClientTransition.update 0L (ClientEvent.PathsFound(search, [ "script.fs" ])) ordinary
 
               Expect.equal
                   (ClientComposer.referenceCandidates found)
@@ -956,10 +958,10 @@ let private unitTests =
               Expect.equal liveNext.channels["room"].syncedThrough 490L "live sequence advances coverage"
 
               let disconnected, _ =
-                  ClientTransition.update (ClientEvent.Disconnected "socket down") liveNext
+                  ClientTransition.update 0L (ClientEvent.Disconnected "socket down") liveNext
 
               Expect.isNone disconnected.subscribedChannel "disconnect resets acknowledged subscription"
-              let reconnected, _ = ClientTransition.update ClientEvent.Reconnected disconnected
+              let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
               let tracking, gap = subscribe { snapshot with latest_seq = 740L } reconnected
               let id = channelRequest (ChannelRequest.History("room", 490L, 16)) gap
 
@@ -1148,7 +1150,7 @@ let private unitTests =
               let id = references.panel.Value.referenceSearch.Value.id
 
               let candidates, _ =
-                  ClientTransition.update (ClientEvent.PathsFound(id, [ "review.fs"; "main.fs" ])) references
+                  ClientTransition.update 0L (ClientEvent.PathsFound(id, [ "review.fs"; "main.fs" ])) references
 
               Expect.equal
                   (ClientComposer.referenceCandidates candidates)
@@ -1371,8 +1373,10 @@ let private unitTests =
                   |> manage ChannelAction.Add
                   |> manage (ChannelAction.MemberSource ChannelMemberSource.Profile)
 
-              let offline, _ = ClientTransition.update (ClientEvent.Disconnected "offline") adding
-              let loading, effects = ClientTransition.update ClientEvent.Reconnected offline
+              let offline, _ =
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") adding
+
+              let loading, effects = ClientTransition.update 0L ClientEvent.Reconnected offline
 
               let id =
                   sends effects
@@ -2462,8 +2466,7 @@ let private managementJourney =
                                               token
                                           )
 
-                                      terminal.Push "me"
-                                      do! activate saveMember
+                                      terminal.Push "me\r"
                                       let formTitle = "channel-detail:entry:detail:channel:title"
                                       let! _ = terminal.WaitForBounds(formTitle, token)
 
@@ -2488,9 +2491,10 @@ let private managementJourney =
                                       do! terminal.WaitFor("Select this folder", token)
                                       do! activate "path-picker:button:path-select-folder"
                                       do! terminal.WaitFor("Add channel member", token)
-                                      do! activate saveMember
+                                      terminal.Push "\u0013"
                                       let! _ = terminal.WaitForBounds(formTitle, token)
-                                      do! activate "channel-detail:button:detail:save"
+                                      do! terminal.TabToMetric(formTitle, token)
+                                      terminal.Push "\r"
 
                                       let! id =
                                           request (
@@ -2556,9 +2560,9 @@ let private permissionFocusJourney =
                             palette = TerminalTheme.createForBackground None
                             pulse = 0
                             dispatch = actions.Enqueue
-                            copy = ignore
-                            currentReader = fun key -> state.interaction.reader key
-                            prepareReader = fun _ _ -> ()
+
+
+
                             terminalLink = None
                             nextCompanionDisplay = fun display -> display.Next
                             renderAvatar = None }
@@ -2619,9 +2623,9 @@ let private noticeJourney =
                         palette = TerminalTheme.createForBackground None
                         pulse = 0
                         dispatch = ignore
-                        copy = ignore
-                        currentReader = fun key -> state.interaction.reader key
-                        prepareReader = fun _ _ -> ()
+
+
+
                         terminalLink = None
                         nextCompanionDisplay = fun display -> display.Next
                         renderAvatar = None }

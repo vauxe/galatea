@@ -10,7 +10,7 @@ open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
 let private act action =
-    ClientTransition.update (ClientEvent.Act action)
+    ClientTransition.update 0L (ClientEvent.Act action)
 
 let private directory =
     Path.GetFullPath(Path.Combine(Path.GetTempPath(), "galatea-picker"))
@@ -36,7 +36,7 @@ let private read =
 
 let private reply result (state, effects) =
     let id, _ = read effects
-    ClientTransition.update (ClientEvent.PathPickerRead(id, result)) state
+    ClientTransition.update 0L (ClientEvent.PathPickerRead(id, result)) state
 
 let private stateOf (state: ClientSnapshot) =
     match state.panel.Value.state with
@@ -61,7 +61,26 @@ let tests =
         "Settings path picker"
         [ testList
               "unit"
-              [ testCase "expand and collapse inline, drill, preserve history and clear forward history on a new visit"
+              [ testCase "local completion stops enumerating at the visit bound before sorting"
+                <| fun () ->
+                    let mutable visits = 0
+
+                    let entries _ =
+                        seq {
+                            for index in 5_000..-1..0 do
+                                visits <- visits + 1
+
+                                if visits > 5_000 then
+                                    failtest "enumeration exceeded the visit budget"
+
+                                yield Path.Combine(directory, $"file-{index:D5}")
+                        }
+
+                    let found = LocalPaths.findUnder entries directory "file" CancellationToken.None
+                    Expect.equal visits 5_000 "enumeration is bounded before sorting"
+                    Expect.equal found.Length 50 "result limit is preserved"
+                    Expect.equal found.Head "file-00001" "bounded entries are sorted deterministically"
+                testCase "expand and collapse inline, drill, preserve history and clear forward history on a new visit"
                 <| fun () ->
                     let assets = entry directory "assets" PathEntryKind.Directory false
                     let sub = entry assets.path "sub" PathEntryKind.Directory false
@@ -140,13 +159,14 @@ let tests =
                     let id, _ = read effects
 
                     let ignored, sent =
-                        ClientTransition.update (ClientEvent.PathPickerRead("obsolete", Ok root)) pending
+                        ClientTransition.update 0L (ClientEvent.PathPickerRead("obsolete", Ok root)) pending
 
                     Expect.isNone (stateOf ignored).root "stale result cannot change the root"
                     Expect.isEmpty sent "stale result emits no effects"
 
                     let opened =
-                        ClientTransition.update (ClientEvent.PathPickerRead(id, Ok root)) pending |> fst
+                        ClientTransition.update 0L (ClientEvent.PathPickerRead(id, Ok root)) pending
+                        |> fst
 
                     let rows filter state =
                         PathPicker.rows filter (stateOf state) |> List.map _.entry
@@ -200,43 +220,49 @@ let tests =
                         |> fst
                         |> fun id ->
                             ClientTransition.update
+                                0L
                                 (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected valid.path)))
                                 cancelled
 
                     Expect.isEmpty effects "reply after dismissal cannot save"
                     Expect.isNone stale.preferencesPending "reply after dismissal leaves saved preferences alone"
 
-                testCase "global path confirmations use the Config version and cancellation keeps its filter"
+                testCase "provider path confirmations preserve the draft and save with its Config version"
                 <| fun () ->
                     let opened, effects = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
-                    let field = PanelField.Default SettingField.AuthFile
-                    let blocked, browseEffects = act (ClientAction.BrowseSetting field) opened
-                    Expect.isEmpty browseEffects "browse requires a loaded settings version"
-                    Expect.equal blocked.panel.Value.name PanelKind.Settings "Config remains open while loading"
 
-                    Expect.equal
-                        blocked.panel.Value.notice
-                        (Some "Load configuration before choosing a default path.")
-                        "the unloaded setting reports a clear notice"
+                    let id =
+                        match effects with
+                        | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] -> id
+                        | _ -> failtestf "Expected Config read, got %A" effects
 
                     let config =
-                        match effects with
-                        | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] ->
-                            ClientTransition.update
-                                (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
-                                blocked
-                            |> fst
-                        | _ -> failtestf "Expected a Config read, got %A" effects
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
+                            opened
+                        |> fst
 
-                    let filter = PanelAction.SetFieldText(PanelField.SettingsFilter, "auth")
+                    let field = PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile)
 
-                    let filtered =
-                        act (ClientAction.UpdatePanel(PanelOwner.Active, filter)) config |> fst
+                    let editing =
+                        act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider(Some "openai")))) config
+                        |> fst
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                PanelOwner.Active,
+                                PanelAction.SetFieldText(
+                                    PanelField.Detail(DetailFieldId.Provider ProviderField.Kind),
+                                    "chatgpt"
+                                )
+                            )
+                        )
+                        |> fst
 
                     let path = Path.Combine(directory, "credentials.json")
 
                     let select =
-                        act (ClientAction.BrowseSetting field) filtered
+                        act (ClientAction.BrowseSetting field) editing
                         |> reply (Ok(listing directory []))
                         |> fst
                         |> input path
@@ -246,27 +272,38 @@ let tests =
                     let cancelled, _ = act ClientAction.Escape cleared
 
                     Expect.equal
-                        (ClientEditors.pageText cancelled.panel.Value PanelField.SettingsFilter "")
-                        "auth"
-                        "cancellation restores Config's filter"
+                        cancelled.panel.Value.name
+                        PanelKind.SettingsDetail
+                        "cancellation restores the provider form"
+
+                    Expect.equal
+                        (DetailForms.read cancelled.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
+                        ""
+                        "cancellation preserves the original draft"
 
                     let confirmed, effects = select |> reply (Ok(PathPickerReadResult.Selected path))
-                    Expect.equal confirmed.panel.Value.name PanelKind.Settings "a global selection returns to Config"
 
-                    match effects with
+                    Expect.equal
+                        confirmed.panel.Value.name
+                        PanelKind.SettingsDetail
+                        "confirmation returns to the provider form"
+
+                    Expect.isEmpty effects "browsing only edits the draft"
+
+                    Expect.equal
+                        (DetailForms.read confirmed.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
+                        path
+                        "chosen path fills the form"
+
+                    let _, saves = act (ClientAction.Detail DetailAction.Save) confirmed
+
+                    match saves with
                     | [ ClientEffect.Send(Request.Settings(_,
                                                            SettingsRequest.Update(version,
                                                                                   [ ConfigurationSection.Providers(Some providers) ]))) ] ->
-                        Expect.equal
-                            version
-                            SettingsFixtures.defaults.version
-                            "uses the version read when opening the picker"
-
-                        Expect.equal
-                            providers["openai"].auth_file
-                            (Some path)
-                            "confirmed path goes to the existing global setting"
-                    | _ -> failtestf "Expected a versioned global path edit, got %A" effects
+                        Expect.equal version SettingsFixtures.defaults.version "save uses the form's Config version"
+                        Expect.equal providers["openai"].auth_file (Some path) "confirmed path is saved"
+                    | _ -> failtestf "Expected versioned provider save, got %A" saves
 
                 testCase
                     "folder previews filter without confirming and folder confirmation applies to the owning setting"
@@ -324,7 +361,8 @@ let tests =
                 testCase "Model picker clears the configured avatar before its directory loads"
                 <| fun () ->
                     for field, kind in
-                        [ PanelField.Default SettingField.AuthFile, PathPickerKind.File [ ".json" ]
+                        [ PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile),
+                          PathPickerKind.File [ ".json" ]
                           model, PathPickerKind.File [ ".pmx" ] ] do
                         Expect.equal
                             (PathPickerTarget.tryCreate field |> Option.map _.kind)
@@ -346,7 +384,7 @@ let tests =
                         | _ -> failtest "Expected a preference save"
 
                     let configured =
-                        ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) configured
+                        ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) configured
                         |> fst
 
                     let reading, _ = openAvatar model configured
@@ -440,8 +478,6 @@ let tests =
                                 panel
                                 width
                                 bounds.Height
-                                (fun _ -> failtest "The picker has no transcript")
-                                (fun _ _ -> failtest "The picker does not prepare the transcript")
 
                         let layout = UiLayout.arrange UiViewState.Empty "" view bounds bounds
 

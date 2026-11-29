@@ -79,5 +79,37 @@ module ClientPanelUpdate =
                     setEditor field editor panel
                 | _ -> PanelInteraction.update action panel
 
-            ClientPanels.update update state
+            let next = ClientPanels.update update state
+
+            match next.panel, action with
+            | Some panel,
+              (PanelAction.SetField(PanelField.CustomModel, _) | PanelAction.SetFieldText(PanelField.CustomModel, _)) ->
+                { next with
+                    interaction =
+                        { next.interaction with
+                            focusIntent =
+                                FocusIntent.Return(
+                                    { key = Some(PanelControlKey.entry panel.name PanelField.CustomModel)
+                                      region = FocusRegion.Panel },
+                                    false
+                                ) } }
+            | Some panel, PanelAction.ClearSelectedField when
+                state.panel |> Option.exists (fun panel -> panel.settingField.IsSome)
+                ->
+                let slot =
+                    if panel.name = PanelKind.ModelPicker then
+                        PanelListSlot.Main
+                    else
+                        PanelListSlot.SettingsFields
+
+                { next with
+                    interaction =
+                        { next.interaction with
+                            focusIntent =
+                                FocusIntent.Return(
+                                    { key = Some(PanelControlKey.list panel.name slot)
+                                      region = FocusRegion.Panel },
+                                    false
+                                ) } }
+            | _ -> next
         | PanelOwner.Conversation target -> conversation target action state

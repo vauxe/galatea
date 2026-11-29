@@ -1122,26 +1122,6 @@ API int avatar_gpu_visuals(Renderer *r, int mode, uint32_t color_mode,
   return 1;
 }
 
-/* Replace the default packaged coverage atlas with a runtime font-calibrated atlas. */
-API int avatar_gpu_glyphs(Renderer *r, const unsigned char *bytes, int length) {
-  if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (r->readback) return fail(r, "A readback is already pending.");
-  if (!bytes || length < 16) return fail(r, "Invalid custom glyph atlas buffer.");
-  size_t gpu_bytes = 0;
-  uint32_t *decoded = glyph_atlas_decode(bytes, (size_t)length, &gpu_bytes);
-  if (!decoded) return fail(r, "Invalid or unsupported custom glyph atlas.");
-  if (gpu_bytes > r->limits.maxStorageBufferBindingSize || gpu_bytes > r->limits.maxBufferSize) {
-    free(decoded);
-    return fail(r, "Custom glyph atlas exceeds GPU buffer limits.");
-  }
-  clear_targets(r);
-  DROP(Buffer, r->glyphs);
-  r->glyph_bytes = gpu_bytes;
-  r->glyphs = buffer(r, gpu_bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, decoded);
-  free(decoded);
-  return !atomic_load(&r->lifecycle.failed);
-}
-
 API int avatar_gpu_mesh(Renderer *r, int vertices, const int *indices,
                         int count) {
   if (vertices < 3 || count < 3 || count % 3)
@@ -1468,16 +1448,63 @@ static void bind_material(Renderer *r, Material *m) {
   DROP(BindGroupLayout, layout);
 }
 
-API int avatar_gpu_material(Renderer *r, int index, int first, int count,
-                            int tex, const float *diffuse) {
+
+typedef struct AvatarMaterialDesc {
+  int first, count, texture, sphere, sphere_mode, toon, profiled;
+  float diffuse[4], pmx[7], surface[8], pbr[8], layers[8], shade[8], anime[16];
+} AvatarMaterialDesc;
+
+API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *desc) {
+  if (atomic_load(&r->lifecycle.failed)) return 0;
+  if (!desc) return fail(r, "Missing material descriptor.");
+  int first = desc->first, count = desc->count, tex = desc->texture;
+  int sphere = desc->sphere, mode = desc->sphere_mode, toon = desc->toon;
+  const float *diffuse = desc->diffuse, *surface = desc->surface, *values = desc->pmx;
   if (index < 0 || index >= r->material_count || first < 0 || count < 0 ||
       first > r->index_count - count || tex < -1 || tex >= r->texture_count)
     return fail(r, "Invalid material range.");
+  if (index<0 || index>=r->material_count ||
+      sphere< -1 || sphere>=r->texture_count || toon< -1 || toon>=r->texture_count || mode<0 || mode>2)
+    return fail(r,"Invalid PMX material or texture reference.");
+  for (int i=0;i<7;i++)
+    if (!isfinite(values[i]) || values[i]<0 || (i!=3 && values[i]>1))
+      return fail(r,"Invalid PMX color or specular exponent.");
+  for (int i=0;i<8;i++)
+    if (!isfinite(surface[i]) || surface[i]<0 || surface[i]>(i==2?4.f:1.f) ||
+        (i==0 && surface[i]!=0.f && surface[i]!=1.f))
+      return fail(r, "Invalid material surface parameters.");
+  if (desc->profiled) {
+    values = desc->pbr;
+    for(int i=0;i<8;i++)
+      if(!isfinite(values[i]) || values[i]<0 || values[i]>(i==4?4.f:1.f))
+        return fail(r,"Studio material values are outside their supported range.");
+    if(values[0]<.08f || values[6]!=1.f || values[7]!=0.f)
+      return fail(r,"Studio material requires roughness >= 0.08, enabled one, and reserved zero.");
+    if(values[4]!=0.f)
+      return fail(r,"Environment reflection assets were removed; environment strength must be zero.");
+    values = desc->layers;
+    for(int i=0;i<8;i++)
+      if(!isfinite(values[i])) return fail(r,"Optical-layer values must be finite.");
+    if(values[0]<0 || values[0]>.9f || fabsf(values[1])>6.283186f ||
+       values[2]<0 || values[2]>1 || values[3]<.08f || values[3]>1 ||
+       values[4]<0 || values[4]>1 || values[5]<0 || values[5]>1 ||
+       values[6]<0 || values[6]>1 || values[7]<0 || values[7]>1)
+      return fail(r,"Invalid anisotropy, coat, or paint settings.");
+    values = desc->shade;
+    for(int i=0;i<8;i++)
+      if(!isfinite(values[i]) || values[i]>1.f || values[i]<(i==4?-1.f:0.f))
+        return fail(r,"Invalid Toon shade color, weight, shift, or softness.");
+    if(values[6]!=0.f || values[7]!=0.f)
+      return fail(r,"Toon reserved values must be zero.");
+    values = desc->anime;
+    for (int i = 0; i < 16; i++)
+      if (!isfinite(values[i])) return fail(r, "Anime material parameters must be finite.");
+  }
   Material *m = &r->materials[index];
   m->first = first;
   m->count = count;
   m->texture = tex;
-  m->sphere = m->toon = -1;
+  m->sphere = sphere; m->toon = toon;
   m->alpha_scale = diffuse[3];
   m->alpha_add = 0.f;
   free_texture(&m->roughness);
@@ -1495,11 +1522,45 @@ API int avatar_gpu_material(Renderer *r, int index, int first, int count,
   data[12] = 1.f;
   data[60] = 1.f; data[61] = 1.f; data[62] = 1.f; data[63] = diffuse[3];
   memcpy(m->data, data, sizeof(data));
+  values = desc->pmx;
+  for (int i = 0; i < 3; i++) {
+    m->data[16+i] = srgb_decode(values[i]);
+    m->data[20+i] = srgb_decode(values[4+i]);
+  }
+  m->data[19] = values[3];
+  m->data[25] = sphere < 0 ? 0 : (float)mode;
+  m->data[26] = toon >= 0 ? 1 : 0;
+  memcpy(m->data+8, surface, 8*sizeof(float));
+  m->data[9] = 0.55f;
+  m->data[24] = surface[1];
+  if (desc->profiled) {
+    memcpy(m->data+28, desc->pbr, 8*sizeof(float));
+    memcpy(m->data+36, desc->layers, 8*sizeof(float));
+    memcpy(m->data+44, desc->shade, 8*sizeof(float));
+    for (int i = 0; i < 3; i++) m->data[44+i] = srgb_decode(desc->shade[i]);
+    values = desc->anime;
+    m->data[5]  = values[15]; /* roleId */
+    m->data[6]  = values[0];  /* normalSmooth */
+    m->data[7]  = values[1];  /* selfShadow */
+    m->data[9]  = values[2];  /* outlineTint */
+    m->data[32] = values[14]; /* normalStrength */
+    m->data[35] = values[3];  /* irisDepth */
+    m->data[50] = values[4];  /* subsurface */
+    m->data[51] = values[13]; /* hairShift */
+    m->data[52] = srgb_decode(values[5]);
+    m->data[53] = srgb_decode(values[6]);
+    m->data[54] = srgb_decode(values[7]);
+    m->data[55] = values[8];  /* sheen */
+    m->data[56] = srgb_decode(values[9]);
+    m->data[57] = srgb_decode(values[10]);
+    m->data[58] = srgb_decode(values[11]);
+    m->data[59] = values[12]; /* hairSpecular */
+  }
   DROP(BindGroup, m->group);
   DROP(Buffer, m->buffer);
-  m->buffer =
-      buffer(r, sizeof(m->data), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, data);
+  m->buffer = buffer(r, sizeof(m->data), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, m->data);
   bind_material(r, m);
+  r->history = 0;
   return !atomic_load(&r->lifecycle.failed);
 }
 
@@ -1650,94 +1711,13 @@ API int avatar_gpu_normal_map(Renderer *r, int index, int width, int height, con
   return !atomic_load(&r->lifecycle.failed);
 }
 
-API int avatar_gpu_pbr(Renderer *r, int index, const float *values) {
-  if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (index<0 || index>=r->material_count || !r->materials[index].buffer)
-    return fail(r,"Invalid studio material index.");
-  for(int i=0;i<8;i++)
-    if(!isfinite(values[i]) || values[i]<0 || values[i]>(i==4?4.f:1.f))
-      return fail(r,"Studio material values are outside their supported range.");
-  if(values[0]<.08f || values[6]!=1.f || values[7]!=0.f)
-    return fail(r,"Studio material requires roughness >= 0.08, enabled one, and reserved zero.");
-  if(values[4]!=0.f)
-    return fail(r,"Environment reflection assets were removed; environment strength must be zero.");
-  Material *m=&r->materials[index];
-  float prev_normal_strength = m->data[32];
-  float prev_iris_depth = m->data[35];
-  memcpy(m->data+28,values,8*sizeof(float));
-  m->data[32] = prev_normal_strength;
-  m->data[35] = prev_iris_depth;
-  wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
-  r->history=0;
-  return !atomic_load(&r->lifecycle.failed);
-}
 
-API int avatar_gpu_layers(Renderer *r, int index, const float *values) {
-  if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (index<0 || index>=r->material_count || !r->materials[index].buffer)
-    return fail(r,"Invalid optical-layer material index.");
-  for(int i=0;i<8;i++)
-    if(!isfinite(values[i])) return fail(r,"Optical-layer values must be finite.");
-  if(values[0]<0 || values[0]>.9f || fabsf(values[1])>6.283186f ||
-     values[2]<0 || values[2]>1 || values[3]<.08f || values[3]>1 ||
-     values[4]<0 || values[4]>1 || values[5]<0 || values[5]>1 ||
-     values[6]<0 || values[6]>1 || values[7]<0 || values[7]>1)
-    return fail(r,"Invalid anisotropy, coat, or paint settings.");
-  Material *m=&r->materials[index];memcpy(m->data+36,values,8*sizeof(float));
-  wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
-  r->history=0;return !atomic_load(&r->lifecycle.failed);
-}
 
-API int avatar_gpu_toon(Renderer *r, int index, const float *values) {
-  if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (!values || index<0 || index>=r->material_count || !r->materials[index].buffer)
-    return fail(r,"Invalid Toon material index or data.");
-  for(int i=0;i<8;i++)
-    if(!isfinite(values[i]) || values[i]>1.f || values[i]<(i==4?-1.f:0.f))
-      return fail(r,"Invalid Toon shade color, weight, shift, or softness.");
-  if(values[6]!=0.f || values[7]!=0.f)
-    return fail(r,"Toon reserved values must be zero.");
-  Material *m=&r->materials[index];
-  float prev_sss = m->data[50], prev_hair_shift = m->data[51];
-  memcpy(m->data+44,values,8*sizeof(float));
-  for(int i=0;i<3;i++) m->data[44+i]=srgb_decode(values[i]);
-  m->data[50] = prev_sss;
-  m->data[51] = prev_hair_shift;
-  wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
-  r->history=0;return !atomic_load(&r->lifecycle.failed);
-}
 
 /* Anime & Ray-MMD optical extensions (16 floats):
  * 0:normalSmooth, 1:selfShadow, 2:outlineTint, 3:irisDepth,
  * 4:subsurface, 5..7:sssRGB, 8:sheen, 9..11:sheenRGB,
  * 12:hairSpecular, 13:hairShift, 14:normalStrength, 15:roleCode. */
-API int avatar_gpu_anime(Renderer *r, int index, const float *values) {
-  if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (!values || index < 0 || index >= r->material_count || !r->materials[index].buffer)
-    return fail(r, "Invalid anime material index or data.");
-  for (int i = 0; i < 16; i++)
-    if (!isfinite(values[i])) return fail(r, "Anime material parameters must be finite.");
-  Material *m = &r->materials[index];
-  m->data[5]  = values[15]; /* roleId */
-  m->data[6]  = values[0];  /* normalSmooth */
-  m->data[7]  = values[1];  /* selfShadow */
-  m->data[9]  = values[2];  /* outlineTint */
-  m->data[32] = values[14]; /* normalStrength */
-  m->data[35] = values[3];  /* irisDepth */
-  m->data[50] = values[4];  /* subsurface */
-  m->data[51] = values[13]; /* hairShift */
-  m->data[52] = srgb_decode(values[5]);
-  m->data[53] = srgb_decode(values[6]);
-  m->data[54] = srgb_decode(values[7]);
-  m->data[55] = values[8];  /* sheen */
-  m->data[56] = srgb_decode(values[9]);
-  m->data[57] = srgb_decode(values[10]);
-  m->data[58] = srgb_decode(values[11]);
-  m->data[59] = values[12]; /* hairSpecular */
-  wgpuQueueWriteBuffer(r->queue, m->buffer, 0, m->data, sizeof(m->data));
-  r->history = 0;
-  return !atomic_load(&r->lifecycle.failed);
-}
 
 /* Dynamic per-frame Material Morph scale (0..3) and additive delta (4..7). */
 API int avatar_gpu_material_morph(Renderer *r, int index, const float *factors) {
@@ -1754,42 +1734,7 @@ API int avatar_gpu_material_morph(Renderer *r, int index, const float *factors) 
   return !atomic_load(&r->lifecycle.failed);
 }
 
-API int avatar_gpu_pmx(Renderer *r, int index, int sphere, int mode, int toon, const float *values) {
-  if (index<0 || index>=r->material_count || !r->materials[index].buffer ||
-      sphere< -1 || sphere>=r->texture_count || toon< -1 || toon>=r->texture_count || mode<0 || mode>2)
-    return fail(r,"Invalid PMX material or texture reference.");
-  for (int i=0;i<7;i++)
-    if (!isfinite(values[i]) || values[i]<0 || (i!=3 && values[i]>1))
-      return fail(r,"Invalid PMX color or specular exponent.");
-  Material *m=&r->materials[index];
-  for (int i=0;i<3;i++) {
-    m->data[16+i]=srgb_decode(values[i]);
-    m->data[20+i]=srgb_decode(values[4+i]);
-  }
-  m->data[19]=values[3];
-  m->data[25]=sphere<0?0:(float)mode;
-  m->data[26]=toon>=0?1:0;
-  m->sphere=sphere; m->toon=toon;
-  wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
-  bind_material(r,m);
-  return !atomic_load(&r->lifecycle.failed);
-}
 
-API int avatar_gpu_surface(Renderer *r, int index, const float *surface) {
-  if (index < 0 || index >= r->material_count || !r->materials[index].buffer)
-    return fail(r, "Invalid surface material index.");
-  for (int i=0;i<8;i++)
-    if (!isfinite(surface[i]) || surface[i]<0 || surface[i]>(i==2?4.f:1.f) ||
-        (i==0 && surface[i]!=0.f && surface[i]!=1.f))
-      return fail(r, "Invalid material surface parameters.");
-  Material *m=&r->materials[index];
-  float prev_tint = m->data[9];
-  memcpy(m->data+8,surface,8*sizeof(float));
-  m->data[9] = prev_tint;
-  m->data[24] = surface[1]; /* seeThrough transmission [0..1] */
-  wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
-  return !atomic_load(&r->lifecycle.failed);
-}
 
 API int avatar_gpu_post(Renderer *r, const float *values) {
   if (atomic_load(&r->lifecycle.failed)) return 0;

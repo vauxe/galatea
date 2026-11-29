@@ -5,20 +5,11 @@ open System.IO
 open System.Net.Sockets
 open System.Runtime.InteropServices
 open System.Text
+open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
 module internal BackendDiscovery =
-    // Fixed native prefixes; the unused tail accommodates the complete OS structure.
-    [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
-    type private LinuxStatus =
-        val mutable mask: uint32
-        val mutable blockSize: uint32
-        val mutable attributes: uint64
-        val mutable links: uint32
-        val mutable owner: uint32
-        val mutable group: uint32
-        val mutable mode: uint16
-
+    // The unused tail accommodates the complete native stat structure.
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
     type private DarwinStatus =
         val mutable device: uint32
@@ -32,9 +23,6 @@ module internal BackendDiscovery =
         extern uint32 geteuid()
 
         [<DllImport("libc", SetLastError = true)>]
-        extern int statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)
-
-        [<DllImport("libc", SetLastError = true)>]
         extern int lstat(string path, DarwinStatus& status)
 
         [<DllImport("libc", EntryPoint = "lstat$INODE64", SetLastError = true)>]
@@ -46,8 +34,8 @@ module internal BackendDiscovery =
     let private inspect path =
         let code, owner, mode =
             if OperatingSystem.IsLinux() then
-                let mutable status = Unchecked.defaultof<LinuxStatus>
-                let code = Native.statx (-100, path, 0x100, 0x9u, &status)
+                let mutable status = Unchecked.defaultof<HostFilePath.LinuxStatus>
+                let code = HostFilePath.statx (-100, path, 0x100, 0x9u, &status)
 
                 if code = 0 && status.mask &&& 0x9u <> 0x9u then
                     raise (IOException "Cannot verify backend discovery type and ownership.")

@@ -481,89 +481,96 @@ module internal SettingsPanel =
             { frame with
                 height = frame.height - (if condition.IsSome then 1 else 0) }
 
-        [ for condition in Option.toList condition do
-              yield renderBlastRadiusBanner frame condition.text ""
-          if settings |> Option.exists _.restart_required then
-              yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
-          yield
-              rows
-              |> renderGroupedMenuList listFrame PanelListSlot.SettingsFields describe
-              |> (fun element ->
-                  if rows.IsEmpty then
-                      element
-                      |> Ui.focusable
-                      |> Ui.key (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
-                  else
-                      element)
-              |> (fun element ->
-                  match element.Node with
-                  | ListBox spec ->
-                      element
-                      |> Ui.bind (fun bindings ->
-                          bindings.ListClick <-
-                              Some(fun index args ->
-                                  match rows[index], spec.ValueColumns[index] with
-                                  | PanelListRow.Item { mode = RowMode.Choice step }, Some(start, _) ->
-                                      let previous = 2 + TextWidth.measure (spec.Items[index].Substring(0, start))
-                                      step (if args.LocalColumn = previous then -1 else 1)
-                                      true
-                                  | _ -> false))
-                  | _ -> element)
-              |> Ui.bind (fun bindings ->
-                  let selected () =
-                      bindings.SelectedListIndex()
-                      |> Option.bind (fun i -> List.tryItem i rows)
-                      |> Option.bind tryRow
+        PanelContent.build {
 
-                  let step delta () =
-                      selected ()
-                      |> Option.iter (fun row ->
-                          match row.mode with
-                          | RowMode.Choice step -> step delta
-                          | _ -> ())
+            for condition in Option.toList condition do
+                yield renderBlastRadiusBanner frame condition.text ""
 
-                  bindings.Bind(KeyPress.Of Key.Left, step -1)
-                  bindings.Bind(KeyPress.Of Key.Right, step 1)
-                  bindings.Bind(KeyPress.Of Key.Space, fun () -> selected () |> Option.iter activate)
+            if settings |> Option.exists _.restart_required then
+                yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
 
-                  bindings.Bind(
-                      "/",
-                      fun () -> renderDispatch frame (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
-                  )
+            yield
+                rows
+                |> renderGroupedMenuList listFrame PanelListSlot.SettingsFields describe
+                |> (fun element ->
+                    if rows.IsEmpty then
+                        element
+                        |> Ui.focusable
+                        |> Ui.key (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
+                    else
+                        element)
+                |> (fun element ->
+                    match element.Node with
+                    | ListBox spec ->
+                        element
+                        |> Ui.bind (fun bindings ->
+                            bindings.ListClick <-
+                                Some(fun index args ->
+                                    match rows[index], spec.ValueColumns[index] with
+                                    | PanelListRow.Item { mode = RowMode.Choice step }, Some(start, _) ->
+                                        let previous = 2 + TextWidth.measure (spec.Items[index].Substring(0, start))
+                                        step (if args.LocalColumn = previous then -1 else 1)
+                                        true
+                                    | _ -> false))
+                    | _ -> element)
+                |> Ui.bind (fun bindings ->
+                    let selected () =
+                        bindings.SelectedListIndex()
+                        |> Option.bind (fun i -> List.tryItem i rows)
+                        |> Option.bind tryRow
 
-                  let up = bindings.TryFind(KeyPress.Of Key.Up)
+                    let step delta () =
+                        selected ()
+                        |> Option.iter (fun row ->
+                            match row.mode with
+                            | RowMode.Choice step -> step delta
+                            | _ -> ())
 
-                  bindings.Bind(
-                      KeyPress.Of Key.Up,
-                      fun () ->
-                          let first = rows |> List.tryFindIndex (tryRow >> Option.isSome)
+                    bindings.Bind(KeyPress.Of Key.Left, step -1)
+                    bindings.Bind(KeyPress.Of Key.Right, step 1)
+                    bindings.Bind(KeyPress.Of Key.Space, fun () -> selected () |> Option.iter activate)
 
-                          if bindings.SelectedListIndex() = first then
-                              renderDispatch frame (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
-                          else
-                              up |> Option.iter (fun run -> run ())
-                  ))
-          let selected =
-              let key =
-                  { panel = PanelKind.Settings
-                    slot = PanelListSlot.SettingsFields }
+                    bindings.Bind(
+                        "/",
+                        fun () -> renderDispatch frame (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                    )
 
-              rows
-              |> List.choose tryRow
-              |> List.tryFind (fun row -> Some row.field.key = frame.panel.listSelections.TryFind key)
-              |> Option.orElseWith (fun () -> rows |> List.tryPick tryRow)
+                    let up = bindings.TryFind(KeyPress.Of Key.Up)
 
-          let hint =
-              match selected, frame.terminalLink, frame.state.preferences.avatar with
-              | Some { field = PanelField.Avatar AvatarSettingField.Display },
-                Some link,
-                Some { Display = AvatarDisplay.Auto } -> $"Auto uses chars %s{link}. Images may lag or fail to appear."
-              | Some { field = PanelField.Avatar AvatarSettingField.Display },
-                Some link,
-                Some { Display = AvatarDisplay.Kitty | AvatarDisplay.Sixel } ->
-                  $"Use chars %s{link}. Images may lag or fail to appear."
-              | Some { mode = RowMode.Choice _ }, _, _ -> "↑↓ move · ←→/Enter change · / filter · Esc close"
-              | Some { mode = RowMode.ReadOnly }, _, _ -> "↑↓ move · Read only · / filter · Esc close"
-              | _ -> "↑↓ move · Enter open · / filter · Esc close"
+                    bindings.Bind(
+                        KeyPress.Of Key.Up,
+                        fun () ->
+                            let first = rows |> List.tryFindIndex (tryRow >> Option.isSome)
 
-          yield renderMenuHint frame hint ]
+                            if bindings.SelectedListIndex() = first then
+                                renderDispatch frame (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                            else
+                                up |> Option.iter (fun run -> run ())
+                    ))
+
+            let selected =
+                let key =
+                    { panel = PanelKind.Settings
+                      slot = PanelListSlot.SettingsFields }
+
+                rows
+                |> List.choose tryRow
+                |> List.tryFind (fun row -> Some row.field.key = frame.panel.listSelections.TryFind key)
+                |> Option.orElseWith (fun () -> rows |> List.tryPick tryRow)
+
+            let hint =
+                match selected, frame.terminalLink, frame.state.preferences.avatar with
+                | Some { field = PanelField.Avatar AvatarSettingField.Display },
+                  Some link,
+                  Some { Display = AvatarDisplay.Auto } ->
+                    $"Auto uses chars %s{link}. Images may lag or fail to appear."
+                | Some { field = PanelField.Avatar AvatarSettingField.Display },
+                  Some link,
+                  Some { Display = AvatarDisplay.Kitty | AvatarDisplay.Sixel } ->
+                    $"Use chars %s{link}. Images may lag or fail to appear."
+                | Some { mode = RowMode.Choice _ }, _, _ -> "↑↓ move · ←→/Enter change · / filter · Esc close"
+                | Some { mode = RowMode.ReadOnly }, _, _ -> "↑↓ move · Read only · / filter · Esc close"
+                | _ -> "↑↓ move · Enter open · / filter · Esc close"
+
+            yield renderMenuHint frame hint
+        }

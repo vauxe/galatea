@@ -27,6 +27,7 @@ module internal TranscriptLayout =
         clusters text 0
         |> Array.map (fun cell ->
             { cell with
+                role = CellRole.Decoration
                 copyText = ""
                 sourceStart = -1
                 sourceEnd = -1 })
@@ -81,6 +82,11 @@ module internal TranscriptLayout =
                 clusters marker 0
                 |> Array.map (fun cell ->
                     { cell with
+                        role =
+                            if showDisclosure then
+                                CellRole.Disclosure
+                            else
+                                CellRole.Decoration
                         copyText = ""
                         sourceStart = -1
                         sourceEnd = -1 })
@@ -210,7 +216,14 @@ module internal TranscriptLayout =
                     else
                         vocalMeasure
 
-                let quoteRail = if quotePrefix then Some(decoration "▎ ") else None
+                let quoteRail =
+                    if quotePrefix then
+                        Some(
+                            decoration "▎ "
+                            |> Array.map (fun cell -> { cell with role = CellRole.QuoteRail })
+                        )
+                    else
+                        None
 
                 let emitSlice content breakAfter sStart sFinish =
                     let item = row entry content breakAfter false style sStart sFinish
@@ -358,8 +371,13 @@ module internal TranscriptLayout =
         let centerCells =
             Array.append
                 (clusters (emblem + marker) 0
-                 |> Array.map (fun cell ->
+                 |> Array.mapi (fun index cell ->
                      { cell with
+                         role =
+                             if index = 0 then
+                                 CellRole.CompactionEmblem
+                             else
+                                 CellRole.Decoration
                          copyText = ""
                          sourceStart = -1
                          sourceEnd = -1 }))

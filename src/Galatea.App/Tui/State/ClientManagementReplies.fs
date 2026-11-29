@@ -50,13 +50,24 @@ module internal ClientManagementReplies =
                     next,
                 []
             | ProfileReply.Found profile ->
-                complete
-                    (fun panel ->
-                        { panel with
-                            state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
-                        |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
-                    next,
-                []
+                let active = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+
+                let loaded =
+                    complete
+                        (fun panel ->
+                            { panel with
+                                state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
+                            |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
+                        next
+
+                if active then
+                    { loaded with
+                        interaction =
+                            { loaded.interaction with
+                                focusIntent = FocusIntent.PanelOpened PanelKind.ProfileDetail } },
+                    []
+                else
+                    loaded, []
             | ProfileReply.Saved profile ->
                 let changed =
                     complete
@@ -284,6 +295,9 @@ module internal ClientManagementReplies =
                     lastSession = id
                     channelReturn = None
                     conversations = next.conversations.Add(id, draft next workdir)
+                    interaction =
+                        { next.interaction with
+                            focusIntent = FocusIntent.Composer }
                     presentationUpdates = next.presentationUpdates.Add id }
                 |> ClientPanels.showConversation
             else

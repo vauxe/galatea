@@ -33,6 +33,7 @@ type Occurrences =
 type EditRefusal =
     | NotFound
     | Ambiguous of count: int
+    | TooLarge
 
 /// File text with its byte-order mark recorded, so an edit writes the mark back.
 type Utf8Text = { bom: bool; text: string }
@@ -110,9 +111,19 @@ module FileText =
         if value = "" then 0 else count 0 0
 
     /// The edited text and replacement count, or why the edit is refused.
-    let replace (text: string) (oldText: string) (newText: string) occurrence =
-        match occurrences text oldText, occurrence with
+    let replace maximumBytes (text: string) (oldText: string) (newText: string) occurrence =
+        let count = occurrences text oldText
+
+        let projected =
+            int64 (Encoding.UTF8.GetByteCount text)
+            + int64 count
+              * (int64 (Encoding.UTF8.GetByteCount newText)
+                 - int64 (Encoding.UTF8.GetByteCount oldText))
+
+        match count, occurrence with
         | 0, _ -> Error EditRefusal.NotFound
+        | count, Occurrences.Unique when count > 1 -> Error(EditRefusal.Ambiguous count)
+        | _, _ when projected > int64 maximumBytes -> Error EditRefusal.TooLarge
         | count, Occurrences.All -> Ok(text.Replace(oldText, newText, StringComparison.Ordinal), count)
         | 1, Occurrences.Unique ->
             let index = text.IndexOf(oldText, StringComparison.Ordinal)
@@ -121,6 +132,7 @@ module FileText =
 
     let refusalMessage refusal =
         match refusal with
+        | EditRefusal.TooLarge -> "The edited file would exceed the 20 MiB text file limit."
         | EditRefusal.NotFound -> "'old_string' was not found in the file."
         | EditRefusal.Ambiguous count ->
             $"'old_string' occurs %d{count} times. Include more surrounding text to make it unique, or set replace_all."
@@ -150,14 +162,11 @@ module FileTools =
     let private inlineWait = TimeSpan.FromSeconds 30.
 
     let private readInput (path: string) read =
-        try
+        BoundedIO.tryFile (fun () ->
             use input = BoundedIO.openBoundedFile path
-            read input
-        with
-        | :? InvalidDataException as failure -> Error $"%s{path}: %s{failure.Message}"
-        | :? IOException as failure -> Error $"%s{path}: %s{failure.Message}"
-        | :? NotSupportedException as failure -> Error $"%s{path}: %s{failure.Message}"
-        | :? UnauthorizedAccessException as failure -> Error $"%s{path}: %s{failure.Message}"
+            read input)
+        |> Result.mapError (fun failure -> $"%s{path}: %s{failure.Message}")
+        |> Result.bind id
 
     let private decodeText path bytes =
         FileText.decode bytes
@@ -195,7 +204,7 @@ module FileTools =
             { name = name
               description = description
               schema = schema }
-          source = "Galatea"
+          source = ToolSource.Local "Galatea"
           kind = kind
           inlineWait = fun _ -> inlineWait
           target = target
@@ -345,7 +354,13 @@ module FileTools =
         if HostFilePath.containsLink path then
             raise (IOException("Write path contains a symbolic link: " + path))
 
-    let private writeAtomic (path: string) (bytes: byte array) =
+    let private writeAtomic
+        (context: ToolContext)
+        (tracker: FileTracker)
+        (path: string)
+        (bytes: byte array)
+        (cancellation: CancellationToken)
+        =
         requireUnlinked path
 
         let mode =
@@ -375,17 +390,15 @@ module FileTools =
 
                 stream.Flush(flushToDisk = true)
 
-            requireUnlinked path
-            requireUnlinked temporary
-            File.Move(temporary, path, overwrite = true)
+            context.CommitIfActive(fun () ->
+                cancellation.ThrowIfCancellationRequested()
+                requireUnlinked path
+                requireUnlinked temporary
+                File.Move(temporary, path, overwrite = true)
+                tracker.Record(context.session, path, bytes))
         finally
             if not (HostFilePath.containsLink temporary) then
                 File.Delete temporary
-
-    let private commitWrite (context: ToolContext) (tracker: FileTracker) path bytes write =
-        context.CommitIfActive(fun () ->
-            write ()
-            tracker.Record(context.session, path, bytes))
 
     let private runEdit (tracker: FileTracker) (context: ToolContext) arguments (cancellation: CancellationToken) =
         let command =
@@ -407,15 +420,18 @@ module FileTools =
                             | None -> readInput path (readText path)
 
                         let! edited, count =
-                            FileText.replace current.text request.oldText request.newText request.occurrences
+                            FileText.replace
+                                (FileTracker.maximumTextBytes - (if current.bom then 3 else 0))
+                                current.text
+                                request.oldText
+                                request.newText
+                                request.occurrences
                             |> Result.mapError FileText.refusalMessage
 
                         let bytes = FileText.encode { current with text = edited }
 
-                        do!
-                            commitWrite context tracker path bytes (fun () ->
-                                cancellation.ThrowIfCancellationRequested()
-                                writeAtomic path bytes)
+                        cancellation.ThrowIfCancellationRequested()
+                        do! writeAtomic context tracker path bytes cancellation
 
                         let patch = diff context path current.text edited
                         let noun = if count = 1 then "occurrence" else "occurrences"
@@ -485,13 +501,11 @@ module FileTools =
 
                         let bytes = FileText.encode { bom = false; text = request.content }
 
-                        do!
-                            commitWrite context tracker path bytes (fun () ->
-                                cancellation.ThrowIfCancellationRequested()
-                                requireUnlinked path
-                                Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
-                                cancellation.ThrowIfCancellationRequested()
-                                writeAtomic path bytes)
+                        cancellation.ThrowIfCancellationRequested()
+                        requireUnlinked path
+                        Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+                        cancellation.ThrowIfCancellationRequested()
+                        do! writeAtomic context tracker path bytes cancellation
 
                         let patch =
                             before |> Option.map (fun text -> diff context path text request.content)

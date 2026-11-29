@@ -27,7 +27,7 @@ let private subject tool kind target =
       target = target }
 
 let private shell command =
-    subject "shell" ToolKind.Shell (Target.NetworkCommand command)
+    subject "shell" ToolKind.Shell (Target.Command(CommandScope.NetworkSandbox, command))
 
 let private ineligibleShellSuffixes =
     [ "$(printf helper)"
@@ -77,8 +77,8 @@ let private kinds =
 let private targets =
     [ Target.Path "/work/src/a.fs"
       Target.Path "/etc/passwd"
-      Target.Command "npm test"
-      Target.Command "rm -rf / && echo done"
+      Target.Command(CommandScope.OfflineSandbox, "npm test")
+      Target.Command(CommandScope.OfflineSandbox, "rm -rf / && echo done")
       Target.Nothing ]
 
 let private tools = [ "read"; "edit"; "shell"; "mcp__x__y" ]
@@ -158,7 +158,10 @@ let tests =
 
                     let decide = Permissions.decide PermissionMode.Plan
                     let mcp = subject "mcp__x__y" ToolKind.External Target.Nothing
-                    let offline = subject "shell" ToolKind.Shell (Target.Command "ls")
+
+                    let offline =
+                        subject "shell" ToolKind.Shell (Target.Command(CommandScope.OfflineSandbox, "ls"))
+
                     let web = subject "web_fetch" ToolKind.Read (Target.Url "https://example.com/guide")
 
                     Expect.equal
@@ -182,6 +185,67 @@ let tests =
                         (decide { rules with deny = [ rule "edit" ] } directory (edit "/work/file"))
                         (Decision.Deny "A deny rule blocks edit.")
                         "deny wins"
+                testCase "shell modes distinguish command scope and never persist host authority"
+                <| fun () ->
+                    let decide mode scope rules command =
+                        subject "shell" ToolKind.Shell (Target.Command(scope, command))
+                        |> Permissions.decide mode rules directory
+
+                    let offline = CommandScope.OfflineSandbox
+                    let network = CommandScope.NetworkSandbox
+                    let host = CommandScope.Unsandboxed
+
+                    let planDenied =
+                        Decision.Deny "Plan mode keeps shell commands offline and read-only."
+
+                    for mode, offlineDefault, networkDefault, hostDefault in
+                        [ PermissionMode.Ask, Decision.Allow, Decision.Ask, Decision.Ask
+                          PermissionMode.Auto, Decision.Allow, Decision.Classify, Decision.Classify
+                          PermissionMode.Plan, Decision.Allow, planDenied, planDenied
+                          PermissionMode.Bypass, Decision.Allow, Decision.Allow, Decision.Allow ] do
+                        for scope, expected in [ offline, offlineDefault; network, networkDefault; host, hostDefault ] do
+                            Expect.equal (decide mode scope Permissions.empty "pwd") expected "default decision"
+
+                            for pattern in [ "shell"; "shell(*)"; "shell(pwd)" ] do
+                                let rules =
+                                    { Permissions.empty with
+                                        allow = [ rule pattern ] }
+
+                                let expected =
+                                    if scope = host || (scope = network && mode = PermissionMode.Plan) then
+                                        expected
+                                    else
+                                        Decision.Allow
+
+                                Expect.equal (decide mode scope rules "pwd") expected pattern
+
+                            for command in [ "pwd && restricted"; "echo $variable" ] do
+                                let rules =
+                                    { Permissions.empty with
+                                        deny = [ rule "shell(restricted)" ] }
+
+                                Expect.equal
+                                    (decide mode scope rules command)
+                                    (Decision.Deny "A deny rule blocks shell.")
+                                    command
+
+                                let rules =
+                                    { Permissions.empty with
+                                        ask = [ rule "shell(restricted)" ]
+                                        allow = [ rule "shell" ] }
+
+                                let expected =
+                                    match mode with
+                                    | PermissionMode.Bypass -> Decision.Allow
+                                    | PermissionMode.Plan when scope <> offline -> planDenied
+                                    | _ -> Decision.Ask
+
+                                Expect.equal (decide mode scope rules command) expected command
+
+                    Expect.isNone
+                        (Permissions.suggest (subject "shell" ToolKind.Shell (Target.Command(host, "pwd"))))
+                        "host calls have no persistent rule"
+
                 testCase "URL rules require the correct scheme, IDN host boundary, port and path"
                 <| fun () ->
                     let web url =
@@ -464,7 +528,9 @@ let tests =
                           "git push *", "git \"$X\" --force" ]
 
                     for pattern, command in examples do
-                        let offline = subject "shell" ToolKind.Shell (Target.Command command)
+                        let offline =
+                            subject "shell" ToolKind.Shell (Target.Command(CommandScope.OfflineSandbox, command))
+
                         let matching = rule ("shell(" + pattern + ")")
 
                         let deny =
@@ -633,7 +699,8 @@ let tests =
 
                 testCase "offline commands run without a prompt unless a rule asks"
                 <| fun () ->
-                    let sandboxed = subject "shell" ToolKind.Shell (Target.Command "make")
+                    let sandboxed =
+                        subject "shell" ToolKind.Shell (Target.Command(CommandScope.OfflineSandbox, "make"))
 
                     let decide mode rules =
                         Permissions.decide mode rules directory sandboxed

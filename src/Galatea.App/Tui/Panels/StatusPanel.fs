@@ -101,8 +101,8 @@ module internal StatusPanel =
 
                   label, emphasized (ClientChrome.execution state)
 
-              for _, description in ClientChrome.activity state |> Option.toList do
-                  "Activity", plain description
+              for activity in ClientChrome.activity state |> Option.toList do
+                  "Activity", plain activity.description
 
               if not state.attention.IsEmpty then
                   "Alerts", attention (string<int> state.attention.Count) ]

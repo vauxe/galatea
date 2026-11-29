@@ -1,11 +1,7 @@
 module Galatea.Build.SourceChecks
 
 open System
-open System.Collections
-open System.Collections.Concurrent
 open System.IO
-open System.Reflection
-open Microsoft.FSharp.Reflection
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
@@ -13,68 +9,6 @@ open FSharp.Compiler.Text
 // Parse production F# sources with the pinned SDK parser and enforce two structural invariants:
 // 1. Catch-all handlers either rethrow unconditionally or carry a colocated `// boundary: <reason>` comment.
 // 2. Subsystem directories declare their assigned namespace and only reference allowed layers (`ARCHITECTURE.md`).
-
-let private readers = ConcurrentDictionary<Type, PropertyInfo array>()
-
-let private shouldSkipType (target: Type) =
-    target.IsPrimitive
-    || target.IsEnum
-    || target = typeof<string>
-    || target = typeof<Ident>
-    || (let ns = Option.ofObj target.Namespace |> Option.defaultValue ""
-
-        ns = "FSharp.Compiler.Text"
-        || ns = "FSharp.Compiler.Xml"
-        || ns = "FSharp.Compiler.SyntaxTrivia")
-
-let private propertiesOf (target: Type) =
-    readers.GetOrAdd(
-        target,
-        Func<Type, PropertyInfo array>(fun candidate ->
-            if shouldSkipType candidate then
-                [||]
-            elif FSharpType.IsTuple candidate then
-                candidate.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
-                |> Array.filter (fun prop -> prop.GetIndexParameters().Length = 0)
-            elif FSharpType.IsUnion(candidate, true) || FSharpType.IsRecord(candidate, true) then
-                candidate.GetProperties(BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Instance)
-                |> Array.filter (fun prop ->
-                    prop.GetIndexParameters().Length = 0
-                    && prop.IsDefined(typeof<CompilationMappingAttribute>, false)
-                    && not (shouldSkipType prop.PropertyType))
-            else
-                [||])
-    )
-
-let private walkAst (onNode: obj -> unit) (root: obj | null) =
-    let visited =
-        Collections.Generic.HashSet<obj>(Collections.Generic.ReferenceEqualityComparer.Instance)
-
-    let rec loop (value: obj | null) =
-        match value with
-        | null -> ()
-        | value ->
-            let target = value.GetType()
-
-            if not (shouldSkipType target) && (target.IsValueType || visited.Add value) then
-                onNode value
-
-                let loopProperties () =
-                    for prop in propertiesOf target do
-                        loop (prop.GetValue value)
-
-                match value with
-                | :? SynExpr as expression ->
-                    match expression with
-                    // Match the member path together with its receiver.
-                    | SynExpr.DotGet(expr = receiver) -> loop receiver
-                    | _ -> loopProperties ()
-                | :? IEnumerable as items ->
-                    for item in items do
-                        loop item
-                | _ -> loopProperties ()
-
-    loop root
 
 let rec private catchesEverything =
     function
@@ -106,9 +40,11 @@ let rec private alwaysRethrows (expr: SynExpr) =
     match expr with
     | SynExpr.Paren(expr = inner)
     | SynExpr.YieldOrReturn(expr = inner)
-    | SynExpr.YieldOrReturnFrom(expr = inner) -> alwaysRethrows inner
+    | SynExpr.YieldOrReturnFrom(expr = inner)
+    | SynExpr.DoBang(expr = inner) -> alwaysRethrows inner
     | SynExpr.Sequential(expr2 = second) -> alwaysRethrows second
-    | SynExpr.LetOrUse({ Body = body }) -> alwaysRethrows body
+    | SynExpr.LetOrUse({ Body = body })
+    | SynExpr.TryFinally(tryExpr = body) -> alwaysRethrows body
     | SynExpr.App(funcExpr = target) when isThrowTarget target -> true
     | SynExpr.App(isInfix = true; funcExpr = SynExpr.Ident op; argExpr = right) when op.idText = "op_PipeRight" ->
         alwaysRethrows right
@@ -150,118 +86,41 @@ let private hasColocatedBoundary (lines: string array) (clauseRange: range) =
         || scan (seq { startIndex + 1 .. endIndex }))
 
 let private layerRules =
-    [ "src/Galatea.Agent/",
-      "Galatea.Agent",
-      [ "Galatea.Protocol"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App" ]
-      "src/Galatea.App/Common/",
-      "Galatea.App.Common",
-      [ "Galatea.Agent"
-        "Galatea.Protocol"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Media/",
-      "Galatea.App.Media",
-      [ "Galatea.Agent"
-        "Galatea.Protocol"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Protocol/",
-      "Galatea.Protocol",
-      [ "Galatea.Agent"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Terminal/",
-      "Galatea.Terminal",
-      [ "Galatea.Agent"
-        "Galatea.Protocol"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Avatar/",
-      "Galatea.Avatar",
-      [ "Galatea.Agent"
-        "Galatea.Protocol"
-        "Galatea.Tui"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
+    [ "src/Galatea.Agent/", "Galatea.Agent", []
+      "src/Galatea.App/Common/", "Galatea.App.Common", []
+      "src/Galatea.App/Media/", "Galatea.App.Media", [ "Galatea.App.Common" ]
+      "src/Galatea.App/Protocol/", "Galatea.Protocol", [ "Galatea.App.Common" ]
+      "src/Galatea.App/Terminal/", "Galatea.Terminal", [ "Galatea.App.Common" ]
+      "src/Galatea.App/Avatar/", "Galatea.Avatar", [ "Galatea.App.Common"; "Galatea.Terminal" ]
       "src/Galatea.App/Tui/",
       "Galatea.Tui",
-      [ "Galatea.Agent"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
+      [ "Galatea.App.Common"
+        "Galatea.Protocol"
+        "Galatea.Terminal"
+        "Galatea.Avatar" ]
       "src/Galatea.App/Providers/",
       "Galatea.App.Providers",
-      [ "Galatea.Protocol"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Tools/",
-      "Galatea.App.Tools",
-      [ "Galatea.Protocol"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Transport"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Transport/",
-      "Galatea.App.Transport",
-      [ "Galatea.Agent"
-        "Galatea.Terminal"
-        "Galatea.Avatar"
-        "Galatea.Tui"
+      [ "Galatea.App.Common"; "Galatea.App.Media"; "Galatea.Agent" ]
+      "src/Galatea.App/Tools/", "Galatea.App.Tools", [ "Galatea.App.Common"; "Galatea.Agent" ]
+      "src/Galatea.App/Transport/", "Galatea.App.Transport", [ "Galatea.App.Common"; "Galatea.Protocol" ]
+      "src/Galatea.App/Backend/",
+      "Galatea.App.Backend",
+      [ "Galatea.App"
+        "Galatea.App.Common"
         "Galatea.App.Media"
         "Galatea.App.Providers"
         "Galatea.App.Tools"
-        "Galatea.App.Backend" ]
-      "src/Galatea.App/Backend/", "Galatea.App.Backend", [ "Galatea.Terminal"; "Galatea.Avatar"; "Galatea.Tui" ] ]
-    |> List.map (fun (directory, expected, forbidden) ->
-        directory,
-        expected.Split('.') |> List.ofArray,
-        forbidden |> List.map (fun name -> name, name.Split('.') |> List.ofArray))
+        "Galatea.App.Transport"
+        "Galatea.Agent"
+        "Galatea.Protocol" ] ]
+    |> List.map (fun (directory, expected, allowed) ->
+        directory, expected.Split('.') |> List.ofArray, Set.ofList (expected :: allowed))
 
-let private appSublayers =
-    layerRules
-    |> List.choose (fun (_, expected, _) ->
-        match expected with
-        | [ "Galatea"; "App"; sublayer ] -> Some sublayer
-        | _ -> None)
-    |> Set.ofList
+let private namespaces =
+    "Galatea.App"
+    :: (layerRules |> List.map (fun (_, expected, _) -> String.concat "." expected))
+    |> List.sortByDescending String.length
+    |> List.map (fun name -> name, name.Split('.') |> List.ofArray)
 
 let rec private namespaceLine segments (ids: Ident list) =
     match segments, ids with
@@ -294,21 +153,24 @@ let private checkDeclarations relative expected tree (failures: ResizeArray<stri
 
 // This syntax check uses explicit namespace paths. Resolving relative references such as
 // Agent.X after open Galatea requires scope and name resolution.
-let private checkNamespaceIds forbidden forbidAppRoot (ids: Ident list) =
+let private checkNamespaceIds allowed (ids: Ident list) =
     let rootedIds =
         match ids with
         | root :: rest when root.idText = "`global`" -> rest
         | _ -> ids
 
-    forbidden
+    namespaces
     |> List.tryPick (fun (name, segments) -> namespaceLine segments rootedIds |> Option.map (fun line -> name, line))
-    |> Option.orElseWith (fun () ->
-        match rootedIds with
-        | galatea :: app :: rest when forbidAppRoot && galatea.idText = "Galatea" && app.idText = "App" ->
-            match rest with
-            | next :: _ when Set.contains next.idText appSublayers -> None
-            | _ -> Some("Galatea.App", app.idRange.StartLine)
-        | _ -> None)
+    |> Option.bind (fun (name, line) ->
+        if Set.contains name allowed then
+            None
+        elif
+            allowed = Set.singleton "Galatea.Agent"
+            && name.StartsWith("Galatea.App.", StringComparison.Ordinal)
+        then
+            Some("Galatea.App", rootedIds[1].idRange.StartLine)
+        else
+            Some(name, line))
 
 let rec private qualifiedIds expression =
     match expression with
@@ -317,6 +179,222 @@ let rec private qualifiedIds expression =
     | SynExpr.DotGet(expr = receiver; longDotId = members) ->
         qualifiedIds receiver |> Option.map (fun ids -> ids @ members.LongIdent)
     | _ -> None
+
+let rec private checkAttributes checkIds (attributes: SynAttributes) =
+    for group in attributes do
+        for attribute in group.Attributes do
+            checkIds attribute.TypeName.LongIdent
+            checkAttributeExpression checkIds attribute.ArgExpr
+
+and private checkType checkIds syntax =
+    let visit = checkType checkIds
+
+    match syntax with
+    | SynType.LongIdent lid -> checkIds lid.LongIdent
+    | SynType.App(typeName = name; typeArgs = args) ->
+        visit name
+        List.iter visit args
+    | SynType.LongIdentApp(typeName = name; longDotId = lid; typeArgs = args) ->
+        visit name
+        checkIds lid.LongIdent
+        List.iter visit args
+    | SynType.Tuple(path = segments) ->
+        for segment in segments do
+            match segment with
+            | SynTupleTypeSegment.Type name -> visit name
+            | _ -> ()
+    | SynType.AnonRecd(fields = fields) ->
+        for _, name in fields do
+            visit name
+    | SynType.Array(elementType = name)
+    | SynType.HashConstraint(innerType = name)
+    | SynType.MeasurePower(baseMeasure = name)
+    | SynType.WithNull(innerType = name)
+    | SynType.Paren(innerType = name) -> visit name
+    | SynType.SignatureParameter(attributes = attributes; usedType = name) ->
+        checkAttributes checkIds attributes
+        visit name
+    | SynType.Fun(argType = left; returnType = right)
+    | SynType.StaticConstantNamed(ident = left; value = right)
+    | SynType.Or(lhsType = left; rhsType = right) ->
+        visit left
+        visit right
+    | SynType.WithGlobalConstraints(typeName = name; constraints = constraints) ->
+        visit name
+        List.iter (checkConstraint checkIds) constraints
+    | SynType.Intersection(types = types) -> List.iter visit types
+    | _ -> ()
+
+and private checkAttributeExpression checkIds expression =
+    let visit = checkAttributeExpression checkIds
+
+    match expression with
+    | SynExpr.LongIdent(longDotId = lid) -> checkIds lid.LongIdent
+    | SynExpr.DotGet _ -> qualifiedIds expression |> Option.iter checkIds
+    | SynExpr.Paren(expr = inner)
+    | SynExpr.Quote(quotedExpr = inner)
+    | SynExpr.ArrayOrListComputed(expr = inner) -> visit inner
+    | SynExpr.Sequential(expr1 = first; expr2 = second) ->
+        visit first
+        visit second
+    | SynExpr.Tuple(exprs = items)
+    | SynExpr.ArrayOrList(exprs = items) -> List.iter visit items
+    | SynExpr.App(funcExpr = target; argExpr = argument) ->
+        visit target
+        visit argument
+    | SynExpr.TypeApp(expr = inner; typeArgs = args) ->
+        visit inner
+        List.iter (checkType checkIds) args
+    | SynExpr.Typed(expr = inner; targetType = name)
+    | SynExpr.New(expr = inner; targetType = name) ->
+        visit inner
+        checkType checkIds name
+    | _ -> ()
+
+and private checkConstraint checkIds =
+    function
+    | SynTypeConstraint.WhereTyparDefaultsToType(typeName = name)
+    | SynTypeConstraint.WhereTyparSubtypeOfType(typeName = name)
+    | SynTypeConstraint.WhereSelfConstrained(selfConstraint = name) -> checkType checkIds name
+    | SynTypeConstraint.WhereTyparSupportsMember(typars = name; memberSig = signature) ->
+        checkType checkIds name
+        checkMemberSignature checkIds signature
+    | SynTypeConstraint.WhereTyparIsEnum(typeArgs = args)
+    | SynTypeConstraint.WhereTyparIsDelegate(typeArgs = args) -> List.iter (checkType checkIds) args
+    | _ -> ()
+
+and private checkMemberSignature checkIds =
+    function
+    | SynMemberSig.Member(memberSig = signature) -> checkValueSignature checkIds signature
+    | SynMemberSig.Interface(interfaceType = name)
+    | SynMemberSig.Inherit(inheritedType = name) -> checkType checkIds name
+    | SynMemberSig.ValField(field = field) -> checkField checkIds field
+    | SynMemberSig.NestedType _ -> ()
+
+and private checkField checkIds (SynField(attributes = attributes; fieldType = name)) =
+    checkAttributes checkIds attributes
+    checkType checkIds name
+
+and private checkValueSignature
+    checkIds
+    (SynValSig(attributes = attributes; explicitTypeParams = SynValTyparDecls(typars, _); synType = name))
+    =
+    checkAttributes checkIds attributes
+    typars |> Option.iter (checkTypeParameters checkIds)
+    checkType checkIds name
+
+and private checkTypeParameters checkIds parameters =
+    let visit (SynTyparDecl(attributes = attributes; intersectionConstraints = constraints)) =
+        checkAttributes checkIds attributes
+        List.iter (checkType checkIds) constraints
+
+    match parameters with
+    | SynTyparDecls.PostfixList(decls = decls; constraints = constraints) ->
+        List.iter visit decls
+        List.iter (checkConstraint checkIds) constraints
+    | SynTyparDecls.PrefixList(decls = decls) -> List.iter visit decls
+    | SynTyparDecls.SinglePrefix(decl = decl) -> visit decl
+
+let private checkComponent
+    checkIds
+    (SynComponentInfo(attributes = attributes; typeParams = parameters; constraints = constraints))
+    =
+    checkAttributes checkIds attributes
+    parameters |> Option.iter (checkTypeParameters checkIds)
+    List.iter (checkConstraint checkIds) constraints
+
+let private checkUnionCase checkIds (SynUnionCase(attributes = attributes; caseType = kind)) =
+    checkAttributes checkIds attributes
+
+    match kind with
+    | SynUnionCaseKind.Fields fields -> List.iter (checkField checkIds) fields
+    | SynUnionCaseKind.FullType(fullType = name) -> checkType checkIds name
+
+let private checkException checkIds (SynExceptionDefnRepr(attributes = attributes; caseName = case; longId = ids)) =
+    checkAttributes checkIds attributes
+    checkUnionCase checkIds case
+    Option.iter checkIds ids
+
+let private checkSimpleType checkIds =
+    function
+    | SynTypeDefnSimpleRepr.TypeAbbrev(rhsType = name) -> checkType checkIds name
+    | SynTypeDefnSimpleRepr.Record(recordFieldsAndSpreads = fields) ->
+        for field in fields do
+            match field with
+            | SynFieldOrSpread.Field field -> checkField checkIds field
+            | SynFieldOrSpread.Spread(SynTypeSpread(ty = name)) -> checkType checkIds name
+    | SynTypeDefnSimpleRepr.Union(unionCases = cases) -> List.iter (checkUnionCase checkIds) cases
+    | SynTypeDefnSimpleRepr.Enum(cases = cases) ->
+        for SynEnumCase(attributes = attributes; valueExpr = value) in cases do
+            checkAttributes checkIds attributes
+            checkAttributeExpression checkIds value
+    | SynTypeDefnSimpleRepr.General(inherits = inherits; slotsigs = signatures; fields = fields) ->
+        for name, _, _ in inherits do
+            checkType checkIds name
+
+        for signature, _ in signatures do
+            checkValueSignature checkIds signature
+
+        List.iter (checkField checkIds) fields
+    | SynTypeDefnSimpleRepr.Exception repr -> checkException checkIds repr
+    | _ -> ()
+
+let private checkOpen checkIds =
+    function
+    | SynOpenDeclTarget.ModuleOrNamespace(longId = lid) -> checkIds lid.LongIdent
+    | SynOpenDeclTarget.Type(typeName = name) -> checkType checkIds name
+
+let rec private checkPattern checkIds pattern =
+    let visit = checkPattern checkIds
+
+    match pattern with
+    | SynPat.Typed(pat = inner; targetType = name) ->
+        checkType checkIds name
+        visit inner
+    | SynPat.Attrib(pat = inner; attributes = attributes) ->
+        checkAttributes checkIds attributes
+        visit inner
+    | SynPat.Paren(pat = inner)
+    | SynPat.FromParseError(pat = inner) -> visit inner
+    | SynPat.Tuple(elementPats = patterns)
+    | SynPat.ArrayOrList(elementPats = patterns)
+    | SynPat.Ands(pats = patterns) -> List.iter visit patterns
+    | SynPat.As(lhsPat = left; rhsPat = right)
+    | SynPat.Or(lhsPat = left; rhsPat = right)
+    | SynPat.ListCons(lhsPat = left; rhsPat = right) ->
+        visit left
+        visit right
+    | SynPat.LongIdent(longDotId = lid; argPats = arguments) ->
+        checkIds lid.LongIdent
+
+        match arguments with
+        | SynArgPats.Pats patterns -> List.iter visit patterns
+        | SynArgPats.NamePatPairs(pats = pairs) ->
+            for NamePatPairField(fieldName = lid; pat = inner) in pairs do
+                checkIds lid.LongIdent
+                visit inner
+    | SynPat.Record(fieldPats = fields) ->
+        for NamePatPairField(fieldName = lid; pat = inner) in fields do
+            checkIds lid.LongIdent
+            visit inner
+    | SynPat.IsInst(pat = name) -> checkType checkIds name
+    | _ -> ()
+
+let private checkMemberTypes checkIds =
+    function
+    | SynMemberDefn.Open(target = target) -> checkOpen checkIds target
+    | SynMemberDefn.Inherit(baseType = name) -> Option.iter (checkType checkIds) name
+    | SynMemberDefn.ImplicitInherit(inheritType = name)
+    | SynMemberDefn.Interface(interfaceType = name) -> checkType checkIds name
+    | SynMemberDefn.ValField(fieldInfo = field) -> checkField checkIds field
+    | SynMemberDefn.AbstractSlot(slotSig = signature) -> checkValueSignature checkIds signature
+    | SynMemberDefn.ImplicitCtor(attributes = attributes; ctorArgs = arguments) ->
+        checkAttributes checkIds attributes
+        checkPattern checkIds arguments
+    | SynMemberDefn.AutoProperty(attributes = attributes; typeOpt = name) ->
+        checkAttributes checkIds attributes
+        Option.iter (checkType checkIds) name
+    | _ -> ()
 
 type SourceCheck =
     { Failures: string array
@@ -355,19 +433,16 @@ let checkSource (relative: string) (source: string) =
 
         let checkIds =
             match layer with
-            | Some(_, expected, forbidden) ->
+            | Some(_, expected, allowed) ->
                 checkDeclarations relative expected parsed.ParseTree failures
-                let forbidAppRoot = expected <> [ "Galatea"; "App"; "Backend" ]
 
-                fun ids ->
-                    checkNamespaceIds forbidden forbidAppRoot ids
-                    |> Option.iter (layerViolations.Add >> ignore)
+                fun ids -> checkNamespaceIds allowed ids |> Option.iter (layerViolations.Add >> ignore)
             | None -> ignore
 
-        walkAst
-            (fun node ->
+        ParsedInput.fold
+            (fun () _ node ->
                 match node with
-                | :? SynExpr as expression ->
+                | SyntaxNode.SynExpr expression ->
                     match expression with
                     | SynExpr.TryWith(withCases = clauses) ->
                         for SynMatchClause(pat = pattern; whenExpr = guard; resultExpr = body; range = clauseRange) in
@@ -383,15 +458,64 @@ let checkSource (relative: string) (source: string) =
                                     failures.Add(
                                         $"{relative}:{clauseRange.StartLine}: catch-all handler must rethrow or have a colocated '// boundary: <reason>' comment."
                                     )
-                    | SynExpr.DotGet _ when layer.IsSome -> qualifiedIds expression |> Option.iter checkIds
+                    | SynExpr.TypeApp(typeArgs = args) -> List.iter (checkType checkIds) args
+                    | SynExpr.New(targetType = name) -> checkType checkIds name
+                    | SynExpr.ObjExpr(objType = name; extraImpls = interfaces) ->
+                        checkType checkIds name
+
+                        for SynInterfaceImpl(interfaceTy = name) in interfaces do
+                            checkType checkIds name
+                    | SynExpr.TraitCall(traitSig = signature) -> checkMemberSignature checkIds signature
+                    | SynExpr.LongIdent(longDotId = lid)
+                    | SynExpr.LongIdentSet(longDotId = lid)
+                    | SynExpr.NamedIndexedPropertySet(longDotId = lid) -> checkIds lid.LongIdent
+                    | SynExpr.DotGet _ -> qualifiedIds expression |> Option.iter checkIds
+                    | SynExpr.Record(recordFields = fields) ->
+                        for field in fields do
+                            match field with
+                            | SynExprRecordFieldOrSpread.Field(SynExprRecordField(fieldName = (lid, _)), _) ->
+                                checkIds lid.LongIdent
+                            | SynExprRecordFieldOrSpread.Spread _ -> ()
+                    | SynExpr.AnonRecd(recordFields = fields) ->
+                        for field in fields do
+                            match field with
+                            | SynExprAnonRecordFieldOrSpread.Field(SynExprAnonRecordField(fieldName = lid), _) ->
+                                checkIds lid.LongIdent
+                            | SynExprAnonRecordFieldOrSpread.Spread _ -> ()
                     | _ -> ()
-                | :? SynLongIdent as lid when layer.IsSome -> checkIds lid.LongIdent
-                | :? SynModuleDecl as declaration when layer.IsSome ->
-                    match declaration with
-                    | SynModuleDecl.ModuleAbbrev(longId = ids) -> checkIds ids
-                    | _ -> ()
+                | SyntaxNode.SynType syntax -> checkType checkIds syntax
+                | SyntaxNode.SynPat(SynPat.Attrib(attributes = attributes)) -> checkAttributes checkIds attributes
+                | SyntaxNode.SynPat(SynPat.LongIdent(longDotId = lid; typarDecls = parameters)) ->
+                    checkIds lid.LongIdent
+
+                    Option.iter
+                        (fun (SynValTyparDecls(typars, _)) -> Option.iter (checkTypeParameters checkIds) typars)
+                        parameters
+                | SyntaxNode.SynTypeDefn(SynTypeDefn(typeInfo = info; typeRepr = repr; members = members)) ->
+                    checkComponent checkIds info
+                    List.iter (checkMemberTypes checkIds) members
+
+                    match repr with
+                    | SynTypeDefnRepr.Simple(simpleRepr = simple) -> checkSimpleType checkIds simple
+                    | SynTypeDefnRepr.Exception repr -> checkException checkIds repr
+                    | SynTypeDefnRepr.ObjectModel(members = members) -> List.iter (checkMemberTypes checkIds) members
+                | SyntaxNode.SynModuleOrNamespace(SynModuleOrNamespace(attribs = attributes)) ->
+                    checkAttributes checkIds attributes
+                | SyntaxNode.SynBinding(SynBinding(attributes = attributes)) -> checkAttributes checkIds attributes
+                | SyntaxNode.SynModule(SynModuleDecl.Attributes(attributes = attributes)) ->
+                    checkAttributes checkIds attributes
+                | SyntaxNode.SynModule(SynModuleDecl.NestedModule(moduleInfo = info)) -> checkComponent checkIds info
+                | SyntaxNode.SynMemberDefn declaration -> checkMemberTypes checkIds declaration
+                | SyntaxNode.SynModule(SynModuleDecl.Exception(exnDefn = SynExceptionDefn(exnRepr = repr))) ->
+                    checkException checkIds repr
+                | SyntaxNode.SynPat(SynPat.Record(fieldPats = fields)) ->
+                    for NamePatPairField(fieldName = lid) in fields do
+                        checkIds lid.LongIdent
+                | SyntaxNode.SynModule(SynModuleDecl.ModuleAbbrev(longId = ids)) -> checkIds ids
+                | SyntaxNode.SynModule(SynModuleDecl.Open(target = target)) -> checkOpen checkIds target
                 | _ -> ())
-            (box parsed.ParseTree)
+            ()
+            parsed.ParseTree
 
         for namespaceName, line in layerViolations |> Seq.sortBy (fun (name, line) -> line, name) do
             failures.Add($"{relative}:{line}: forbidden cross-layer reference to {namespaceName}.")

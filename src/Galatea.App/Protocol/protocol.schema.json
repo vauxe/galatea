@@ -645,19 +645,19 @@
         "id": {
           "type": "string"
         },
+        "session_id": {
+          "type": "string"
+        },
         "view": {
           "type": "string",
           "const": "context"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
         "kind",
         "id",
-        "view",
-        "session_id"
+        "session_id",
+        "view"
       ],
       "additionalProperties": false
     },
@@ -670,10 +670,10 @@
         "id": {
           "type": "string"
         },
-        "view": {
+        "session_id": {
           "type": "string"
         },
-        "session_id": {
+        "view": {
           "type": "string"
         },
         "query": {
@@ -695,8 +695,8 @@
       "required": [
         "kind",
         "id",
-        "view",
-        "session_id"
+        "session_id",
+        "view"
       ],
       "additionalProperties": false
     },
@@ -709,10 +709,10 @@
         "id": {
           "type": "string"
         },
-        "view": {
+        "session_id": {
           "type": "string"
         },
-        "session_id": {
+        "view": {
           "type": "string"
         },
         "record": {
@@ -722,8 +722,8 @@
       "required": [
         "kind",
         "id",
-        "view",
         "session_id",
+        "view",
         "record"
       ],
       "additionalProperties": false
@@ -737,10 +737,10 @@
         "id": {
           "type": "string"
         },
-        "view": {
+        "session_id": {
           "type": "string"
         },
-        "session_id": {
+        "view": {
           "type": "string"
         },
         "record": {
@@ -773,8 +773,8 @@
       "required": [
         "kind",
         "id",
-        "view",
         "session_id",
+        "view",
         "record"
       ],
       "additionalProperties": false
@@ -788,12 +788,12 @@
         "id": {
           "type": "string"
         },
+        "session_id": {
+          "type": "string"
+        },
         "view": {
           "type": "string",
           "const": "request_preview"
-        },
-        "session_id": {
-          "type": "string"
         },
         "offset": {
           "type": "integer",
@@ -803,8 +803,8 @@
       "required": [
         "kind",
         "id",
-        "view",
         "session_id",
+        "view",
         "offset"
       ],
       "additionalProperties": false
@@ -1096,16 +1096,7 @@
         "id": {
           "type": "string"
         },
-        "session": {
-          "type": "string"
-        },
-        "session_id": {
-          "type": "string"
-        },
         "text": {
-          "type": "string"
-        },
-        "workdir": {
           "type": "string"
         },
         "attachments": {
@@ -1113,6 +1104,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "context_only": {
+          "type": "boolean"
+        },
+        "session": {
+          "type": "string"
+        },
+        "workdir": {
+          "type": "string"
         },
         "provider": {
           "type": "string"
@@ -1125,9 +1125,6 @@
         },
         "instructions": {
           "type": "string"
-        },
-        "context_only": {
-          "type": "boolean"
         },
         "profile": {
           "type": "string",
@@ -1157,6 +1154,9 @@
         "max_budget": {
           "type": "integer",
           "minimum": 1
+        },
+        "session_id": {
+          "type": "string"
         }
       },
       "required": [
@@ -1192,10 +1192,10 @@
         "id": {
           "type": "string"
         },
-        "query": {
+        "session_id": {
           "type": "string"
         },
-        "session_id": {
+        "query": {
           "type": "string"
         },
         "directory": {
@@ -1413,6 +1413,9 @@
       "properties": {
         "mode": {
           "type": "string"
+        },
+        "allow_unsandboxed": {
+          "type": "boolean"
         },
         "allow": {
           "type": "array",

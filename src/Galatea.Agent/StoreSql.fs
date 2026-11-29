@@ -1,0 +1,57 @@
+namespace Galatea.Agent
+
+open System
+open System.IO
+open Microsoft.Data.Sqlite
+
+module internal StoreSql =
+    let newId () = Guid.NewGuid().ToString("N")
+
+    let toUnix (time: DateTimeOffset) = time.ToUnixTimeMilliseconds()
+
+    let ofUnix (value: int64) =
+        DateTimeOffset.FromUnixTimeMilliseconds value
+
+    let parameter (command: SqliteCommand) (name: string) (value: objnull) =
+        command.Parameters.AddWithValue(name, value) |> ignore
+
+    let optional (value: 'T option) : objnull =
+        match value with
+        | Some v -> box v
+        | None -> box DBNull.Value
+
+    let execute (transaction: SqliteTransaction) sql (parameters: (string * objnull) list) =
+        use command = new SqliteCommand(sql, transaction.Connection, transaction)
+
+        for name, value in parameters do
+            parameter command name value
+
+        command.ExecuteNonQuery()
+
+    let query
+        (transaction: SqliteTransaction)
+        sql
+        (parameters: (string * objnull) list)
+        (read: SqliteDataReader -> 'T)
+        =
+        use command = new SqliteCommand(sql, transaction.Connection, transaction)
+
+        for name, value in parameters do
+            parameter command name value
+
+        use reader = command.ExecuteReader()
+
+        [ while reader.Read() do
+              yield read reader ]
+
+    let text (reader: SqliteDataReader) (index: int) =
+        if reader.IsDBNull index then
+            None
+        else
+            Some(reader.GetString index)
+
+    let integer (reader: SqliteDataReader) (index: int) =
+        if reader.IsDBNull index then
+            None
+        else
+            Some(reader.GetInt64 index)

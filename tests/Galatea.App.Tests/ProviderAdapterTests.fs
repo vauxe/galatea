@@ -18,10 +18,11 @@ open Galatea.Agent
 
 let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
     { provider = kind.key
-      kind = kind
+      definition =
+        { kind = kind
+          baseUrl = baseUrl
+          auth = ProviderAuth.ApiKeyEnv "GALATEA_ADAPTER_TEST_UNSET" }
       model = "fixture-model"
-      baseUrl = baseUrl
-      auth = ProviderAuth.ApiKeyEnv "GALATEA_ADAPTER_TEST_UNSET"
       maxOutputTokens = 1000L
       contextWindow = 100_000L
       reasoningEffort = None
@@ -726,8 +727,7 @@ let private renderingTests =
                         MessageBody.Input(Source.User, [ Part.Image(FileRef "missing.bmp", "image/bmp") ]) ]
 
               let body =
-                  ChatDialect.render model (ImageFiles.load files model images) images
-                  |> parseRendered
+                  ChatDialect.render model (ImageFiles.load files images) images |> parseRendered
 
               let messages = (nonNull body["messages"]).AsArray()
               Expect.equal requested [ session, "img.png" ] "the image is read from its Session"
@@ -740,7 +740,60 @@ let private renderingTests =
 let private decodingTests =
     testList
         "decoding"
-        [ testCase "Responses streams deltas and normalizes usage, calls, reasoning, and native data"
+        [ testCase "mistyped Messages stream indices return malformed faults"
+          <| fun () ->
+              let model = resolved ProviderKind.Anthropic "fixture-model"
+
+              let started, _ =
+                  MessagesDialect.step
+                      model
+                      MessagesDialect.initial
+                      (element """{"type":"message_start","message":{}}""")
+                  |> decoded
+
+              for index in [ "false"; "[]"; "\"0\""; "null"; "{}"; "0.5"; "2147483648" ] do
+                  let event =
+                      element (
+                          $"""{{"type":"content_block_start","index":{index},"content_block":{{"type":"text","text":""}}}}"""
+                      )
+
+                  match MessagesDialect.step model started event with
+                  | Error failure ->
+                      Expect.equal
+                          failure.message
+                          "Invalid provider response: index must be a 32-bit JSON integer."
+                          "the index parser refuses the malformed value"
+                  | Ok _ -> failtest "A malformed index must be refused."
+
+          testCase "native scalar replay items fall back to neutral rendering"
+          <| fun () ->
+              for kind, dialect, render, path in
+                  [ ProviderKind.OpenAi, "responses", ResponsesDialect.render, "input.1.content"
+                    ProviderKind.Anthropic, "messages", MessagesDialect.render, "messages.0.content.0.text" ] do
+                  let model = resolved kind "fixture-model"
+
+                  for data in [ "[42]"; "[false]"; "[null]"; "[[]]"; "[\"scalar\"]"; "[{} , 42]" ] do
+                      let native =
+                          $"""{{"kind":"{kind.key}","model":"fixture-model","dialect":"{dialect}","data":{data}}}"""
+
+                      Expect.isNone (Native.decode native) "every replay item must be an object"
+
+                      let turn =
+                          { emptyTurn "fixture-model" with
+                              parts = [ Part.Text "neutral" ]
+                              native = Some native }
+
+                      let body =
+                          request "fixture-model" [ MessageBody.Assistant turn ]
+                          |> render model noImages
+                          |> parseRendered
+
+                      Expect.equal
+                          (str (at path body))
+                          "neutral"
+                          "neutral assistant text survives malformed native data"
+
+          testCase "Responses streams deltas and normalizes usage, calls, reasoning, and native data"
           <| fun () ->
               let model = resolved ProviderKind.OpenAi "fixture-model"
 
@@ -1325,10 +1378,11 @@ let private failed (result: Result<AssistantTurn, ProviderError>) =
 
 let private refreshFailure config refresh : Task<ProviderError> =
     task {
-        let scope = ProviderScope(config, noFiles, ChatGptAuth.createSourceWith refresh)
+        let scope =
+            ProviderScope.createWithSource config noFiles (ChatGptAuth.createSourceWith refresh)
 
         let! result =
-            (scope.Adapter(settings "fixture-model")).stream
+            (scope (settings "fixture-model")).stream
                 (request "fixture-model" [ user "a" ])
                 (fun _ _ -> ())
                 CancellationToken.None
@@ -1366,7 +1420,9 @@ let private httpTests =
 
                       let config =
                           { configuration ProviderKind.Anthropic endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
+                              definition =
+                                  { (configuration ProviderKind.Anthropic endpoint).definition with
+                                      auth = ProviderAuth.ApiKeyEnv key } }
 
                       let server =
                           task {
@@ -1393,11 +1449,11 @@ let private httpTests =
                               return body
                           }
 
-                      let scope = ProviderScope(config, noFiles)
+                      let scope = ProviderScope.create config noFiles
                       let deltas = ResizeArray<string>()
 
                       let! result =
-                          (scope.Adapter(settings "fixture-model")).stream
+                          (scope (settings "fixture-model")).stream
                               (request "fixture-model" [ user "ping" ])
                               (fun _ text -> deltas.Add text)
                               deadline.Token
@@ -1420,7 +1476,9 @@ let private httpTests =
 
                       let config =
                           { configuration ProviderKind.OpenAi endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
+                              definition =
+                                  { (configuration ProviderKind.OpenAi endpoint).definition with
+                                      auth = ProviderAuth.ApiKeyEnv key } }
 
                       let server =
                           task {
@@ -1467,8 +1525,8 @@ let private httpTests =
                                               [ """{"type":"response.completed","response":{"status":"completed","output":[]}}""" ])
                           }
 
-                      let scope = ProviderScope(config, noFiles)
-                      let adapter = scope.Adapter(settings "fixture-model")
+                      let scope = ProviderScope.create config noFiles
+                      let adapter = scope (settings "fixture-model")
 
                       for history in [ [ user "first" ]; [ user "first"; user "second" ] ] do
                           let! result = adapter.stream (request "fixture-model" history) (fun _ _ -> ()) deadline.Token
@@ -1487,7 +1545,9 @@ let private httpTests =
 
                       let config =
                           { configuration ProviderKind.OpenAiCompat endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
+                              definition =
+                                  { (configuration ProviderKind.OpenAiCompat endpoint).definition with
+                                      auth = ProviderAuth.ApiKeyEnv key } }
 
                       let server =
                           task {
@@ -1528,8 +1588,8 @@ let private httpTests =
                                           [ """{"request_id":"stream_event","error":{"type":"server_error","message":"busy"}}""" ])
                           }
 
-                      let scope = ProviderScope(config, noFiles)
-                      let adapter = scope.Adapter(settings "fixture-model")
+                      let scope = ProviderScope.create config noFiles
+                      let adapter = scope (settings "fixture-model")
 
                       let! refused =
                           adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
@@ -1570,10 +1630,10 @@ let private httpTests =
           <| fun () ->
               task {
                   let scope =
-                      ProviderScope(configuration ProviderKind.OpenAi "http://127.0.0.1:9", noFiles)
+                      ProviderScope.create (configuration ProviderKind.OpenAi "http://127.0.0.1:9") noFiles
 
                   let! result =
-                      (scope.Adapter(settings "fixture-model")).stream
+                      (scope (settings "fixture-model")).stream
                           (request "fixture-model" [ user "a" ])
                           (fun _ _ -> ())
                           CancellationToken.None
@@ -1594,7 +1654,9 @@ let private httpTests =
 
                       let config =
                           { configuration ProviderKind.OpenAiCompat endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key
+                              definition =
+                                  { (configuration ProviderKind.OpenAiCompat endpoint).definition with
+                                      auth = ProviderAuth.ApiKeyEnv key }
                               maxResponseBytes = 2048
                               maxOutputTokens = 100L }
 
@@ -1619,8 +1681,8 @@ let private httpTests =
                                   do! respond context 200 "text/event-stream" [] (sse events)
                           }
 
-                      let scope = ProviderScope(config, noFiles)
-                      let adapter = scope.Adapter(settings "fixture-model")
+                      let scope = ProviderScope.create config noFiles
+                      let adapter = scope (settings "fixture-model")
                       let! first = adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
                       let turn = ok first
 
@@ -1663,7 +1725,9 @@ let private httpTests =
 
                       let config =
                           { configuration ProviderKind.ChatGpt "http://127.0.0.1:9" with
-                              auth = ProviderAuth.ChatGptAuthFile path }
+                              definition =
+                                  { (configuration ProviderKind.ChatGpt "http://127.0.0.1:9").definition with
+                                      auth = ProviderAuth.ChatGptAuthFile path } }
 
                       ChatGptCredentials.write path registration
 
@@ -1710,8 +1774,63 @@ let private httpTests =
                       Expect.stringContains blocked.message "galatea auth login" "recovery guidance"
                   }) ]
 
+let private credentialRegressionTests =
+    testList
+        "credential refusals/unit"
+        [ testCaseTask "ModelAdapter returns provider credential failures instead of throwing"
+          <| fun () ->
+              task {
+                  let config =
+                      { configuration ProviderKind.ChatGpt "https://example.test" with
+                          definition =
+                              { (configuration ProviderKind.ChatGpt "https://example.test").definition with
+                                  auth = ProviderAuth.ChatGptAuthFile "/tmp/fixture.json" } }
+
+                  let scope =
+                      ProviderScope.createWithSource config noFiles (fun _ ->
+                          raise (ProviderErrors.local "unsafe credentials"))
+
+                  let! result =
+                      (scope (settings "fixture")).stream (request "fixture" []) (fun _ _ -> ()) CancellationToken.None
+
+                  match result with
+                  | Error error ->
+                      Expect.equal error.kind ProviderErrorKind.Authentication "expected provider error"
+                      Expect.isFalse error.started "no generation started"
+                  | Ok _ -> failtest "invalid credentials were accepted"
+              }
+          testCaseTask "invalid authorization headers return authentication errors before sending"
+          <| fun () ->
+              task {
+                  for headers in
+                      [ [ "Authorization", "Bearer bad\nvalue" ]
+                        [ "bad:name", "value" ]
+                        [ "Authorization", "Bearer é" ] ] do
+                      let config =
+                          { configuration ProviderKind.ChatGpt "https://example.test" with
+                              definition =
+                                  { (configuration ProviderKind.ChatGpt "https://example.test").definition with
+                                      auth = ProviderAuth.ChatGptAuthFile "/tmp/fixture.json" } }
+
+                      let source: ChatGptAuth.Source =
+                          { authorize = fun _ -> Task.FromResult(Ok headers) }
+
+                      let scope = ProviderScope.createWithSource config noFiles (fun _ -> Ok(Some source))
+
+                      let! result =
+                          (scope (settings "fixture")).stream
+                              (request "fixture" [])
+                              (fun _ _ -> ())
+                              CancellationToken.None
+
+                      match result with
+                      | Error error -> Expect.equal error.kind ProviderErrorKind.Authentication "invalid header refusal"
+                      | Ok _ -> failtest "invalid header was accepted"
+              } ]
+
 let tests =
     testList
         "provider adapters"
-        [ testList "unit" [ renderingTests; decodingTests; failureTests; propertyTests ]
+        [ credentialRegressionTests
+          testList "unit" [ renderingTests; decodingTests; failureTests; propertyTests ]
           testList "integration" [ httpTests ] ]

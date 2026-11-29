@@ -32,6 +32,7 @@ module internal ChatGptAuth =
             match response with
             | ChatGptOAuth.Rejected(error, code) -> return Rejected(error, code)
             | ChatGptOAuth.NotSent failure -> return NotSent failure
+            | ChatGptOAuth.Uncertain failure -> return Uncertain(failure, None)
             | InvalidReply reason -> return Uncertain(localError reason)
             | Granted root ->
                 match tokens DateTimeOffset.UtcNow (Some current) root with
@@ -134,26 +135,32 @@ module internal ChatGptAuth =
 
     let private authorize refreshFn path pinned cancellation =
         task {
-            match! ChatGptCredentials.tryAcquire path cancellation with
-            | Error error -> return Error error
-            | Ok held ->
-                use _held = held
-                let marker = path + ".refreshing"
-
-                match currentRegistration path marker pinned with
+            try
+                match! ChatGptCredentials.tryAcquire path cancellation with
                 | Error error -> return Error error
-                | Ok(registration, current) ->
-                    let! tokens =
-                        if current.expiresAt <= DateTimeOffset.UtcNow.AddSeconds 30.0 then
-                            renew refreshFn path marker registration current cancellation
-                        else
-                            Task.FromResult(Ok current)
+                | Ok held ->
+                    use _held = held
+                    let marker = path + ".refreshing"
 
-                    return
-                        tokens
-                        |> Result.map (fun current ->
-                            cancellation.ThrowIfCancellationRequested()
-                            [ "Authorization", "Bearer " + current.accessToken ])
+                    match currentRegistration path marker pinned with
+                    | Error error -> return Error error
+                    | Ok(registration, current) ->
+                        let! tokens =
+                            if current.expiresAt <= DateTimeOffset.UtcNow.AddSeconds 30.0 then
+                                renew refreshFn path marker registration current cancellation
+                            else
+                                Task.FromResult(Ok current)
+
+                        return
+                            tokens
+                            |> Result.map (fun current ->
+                                cancellation.ThrowIfCancellationRequested()
+                                [ "Authorization", "Bearer " + current.accessToken ])
+            with
+            | ProviderErrors.Failure(error, code) -> return Error(error, code)
+            | :? IOException
+            | :? UnauthorizedAccessException ->
+                return Error(localError "ChatGPT credentials could not be read or saved.")
         }
 
     let createSourceWith refreshFn path =

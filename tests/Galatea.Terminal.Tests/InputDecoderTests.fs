@@ -36,7 +36,44 @@ let tests =
         "input decoder"
         [ testList
               "unit"
-              [ testCase "text, controls, and legacy key sequences decode to keys"
+              [ testCase "overlong fragmented CSI is discarded through its terminator"
+                <| fun () ->
+                    let decoder = InputDecoder()
+
+                    let feed (text: string) =
+                        decoder.Feed(Encoding.UTF8.GetBytes(text).AsSpan())
+
+                    Expect.isEmpty (feed ("\u001b[" + String('1', 300))) "no parameters become text"
+                    Expect.isEmpty (feed "23;4") "the remaining parameters are discarded"
+
+                    Expect.equal
+                        (feed "Aok")
+                        [ TextInput "ok" ]
+                        "the terminator is discarded and ordinary input resumes"
+
+                    Expect.isEmpty (decoder.Flush()) "no replay remains"
+
+                    Expect.equal
+                        (decode "\u001b[")
+                        [ press (Key.Character "[") Modifiers.Alt ]
+                        "short Alt+[ is preserved"
+
+                testCase "invalid UTF-8 leads do not hold subsequent input"
+                <| fun () ->
+                    for lead in [ 0xC0uy; 0xC1uy; 0xF5uy; 0xF6uy; 0xFFuy ] do
+                        let decoder = InputDecoder()
+
+                        Expect.equal
+                            (decoder.Feed(ReadOnlySpan [| lead |]))
+                            [ TextInput "�" ]
+                            "invalid lead is complete"
+
+                        Expect.equal
+                            (decoder.Feed(ReadOnlySpan [| byte 'x' |]))
+                            [ TextInput "x" ]
+                            "next key is immediate"
+
+                testCase "text, controls, and legacy key sequences decode to keys"
                 <| fun () ->
                     let events =
                         decode
@@ -204,10 +241,10 @@ let tests =
                     Expect.equal
                         (decode
                             "\u001b]11;rgb:1e1e/2525/2e2e\u001b\\\u001b]10;rgb:ff/ee/dd\u0007\u001b[?1u\u001b[?2026;2$y\u001b_Gi=31;OK\u001b\\\u001b_Gi=42;OK\u001b\\\u001b[6;20;10t\u001b[?62;4;22c\u001bP>|Ghostty 1.2\u001b\\\u001b[I\u001b[O")
-                        [ Reply(ColorReport(-2, 30uy, 37uy, 46uy))
-                          Reply(ColorReport(-1, 255uy, 238uy, 221uy))
+                        [ Reply(ColorReport(TerminalColor.Background, 30uy, 37uy, 46uy))
+                          Reply(ColorReport(TerminalColor.Foreground, 255uy, 238uy, 221uy))
                           Reply(KeyboardFlags 1)
-                          Reply(ModeReport(2026, 2))
+                          Reply(ModeReport(2026, ModeSetting.Disabled))
                           Reply KittyGraphicsSupported
                           Reply(CellPixelSize(10, 20))
                           Reply(DeviceAttributes "62;4;22")

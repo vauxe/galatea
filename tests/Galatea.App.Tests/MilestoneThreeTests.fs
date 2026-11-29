@@ -11,7 +11,7 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
 
-let private update event state = ClientTransition.update event state
+let private update event state = ClientTransition.update 0L event state
 let private act action state = update (ClientEvent.Act action) state
 let private apply action state = act action state |> fst
 
@@ -114,9 +114,9 @@ let private frame width height dispatch state =
               palette = palette
               pulse = 0
               dispatch = dispatch
-              copy = ignore
-              currentReader = state.interaction.reader
-              prepareReader = (fun _ _ -> ())
+
+
+
               terminalLink = None
               nextCompanionDisplay = fun display -> display.Next
               renderAvatar = None }
@@ -241,9 +241,9 @@ let private configTests =
                           { state with
                               conversationDefaults = Some SettingsFixtures.unconfigured }
                           |> ClientConversations.change "draft" (fun view ->
-                              { view with
-                                  modelChoice = BindingChoice.Inherited None
-                                  providerChoice = BindingChoice.Inherited None })
+                              (view
+                               |> ConversationState.modelChoice (BindingChoice.Inherited None)
+                               |> ConversationState.providerChoice (BindingChoice.Inherited None)))
                           |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
 
                   Expect.equal state.focusOrigin.key (Some listKey) "list owns initial focus"
@@ -403,11 +403,12 @@ let private configTests =
               let state =
                   config ()
                   |> ClientConversations.change "draft" (fun view ->
-                      { view with
-                          setup =
-                              { view.setup with
-                                  profile = Some "reviewer"
-                                  rawPrompt = None } })
+                      (view
+                       |> ConversationState.setup (
+                           { view.setup with
+                               profile = Some "reviewer"
+                               rawPrompt = None }
+                       )))
 
               for key, expected in
                   [ "Left", Some false
@@ -667,8 +668,7 @@ let private pickerTests =
                       let state =
                           state
                           |> ClientConversations.change state.selected (fun view ->
-                              { view with
-                                  modelChoice = BindingChoice.Explicit "chat-override" })
+                              (view |> ConversationState.modelChoice (BindingChoice.Explicit "chat-override")))
                           |> apply (ClientAction.OpenPanel PanelKind.Settings)
                           |> openPicker destination
 

@@ -280,25 +280,34 @@ module internal AgentRequests =
             let id = Selectors.session selector
             do! check (service.Store.Session id).IsNone "The fork selector already names a Session."
 
-            let create, _ =
+            let create, publish =
                 service.PrepareRootSession(
                     source.settings,
-                    service.SessionProfile source.id,
+                    service.SessionProfile source.root,
                     id,
                     selector,
                     source.title,
-                    (fun _ -> Error "The fork selector already names a Session.")
+                    (fun _ -> Error "The fork selector already names a Session."),
+                    publishImmediately = false
                 )
 
             let! created = create ()
 
-            BackendFiles.copyFolders
-                (service.Store.SessionDirectory source.id)
-                (service.Store.SessionDirectory created.id)
-                [ "files"; "results"; "tasks" ]
+            let mutable copied = false
 
-            service.Store.AppendBatch(created.id, kept)
+            try
+                BackendFiles.copyFolders
+                    (service.Store.SessionDirectory source.id)
+                    (service.Store.SessionDirectory created.id)
+                    [ "files"; "results"; "tasks" ]
 
+                service.Store.AppendBatch(created.id, kept)
+                copied <- true
+            finally
+                if not copied then
+                    service.DiscardNewRootSession created.id
+
+            publish ()
             return created
         }
 
@@ -365,12 +374,9 @@ module internal AgentRequests =
                             match provider with
                             | None -> Ok updated
                             | Some(config, name) ->
-                                Config.selectProvider
-                                    config
-                                    (Config.sessionModel current)
-                                    name
-                                    change.model
-                                    change.reasoning_effort
+                                Config.sessionModel current
+                                |> Result.bind (fun profile ->
+                                    Config.selectProvider config profile name change.model change.reasoning_effort)
                                 |> Result.map (fun model ->
                                     { updated with
                                         providerProfile = Config.snapshotModel (Some model)
@@ -449,29 +455,59 @@ module internal AgentRequests =
                 let stored = service.Store.ReadRecord(session.id, message, ?callId = resultCall)
                 let! source = BackendProjection.fieldText stored call field
 
-                let slice =
-                    match source with
-                    | FieldText.Inline value ->
-                        BackendProjection.slice record field value range.offset range.maximumBytes
-                    | FieldText.Stored(FileRef reference) ->
-                        result {
-                            do! BackendProjection.validTextRange range.offset range.maximumBytes
+                let rec windows source =
+                    result {
+                        match source with
+                        | FieldText.Inline value ->
+                            let bytes = Utf8.encode value
+
+                            return
+                                [ int64 bytes.LongLength,
+                                  fun offset count ->
+                                      Ok(bytes.AsSpan(int offset, min count (bytes.Length - int offset)).ToArray()) ]
+                        | FieldText.Stored(FileRef reference) ->
                             let! path = BackendFiles.resolve (service.Store.SessionDirectory session.id) reference
+                            let! total, _ = BackendFiles.readWindow 0L 0 path
 
-                            // Keep enough lookahead to detect a boundary or finish one wide scalar.
-                            let! total, bytes = BackendFiles.readWindow range.offset (range.maximumBytes + 4) path
+                            return
+                                [ total, fun offset count -> BackendFiles.readWindow offset count path |> Result.map snd ]
+                        | FieldText.Parts parts ->
+                            let! sources = traverse windows parts
+                            return List.concat sources
+                    }
 
-                            return!
-                                BackendProjection.sliceWindow
-                                    record
-                                    field
-                                    range.offset
-                                    range.maximumBytes
-                                    total
-                                    bytes
-                                    0
-                                    bytes.Length
-                        }
+                let slice =
+                    result {
+                        do! BackendProjection.validTextRange range.offset range.maximumBytes
+                        let! sources = windows source
+                        let total = sources |> List.sumBy fst
+                        do! check (range.offset <= total) "Record text offset exceeds its length."
+                        let mutable skip = range.offset
+                        let mutable remaining = range.maximumBytes + 4
+                        let chunks = ResizeArray<byte array>()
+
+                        for length, read in sources do
+                            if skip >= length then
+                                skip <- skip - length
+                            elif remaining > 0 then
+                                let! bytes = read skip remaining
+                                chunks.Add bytes
+                                remaining <- remaining - bytes.Length
+                                skip <- 0L
+
+                        let bytes = chunks |> Seq.toArray |> Array.concat
+
+                        return!
+                            BackendProjection.sliceWindow
+                                record
+                                field
+                                range.offset
+                                range.maximumBytes
+                                total
+                                bytes
+                                0
+                                bytes.Length
+                    }
 
                 return! Result.map HistoryReply.RecordText slice
             | HistoryReadView.InputDraft record ->
@@ -487,7 +523,7 @@ module internal AgentRequests =
             | Request.Message request -> return! service.ChangeSession(fun () -> message service request)
             | Request.Answer(id, session, question, reply) ->
                 return! service.ChangeSession(fun () -> answer service id session question reply)
-            | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ as request)) ->
+            | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ | ControlRequest.Fork _ as request)) ->
                 return! service.ChangeSession((fun () -> control service id request), exclusive = true)
             | Request.Control(id, request) -> return! service.ChangeSession(fun () -> control service id request)
             | Request.Rename(id, request) -> return! service.ChangeSession(fun () -> rename service id request)
@@ -500,7 +536,8 @@ module internal AgentRequests =
             | Request.Channel(id, request) ->
                 let exclusive =
                     match request with
-                    | ChannelRequest.Create _ -> true
+                    | ChannelRequest.Create _
+                    | ChannelRequest.AddMember _ -> true
                     | _ -> false
 
                 let! reply =
@@ -589,33 +626,6 @@ module internal AgentRequests =
                 cancellation
             )
         | _ -> Task.Run((fun () -> handleSync service request cancellation), cancellation)
-
-    /// Waits until the host is idle, then reports accepted work that still needs the user.
-    let waitForCompletion (service: AgentService) (admitted: string list) (cancellation: CancellationToken) =
-        task {
-            let mutable idle = admitted.IsEmpty && not service.ChannelWorkReady
-
-            while not idle do
-                cancellation.ThrowIfCancellationRequested()
-                let! settled = service.Host.WhenStepsIdle(TimeSpan.FromSeconds 1.)
-                idle <- settled && not service.ChannelWorkReady
-
-                if settled && not idle then
-                    do! Task.Delay(10, cancellation)
-
-            let roots =
-                admitted
-                |> List.choose (service.Resolve >> Result.toOption)
-                |> List.map _.root
-                |> Set.ofList
-
-            return
-                service.Store.OpenRootSessions()
-                |> List.filter (fun session -> roots.Contains session.id)
-                |> List.collect (fun session -> session :: service.Store.Descendants session.id)
-                |> List.map (fun session -> session, service.State session.id)
-                |> Completion.check roots
-        }
 
     let snapshots (service: AgentService) mode () =
         [ Notification.Host
@@ -706,7 +716,6 @@ module internal AgentBackend =
                                 { request = ClientHandlers.respond (AgentRequests.handle service)
                                   failed = fun _ -> shutdown.Cancel()
                                   stop = shutdown.Cancel
-                                  waitForCompletion = AgentRequests.waitForCompletion service
                                   snapshots = AgentRequests.snapshots service transport.Mode }
 
                             use watching = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
@@ -746,10 +755,6 @@ module internal AgentBackend =
             // boundary: Entry point of the backend; every fault becomes the text that Program reports.
             | failure -> return Error failure.Message
         }
-
-    /// Runs until the client exits; exiting stops the work.
-    let standalone factory directory create cancellation =
-        run directory factory None ignore create cancellation
 
     /// A shared host on a Unix socket. With `idleExit`, it stops after that long without clients or active Sessions.
     let startWithClock clock factory directory idleExit beforeStart ready cancellation =

@@ -271,7 +271,7 @@ module internal Answers =
                 return task.id, Approval.Reply reply
             | TaskState.WaitingForPermission directory when equals BackendProjection.alwaysAnswer ->
                 let! rules =
-                    BackendProjection.suggestedRules context session task directory
+                    BackendProjection.persistableRules context session task directory
                     |> ofOption "This call cannot be saved as a rule; approve it once instead."
 
                 return task.id, Approval.Always rules
@@ -381,18 +381,3 @@ module internal Capabilities =
                     else
                         None }
         }
-
-module internal Completion =
-    /// Accepted work is incomplete while a Session of an accepted root waits for the user.
-    let check (roots: Set<SessionId>) (sessions: (Session * SessionState) list) =
-        let waiting =
-            sessions
-            |> List.exists (fun (session, state) ->
-                roots.Contains session.root
-                && match state with
-                   | SessionState.WaitingForUser _ -> true
-                   | _ -> false)
-
-        ResultWorkflow.check
-            (not waiting)
-            "Accepted work is incomplete: a permission prompt is still waiting for an answer."

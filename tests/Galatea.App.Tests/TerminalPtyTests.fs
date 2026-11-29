@@ -322,7 +322,6 @@ type private PtyBackend(directory: string) =
                     reply.Task.WaitAsync cancellation
           failed = fun error -> errors.Enqueue(error.ToString())
           stop = ignore
-          waitForCompletion = fun _ _ -> Task.FromResult(Ok())
           snapshots =
             fun () ->
                 [ Notification.Host

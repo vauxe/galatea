@@ -81,7 +81,7 @@ module internal HostModel =
                     && not error.started
                     && reductions > 0
                     ->
-                    match Context.selectMicrocompaction config.loadedSkill plan messages with
+                    match Context.selectMicrocompaction config.retainedResult plan messages with
                     | Some next ->
                         let kept = Context.applyMicrocompact (Some next) messages
                         return! lean (reductions - 1) kept (Some next)

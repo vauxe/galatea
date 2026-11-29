@@ -117,7 +117,28 @@ let tests =
 
           testList
               "integration"
-              [ testCaseTask "stdin is closed and output channels have no terminal"
+              [ testCaseTask "concurrent process disposal never leaks ObjectDisposedException from wait"
+                <| fun () ->
+                    task {
+                        for _ in 1..30 do
+                            let child = CommandProcess.Start("exit 0", Path.GetTempPath())
+                            let waiting = child.WaitForExitAsync CancellationToken.None
+                            child.Dispose()
+
+                            try
+                                let! code = waiting.WaitAsync(TimeSpan.FromSeconds 5.)
+                                Expect.equal code 0 "completed exit code"
+                            with :? OperationCanceledException ->
+                                ()
+
+                            try
+                                let! _ = child.WaitForExitAsync CancellationToken.None
+                                failtest "a disposed command must refuse waiting"
+                            with :? OperationCanceledException ->
+                                ()
+                    }
+
+                testCaseTask "stdin is closed and output channels have no terminal"
                 <| fun () ->
                     task {
                         if OperatingSystem.IsLinux() then

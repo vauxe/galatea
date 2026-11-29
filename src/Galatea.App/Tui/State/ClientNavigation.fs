@@ -53,10 +53,6 @@ module ClientNavigation =
                 { state.interaction with
                     focusReturns = FocusReturns.setSurface None state.interaction.focusReturns } }
 
-    let private settingsInlineEntryKey (state: ClientSnapshot) =
-        state.panel
-        |> Option.bind (fun panel -> panel.settingField |> Option.map (PanelControlKey.entry panel.name))
-
     let private panelFocus key =
         requestFocus
             { key = Some key
@@ -170,49 +166,32 @@ module ClientNavigation =
             | ClientEvent.Act action -> Some action
             | _ -> None
 
-        let returning =
-            match before.coveredPanels, next.panel with
-            | (covered, focus) :: rest, Some panel when
-                obj.ReferenceEquals(covered.scope, panel.scope)
-                && List.length rest = List.length next.coveredPanels
-                ->
-                Some focus
-            | _ -> None
-
         let effectiveOrigin =
             FocusReturns.omni before.interaction.focusReturns
             |> Option.defaultValue (origin before)
 
-        let oldReader = ClientState.conversation before
-        let newReader = ClientState.conversation next
         let oldPanel = before.panel |> Option.map _.name
         let newPanel = next.panel |> Option.map _.name
 
-        let panelChanged =
-            (before.panel |> Option.map _.scope) <> (next.panel |> Option.map _.scope)
-
-        let saveOrigin (snapshot: ClientSnapshot) =
-            if (FocusReturns.surface snapshot.interaction.focusReturns).IsSome then
-                snapshot
-            else
-                { snapshot with
-                    interaction =
-                        { snapshot.interaction with
-                            focusReturns =
-                                FocusReturns.setSurface (Some effectiveOrigin) snapshot.interaction.focusReturns } }
-
         let result =
-            if before.interaction.omniPalette.IsNone && next.interaction.omniPalette.IsSome then
+            match next.interaction.focusIntent with
+            | FocusIntent.PanelOpened name -> focusOpenedPanel name next
+            | FocusIntent.Return(focus, preserve) -> setFocus preserve focus next
+            | FocusIntent.Composer -> next |> clearOrigin |> region FocusRegion.Composer
+            | FocusIntent.ComposerMode ->
+                next
+                |> clearOrigin
+                |> region (
+                    match newPanel with
+                    | Some name when name <> PanelKind.Reference -> FocusRegion.Panel
+                    | _ -> FocusRegion.Composer
+                )
+            | FocusIntent.OmniOpened ->
                 requestFocus
                     { key = Some OmniControl.Editor.key
                       region = FocusRegion.Omni }
                     next
-            elif
-                before.interaction.omniPalette.IsSome
-                && next.interaction.omniPalette.IsNone
-                && not panelChanged
-                && before.active = next.active
-            then
+            | FocusIntent.OmniClosed ->
                 let focus =
                     FocusReturns.omni before.interaction.focusReturns
                     |> Option.defaultValue
@@ -225,74 +204,14 @@ module ClientNavigation =
                         interaction =
                             { next.interaction with
                                 focusReturns = FocusReturns.setOmni None next.interaction.focusReturns } }
-            elif
-                (match event with
-                 | ClientEvent.Act(ClientAction.RevealSearchResult _) -> true
-                 | _ -> false)
-            then
-                next |> clearOrigin |> region FocusRegion.Conversation
-            else
-                match returning, before.panel, newPanel with
-                | Some _, _, Some PanelKind.Settings ->
-                    setFocus
-                        true
-                        { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
-                          region = FocusRegion.Panel }
-                        next
-                | Some focus, _, _ -> setFocus true focus next
-                | None, _, _ ->
-                    if before.active <> next.active then
-                        let next = clearOrigin next
+            | FocusIntent.Unchanged
+            | FocusIntent.StageVisibility _ -> next
 
-                        match newPanel with
-                        | Some name -> focusOpenedPanel name next
-                        | None -> region FocusRegion.Composer next
-                    elif oldReader.shellMode <> newReader.shellMode then
-                        next
-                        |> clearOrigin
-                        |> region (
-                            match newPanel with
-                            | Some name when name <> PanelKind.Reference -> FocusRegion.Panel
-                            | _ -> FocusRegion.Composer
-                        )
-                    elif panelChanged then
-                        match newPanel with
-                        | Some name ->
-                            let next = if oldPanel.IsNone then saveOrigin next else next
-
-                            focusOpenedPanel name next
-                        | None ->
-                            let focus =
-                                FocusReturns.surface next.interaction.focusReturns
-                                |> Option.defaultValue
-                                    { key = None
-                                      region = FocusRegion.Composer }
-
-                            next |> clearOrigin |> requestFocus focus
-                    elif
-                        settingsInlineEntryKey before <> settingsInlineEntryKey next
-                        && (settingsInlineEntryKey next).IsSome
-                    then
-                        requestFocus
-                            { key = settingsInlineEntryKey next
-                              region = FocusRegion.Panel }
-                            next
-                    elif
-                        newPanel.IsSome
-                        && (settingsInlineEntryKey before).IsSome
-                        && (settingsInlineEntryKey next).IsNone
-                    then
-                        let name = newPanel.Value
-
-                        let slot =
-                            if name = PanelKind.ModelPicker then
-                                PanelListSlot.Main
-                            else
-                                PanelListSlot.SettingsFields
-
-                        panelFocus (PanelControlKey.list name slot) next
-                    else
-                        next
+        let result =
+            match event with
+            | ClientEvent.Act(ClientAction.RevealSearchResult _) ->
+                result |> clearOrigin |> region FocusRegion.Conversation
+            | _ -> result
 
         let pathInputKey = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
 
@@ -318,15 +237,19 @@ module ClientNavigation =
             | ClientEvent.Received(Galatea.Protocol.Notification.ChannelDeleted _),
               _,
               Some { state = PanelState.ChannelDetail _ } -> setFocus true (origin result) result
-            | _, Some { state = PanelState.Question prior }, Some { state = PanelState.Question current } when
-                prior <> current && next.activeChannel.IsSome
+            | ClientEvent.Received(Notification.Problem { code = ProblemCode.ActiveSubtree
+                                                          id = Some id }),
+              _,
+              Some panel when
+                panel.name = PanelKind.Sessions
+                && (before.pending.TryFind id
+                    |> Option.exists (fun pending ->
+                        pending.panelScope = Some panel.scope
+                        && (match pending.request with
+                            | Request.DeleteSession(_, _, false) -> true
+                            | _ -> false)))
                 ->
-                panelFocus
-                    (match current with
-                     | Some q when not q.options.IsEmpty -> PanelControlKey.list PanelKind.Question PanelListSlot.Main
-                     | Some q -> PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer q.id)
-                     | None -> PanelControlKey.scroll PanelKind.Question PanelScroll.Content)
-                    result
+                panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | ClientEvent.PathPickerRead _,
               Some({ state = PanelState.PathPicker previous } as from),
               Some({ state = PanelState.PathPicker ready } as destination) when
@@ -356,7 +279,16 @@ module ClientNavigation =
                 | _ -> result
             | _ -> result
 
-        let wasHidden = before.interaction.avatar |> Option.exists _.uiHidden
+        let visibility =
+            match next.interaction.focusIntent with
+            | FocusIntent.StageVisibility hidden -> Some hidden
+            | _ -> None
+
+        let wasHidden =
+            match visibility with
+            | Some hidden -> not hidden
+            | None -> next.interaction.avatar |> Option.exists _.uiHidden
+
         let isHidden = next.interaction.avatar |> Option.exists _.uiHidden
 
         let rememberOverlayFocus focus (snapshot: ClientSnapshot) =
@@ -399,20 +331,6 @@ module ClientNavigation =
                 match FocusReturns.avatarOverlay before.interaction.focusReturns with
                 | Some focus -> setFocus true focus result
                 | None -> region FocusRegion.Composer result
-            | _ when
-                (match before.panel, next.panel with
-                 | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading _) },
-                   Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) } -> true
-                 | _ -> false)
-                ->
-                focusOpenedPanel PanelKind.ProfileDetail result
-            | _ when
-                (match before.panel |> Option.bind _.sessions, next.panel |> Option.bind _.sessions with
-                 | Some { deletion = Some(SessionDeletion.Confirm(_, false)) },
-                   Some { deletion = Some(SessionDeletion.ForceSubtree _) } -> true
-                 | _ -> false)
-                ->
-                panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | Some(ClientAction.Detail(DetailAction.ConfirmSessionDelete _)) ->
                 panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | Some(ClientAction.Detail(DetailAction.ConfirmProfileDelete | DetailAction.ConfirmProfileDeleteNamed _)) ->
@@ -472,7 +390,11 @@ module ClientNavigation =
             else
                 result
 
-        result |> ClientRequests.retainReferenceOrigin
+        { result with
+            interaction =
+                { result.interaction with
+                    focusIntent = FocusIntent.Unchanged } }
+        |> ClientRequests.retainReferenceOrigin
 
     /// Resolve an unavailable key within its region, then return to the composer.
     let fallback (state: ClientSnapshot) region (targets: FocusTarget list) =

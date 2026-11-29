@@ -7,6 +7,12 @@
     <Compile Include="Transcript.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="StoreSchema.fs" />
+    <Compile Include="HistoryQuery.fs" />
+    <Compile Include="StoreSql.fs" />
+    <Compile Include="StoreSessions.fs" />
+    <Compile Include="StoreMessages.fs" />
+    <Compile Include="StoreTasks.fs" />
+    <Compile Include="StoreRecovery.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />
@@ -20,6 +26,14 @@
     <Compile Include="HostTools.fs" />
     <Compile Include="HostModel.fs" />
     <Compile Include="HostTaskRunner.fs" />
+    <Compile Include="HostRuntime.fs" />
+    <Compile Include="HostContext.fs" />
+    <Compile Include="HostBuiltIns.fs" />
+    <Compile Include="HostCompaction.fs" />
+    <Compile Include="HostToolTurn.fs" />
+    <Compile Include="HostModelTurn.fs" />
+    <Compile Include="HostControl.fs" />
+    <Compile Include="HostQueries.fs" />
     <Compile Include="Host.fs" />
   </ItemGroup>
 

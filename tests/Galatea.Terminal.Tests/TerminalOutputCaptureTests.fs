@@ -3,6 +3,7 @@ module Galatea.Terminal.TerminalOutputCaptureTests
 open System
 open System.Text
 open Expecto
+open Galatea.Tui
 open Galatea.Terminal
 
 let private bytes (text: string) = Encoding.UTF8.GetBytes text

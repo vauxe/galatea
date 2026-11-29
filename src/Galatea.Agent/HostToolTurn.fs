@@ -1,0 +1,396 @@
+namespace Galatea.Agent
+
+open System
+open System.Collections.Generic
+open System.Threading
+open System.Threading.Tasks
+
+type internal HostToolTurnPorts =
+    { store: Store
+      config: HostConfig
+      runtime: HostRuntime
+      classifier: Classifier option
+      depth: Session -> int
+      isOpen: SessionId -> bool
+      launch:
+          Session -> TaskRecord -> MessageId -> TaskDelivery -> ToolAdapter option -> Target -> (unit -> unit) -> Task
+      session: SessionId -> Session
+      publishTask: TaskId -> unit
+      taskRunner: HostTaskRunner }
+
+type internal HostToolTurn(ports: HostToolTurnPorts) =
+    let store = ports.store
+    let config = ports.config
+    let runtime = ports.runtime
+    let classifier = ports.classifier
+    let depth = ports.depth
+    let isOpen = ports.isOpen
+    let launch = ports.launch
+    let addSpend id usage = store.AddSpend(id, usage)
+    let publish event = config.publish event
+    let session = ports.session
+    let publishTask = ports.publishTask
+    let taskRunner = ports.taskRunner
+    let now () = config.clock ()
+
+    let answerCall
+        (current: Session)
+        origin
+        (call: ToolCall)
+        tool
+        hasNextBatch
+        remember
+        yieldTurn
+        (cancellation: CancellationToken)
+        =
+        task {
+            let! decision, usage, reviewedTarget =
+                HostTools.decide store config classifier (fun () -> depth current) current call tool cancellation
+
+            usage |> Option.iter (addSpend current.id)
+
+            let initial =
+                match decision with
+                | Decision.Deny reason ->
+                    let outcome = Outcome.Denied reason
+
+                    if call.name = SessionHistory.spec.name then
+                        TaskState.Done(SessionHistory.boundOutcome config.inlineChars outcome)
+                    else
+                        TaskState.Done outcome
+                | Decision.Ask
+                | Decision.Classify -> TaskState.WaitingForPermission current.settings.directory
+                | Decision.Allow when call.name = BuiltInTool.AskUser ->
+                    match Loop.askUser call.arguments with
+                    | Ok _ -> TaskState.WaitingForAnswer
+                    | Error reason -> TaskState.Done(Outcome.Failed reason)
+                | Decision.Allow -> TaskState.Pending
+
+            let inlineWait =
+                match initial, tool, call.name with
+                | TaskState.Pending, Some(_, Some adapter), _ ->
+                    let wait = adapter.inlineWait call.arguments
+
+                    if
+                        wait < TimeSpan.Zero && wait <> Timeout.InfiniteTimeSpan
+                        || wait.TotalMilliseconds > float (UInt32.MaxValue - 1u)
+                    then
+                        invalidOp "The tool returned an invalid inline wait."
+
+                    if wait <> TimeSpan.Zero && hasNextBatch then
+                        Timeout.InfiniteTimeSpan
+                    else
+                        wait
+                | TaskState.Pending, _, BuiltInTool.Agent -> TimeSpan.Zero
+                | _ -> TimeSpan.FromSeconds 10.
+
+            let background = inlineWait = TimeSpan.Zero
+            let adapter = tool |> Option.bind snd
+
+            let admitted =
+                runtime.Run(fun () ->
+                    if not cancellation.IsCancellationRequested && isOpen current.id then
+                        let record = store.CreateTask(current.id, call, initial, origin)
+                        remember record.id
+
+                        match initial with
+                        | TaskState.Done outcome -> runtime.Update(HostState.recordToolOutcome current.id outcome)
+                        | _ -> ()
+
+                        let completed =
+                            if initial = TaskState.Pending then
+                                launch
+                                    current
+                                    record
+                                    origin
+                                    (if background then
+                                         TaskDelivery.Background
+                                     else
+                                         TaskDelivery.Inline)
+                                    adapter
+                                    reviewedTarget
+                                    (if background then ignore else yieldTurn)
+                            else
+                                Task.CompletedTask
+
+                        Some(record, completed)
+                    else
+                        None)
+
+            match admitted with
+            | None -> return CallReply.Answered(TaskReply.Finished Outcome.Cancelled)
+            | Some(record, completed) ->
+                match initial with
+                | TaskState.Done outcome ->
+                    publish (Event.TaskChanged record)
+                    return CallReply.Answered(TaskReply.Finished outcome)
+                | TaskState.WaitingForPermission _ ->
+                    publish (Event.PermissionRequested record)
+                    return CallReply.Waiting(record, reviewedTarget, adapter)
+                | TaskState.WaitingForAnswer ->
+                    publish (Event.TaskChanged record)
+                    return CallReply.Waiting(record, reviewedTarget, adapter)
+                | TaskState.Pending when background ->
+                    return CallReply.Answered(TaskReply.Started(record.id, record.output))
+                | _ ->
+                    let! answer =
+                        HostTools.reply
+                            (HostState.waitEnded >> runtime.Transition)
+                            record
+                            completed
+                            inlineWait
+                            cancellation
+
+                    return CallReply.Answered answer
+        }
+
+
+    let attachTools adapters id (turn: AssistantTurn) (assistant: StoredMessage) (cancellation: CancellationToken) =
+        let origin = assistant.message.id
+        let indexed = List.indexed turn.calls
+        let replies = Array.create indexed.Length None
+        let admitted = Array.create indexed.Length None
+        let mutable committed = false
+        let mutable yieldRequested = 0
+
+        let yieldTurn () =
+            Interlocked.Exchange(&yieldRequested, 1) |> ignore
+
+        let settle failure =
+            runtime.Close(fun () ->
+                runtime.Run(fun () ->
+                    if not (isOpen id) then
+                        [], []
+                    else
+                        let cancelled = ResizeArray<TaskId>()
+
+                        let results =
+                            indexed
+                            |> List.map (fun (index, call) ->
+                                let answer =
+                                    match replies[index] with
+                                    | Some(CallReply.Answered answer) -> answer
+                                    | _ ->
+                                        match admitted[index] |> Option.bind store.Task with
+                                        | Some record when taskRunner.IsActive record.id ->
+                                            match runtime.Transition(HostState.waitEnded record.id) with
+                                            | Report.Inline outcome -> TaskReply.Finished outcome
+                                            | _ -> TaskReply.Started(record.id, record.output)
+                                        | Some({ state = TaskState.Done outcome } as record) ->
+                                            runtime.Transition(HostState.waitEnded record.id) |> ignore
+                                            TaskReply.Finished outcome
+                                        | Some record ->
+                                            cancelled.Add record.id
+                                            TaskReply.Finished Outcome.Cancelled
+                                        | None ->
+                                            TaskReply.Finished(
+                                                match failure with
+                                                | Some reason -> Outcome.Failed reason
+                                                | None -> Outcome.Cancelled
+                                            )
+
+                                call.id, answer)
+
+                        let cancelled = List.ofSeq cancelled
+
+                        let messages =
+                            store.AppendTurnResults(id, results, now (), cancelled = cancelled, ?notice = failure)
+
+                        committed <- true
+                        messages, cancelled))
+
+        let publishSettlement (messages, cancelled) =
+            cancelled |> List.iter publishTask
+            messages |> List.iter (Event.MessageAppended >> publish)
+
+        let answer (stopAdmission: CancellationTokenSource) current hasNextBatch (index, (call, tool)) =
+            task {
+                try
+                    if stopAdmission.IsCancellationRequested then
+                        return Ok(index, CallReply.Answered(TaskReply.Finished Outcome.Cancelled))
+                    else
+                        let! reply =
+                            answerCall
+                                current
+                                origin
+                                call
+                                tool
+                                hasNextBatch
+                                (fun id -> admitted[index] <- Some id)
+                                yieldTurn
+                                stopAdmission.Token
+
+                        return Ok(index, reply)
+                // boundary: Keep successful sibling replies when another tool fails admission.
+                with failure ->
+                    stopAdmission.Cancel()
+                    return Error failure
+            }
+
+        let collect (answers: Result<int * CallReply, exn> seq) =
+            for result in answers do
+                match result with
+                | Ok(index, reply) -> replies[index] <- Some reply
+                | Error _ -> ()
+
+            answers
+            |> Seq.tryPick (function
+                | Error failure -> Some failure
+                | Ok _ -> None)
+            |> Option.iter (Runtime.ExceptionServices.ExceptionDispatchInfo.Throw)
+
+        task {
+            use stopAdmission = CancellationTokenSource.CreateLinkedTokenSource cancellation
+
+            try
+                publish (Event.MessageAppended assistant)
+                runtime.Update(HostState.resetStopBlocks id)
+                let current = session id
+
+                let batches =
+                    indexed
+                    |> List.map (fun (index, call) -> index, (call, ToolCatalog.Find(adapters, call.name)))
+                    |> Loop.toolBatches (fun (_, (_, tool)) -> Option.exists (fst >> Loop.isConcurrencySafe) tool)
+                    |> List.indexed
+
+                let last = batches.Length - 1
+
+                for index, (batch, concurrent) in batches do
+                    let answer = answer stopAdmission current (index < last)
+
+                    if concurrent then
+                        let! answers = batch |> List.map answer |> Task.WhenAll
+                        collect answers
+                    else
+                        for call in batch do
+                            let! reply = answer call
+                            collect [ reply ]
+
+                let messages, cancelled, yielded =
+                    runtime.Close(fun () ->
+                        runtime.Run(fun () ->
+                            if not (isOpen id) then
+                                [], [], false
+                            elif cancellation.IsCancellationRequested then
+                                let messages, cancelled = settle None
+                                messages, cancelled, false
+                            else
+                                let ordered =
+                                    indexed |> List.map (fun (index, call) -> call.id, Option.get replies[index])
+
+                                if
+                                    ordered
+                                    |> List.exists (function
+                                        | _, CallReply.Waiting _ -> true
+                                        | _ -> false)
+                                then
+                                    runtime.Suspended[id] <-
+                                        { replies = ordered
+                                          interrupted = false
+                                          settled =
+                                            TaskCompletionSource<unit>(
+                                                TaskCreationOptions.RunContinuationsAsynchronously
+                                            ) }
+
+                                    committed <- true
+                                    [], [], false
+                                else
+                                    let results =
+                                        ordered
+                                        |> List.map (function
+                                            | call, CallReply.Answered answer -> call, answer
+                                            | _ -> invalidOp "A waiting call requires a suspended turn.")
+
+                                    let messages = store.AppendTurnResults(id, results, now ())
+                                    committed <- true
+
+                                    let yielded =
+                                        Volatile.Read(&yieldRequested) <> 0
+                                        && (results
+                                            |> List.forall (function
+                                                | _, TaskReply.Finished(Outcome.Returned _) -> true
+                                                | _ -> false))
+
+                                    messages, [], yielded))
+
+                publishSettlement (messages, cancelled)
+                cancellation.ThrowIfCancellationRequested()
+                return not yielded
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                if not committed then
+                    settle None |> publishSettlement
+
+                cancellation.ThrowIfCancellationRequested()
+                return false
+            // boundary: After committing an assistant turn, pair every call before reporting an admission error.
+            | failure when not committed ->
+                let reason = "The Session stopped after a tool admission error: " + failure.Message
+                settle (Some reason) |> publishSettlement
+                runtime.Transition(fun state -> HostState.interrupt id state, ())
+                return false
+        }
+
+    let resumeTurn (current: Session) =
+        let ready, messages =
+            runtime.Run(fun () ->
+                match runtime.Suspended.TryGetValue current.id with
+                | false, _ -> true, []
+                | true, turn ->
+                    let tasks =
+                        turn.replies
+                        |> List.choose (function
+                            | _, CallReply.Waiting(record, target, adapter) ->
+                                Some(store.Task record.id |> Option.get, target, adapter)
+                            | _ -> None)
+
+                    if
+                        tasks
+                        |> List.exists (fun (task, _, _) ->
+                            taskRunner.IsActive task.id || runtime.PromptNotifications.ContainsKey task.id)
+                    then
+                        false, []
+                    else
+                        match tasks |> List.tryFind (fun (task, _, _) -> task.state = TaskState.Approved) with
+                        | Some(task, target, adapter) ->
+                            launch current task task.turn TaskDelivery.Suspended adapter target ignore
+                            |> ignore
+
+                            false, []
+                        | None when tasks |> List.exists (fun (task, _, _) -> TaskState.isWaiting task.state) ->
+                            false, []
+                        | None ->
+                            let outcomes =
+                                tasks
+                                |> List.map (fun (task, _, _) ->
+                                    match task.state with
+                                    | TaskState.Done outcome -> task.id, outcome
+                                    | _ -> invalidOp "The suspended tool has no outcome.")
+                                |> Map.ofList
+
+                            let replies =
+                                turn.replies
+                                |> List.map (fun (id, reply) ->
+                                    id,
+                                    (match reply with
+                                     | CallReply.Answered answer -> answer
+                                     | CallReply.Waiting(record, _, _) -> TaskReply.Finished outcomes[record.id]))
+
+                            let notice = if turn.interrupted then Some "Interrupted." else None
+
+                            let messages =
+                                store.AppendTurnResults(current.id, replies, now (), ?notice = notice)
+
+                            runtime.Suspended.Remove current.id |> ignore
+                            turn.settled.SetResult()
+
+                            if turn.interrupted then
+                                runtime.Update(HostState.interrupt current.id)
+
+                            not turn.interrupted, messages)
+
+        messages |> List.iter (Event.MessageAppended >> publish)
+        ready, not messages.IsEmpty
+
+    member _.AttachTools = attachTools
+    member _.ResumeTurn = resumeTurn

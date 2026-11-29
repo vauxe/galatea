@@ -22,6 +22,32 @@ type CompanionRenderRequest =
       BackdropColor: struct (byte * byte * byte)
       ForegroundColor: struct (byte * byte * byte) }
 
+[<Struct>]
+type private CompanionFrameKey =
+    { Revision: string
+      Pose: PoseSlot
+      PosePath: string
+      FacePath: string option
+      PreviousFacePath: string option
+      OverlayPath: string option
+      CanvasWidth: int
+      CanvasHeight: int
+      FaceBounds: struct (int * int * int * int * float32)
+      NaturalBounds: SKRect
+      HeadBounds: SKRect
+      Face: string
+      PreviousFace: string option
+      Dissolve: float32
+      Emote: EmoteOverlay
+      Columns: int
+      Rows: int
+      CellWidth: int
+      CellHeight: int
+      Mode: CellDisplay
+      Color: StageColor
+      Backdrop: struct (byte * byte * byte)
+      Foreground: struct (byte * byte * byte) }
+
 module CompanionRenderer =
     let shouldRender columns rows =
         columns >= 20 && rows >= 8 && WorkerProtocol.validDimensions columns rows
@@ -65,7 +91,8 @@ type CompanionRenderer
     let recent =
         LinkedList<struct (CompanionRenderRequest * TerminalFrame.Image * int64)>()
 
-    let frames = Dictionary<_, LinkedListNode<_>>()
+    let frames = Dictionary<CompanionFrameKey, LinkedListNode<_>>()
+    let mutable scratch: SKBitmap option = None
     let mutable frameBytes = 0L
 
     let bitmaps =
@@ -96,7 +123,8 @@ type CompanionRenderer
 
             let size = int64 value.ByteCount
 
-            while bitmaps.Count >= 16 || bitmapBytes + size > 64L * 1024L * 1024L do
+            while bitmaps.Count > 0
+                  && (bitmaps.Count >= 16 || bitmapBytes + size > 64L * 1024L * 1024L) do
                 let oldPath = (bitmapOrder.Last |> nonNull).Value
                 bitmapOrder.RemoveLast()
                 let struct (old, _) = bitmaps[oldPath]
@@ -299,11 +327,52 @@ type CompanionRenderer
                 req.BackdropColor,
                 req.ForegroundColor)
 
+    let frameKey (req: CompanionRenderRequest) =
+        { Revision = req.Pack.AssetRevision
+          Pose = req.Pose
+          PosePath = req.Pack.Poses[req.Pose]
+          FacePath = facePath req req.FaceKey
+          PreviousFacePath = req.PreviousFaceKey |> Option.bind (facePath req)
+          OverlayPath = req.Pack.Overlays.TryFind req.Emote
+          CanvasWidth = req.Pack.Canvas.Width
+          CanvasHeight = req.Pack.Canvas.Height
+          FaceBounds =
+            struct (req.Pack.FaceRect.X,
+                    req.Pack.FaceRect.Y,
+                    req.Pack.FaceRect.Width,
+                    req.Pack.FaceRect.Height,
+                    req.Pack.FaceRect.RotationDeg)
+          NaturalBounds = req.Pack.NaturalBounds
+          HeadBounds = req.Pack.HeadBounds
+          Face = req.FaceKey
+          PreviousFace = req.PreviousFaceKey
+          Dissolve = req.DissolveProgress
+          Emote = req.Emote
+          Columns = req.Columns
+          Rows = req.Rows
+          CellWidth = req.CellPixelWidth
+          CellHeight = req.CellPixelHeight
+          Mode = req.Mode
+          Color = req.Color
+          Backdrop = req.BackdropColor
+          Foreground = req.ForegroundColor }
+
+    let workingBitmap (req: CompanionRenderRequest) =
+        match scratch with
+        | Some bitmap when bitmap.Width = req.Pack.Canvas.Width && bitmap.Height = req.Pack.Canvas.Height -> bitmap
+        | previous ->
+            previous |> Option.iter _.Dispose()
+
+            let bitmap =
+                new SKBitmap(req.Pack.Canvas.Width, req.Pack.Canvas.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
+
+            scratch <- Some bitmap
+            bitmap
+
     let mutable incrementalFrames = 0L
 
     let renderFrame (req: CompanionRenderRequest) =
-        use working =
-            new SKBitmap(req.Pack.Canvas.Width, req.Pack.Canvas.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
+        let working = workingBitmap req
 
         let w = float32 (req.Columns * req.CellPixelWidth)
         let h = float32 (req.Rows * req.CellPixelHeight)
@@ -341,11 +410,11 @@ type CompanionRenderer
                 next <- node.Next
 
         let size = int64 req.Columns * int64 req.Rows * 5L * int64 sizeof<uint32>
-        compose req working
 
         match previous with
         | ValueSome(struct (image, region)) when region.Width <= 0 || region.Height <= 0 -> image, size
         | _ ->
+            compose req working
             use cells = new CellFrame(req.Columns, req.Rows)
 
             let region =
@@ -414,7 +483,9 @@ type CompanionRenderer
                     else
                         EmoteOverlay.NoEmote }
 
-        match frames.TryGetValue req with
+        let key = frameKey req
+
+        match frames.TryGetValue key with
         | true, node ->
             hits <- hits + 1L
             recent.Remove node
@@ -426,12 +497,12 @@ type CompanionRenderer
 
             let image, size = renderFrame req
             let node = recent.AddFirst(struct (req, image, size))
-            frames.Add(req, node)
+            frames.Add(key, node)
             frameBytes <- frameBytes + size
 
             while frames.Count > 1 && (frames.Count > capacity || frameBytes > frameBudget) do
                 let struct (old, _, oldSize) = (recent.Last |> nonNull).Value
-                frames.Remove old |> ignore
+                frames.Remove(frameKey old) |> ignore
                 recent.RemoveLast()
                 frameBytes <- frameBytes - oldSize
 
@@ -445,6 +516,8 @@ type CompanionRenderer
                 for struct (value, _) in bitmaps.Values do
                     value.Dispose()
 
+                scratch |> Option.iter _.Dispose()
+                scratch <- None
                 bitmaps.Clear()
                 bitmapOrder.Clear()
                 bitmapBytes <- 0L

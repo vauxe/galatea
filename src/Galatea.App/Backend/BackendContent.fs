@@ -121,13 +121,8 @@ module internal BackendFiles =
                     do! check (maximum >= 1) "Attachments exceed the content byte limit."
 
                     let! bytes =
-                        try
-                            Ok(BoundedIO.readDirectFile maximum "attachment" path)
-                        with
-                        | :? IOException
-                        | :? InvalidDataException
-                        | :? UnauthorizedAccessException
-                        | :? NotSupportedException as failure -> Error failure.Message
+                        BoundedIO.tryReadDirectFile maximum "attachment" path
+                        |> Result.mapError _.Message
 
                     return
                         { name = Path.GetFileName path |> Option.ofObj |> Option.defaultValue supplied

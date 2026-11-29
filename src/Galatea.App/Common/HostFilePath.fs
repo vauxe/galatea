@@ -2,9 +2,36 @@ namespace Galatea.App.Common
 
 open System
 open System.IO
+open System.Runtime.InteropServices
 
-/// Lexical path helpers shared by host file, sandbox, and attachment boundaries.
+/// Path and file identity checks shared by host boundaries.
 module internal HostFilePath =
+
+    // statx writes the entire 256-byte structure, including the fields after mode.
+    [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
+    type LinuxStatus =
+        val mutable mask: uint32
+        val mutable blockSize: uint32
+        val mutable attributes: uint64
+        val mutable links: uint32
+        val mutable owner: uint32
+        val mutable group: uint32
+        val mutable mode: uint16
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private access(string path, int mode)
+
+    let linuxExecutable path =
+        let mutable status = Unchecked.defaultof<LinuxStatus>
+
+        statx (-100, path, 0, 0x3u, &status) = 0
+        && status.mask &&& 0x3u = 0x3u
+        && status.mode &&& 0xF000us = 0x8000us
+        && status.mode &&& 0o111us <> 0us
+        && access (path, 1) = 0
 
     /// The absolute form of `path`, or the reason it has none.
     let fullPathFrom (baseDirectory: string) (path: string) =

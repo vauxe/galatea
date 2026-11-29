@@ -27,7 +27,7 @@ The streaming callback takes `(isReasoning: bool) (text: string)`. `ModelRequest
 
 `ProviderError` carries a `kind`, bounded diagnostic message, whether generation may have `started`, and an optional provider `retryAfter` delay.
 
-`started` becomes `true` once the adapter receives HTTP 2xx headers or streams output. Transport or I/O failures before 2xx headers leave `started = false`, so the host may retry them.
+`started` becomes `true` once the adapter observes any generation progress (emitted text or reasoning, output item or content block events, or tool calls), receives a terminal provider failure after generation has begun, or hits a transport or I/O failure while reading the response stream after HTTP 2xx headers (except `ContextLimit`, which is always `started = false`). Transport or I/O failures before HTTP 2xx headers, and explicit stream error events received before any generation progress, leave `started = false` so the host may retry them.
 
 | kind | classification |
 |---|---|

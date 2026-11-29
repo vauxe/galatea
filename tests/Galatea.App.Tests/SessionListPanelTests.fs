@@ -72,6 +72,7 @@ let private withSessionPanel entries check =
 
             let panel =
                 ClientPanel.create
+                    (PanelId 0L)
                     initial.selected
                     (PanelState.Sessions
                         { SessionBrowserState.Empty with
@@ -83,7 +84,7 @@ let private withSessionPanel entries check =
         let actions =
             { dispatch =
                 (fun action ->
-                    let next, _ = ClientTransition.update (ClientEvent.Act action) state
+                    let next, _ = ClientTransition.update 0L (ClientEvent.Act action) state
 
                     if next.selected <> state.selected then
                         selected.Enqueue next.selected
@@ -261,7 +262,10 @@ let tests =
                             { initial with
                                 panel =
                                     Some(
-                                        ClientPanel.create initial.selected ((PanelState.tryCreate name |> Option.get))
+                                        ClientPanel.create
+                                            (PanelId 0L)
+                                            initial.selected
+                                            ((PanelState.tryCreate name |> Option.get))
                                     ) }
 
                         ClientPresentationFixture.renderPanels panels snapshot 80 20 |> ignore
@@ -279,12 +283,12 @@ let tests =
                     let editor = (TextEditor "draft").Insert " text"
 
                     let saved, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Act(ClientAction.SetEditor((EditorKey.Message "draft"), editor)))
                             initial
 
                     let switched, _ =
-                        (ClientTransition.update) (ClientEvent.Act(ClientAction.NewSession "other")) saved
+                        (ClientTransition.update 0L) (ClientEvent.Act(ClientAction.NewSession "other")) saved
 
                     Expect.isEmpty effects "editing has no I/O"
                     Expect.isTrue initial.interaction.editors.IsEmpty "the old snapshot is unchanged"
@@ -465,7 +469,7 @@ let tests =
                 testCase "pagination intent is preserved until a correlated response arrives"
                 <| fun () ->
                     let opened, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
                             (ClientState.create (absolutePath "/project") "draft")
 
@@ -476,18 +480,20 @@ let tests =
                             cursor = Some "next" }
 
                     let loaded, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Sessions(firstId, first))) opened
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(Notification.Sessions(firstId, first)))
+                            opened
 
                     Expect.equal loaded.panel.Value.sessionRows.Count 1 "first page is reconciled"
 
                     let request = ClientAction.SearchSessions(Some "next")
 
-                    let pending, _ = (ClientTransition.update) (ClientEvent.Act request) loaded
+                    let pending, _ = (ClientTransition.update 0L) (ClientEvent.Act request) loaded
                     let secondId = pending.panel.Value.request.Value
                     let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
 
                     let appended, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Sessions(secondId, second)))
                             pending
 
@@ -497,36 +503,36 @@ let tests =
                         "second page joins first"
 
                     let duplicate, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Sessions(secondId, second)))
                             appended
 
                     Expect.equal duplicate.panel appended.panel "duplicate reply is inert"
 
                     let covered, _ =
-                        ClientTransition.update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) appended
+                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) appended
 
                     let returned, _ =
-                        ClientTransition.update (ClientEvent.Act ClientAction.ClosePanel) covered
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.ClosePanel) covered
 
                     Expect.equal returned.panel.Value.sessionRows.Count 2 "Back retains both Session pages"
 
                 testCase "late Session page stays with its original selector"
                 <| fun () ->
                     let opened, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
                             (ClientState.create (absolutePath "/project") "a")
 
                     let requestId = opened.panel.Value.request.Value
 
                     let switched, _ =
-                        (ClientTransition.update) (ClientEvent.Act(ClientAction.NewSession "b")) opened
+                        (ClientTransition.update 0L) (ClientEvent.Act(ClientAction.NewSession "b")) opened
 
                     let response = panelResponse [ item "old" None "Old" "Idle" 2 1L ]
 
                     let received, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Sessions(requestId, response)))
                             switched
 
@@ -549,13 +555,12 @@ let tests =
                                 root = parent.session }
 
                         let update action state =
-                            ClientTransition.update (ClientEvent.Act action) state |> fst
+                            ClientTransition.update 0L (ClientEvent.Act action) state |> fst
 
                         let initial = ClientState.create workdir child.session
 
                         let childView =
-                            { initial.conversations[child.session] with
-                                session = Some child.session }
+                            ((initial.conversations[child.session]) |> ConversationState.bind (child.session))
 
                         let mutable state =
                             { initial with
@@ -577,9 +582,9 @@ let tests =
                                 fun action ->
                                     state <- update action state
                                     invalidate ()
-                              copy = ignore
-                              currentReader = fun key -> state.interaction.reader key
-                              prepareReader = fun _ _ -> ()
+
+
+
                               terminalLink = None
                               nextCompanionDisplay = fun display -> display.Next
                               renderAvatar = None }
@@ -616,7 +621,7 @@ let tests =
                         let titles = ConcurrentQueue<string>()
 
                         let bound, _ =
-                            (ClientTransition.update)
+                            (ClientTransition.update 0L)
                                 (ClientEvent.Received(
                                     Notification.Session
                                         { snapshot "s" SessionRunState.Idle with
@@ -625,7 +630,9 @@ let tests =
                                 (ClientState.create (absolutePath "/project") "draft")
 
                         let opened, _ =
-                            (ClientTransition.update) (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename)) bound
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename))
+                                bound
 
                         let mutable state = opened
                         let mutable invalidate = ignore
@@ -633,7 +640,7 @@ let tests =
                         let actions =
                             { dispatch =
                                 (fun action ->
-                                    let next, effects = ClientTransition.update (ClientEvent.Act action) state
+                                    let next, effects = ClientTransition.update 0L (ClientEvent.Act action) state
 
                                     for effect in effects do
                                         match effect with

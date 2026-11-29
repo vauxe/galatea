@@ -7,7 +7,7 @@ module internal Recovery =
 
     let internal interruptionFor (task: TaskRecord) =
         if task.name = BuiltInTool.Agent then
-            "The host stopped before this child agent finished. Its final answer is unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
+            "The host stopped before this child agent finished. Its final answer is unknown. Use session_history to query messages and tasks by the child session_id, then either resume it with agent_send or start a new agent."
         else
             interrupted
 

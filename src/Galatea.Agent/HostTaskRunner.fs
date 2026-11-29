@@ -39,7 +39,9 @@ type private TaskOutput(path: string) =
                 if writer.IsValueCreated then
                     writer.Value.Dispose())
 
-type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: CancellationToken) =
+type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken) =
+    // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in HostRuntime.
+    let gate = obj ()
     let slots = new SemaphoreSlim(config.maxTasks)
     let tokens = Dictionary<TaskId, CancellationTokenSource * Task>()
     let mutable leafRunning = 0
@@ -57,8 +59,14 @@ type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: C
         lock gate (fun () -> tokens.ContainsKey id)
 
     member _.Start
-        (record: TaskRecord, canRun, run: (string -> unit) -> CancellationToken -> Task<Outcome>, finished, report)
-        =
+        (
+            record: TaskRecord,
+            tryStart: CancellationToken -> bool,
+            run: (string -> unit) -> CancellationToken -> Task<Outcome>,
+            settle: Outcome -> bool,
+            finished,
+            report
+        ) =
         let cancellation = CancellationTokenSource.CreateLinkedTokenSource shutdown
 
         let completion =
@@ -85,10 +93,8 @@ type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: C
                                 Interlocked.Increment(&leafRunning) |> ignore
 
                             try
-                                lock gate (fun () ->
-                                    if not cancellation.IsCancellationRequested && canRun () then
-                                        store.SetTaskState(record.id, TaskState.Running, config.clock ()) |> ignore
-                                        started <- true)
+                                if not cancellation.IsCancellationRequested then
+                                    started <- tryStart cancellation.Token
 
                                 if started then
                                     publishTask record.id
@@ -131,20 +137,13 @@ type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: C
                 let mutable decision = Report.None
 
                 try
-                    let changed =
-                        lock gate (fun () ->
-                            match store.SetTaskState(record.id, TaskState.Done outcome, config.clock ()) with
-                            | Some(TaskState.Done _)
-                            | None -> false
-                            | Some _ -> true)
+                    let changed = settle outcome
 
                     if changed then
                         publishTask record.id
                 finally
                     try
-                        lock gate (fun () ->
-                            tokens.Remove record.id |> ignore
-                            decision <- finished outcome)
+                        decision <- finished outcome (fun () -> lock gate (fun () -> tokens.Remove record.id |> ignore))
                     finally
                         cancellation.Dispose()
                         completion.TrySetResult() |> ignore

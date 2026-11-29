@@ -53,7 +53,48 @@ let private layerDependencies =
 let tests =
     testList
         "unit.source conventions"
-        [ testCase "only guarded process-exit races can catch InvalidOperationException"
+        [ testCase "namespace rules cover declaration types and attribute arguments" (fun () ->
+              for body in
+                  [ "type T(x: Galatea.Agent.SessionId) = class end"
+                    "type T((x: Galatea.Agent.SessionId), [<Attr>] y: int) = class end"
+                    "let value = { new System.IDisposable with member _.Dispose() = ()\n              interface System.IComparable<Galatea.Agent.SessionId> with member _.CompareTo _ = 0 }"
+                    "open type Galatea.Agent.Type"
+                    "[<Galatea.Agent.Attr>]\ntype T() = class end"
+                    "[<Attr(Galatea.Agent.Enum.Value)>]\nlet value = 1"
+                    "[<Types([|typeof<Galatea.Agent.SessionId>|])>]\ntype T() = class end"
+                    "[<Types([|typeof<int>; typeof<Galatea.Agent.SessionId>|])>]\ntype T() = class end"
+                    "exception X of Galatea.Agent.Type"
+                    "type T = Galatea.Agent.Type<int>"
+                    "type T = { Value: Galatea.Agent.Type }"
+                    "type T = A of Galatea.Agent.Type"
+                    "type T() = inherit Galatea.Agent.Type()"
+                    "type T() = interface Galatea.Agent.I with member _.M() = ()"
+                    "type T = abstract M: Galatea.Agent.Type -> unit"
+                    "type T = val X: Galatea.Agent.Type"
+                    "type T<'A when 'A :> Galatea.Agent.Type> = { X:'A }"
+                    "let value = foo<Galatea.Agent.Type> ()"
+                    "let value = { new Galatea.Agent.Type() with member _.M() = () }" ] do
+                  let result = checkFixture (appFixture "Tui") "Tui" body
+                  Expect.equal result.Failures.Length 1 "each explicit cross-layer reference is rejected"
+                  Expect.stringContains result.Failures[0] "forbidden cross-layer reference to Galatea.Agent" body)
+          testCase "typed traversal inspects asynchronous and finally catch-all boundaries" (fun () ->
+              for body in
+                  [ "let run () = task { do! (task { try () with _ -> () }) }"
+                    "let run () = task { let! x = task { try return 1 with _ -> return 0 } in return x }"
+                    "let run () = try (try () with _ -> ()) finally ()" ] do
+                  let result = checkFixture (appFixture "Tools") "App.Tools" body
+                  Expect.equal result.CatchAlls 1 "nested handler is visited once"
+                  Expect.equal result.Failures.Length 1 "undocumented swallowing is rejected"
+
+              for body in
+                  [ "let run () = task { try return 1 with _ -> let! x = task { return 0 } in return reraise () }"
+                    "let run () = try () with _ -> try reraise () finally ()"
+                    "let run () = task { try () with _ -> do! (raise (System.Exception())) }" ] do
+                  let result = checkFixture (appFixture "Tools") "App.Tools" body
+                  Expect.equal result.CatchAlls 1 "handler is visited once"
+                  Expect.equal result.RethrowingCatchAlls 1 "terminal rethrow survives computation expressions"
+                  Expect.isEmpty result.Failures "rethrowing cleanup passes")
+          testCase "only guarded process-exit races can catch InvalidOperationException"
           <| fun _ ->
               let offenders =
                   sources ()

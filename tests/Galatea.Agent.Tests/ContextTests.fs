@@ -52,13 +52,6 @@ let private historySession =
       closed = false
       createdAt = DateTimeOffset.UnixEpoch }
 
-let private filters: SessionHistory.MessageFilters =
-    { query = None
-      kinds = None
-      errorsOnly = false
-      since = None
-      until = None }
-
 let private auditEntries (messages: Message list) =
     messages
     |> List.choose (fun message ->
@@ -66,14 +59,6 @@ let private auditEntries (messages: Message list) =
         | MessageBody.Summary _ -> Some CacheAuditEntry.Summary
         | MessageBody.Assistant turn -> Some(CacheAuditEntry.Assistant(message.id, turn.model, turn.usage))
         | _ -> None)
-
-let private readOptions: SessionHistory.ReadOptions =
-    { target = session
-      selection = SessionHistory.ReadSelection.Filtered filters
-      compact = false
-      activeBranchOnly = false
-      offset = 1L
-      limit = 200 }
 
 let private tree messages =
     messages |> List.map (fun (m: Message) -> m.id, m) |> Map.ofList
@@ -362,6 +347,7 @@ let tests =
                     let text =
                         SummaryRetention.compose
                             (fun _ -> None)
+                            "Pinned tool results:"
                             (fun head -> if head = (List.last full).id then List.rev full else [])
                             (Some (List.last full).id)
                             "summary"
@@ -425,7 +411,7 @@ let tests =
                                     (fun i large entry ->
                                         if large && (expectedIndex |> Option.exists (fun last -> i <= last)) then
                                             let tombstone =
-                                                $"[Previous tool result cleared to save context (message %d{i}). Use session_history to read it if needed.]"
+                                                $"[Result cleared. session_history SQL: SELECT body FROM messages WHERE id='%d{i}']"
 
                                             { entry with
                                                 body = result (string i) tombstone }
@@ -549,7 +535,7 @@ let tests =
                         |> String.concat "\n\n"
 
                     Expect.equal
-                        (Loop.formatTranscript messages)
+                        (Transcript.formatMessages messages)
                         expected
                         "message text, arguments, and paths are literal"
 
@@ -568,7 +554,7 @@ let tests =
                         let reply = TaskReply.Finished outcome
 
                         let transcript =
-                            Loop.formatTranscript [ message "r" None (MessageBody.Result("c", reply)) ]
+                            Transcript.formatMessages [ message "r" None (MessageBody.Result("c", reply)) ]
 
                         let suffix =
                             expected |> Option.map (fun text -> "\n" + text) |> Option.defaultValue ""
@@ -578,502 +564,39 @@ let tests =
                             ("\n[tool_result c]" + suffix)
                             "the transcript uses the same outcome text"
 
-                testCase "session history decodes action-specific defaults and caps"
+                testCase "history requires one bounded SQL string"
                 <| fun () ->
-                    let parse = SessionHistory.parse historySession
+                    let parse = SessionHistory.parse
+                    let sql = String('界', 5461) + "x"
+                    Expect.equal (parse (Json.write {| sql = sql |})) (Ok sql) "16384 UTF-8 bytes"
 
-                    let listOptions: SessionHistory.ListOptions =
-                        { query = None
-                          workdir = None
-                          includeClosed = true
-                          rootsOnly = false
-                          since = None
-                          until = None
-                          limit = 20 }
+                    for arguments in
+                        [ "[]"
+                          "{}"
+                          """{"sql":3}"""
+                          """{"sql":"  "}"""
+                          """{"sql":"x\u0000y"}"""
+                          """{"sql":"x","limit":2}"""
+                          """{"sql":"x","sql":"y"}"""
+                          Json.write {| sql = sql + "x" |} ] do
+                        Expect.isError (parse arguments) "invalid arguments"
 
                     Expect.equal
                         (parse """{"action":"list"}""")
-                        (Ok(SessionHistory.Request.List listOptions))
-                        "list defaults"
+                        (Error """Use {"sql":"SELECT ..."} for session_history.""")
+                        "legacy correction"
 
                     Expect.equal
-                        (parse """{"action":"list","limit":110,"workdir":"src","query":"  "}""")
-                        (Ok(
-                            SessionHistory.Request.List
-                                { listOptions with
-                                    limit = 100
-                                    workdir = Some "/work/src" }
-                        ))
-                        "list caps and resolves the workdir against the Session"
+                        (SessionHistory.boundOutcome 1 (Outcome.Denied "😀x"))
+                        (Outcome.Denied "")
+                        "surrogate-safe host denial"
 
-                    Expect.equal
-                        (parse """{"action":"inspect"}""")
-                        (Ok(SessionHistory.Request.Inspect session))
-                        "current"
-
-                    Expect.equal
-                        (parse """{"action":"read"}""")
-                        (Ok(SessionHistory.Request.Read readOptions))
-                        "read defaults"
-
-                    Expect.equal
-                        (parse """{"action":"read","session_id":"other","limit":501}""")
-                        (Ok(
-                            SessionHistory.Request.Read
-                                { readOptions with
-                                    target = SessionId "other"
-                                    limit = 500 }
-                        ))
-                        "read caps at 500"
-
-                testCase "cross-Session search validates its query and action-specific filters"
+                testCase "transcripts preserve long multiline message bodies"
                 <| fun () ->
-                    let parse = SessionHistory.parse historySession
-
-                    let options: SessionHistory.SearchOptions =
-                        { query = "SocketException (13)"
-                          workdir = None
-                          includeClosed = true
-                          rootsOnly = false
-                          since = None
-                          until = None
-                          kinds = None
-                          errorsOnly = false
-                          limit = 20 }
-
-                    Expect.equal
-                        (parse """{"action":"search","query":"SocketException (13)"}""")
-                        (Ok(SessionHistory.Request.Search options))
-                        "required query and defaults"
-
-                    Expect.equal
-                        (parse
-                            """{"action":"search","query":"SocketException (13)","limit":100,"workdir":"src","include_closed":false}""")
-                        (Ok(
-                            SessionHistory.Request.Search
-                                { options with
-                                    workdir = Some "/work/src"
-                                    includeClosed = false
-                                    limit = 50 }
-                        ))
-                        "cap and relative workdir"
-
-                    for arguments, field in
-                        [ """{"action":"search"}""", "query"
-                          """{"action":"search","query":" \t"}""", "query"
-                          """{"action":"search","query":true}""", "query"
-                          """{"action":"search","query":"text","session_id":"other"}""", "session_id"
-                          """{"action":"search","query":"text","message_id":"other"}""", "message_id"
-                          """{"action":"search","query":"text","offset":1}""", "offset"
-                          """{"action":"search","query":"text","workdir":" "}""", "workdir"
-                          """{"action":"search","query":"text","include_closed":"false"}""", "include_closed"
-                          """{"action":"search","query":"text","limit":0}""", "limit" ] do
-                        match parse arguments with
-                        | Ok request -> failtestf "Expected a failure for %s, got %A." arguments request
-                        | Error reason -> Expect.stringContains reason ("'" + field + "'") arguments
-
-                    Expect.equal
-                        (parse """{"action":"unknown"}""")
-                        (Error "session_history requires 'action' to be 'list', 'search', 'inspect', or 'read'.")
-                        "invalid actions list every valid action"
-
-                testCase "history rejects invalid filters and conflicting selections"
-                <| fun () ->
-                    let parse = SessionHistory.parse historySession
-
-                    for arguments, field in
-                        [ """{"action":"search","query":"x","kinds":[]}""", "kinds"
-                          """{"action":"read","kinds":["user","user"]}""", "kinds"
-                          """{"action":"read","kinds":["bogus"]}""", "kinds"
-                          """{"action":"read","kinds":[5]}""", "kinds"
-                          """{"action":"read","around":0}""", "message_id"
-                          """{"action":"read","message_id":"a","around":51}""", "around"
-                          """{"action":"read","message_id":"a","around":-1}""", "around"
-                          """{"action":"read","message_id":"a","query":"x"}""", "query"
-                          """{"action":"read","message_id":"a","errors_only":false}""", "errors_only"
-                          """{"action":"read","compact":1}""", "compact"
-                          """{"action":"read","active_branch_only":1}""", "active_branch_only"
-                          """{"action":"list","roots_only":"yes"}""", "roots_only"
-                          """{"action":"read","errors_only":0}""", "errors_only"
-                          """{"action":"list","since":"2026-01-02T00:00:00Z","until":"2026-01-01T00:00:00Z"}""", "since"
-                          """{"action":"list","since":"01/02/2026"}""", "since"
-                          """{"action":"search","query":"x","until":" "}""", "until"
-                          """{"action":"inspect","compact":true}""", "compact" ] do
-                        match parse arguments with
-                        | Ok _ -> failtest arguments
-                        | Error reason -> Expect.stringContains reason field arguments
-
-                testCase "a compact transcript preserves all 2000 headers and safe previews"
-                <| fun () ->
-                    let long = String('x', 239) + "😀" + String('y', 9)
-                    let messages = [ for i in 1..2000 -> message (string i) None (user long) ]
-                    let skeleton = Transcript.formatMessages true None messages
-                    Expect.equal (skeleton.Split("### [").Length - 1) 2000 "every header"
-
-                    Expect.stringContains
-                        skeleton
-                        "… [11 chars omitted; read message_id=2000 for full content]"
-                        "exact UTF-16 omission"
-
-                    System.Text.UTF8Encoding(false, true).GetByteCount skeleton |> ignore
-
-                    let options =
-                        match SessionHistory.parse historySession """{"action":"read","compact":true}""" with
-                        | Ok(SessionHistory.Request.Read options) -> options
-                        | other -> failtestf "Expected compact options, got %A" other
-
-                    let page =
-                        SessionHistory.formatRead 1_000_000 options messages
-                        |> Result.defaultWith failtest
-
-                    Expect.stringContains
-                        page
-                        "### [2000] user"
-                        "a sufficient character budget fits a single compact page"
-
-                    let bounded =
-                        SessionHistory.formatRead 2_000 options messages |> Result.defaultWith failtest
-
-                    Expect.isLessThanOrEqual bounded.Length 2_000 "small budgets still hold"
-                    Expect.stringContains bounded "Continue with offset" "compact pages resume"
-
-                testCase "inspection caps the tree at 100 descendants even with character space left"
-                <| fun () ->
-                    let children =
-                        [ for i in 1..101 ->
-                              1,
-                              { historySession with
-                                  id = SessionId(string i) },
-                              SessionState.Idle ]
-
-                    let inspect children =
-                        SessionHistory.formatInspect
-                            100_000
-                            historySession
-                            SessionState.Idle
-                            (0L, 0L)
-                            0L
-                            100L
-                            children
-                            []
-
-                    let full = inspect children
-                    Expect.stringContains full "  session_id=100 " "last included child"
-                    Expect.isFalse (full.Contains("  session_id=101 ", StringComparison.Ordinal)) "first omitted child"
-                    Expect.stringContains full "More descendants omitted after 100" "count cap noted"
-
-                    Expect.isFalse
-                        ((inspect children[..99]).Contains("omitted", StringComparison.Ordinal))
-                        "exactly 100 fit"
-
-                testCase "history read pages resume at the first line outside the character budget"
-                <| fun () ->
-                    let maxChars = 30_000
-
-                    let body =
-                        [ for index in 1..6 -> $"needle %d{index} " + String('x', 7_100) ]
-                        |> String.concat "\n"
-
-                    let source = message "paged" None (user body)
-                    let lines = (Loop.formatTranscript [ source ]).Split '\n'
-                    let header = "Showing 1 matching messages of 1:"
-
-                    let rec read offset =
-                        let page =
-                            SessionHistory.formatRead
-                                maxChars
-                                { readOptions with
-                                    selection =
-                                        SessionHistory.ReadSelection.Filtered { filters with query = Some "needle" }
-                                    offset = offset }
-                                [ source ]
-                            |> Result.defaultWith failtest
-
-                        Expect.isLessThanOrEqual page.Length maxChars "page including header and footer"
-
-                        let lines = page.Split '\n'
-                        Expect.equal lines[0] header "query header is repeated"
-                        let last = Array.last lines
-                        let prefix = "(More lines follow. Continue with offset "
-
-                        if last.StartsWith(prefix, StringComparison.Ordinal) then
-                            let next =
-                                Int64.Parse(last.Substring(prefix.Length, last.Length - prefix.Length - 2))
-
-                            let numbered = lines[1 .. lines.Length - 2] |> Array.toList
-                            Expect.equal next (offset + int64 numbered.Length) "offset advances through emitted lines"
-                            Expect.isGreaterThan next offset "each page advances"
-                            numbered @ read next
-                        else
-                            lines[1..] |> Array.toList
-
-                    Expect.equal
-                        (read 1L)
-                        (lines
-                         |> Array.mapi (fun index line -> $"%d{index + 1}\t%s{line}")
-                         |> Array.toList)
-                        "every original line appears once, in order"
-
-                testCase "history read truncates a gigantic first line at a surrogate boundary and advances"
-                <| fun () ->
-                    let maxChars = 200
-                    let marker = "… [line truncated to character limit]"
-                    let footer = "\n(More lines follow. Continue with offset 3.)"
-
-                    let beforePair = maxChars - 2 - marker.Length - footer.Length - 1
-
-                    let prefix = String('x', beforePair)
-
-                    let source =
-                        message "giant" None (user (prefix + "😀" + String('x', 500_000) + "\nlast line"))
-
-                    let read offset =
-                        SessionHistory.formatRead maxChars { readOptions with offset = offset } [ source ]
-                        |> Result.defaultWith failtest
-
-                    let text = read 2L
-                    Expect.isLessThanOrEqual text.Length maxChars "oversized line is bounded"
-                    Expect.equal text ("2\t" + prefix + marker + footer) "surrogate pair is excluded in full"
-                    Expect.equal (read 3L) "3\tlast line" "continues after the truncated line"
-
-                testCase "list, inspect, and search bound the output at complete entries or lines"
-                <| fun () ->
-                    let maxChars = 30_000
-
-                    let sessions =
-                        [ for index in 1..50 ->
-                              { historySession with
-                                  id = SessionId(string index)
-                                  settings =
-                                      { settings with
-                                          directory = "/work/" + String('d', 2_000) }
-                                  title = Some(String('t', 200)) } ]
-
-                    let summaries =
-                        sessions
-                        |> List.map (fun session ->
-                            { session = session
-                              firstUserParts = Some [ Part.Text "example input" ]
-                              lastActivityAt = session.createdAt
-                              unfinishedTasks = [] })
-
-                    let listed =
-                        SessionHistory.formatList
-                            maxChars
-                            session
-                            Set.empty
-                            { query = None
-                              workdir = None
-                              includeClosed = true
-                              rootsOnly = false
-                              since = None
-                              until = None
-                              limit = 100 }
-                            summaries
-
-                    let inspected =
-                        SessionHistory.formatInspect
-                            8_000
-                            historySession
-                            SessionState.Idle
-                            (0L, 0L)
-                            0L
-                            100_000L
-                            (sessions
-                             |> List.replicate 4
-                             |> List.concat
-                             |> List.map (fun child -> 1, child, SessionState.Idle))
-                            []
-
-                    let source = message "matching" None (user "example input")
-                    let hits = sessions |> List.map (fun session -> session, source, "example input")
-                    let searched = SessionHistory.formatSearch maxChars session hits false
-
-                    for text, footer in
-                        [ listed, "(Session list truncated to character limit.)"
-                          inspected, "(Session inspection truncated to character limit.)"
-                          searched, "(More matches exist." ] do
-                        Expect.isLessThanOrEqual text.Length maxChars "bounded output with note"
-                        Expect.stringStarts (text.Split '\n' |> Array.last) footer "truncation note is a complete line"
-
-                    let listLines = listed.Split '\n'
-                    Expect.equal ((listLines.Length - 1) % 4) 0 "list preserves complete entries"
-                    Expect.equal listLines[listLines.Length - 2] "  preview=example input" "last entry has its preview"
-
-                    Expect.stringEnds
-                        (inspected.Split '\n' |> Array.item (inspected.Split('\n').Length - 2))
-                        "…"
-                        "last child line ends with its complete clipped title"
-
-                    let searchLines = searched.Split '\n'
-                    Expect.equal ((searchLines.Length - 1) % 3) 0 "search preserves complete hits"
-                    Expect.equal searchLines[searchLines.Length - 2] "  match=example input" "last hit has its snippet"
-
-                    let hugeSession =
-                        { historySession with
-                            settings =
-                                { settings with
-                                    directory = String('x', 500_000) } }
-
-                    let first =
-                        SessionHistory.formatSearch maxChars session [ hugeSession, source, "example input" ] true
-
-                    Expect.isLessThanOrEqual first.Length maxChars "an oversized first hit is bounded"
-
-                    Expect.stringStarts
-                        first
-                        "session_id=s (current) message_id=matching at="
-                        "the first hit keeps its IDs"
-
-                    Expect.stringContains
-                        first
-                        "\n  match=example input\n(More matches exist."
-                        "the first hit and footer remain complete"
-
-                    Expect.equal
-                        (SessionHistory.formatSearch maxChars session [] false)
-                        "No matching messages found."
-                        "empty search"
-
-                testCase "history formatters bound headers, footers, and empty responses on small budgets"
-                <| fun () ->
-                    let body = "needle " + String('x', 500) + "\nlast line"
-                    let source = message "small-budget" None (user body)
-                    let log = [ source ]
-
-                    let summary =
-                        { session = historySession
-                          firstUserParts = Some [ Part.Text body ]
-                          lastActivityAt = historySession.createdAt
-                          unfinishedTasks = [] }
-
-                    let listOptions: SessionHistory.ListOptions =
-                        { query = None
-                          workdir = None
-                          includeClosed = true
-                          rootsOnly = false
-                          since = None
-                          until = None
-                          limit = 20 }
-
-                    let second =
-                        { summary with
-                            session =
-                                { historySession with
-                                    id = SessionId "second" } }
-
-                    let limited =
-                        SessionHistory.formatList
-                            30_000
-                            session
-                            Set.empty
-                            { listOptions with limit = 1 }
-                            [ summary; second ]
-
-                    Expect.stringContains limited "More Sessions matched" "a count limit is visible"
-                    Expect.isFalse (limited.Contains "session_id=second") "only the requested number are shown"
-
-                    let read maxChars options log =
-                        SessionHistory.formatRead maxChars options log |> Result.defaultWith failtest
-
-                    let matching =
-                        { readOptions with
-                            selection = SessionHistory.ReadSelection.Filtered { filters with query = Some "needle" } }
-
-                    for maxChars in [ Int32.MinValue; 0; 1; 40; 60; 200; 1_000 ] do
-                        for text, description in
-                            [ SessionHistory.formatList maxChars session Set.empty listOptions [ summary ], "list"
-                              SessionHistory.formatList maxChars session Set.empty listOptions [], "empty list"
-                              SessionHistory.formatSearch maxChars session [ historySession, source, body ] true,
-                              "search"
-                              SessionHistory.formatSearch maxChars session [] false, "empty search"
-                              SessionHistory.formatInspect
-                                  maxChars
-                                  historySession
-                                  SessionState.Idle
-                                  (1L, 0L)
-                                  0L
-                                  100L
-                                  []
-                                  [],
-                              "inspect"
-                              read maxChars matching log, "query read with continuation"
-                              read maxChars { matching with offset = 100L } log, "read past the last line"
-                              read maxChars matching [], "empty read" ] do
-                            Expect.isLessThanOrEqual text.Length (max 0 maxChars) $"%s{description} at %d{maxChars}"
-
-                    Expect.equal
-                        (SessionHistory.boundOutcome 1 (Outcome.Failed "😀x"))
-                        (Outcome.Failed "")
-                        "a one-character budget does not split a surrogate pair"
-
-                testCase "history search matches rendered punctuation, failures, and CJK with safe snippets"
-                <| fun () ->
-                    let filler = String.replicate 200 "😀"
-
-                    let reason =
-                        filler
-                        + "\tSocketException (13)\n例外：原因"
-                        + filler
-                        + " SocketException (13) second"
-
-                    let source =
-                        message "failed" None (MessageBody.Result("call", TaskReply.Finished(Outcome.Failed reason)))
-
-                    let snippet =
-                        SessionHistory.tryMatchMessage "socketexception (13)" source
-                        |> Option.defaultWith (fun () -> failtest "Expected punctuation and case-insensitive match.")
-
-                    Expect.stringStarts snippet "…" "omitted prefix"
-                    Expect.stringEnds snippet "…" "omitted suffix"
-                    Expect.isLessThanOrEqual snippet.Length 240 "snippet limit includes ellipses"
-
-                    Expect.stringContains
-                        snippet
-                        " SocketException (13) 例外：原因"
-                        "first hit preserves visible text on one line"
-
-                    System.Text.UTF8Encoding(false, true).GetByteCount snippet |> ignore
-                    Expect.isSome (SessionHistory.tryMatchMessage "例外：原因" source) "CJK and exact punctuation"
-                    Expect.isSome (SessionHistory.tryMatchMessage "[failed]" source) "rendered outcome label"
-
-                    let serialized = Json.write source.body
-
-                    for query in [ "\"Failed\""; "\\u4F8B"; "\\tSocketException" ] do
-                        Expect.stringContains serialized query "the raw JSON contains the query"
-                        Expect.isNone (SessionHistory.tryMatchMessage query source) query
-
-                    Expect.isNone (SessionHistory.tryMatchMessage "SocketException (14)" source) "literal punctuation"
-
-                testCase "session history returns at most 50 tasks and prioritizes unfinished tasks"
-                <| fun () ->
-                    let taskRecord index state time =
-                        { id = TaskId(string index)
-                          session = session
-                          turn = MessageId "issuing-turn"
-                          callId = string index
-                          name = "test"
-                          arguments = "{}"
-                          state = state
-                          output = FileRef "output"
-                          startedAt = None
-                          finishedAt = time }
-
-                    let finished =
-                        [ for index in 1..60 ->
-                              taskRecord
-                                  index
-                                  (TaskState.Done Outcome.Cancelled)
-                                  (Some(DateTimeOffset.UnixEpoch.AddSeconds(float index))) ]
-
-                    let undated = taskRecord 0 (TaskState.Done(Outcome.Denied "blocked")) None
-                    let pending = taskRecord 61 TaskState.Pending None
-                    let selected = SessionHistory.recentTasks (undated :: finished @ [ pending ])
-
-                    Expect.equal
-                        (selected |> List.map _.id)
-                        ([ 61..-1..12 ] |> List.map (string >> TaskId))
-                        "unfinished first, then the latest 49 finished tasks"
+                    let body = String('x', 239) + "😀\n\tend"
+                    let transcript = Transcript.formatMessages [ message "long" None (user body) ]
+                    Expect.stringStarts transcript "### [1] user (long, " "message header"
+                    Expect.stringEnds transcript ("\n" + body) "complete message text"
 
                 testCase "offered tools are sorted by ordinal name after selection and depth checks"
                 <| fun () ->

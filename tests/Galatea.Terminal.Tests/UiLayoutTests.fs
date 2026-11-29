@@ -118,6 +118,37 @@ let tests =
                     Expect.equal state.Scrolls["first"] 10 "first page scroll survives"
                     Expect.equal state.Scrolls["second"] 2 "second page scroll survives"
 
+                testCase "clipped and ellipsized labels preserve graphemes across style spans"
+                <| fun () ->
+                    let leading =
+                        { Style.Default with
+                            Foreground = Rgb(10uy, 20uy, 30uy) }
+
+                    let line =
+                        [ Ui.span "e" leading
+                          Ui.span "\u0301" Theme.Plain.Accent
+                          Ui.span "中xyz" Style.Default ]
+
+                    for mode, width, expected in
+                        [ Clip, 3, "e\u0301中"; Ellipsis, 4, "e\u0301中…"; Ellipsis, 2, "e\u0301…" ] do
+                        let element = Ui.spans mode [ line ]
+
+                        Expect.equal
+                            (firstRow Theme.Plain width 1 "" element)
+                            expected
+                            "cluster width and truncation stay exact"
+
+                    let normalized = UiLayout.graphemeSpans line
+                    Expect.equal normalized.Head.Text "e\u0301" "one complete grapheme"
+                    Expect.equal normalized.Head.Style leading "leading span owns the grapheme style"
+                    let joined = [ Ui.span "👨" leading; Ui.span "‍👩‍👧" Theme.Plain.Accent ]
+
+                    for mode in [ Clip; Ellipsis ] do
+                        Expect.equal
+                            (firstRow Theme.Plain 2 1 "" (Ui.spans mode [ joined ]))
+                            "👨‍👩‍👧"
+                            "joined emoji fits without ellipsis"
+
                 testCase "ellipsis reserves one cell without splitting wide graphemes"
                 <| fun () ->
                     let text = Ui.spans Ellipsis [ [ Ui.span "中👍🏽abcd" Style.Default ] ]

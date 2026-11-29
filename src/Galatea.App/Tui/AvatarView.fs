@@ -20,20 +20,15 @@ type internal AvatarView
     ) =
     let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
 
-    let liveClock =
-        { Anchor = getTimestamp ()
-          Seconds = 0.
-          Paused = false }
-
-    let mutable poseClock = liveClock
-
     let sleepSeconds =
         defaultArg inactivitySleepSeconds AvatarDirector.defaultSleepSeconds
 
+    let runner = AvatarDirectorRunner(sleepSeconds, getTimestamp = getTimestamp)
+    let liveClock = runner.Clock.Snapshot
+    let mutable poseClock = liveClock
+
     let mutable animation = Scene.initial
 
-    let mutable lastActive = liveClock.Anchor
-    let mutable activeUi = false
     let mutable agentActive = false
 
     let mutable cellPixelWidth, cellPixelHeight = 8, 16
@@ -57,8 +52,6 @@ type internal AvatarView
     let mutable scrims: GraphicsScrim list = []
     let mutable awaitingResizeScrims = false
     let mutable acceptedSettled: FrameRequest option = None
-    let mutable tracker = AvatarDirectorBridge.initial
-    let mutable director = AvatarDirector.initial
     let mutable lastDirectorAction = None
     let mutable reported = false
     let mutable clickGaze: Vector2 option = None
@@ -67,10 +60,10 @@ type internal AvatarView
     let mutable renderFps, renderMs = 0, 0.
 
     let sleepDeadline () =
-        if activeUi then
+        if runner.IsActive then
             Double.PositiveInfinity
         else
-            poseClock.At lastActive + sleepSeconds
+            poseClock.At runner.LastActiveTimestamp + sleepSeconds
 
     let poseAt timestamp =
         AvatarPresence.atTime (poseClock.At timestamp) (sleepDeadline ()) animation
@@ -92,7 +85,7 @@ type internal AvatarView
                     PresenceStart = current.Time
                     PresenceFrom = AvatarPresence.sleepWeight current }
 
-        lastActive <- timestamp
+        runner.NotifyUserActivity timestamp
 
         if awaitingResizeScrims then
             scrims <- []
@@ -180,29 +173,14 @@ type internal AvatarView
         let timestamp = getTimestamp ()
         let now = liveClock.At timestamp
 
-        if tracker.Surface.IsNone then
-            lastActive <- timestamp
+        let struct (input, output, changed) =
+            runner.Publish(timestamp, snapshot, noteActivity)
 
-        let observation, nextTracker =
-            AvatarDirectorBridge.observe now 0 (now - liveClock.At lastActive) sleepSeconds snapshot tracker
-
-        let active = AvatarDirector.isActive observation
-
-        let input =
-            if active || activeUi then
-                noteActivity timestamp
-
-                { observation with
-                    InactivitySeconds = 0. }
-            else
-                observation
-
-        activeUi <- active
         agentActive <- input.IsThinking || input.IsRunningTool || input.IsStreaming
 
         let pose = poseAt timestamp
 
-        if tracker.Surface <> nextTracker.Surface || tracker.Session <> nextTracker.Session then
+        if changed then
             lastDirectorAction <- None
             clickGaze <- None
 
@@ -212,11 +190,6 @@ type internal AvatarView
                     ActionStart = pose.Time
                     SpeakingUntil = 0. }
 
-        let output, nextDirector =
-            AvatarDirectorBridge.step input tracker nextTracker director
-
-        tracker <- nextTracker
-        director <- nextDirector
         let directive = AvatarDirector.toPmxDirective output
 
         let action = directive.Action

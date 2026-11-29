@@ -28,42 +28,46 @@ module internal NoticePanel =
                 | ActiveSurface.Session _ -> "other chats")
             |> List.distinct
 
-        [ yield (button PanelButton.DismissNotice "Hide notice" (fun () -> dispatch ClientAction.DismissNotice))
+        PanelContent.build {
 
-          yield (display ReaderSlot.Summary "Notice" content)
+            yield (button PanelButton.DismissNotice "Hide notice" (fun () -> dispatch ClientAction.DismissNotice))
 
-          if not otherSurfaces.IsEmpty then
-              yield (mutedNote frame ("Recovered drafts in " + String.concat ", " otherSurfaces + "."))
+            yield (display ReaderSlot.Summary "Notice" content)
 
-          for id, recovered in visible do
-              yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
+            if not otherSurfaces.IsEmpty then
+                yield (mutedNote frame ("Recovered drafts in " + String.concat ", " otherSurfaces + "."))
 
-              yield (text (sprintf "Delivery: %s" recovered.admission.label))
+            for id, recovered in visible do
+                yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
 
-              yield
-                  (button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
-                      dispatch (ClientAction.RestoreRecovered id)))
+                yield (text (sprintf "Delivery: %s" recovered.admission.label))
 
-              yield (button (PanelButton.CopyRecovered id) "Copy" (fun () -> dispatch (ClientAction.CopyRecovered id)))
+                yield
+                    (button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
+                        dispatch (ClientAction.RestoreRecovered id)))
 
-          for KeyValue(id, pending) in state.pending do
-              if
-                  state.activeChannel.IsNone
-                  && pending.target = state.selected
-                  && ClientState.admissionUnknown id state
-              then
-                  match pending.request with
-                  | Request.Message _ ->
-                      if state.connected then
-                          yield
-                              (button (PanelButton.RetryAdmission id) "Retry message" (fun () ->
-                                  dispatch (ClientAction.RetryPending id)))
-                      else
-                          yield (text "Reconnect before sending this message again.")
-                          yield (button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
-                  | _ -> ()
+                yield
+                    (button (PanelButton.CopyRecovered id) "Copy" (fun () -> dispatch (ClientAction.CopyRecovered id)))
 
-          yield (renderMenuHint frame "Tab actions · Enter run · Esc close") ]
+            for KeyValue(id, pending) in state.pending do
+                if
+                    state.activeChannel.IsNone
+                    && pending.target = state.selected
+                    && ClientState.admissionUnknown id state
+                then
+                    match pending.request with
+                    | Request.Message _ ->
+                        if state.connected then
+                            yield
+                                (button (PanelButton.RetryAdmission id) "Retry message" (fun () ->
+                                    dispatch (ClientAction.RetryPending id)))
+                        else
+                            yield (text "Reconnect before sending this message again.")
+                            yield (button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
+                    | _ -> ()
+
+            yield (renderMenuHint frame "Tab actions · Enter run · Esc close")
+        }
 
 module internal RenamePanel =
     let view (frame: PanelRenderFrame) =
@@ -75,17 +79,20 @@ module internal RenamePanel =
         let renameSession () =
             dispatch (ClientAction.SubmitSessionTitle)
 
-        [ yield
-              (text (
-                  "Current Session: "
-                  + (ClientState.selectedSession state
-                     |> Option.map SessionDisplay.snapshot
-                     |> Option.defaultValue "New session")
-              ))
+        PanelContent.build {
 
-          yield (renderEntryAccept frame "Title" PanelField.SessionTitle draft renameSession)
-          yield (button PanelButton.Rename "Rename" renameSession)
-          yield renderMenuHint frame "Enter rename · Esc cancel" ]
+            yield
+                (text (
+                    "Current Session: "
+                    + (ClientState.selectedSession state
+                       |> Option.map SessionDisplay.snapshot
+                       |> Option.defaultValue "New session")
+                ))
+
+            yield (renderEntryAccept frame "Title" PanelField.SessionTitle draft renameSession)
+            yield (button PanelButton.Rename "Rename" renameSession)
+            yield renderMenuHint frame "Enter rename · Esc cancel"
+        }
 
 module internal ClosePanel =
     let view (frame: PanelRenderFrame) =
@@ -93,20 +100,31 @@ module internal ClosePanel =
         let button = renderButton frame
         let dispatch = renderDispatch frame
 
-        [ yield (renderKvGrid frame [ "Session", emphasized (ClientChrome.identity 48 state) ])
-          yield (renderMenuHint frame "Stops active work and child Sessions; conversation history stays saved.")
-          yield (button PanelButton.CloseSession "Close Session" (fun () -> dispatch ClientAction.ConfirmCloseSession))
-          yield (renderMenuHint frame "Enter confirm · Esc cancel") ]
+        PanelContent.build {
+
+            yield (renderKvGrid frame [ "Session", emphasized (ClientChrome.identity 48 state) ])
+            yield (mutedNote frame "Stops active work and child Sessions; conversation history stays saved.")
+
+            yield
+                (button PanelButton.CloseSession "Close Session" (fun () -> dispatch ClientAction.ConfirmCloseSession))
+
+            yield (renderMenuHint frame "Enter confirm · Esc cancel")
+        }
 
 module internal LeavePanel =
     let view (frame: PanelRenderFrame) =
         let button = renderButton frame
         let dispatch = renderDispatch frame
 
-        [ Ui.wrapped "Background tasks are still running."
-          Ui.wrapped "Reattach later with galatea attach."
-          Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
-          buttons
-              [ button PanelButton.KeepWork "Leave running" (fun () -> dispatch (ClientAction.Leave false))
-                button PanelButton.StopWork "Stop tasks & exit" (fun () -> dispatch (ClientAction.Leave true)) ]
-          renderMenuHint frame "Enter confirm · Esc cancel" ]
+        PanelContent.build {
+
+            Ui.wrapped "Background tasks are still running."
+            Ui.wrapped "Reattach later with galatea attach."
+            Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
+
+            buttons
+                [ button PanelButton.KeepWork "Leave running" (fun () -> dispatch (ClientAction.Leave false))
+                  button PanelButton.StopWork "Stop tasks & exit" (fun () -> dispatch (ClientAction.Leave true)) ]
+
+            renderMenuHint frame "Enter confirm · Esc cancel"
+        }

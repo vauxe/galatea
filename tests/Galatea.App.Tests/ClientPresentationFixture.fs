@@ -28,17 +28,7 @@ type PanelActions =
       palette: TerminalPalette }
 
 let renderPanels (actions: PanelActions) (state: ClientSnapshot) width height =
-    let mutable prepared = Map.empty
+    TerminalPanels.render actions.dispatch actions.palette None state state.panel.Value width height
 
-    TerminalPanels.render
-        actions.dispatch
-        actions.palette
-        None
-        state
-        state.panel.Value
-        width
-        height
-        (fun key ->
-            prepared.TryFind key
-            |> Option.defaultWith (fun () -> state.interaction.reader key))
-        (fun key reader -> prepared <- prepared.Add(key, reader))
+let internal preparePanels (actions: PanelActions) (state: ClientSnapshot) width height =
+    TerminalPanels.prepare actions.dispatch actions.palette None state state.panel.Value width height

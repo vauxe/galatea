@@ -6,12 +6,12 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private act action state =
-    ClientTransition.update (ClientEvent.Act action) state
+    ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private detail action = act (ClientAction.Detail action)
 
 let private receive notification state =
-    ClientTransition.update (ClientEvent.Received notification) state
+    ClientTransition.update 0L (ClientEvent.Received notification) state
 
 let private apply action = act action >> fst
 
@@ -255,6 +255,7 @@ let tests =
               let initial =
                   { ConfigForms.emptyPermissions with
                       mode = Some "ask"
+                      allow_unsandboxed = Some false
                       deny = Some [ "shell(rm *)" ] }
 
               let snapshot =
@@ -286,6 +287,22 @@ let tests =
                       ConfigForms.setRules group (Some [ "read(/work/*)"; "shell(git status)" ]) initial
 
                   Expect.equal patch [ ConfigurationSection.Permissions(Some expected) ] "writes one rules group"
+
+              let _, (_, _, toggled) =
+                  settings
+                  |> openDetail (SettingsDetail.Rules RuleGroup.Allow)
+                  |> field DetailFieldId.AllowUnsandboxed "true"
+                  |> save
+
+              Expect.equal
+                  toggled
+                  [ ConfigurationSection.Permissions(
+                        Some
+                            { initial with
+                                allow = Some []
+                                allow_unsandboxed = Some true }
+                    ) ]
+                  "editing host scope preserves deny rules and mode"
 
               let _, (_, _, patch) =
                   settings
@@ -514,10 +531,10 @@ let tests =
                   |> openDetail (SettingsDetail.Collection(SettingsCollection.Hooks group))
 
               let disconnected, _ =
-                  ClientTransition.update (ClientEvent.Disconnected "lost connection") collection
+                  ClientTransition.update 0L (ClientEvent.Disconnected "lost connection") collection
 
               let reconnecting, effects =
-                  ClientTransition.update ClientEvent.Reconnected disconnected
+                  ClientTransition.update 0L ClientEvent.Reconnected disconnected
 
               let id =
                   match sent effects with
@@ -622,9 +639,7 @@ let tests =
                   let start =
                       ClientConversations.change
                           initial.selected
-                          (fun view ->
-                              { view with
-                                  setup = { view.setup with profile = profile } })
+                          (fun view -> (view |> ConversationState.setup ({ view.setup with profile = profile })))
                           initial
 
                   expected
@@ -660,7 +675,7 @@ let tests =
               let chosen =
                   ClientEvent.PathPickerRead(readId, Ok(PathPickerReadResult.Selected "/alternate"))
 
-              let created, _ = ClientTransition.update chosen picker
+              let created, _ = ClientTransition.update 0L chosen picker
               let draft = ClientState.conversation created
               Expect.notEqual created.selected active.selected "the selected folder starts a new draft"
               Expect.equal draft.workdir "/alternate" "uses the chosen workdir"
@@ -811,9 +826,9 @@ let tests =
                       records = Map.ofList [ "child", SessionRecords.empty ]
                       attention = Set.singleton "child" }
                   |> ClientConversations.change "draft" (fun view ->
-                      { view with
-                          session = Some "child"
-                          shellRunning = Some "local-shell" })
+                      ({ view with
+                          shellRunning = Some "local-shell" }
+                       |> ConversationState.bind ("child")))
 
               let loading, effects = act (ClientAction.OpenPanel PanelKind.Sessions) start
               let id = sent effects |> List.exactlyOne |> Request.id
@@ -872,7 +887,7 @@ let tests =
                   "local shell work is interrupted with its deleted conversation"
 
               let afterOutput, _ =
-                  ClientTransition.update (ClientEvent.ShellOutput("draft", "local-shell", "late output")) next
+                  ClientTransition.update 0L (ClientEvent.ShellOutput("draft", "local-shell", "late output")) next
 
               let finished =
                   { command = "probe"
@@ -889,6 +904,7 @@ let tests =
 
               let afterShell, effects =
                   ClientTransition.update
+                      0L
                       (ClientEvent.ShellFinished("draft", "local-shell", true, finished))
                       afterOutput
 

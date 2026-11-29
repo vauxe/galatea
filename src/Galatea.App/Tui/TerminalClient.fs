@@ -54,7 +54,7 @@ module TerminalClient =
             run.LoadConfiguration()
             let receive = run.Receive()
 
-            let ui = run.CreateUi(fun () -> run.PrepareFrame TerminalClientView.render)
+            let ui = run.CreateUi TerminalClientView.prepare
 
             run.Attach(ui, attach)
             use _gitClock = run.CreateGitClock()
@@ -134,6 +134,8 @@ module TerminalClient =
         | Error problem -> Task.FromResult(Error problem)
         | Ok device ->
             task {
+                use _device = device :?> IDisposable
+
                 do!
                     runClient
                         AvatarView.create

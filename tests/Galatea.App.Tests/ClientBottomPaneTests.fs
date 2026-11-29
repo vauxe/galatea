@@ -114,6 +114,7 @@ let tests =
                 <| fun _ ->
                     let opened, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Help))
                             (draft "Question")
 
@@ -193,7 +194,6 @@ let tests =
                                 + layout.composerRows
                                 + layout.composerGapRows
                                 + layout.supportingRows
-                                + layout.headerRows
 
                             Expect.equal allocated rows "usable layouts never clip required controls"
                             Expect.isGreaterThanOrEqual layout.workRows 1 "at least one work row remains"

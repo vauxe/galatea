@@ -1,0 +1,133 @@
+namespace Galatea.Agent
+
+open System
+open System.IO
+open Microsoft.Data.Sqlite
+open StoreSql
+
+module internal StoreTasks =
+    let readTask (reader: SqliteDataReader) : TaskRecord =
+        { id = TaskId(reader.GetString 0)
+          session = SessionId(reader.GetString 1)
+          turn = MessageId(reader.GetString 9)
+          callId = reader.GetString 2
+          name = reader.GetString 3
+          arguments = reader.GetString 4
+          state = Json.read<TaskState> (reader.GetString 5)
+          output = FileRef(reader.GetString 6)
+          startedAt = integer reader 7 |> Option.map ofUnix
+          finishedAt = integer reader 8 |> Option.map ofUnix }
+
+    let taskColumns =
+        "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id"
+
+    let doneFlag =
+        function
+        | TaskState.Done _ -> 1L
+        | _ -> 0L
+
+    let taskStateIn transaction (TaskId id) =
+        query transaction "SELECT state FROM tasks WHERE id = @id;" [ "@id", box id ] (fun reader ->
+            Json.read<TaskState> (reader.GetString 0))
+        |> List.tryHead
+
+    let setTaskState transaction (TaskId id) state now =
+        let doneValue = doneFlag state
+
+        execute
+            transaction
+            """UPDATE tasks SET state = @state, done = @done,
+                   started_at = CASE WHEN @running = 1 AND started_at IS NULL THEN @now ELSE started_at END,
+                   finished_at = CASE WHEN @done = 1 THEN @now ELSE finished_at END
+               WHERE id = @id;"""
+            [ "@state", box (Json.write state)
+              "@running", box (if state = TaskState.Running then 1L else 0L)
+              "@done", box doneValue
+              "@now", box (toUnix now)
+              "@id", box id ]
+        |> ignore
+
+        if doneValue = 0L then
+            execute
+                transaction
+                "UPDATE sessions SET needs_recovery = 1 WHERE needs_recovery = 0 AND id = (SELECT session_id FROM tasks WHERE id = @id);"
+                [ "@id", box id ]
+            |> ignore
+
+    let tasksIn transaction (SessionId id) =
+        query
+            transaction
+            $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session ORDER BY rowid;"
+            [ "@session", box id ]
+            readTask
+
+    let unfinishedTasksIn transaction (SessionId id) =
+        query
+            transaction
+            $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session AND done = 0 ORDER BY rowid;"
+            [ "@session", box id ]
+            readTask
+
+    let hasUnfinishedIn transaction (SessionId id) =
+        query
+            transaction
+            "SELECT 1 FROM tasks WHERE session_id = @session AND done = 0 LIMIT 1;"
+            [ "@session", box id ]
+            ignore
+        |> List.isEmpty
+        |> not
+
+    let unfinishedTasksBySession transaction rows =
+        let ids =
+            rows
+            |> List.map (fun ((session: Session), _, _) -> let (SessionId id) = session.id in id)
+
+        match ids with
+        | [] -> Map.empty
+        | _ ->
+            query
+                transaction
+                $"SELECT %s{taskColumns} FROM tasks WHERE done = 0 AND session_id IN (SELECT value FROM json_each(@ids)) ORDER BY rowid;"
+                [ "@ids", box (Json.write ids) ]
+                readTask
+            |> List.groupBy _.session
+            |> Map.ofList
+
+    let createTask transaction session (MessageId turnId as turn) (call: ToolCall) state =
+        let id = newId ()
+        let output = FileRef(Path.Combine("tasks", id + ".out"))
+        let (SessionId sessionText) = session
+        let (FileRef outputText) = output
+        let doneValue = doneFlag state
+
+        execute
+            transaction
+            "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output);"
+            [ "@id", box id
+              "@session", box sessionText
+              "@turn", box turnId
+              "@call", box call.id
+              "@name", box call.name
+              "@arguments", box call.arguments
+              "@state", box (Json.write state)
+              "@done", box doneValue
+              "@output", box outputText ]
+        |> ignore
+
+        if doneValue = 0L then
+            execute
+                transaction
+                "UPDATE sessions SET needs_recovery = 1 WHERE id = @session AND needs_recovery = 0;"
+                [ "@session", box sessionText ]
+            |> ignore
+
+        { id = TaskId id
+          session = session
+          turn = turn
+          callId = call.id
+          name = call.name
+          arguments = call.arguments
+          state = state
+          output = output
+          startedAt = None
+          finishedAt = None }

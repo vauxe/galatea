@@ -60,7 +60,7 @@ module internal PathPickerPanel =
                         fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main)
                     ))
             else
-                renderMenuHint frame ("[" + title + "]")
+                mutedNote frame ("[" + title + "]")
                 |> Ui.key (PanelControlKey.button panel.name button)
                 |> Ui.fixedWidth (TextWidth.measure title + 2)
 
@@ -134,67 +134,70 @@ module internal PathPickerPanel =
                 | PathPickerKind.File [] -> "Files"
                 | PathPickerKind.File extensions -> "Files · " + String.concat ", " extensions
 
-        [ yield
-              renderMenuHint
-                  frame
-                  (root
-                   |> Option.map (fun listing ->
-                       "⌂  "
-                       + ClientChrome.abbreviate (max 1 (frame.width - 3)) (safeDisplay listing.directory))
-                   |> Option.defaultValue "⌂  Local filesystem")
+        PanelContent.build {
 
-          yield bar
+            yield
+                mutedNote
+                    frame
+                    (root
+                     |> Option.map (fun listing ->
+                         "⌂  "
+                         + ClientChrome.abbreviate (max 1 (frame.width - 3)) (safeDisplay listing.directory))
+                     |> Option.defaultValue "⌂  Local filesystem")
 
-          yield
-              match panel.notice with
-              | Some notice ->
-                  Ui.spans
-                      Ellipsis
-                      [ [ Ui.span (safeDisplay notice) (TerminalTheme.foreground frame.palette.Attention) ] ]
-                  |> Ui.fixedHeight 1
-              | None -> renderMenuHint frame status
+            yield bar
 
-          if rows.Length > 0 then
-              yield
-                  rows
-                  |> Array.map (fun item ->
-                      let name, action =
-                          match item with
-                          | PathTreeItem.Parent -> "../", PathPickerAction.Parent
-                          | PathTreeItem.Entry row -> label folder row, PathPickerAction.Activate row.entry.path
+            yield
+                match panel.notice with
+                | Some notice ->
+                    Ui.spans
+                        Ellipsis
+                        [ [ Ui.span (safeDisplay notice) (TerminalTheme.foreground frame.palette.Attention) ] ]
+                    |> Ui.fixedHeight 1
+                | None -> mutedNote frame status
 
-                      PathPicker.treeKey item, name, (fun () -> dispatch action))
-                  |> Array.toList
-                  |> renderList
-                      { frame with
-                          height = frame.height - UiMeasure.height bar frame.width + 1 }
-                  |> Ui.bind (fun bindings ->
-                      bindTree bindings
+            if rows.Length > 0 then
+                yield
+                    rows
+                    |> Array.map (fun item ->
+                        let name, action =
+                            match item with
+                            | PathTreeItem.Parent -> "../", PathPickerAction.Parent
+                            | PathTreeItem.Entry row -> label folder row, PathPickerAction.Activate row.entry.path
 
-                      let current () =
-                          bindings.SelectedListIndex()
-                          |> Option.bind (fun index -> Array.tryItem index rows)
-                          |> Option.bind (function
-                              | PathTreeItem.Parent -> None
-                              | PathTreeItem.Entry row -> Some row)
+                        PathPicker.treeKey item, name, (fun () -> dispatch action))
+                    |> Array.toList
+                    |> renderList
+                        { frame with
+                            height = frame.height - UiMeasure.height bar frame.width + 1 }
+                    |> Ui.bind (fun bindings ->
+                        bindTree bindings
 
-                      let operate key action =
-                          TerminalKeys.bindPress bindings (KeyPress.Of key) (fun () ->
-                              current () |> Option.iter (action >> dispatch))
+                        let current () =
+                            bindings.SelectedListIndex()
+                            |> Option.bind (fun index -> Array.tryItem index rows)
+                            |> Option.bind (function
+                                | PathTreeItem.Parent -> None
+                                | PathTreeItem.Entry row -> Some row)
 
-                      operate Key.Right (fun row -> PathPickerAction.Expand row.entry.path)
-                      operate Key.Left (fun row -> PathPickerAction.Collapse row.entry.path)
+                        let operate key action =
+                            TerminalKeys.bindPress bindings (KeyPress.Of key) (fun () ->
+                                current () |> Option.iter (action >> dispatch))
 
-                      operate Key.Space (fun row ->
-                          if row.expanded then
-                              PathPickerAction.Collapse row.entry.path
-                          else
-                              PathPickerAction.Expand row.entry.path)
+                        operate Key.Right (fun row -> PathPickerAction.Expand row.entry.path)
+                        operate Key.Left (fun row -> PathPickerAction.Collapse row.entry.path)
 
-                      TerminalKeys.bindPress bindings (KeyPress.Of Key.Backspace) (fun () ->
-                          dispatch PathPickerAction.Parent))
+                        operate Key.Space (fun row ->
+                            if row.expanded then
+                                PathPickerAction.Collapse row.entry.path
+                            else
+                                PathPickerAction.Expand row.entry.path)
 
-          else
-              yield renderList frame [] |> Ui.bind bindTree
+                        TerminalKeys.bindPress bindings (KeyPress.Of Key.Backspace) (fun () ->
+                            dispatch PathPickerAction.Parent))
 
-          yield renderMenuHint frame "↑↓ move · Enter open/choose · ←→ expand · / filter/path · Esc cancel" ]
+            else
+                yield renderList frame [] |> Ui.bind bindTree
+
+            yield renderMenuHint frame "↑↓ move · Enter open/choose · ←→ expand · / filter/path · Esc cancel"
+        }

@@ -65,6 +65,7 @@ let private run argv =
               InProcessTransportTests.tests
               SocketInputTests.tests
               MaintenanceTests.tests
+              BoundedIOTests.tests
               HostConfigurationTests.tests
               HookRunnerTests.tests
               AgentDirectoryTests.tests

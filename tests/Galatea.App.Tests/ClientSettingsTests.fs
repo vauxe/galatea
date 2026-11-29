@@ -24,10 +24,10 @@ let private request (text: string) =
     use json = JsonDocument.Parse text in json.RootElement.Clone()
 
 let private act action state =
-    ClientTransition.update (ClientEvent.Act action) state
+    ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private receive id settings state =
-    ClientTransition.update (ClientEvent.Received(Notification.Settings(id, settings))) state
+    ClientTransition.update 0L (ClientEvent.Received(Notification.Settings(id, settings))) state
     |> fst
 
 let private panelSettings (state: ClientSnapshot) = state.panel |> Option.bind _.settings
@@ -211,9 +211,27 @@ let private integrationTests =
                   let before = state.Get None |> ok
 
                   let switch before name =
-                      match SettingsFixtures.update before [ SettingEdit.Provider(Some name) ] with
-                      | SettingsRequest.Update(expected, sections) -> state.Update(expected, sections) |> ok
-                      | _ -> failtest "expected update"
+                      let providers = before.config.providers.Value
+
+                      let definition =
+                          providers.TryFind name
+                          |> Option.defaultValue
+                              { kind = "chatgpt"
+                                base_url = None
+                                key_env = None
+                                auth_file = None }
+
+                      let model =
+                          { before.config.model.Value with
+                              provider = name
+                              model = "gpt-5.4" }
+
+                      state.Update(
+                          before.version,
+                          [ ConfigurationSection.Providers(Some(Map.add name definition providers))
+                            ConfigurationSection.Model(Some model) ]
+                      )
+                      |> ok
 
                   let chatgpt = switch before "chatgpt"
                   Expect.equal chatgpt.saved.Value.provider "chatgpt" "preset selected"
@@ -236,16 +254,7 @@ let private settingsLayout terminalLink (state: ClientSnapshot) dispatch =
     let panel = state.panel.Value
 
     let content =
-        TerminalPanels.render
-            dispatch
-            (TerminalTheme.createForBackground None)
-            terminalLink
-            state
-            panel
-            100
-            35
-            (fun _ -> failtest "Settings do not read the transcript")
-            (fun _ _ -> failtest "Settings do not prepare the transcript")
+        TerminalPanels.render dispatch (TerminalTheme.createForBackground None) terminalLink state panel 100 35
 
     let bounds =
         { X = 0
@@ -339,20 +348,7 @@ let private configurationTab (provider: ProviderKind option) =
 let private unitTests =
     testList
         "unit"
-        [ testCase "settings edits refuse a selected provider that is no longer configured"
-          <| fun () ->
-              let initial = SettingsFixtures.defaults
-
-              let missing =
-                  { initial with
-                      config = { initial.config with providers = None } }
-
-              Expect.equal
-                  (SettingFields.patch missing [ SettingEdit.Model(Some "new") ])
-                  (Error "Choose a configured provider.")
-                  "the stale model selection is an ordinary refusal"
-
-          testCase "independent sheets focus their primary controls"
+        [ testCase "independent sheets focus their primary controls"
           <| fun () ->
               let initial = ClientState.create "/project" "main"
               let state, _ = act (ClientAction.OpenPanel PanelKind.Status) initial
@@ -531,7 +527,7 @@ let private unitTests =
                       Expect.isNone saved.avatar "Clear removes PMX"
                       Expect.equal saved.companion companion "Clear preserves the companion preferences"
 
-                      ClientTransition.update (ClientEvent.PreferencesSaved(operation, Ok())) pending
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) pending
                       |> fst
                   | _ -> failtestf "Expected a preference save, got %A" effects
 
@@ -579,7 +575,8 @@ let private unitTests =
               let restoredFromOff =
                   match effects with
                   | [ ClientEffect.SavePreferences(id, _) ] ->
-                      ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) pending |> fst
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) pending
+                      |> fst
                   | _ -> failtestf "Expected an Off-to-Auto save, got %A" effects
 
               let spec = renderedList restoredFromOff ignore
@@ -617,7 +614,7 @@ let private unitTests =
               Expect.equal requested.companion.Display CellDisplay.Pixel "effect contains the selected geometry"
 
               let loaded, effects =
-                  ClientTransition.update (ClientEvent.PreferencesLoaded(Ok requested)) hidden
+                  ClientTransition.update 0L (ClientEvent.PreferencesLoaded(Ok requested)) hidden
 
               Expect.equal effects [ ClientEffect.ReloadCompanionPacks ] "loading preferences rediscovers packs"
               Expect.equal loaded.preferences requested "loading commits persisted options"
@@ -636,7 +633,7 @@ let private unitTests =
               Expect.isEmpty effects "Config also waits for the shortcut"
 
               let failed, effects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(id, Error "disk full")) blocked
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Error "disk full")) blocked
 
               Expect.isEmpty effects "failure never applies preferences"
               Expect.isNone failed.preferencesPending "failure releases admission"
@@ -646,7 +643,7 @@ let private unitTests =
               let retrying, retry, _ = start display failed
 
               let stale, effects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) retrying
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) retrying
 
               Expect.isEmpty effects "stale success has no effects"
               Expect.equal stale.preferencesPending retrying.preferencesPending "stale success cannot settle a retry"
@@ -657,7 +654,7 @@ let private unitTests =
                   |> (act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) >> fst)
 
               let applied, effects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(retry, Ok())) intervening
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retry, Ok())) intervening
 
               Expect.isEmpty effects "shortcut applies without rediscovering companion packs"
               Expect.equal applied.preferences requested "matching success commits requested preferences"
@@ -671,7 +668,7 @@ let private unitTests =
                   "success merges only display into the live stage"
 
               let duplicate, effects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(retry, Error "duplicate")) applied
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retry, Error "duplicate")) applied
 
               Expect.isEmpty effects "duplicate reply has no effects"
               Expect.equal duplicate.feedback applied.feedback "duplicate failure reports nothing"
@@ -792,7 +789,7 @@ let private unitTests =
                   Expect.equal saved.avatar state.preferences.avatar "preserves the Avatar settings"
 
                   let applied, effects =
-                      ClientTransition.update (ClientEvent.PreferencesSaved(operation, Ok())) changed
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) changed
 
                   Expect.equal applied.preferences saved "the saved mode applies live"
                   Expect.isEmpty effects "the avatar does not need to reload"
@@ -854,7 +851,7 @@ let private unitTests =
               let initial = ClientState.create "/project" "main"
 
               let offline, _ =
-                  ClientTransition.update (ClientEvent.Disconnected "offline") initial
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") initial
 
               let opened, effects =
                   act (ClientAction.OpenAvatarSettings AvatarSettingField.Model) offline
@@ -868,7 +865,7 @@ let private unitTests =
                   (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
                   "Avatar focuses Model in Config"
 
-              let reconnected, effects = ClientTransition.update ClientEvent.Reconnected opened
+              let reconnected, effects = ClientTransition.update 0L ClientEvent.Reconnected opened
               let id, request = sent effects
               Expect.equal request (SettingsRequest.Get None) "reconnect loads a writable Global settings snapshot"
               let ready = receive id SettingsFixtures.defaults reconnected
@@ -886,7 +883,12 @@ let private unitTests =
                     SettingsFixtures.update
                         { SettingsFixtures.defaults with
                             version = "version" }
-                        [ SettingEdit.Model(Some "next"); SettingEdit.MaxTokens(Some 512L) ]
+                        [ ConfigurationSection.Model(
+                              Some
+                                  { SettingsFixtures.defaults.config.model.Value with
+                                      model = "next"
+                                      max_tokens = Some 512L }
+                          ) ]
                     SettingsRequest.Capabilities
                         { session_id = "session"
                           query = "files"
@@ -1019,6 +1021,7 @@ let private unitTests =
 
               let applied, _ =
                   ClientTransition.update
+                      0L
                       (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected directory)))
                       opened
 
@@ -1053,7 +1056,8 @@ let private unitTests =
                                 code = ProblemCode.Refused
                                 text = "read failed" }
 
-                  let received = ClientTransition.update (ClientEvent.Received event) covered |> fst
+                  let received =
+                      ClientTransition.update 0L (ClientEvent.Received event) covered |> fst
 
                   let restored = act ClientAction.ClosePanel received |> fst
                   Expect.equal restored.panel.Value.name PanelKind.Settings "return to the owning panel"
@@ -1068,7 +1072,8 @@ let private unitTests =
                   else
                       Expect.equal restored.panel.Value.notice (Some "read failed") "saved panel keeps the failure"
 
-                  let duplicate = ClientTransition.update (ClientEvent.Received event) restored |> fst
+                  let duplicate =
+                      ClientTransition.update 0L (ClientEvent.Received event) restored |> fst
 
                   Expect.equal duplicate.panel restored.panel "duplicate completion cannot change the restored panel"
 
@@ -1225,7 +1230,7 @@ let private unitTests =
               let covered = act (ClientAction.OpenPanel PanelKind.Help) edited |> fst
 
               let disconnected =
-                  ClientTransition.update (ClientEvent.Disconnected "offline") covered |> fst
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") covered |> fst
 
               Expect.isNone disconnected.panel.Value.request "visible page stops loading"
               Expect.isNone (fst disconnected.coveredPanels.Head).request "covered page stops loading"
@@ -1261,7 +1266,7 @@ let private unitTests =
 
               let offline, _ =
                   ClientState.create root "main"
-                  |> ClientTransition.update (ClientEvent.Disconnected "offline")
+                  |> ClientTransition.update 0L (ClientEvent.Disconnected "offline")
 
               Expect.isNone
                   (CommandAvailability.reason offline (ClientAction.OpenAvatarSettings AvatarSettingField.Model))
@@ -1280,7 +1285,7 @@ let private unitTests =
                   "Avatar focuses its setting in Config"
 
               let pick field value =
-                  ClientSettingsActions.applyPickedPath (PanelField.Avatar field) "" value
+                  ClientSettingsActions.applyPickedPath (PanelField.Avatar field) value
 
               let relativeEdit, relativeEffects =
                   pick AvatarSettingField.Model "relative.pmx" opened
@@ -1318,7 +1323,7 @@ let private unitTests =
                   "unconfirmed save does not mutate committed prefs"
 
               let failed, failedEffects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(saveId, Error "disk full")) saving
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(saveId, Error "disk full")) saving
 
               Expect.isEmpty failedEffects "failed save emits no ApplyAvatar effect"
               Expect.isNone failed.preferencesPending "failed save releases admission"
@@ -1334,7 +1339,7 @@ let private unitTests =
                       | _ -> None)
 
               let enabled, applyEffects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(retryId, Ok())) retrySaving
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retryId, Ok())) retrySaving
 
               Expect.equal enabled.preferences retryPrefs "confirmed save commits preferences"
 
@@ -1349,7 +1354,7 @@ let private unitTests =
                   match effects with
                   | [ ClientEffect.SavePreferences(id, prefs) ] ->
                       let next, applied =
-                          ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) state
+                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) state
 
                       Expect.equal applied [ ClientEffect.ApplyAvatar prefs.avatar ] "saved preferences apply live"
                       next, prefs
@@ -1390,7 +1395,7 @@ let private unitTests =
               Expect.isNone clearPrefs.avatar "clearing model disables avatar"
 
               let disabled, disableEffects =
-                  ClientTransition.update (ClientEvent.PreferencesSaved(clearId, Ok())) clearingSaving
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(clearId, Ok())) clearingSaving
 
               Expect.isNone disabled.interaction.avatar "disabling clears active avatar state"
               Expect.equal disableEffects [ ClientEffect.ApplyAvatar None ] "disabling requests renderer disposal"
@@ -1417,14 +1422,14 @@ let private unitTests =
 
               let configured, _ =
                   ClientState.create root "main"
-                  |> ClientTransition.update (ClientEvent.PreferencesLoaded(Ok preferences))
+                  |> ClientTransition.update 0L (ClientEvent.PreferencesLoaded(Ok preferences))
                   |> fst
                   |> act (ClientAction.EnableAvatar options)
                   |> fst
                   |> act (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
 
               let pickModel =
-                  ClientSettingsActions.applyPickedPath (PanelField.Avatar AvatarSettingField.Model) ""
+                  ClientSettingsActions.applyPickedPath (PanelField.Avatar AvatarSettingField.Model)
 
               let invalid, effects = pickModel "relative.pmx" configured
               Expect.isEmpty effects "relative Model is refused"

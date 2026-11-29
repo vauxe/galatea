@@ -159,7 +159,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                         let stream = new NetworkStream(socket, ownsSocket = true)
 
                         try
-                            let reader = BoundedLineReader(stream, maximumBytes, drainOversizedLine = false)
+                            let reader = BoundedLineReader(stream, maximumBytes)
 
                             match! readNotification reader timeout.Token with
                             | Some(Ok(Notification.Host _ as greeting)) ->

@@ -22,7 +22,7 @@ The host operating-system account and configured adapters define Galatea's autho
 
 - File tools run on the host under the backend account, gated by [permission modes and rules](docs/agent.md#permissions).
 - The root-only [`web_fetch` tool](docs/execution.md#web-fetch) sends GET requests to validated public addresses under URL permission rules. URLs can transmit information in their paths and queries.
-- The agent `shell` tool runs offline by default inside an [OS sandbox](docs/execution.md#workspace-write-sandbox) that hides application data, including `host.sock`. See the [platform limits](docs/status.md#deployment-limits) for other local endpoints.
+- The agent `shell` tool runs offline by default inside an [OS sandbox](docs/execution.md#workspace-write-sandbox) that hides application data, including `host.sock`. When `permissions.allow_unsandboxed` is `true`, root Sessions outside Plan may request `unsandboxed: true` with a nonblank description (mutually exclusive with `network`) to run directly under the backend account with host file, Galatea data, `host.sock`, and network access, gated by permission review and with configured credential variables and `shell.pass_env` omitted. A persistent shell allow rule can authorize sandboxed commands only. See the [platform limits](docs/status.md#deployment-limits) for other local endpoints.
 - Child sessions use bounded [delegation](docs/agent.md#delegation). A writable child's file tools and shell confine writes to its assigned workspace, with private temporary storage for the shell.
 - User-configured lifecycle hooks and stdio MCP servers run unsandboxed under the backend account, and lifecycle hooks are not gated by permission rules.
 

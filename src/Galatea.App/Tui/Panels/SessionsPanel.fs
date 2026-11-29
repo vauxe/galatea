@@ -140,7 +140,11 @@ module internal SessionsPanel =
                             renderButton frame PanelButton.CancelDelete "Cancel" (fun () ->
                                 dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
 
-        let listHeight = max 1 (frame.height - UiMeasure.height actionBar frame.width)
+        let listHeight =
+            max
+                1
+                (frame.height
+                 - (actionBar.footer |> List.sumBy (fun value -> UiMeasure.height value frame.width)))
 
         let list =
             if rows.IsEmpty then
@@ -178,69 +182,74 @@ module internal SessionsPanel =
                             |> Option.iter (fun row -> dispatch (ClientAction.OpenBrowserSession(Some row.id, focused))) }
                 |> Ui.pointerRows (rows |> List.map (fun row -> Some row.id))
 
-        [ yield
-              list
-              |> Ui.key (PanelControlKey.list panel.name PanelListSlot.Main)
-              |> Ui.fixedHeight listHeight
-              |> Ui.bind (fun bindings ->
-                  TerminalKeys.configureControl bindings
+        PanelContent.build {
 
-                  let current () =
-                      bindings.SelectedListIndex()
-                      |> Option.bind (fun index -> List.tryItem index rows)
-                      |> Option.filter (fun row -> row.id <> "")
+            yield
+                list
+                |> Ui.key (PanelControlKey.list panel.name PanelListSlot.Main)
+                |> Ui.fixedHeight listHeight
+                |> Ui.bind (fun bindings ->
+                    TerminalKeys.configureControl bindings
 
-                  let withRow action () =
-                      if browser.deletion.IsNone then
-                          current () |> Option.iter action
+                    let current () =
+                        bindings.SelectedListIndex()
+                        |> Option.bind (fun index -> List.tryItem index rows)
+                        |> Option.filter (fun row -> row.id <> "")
 
-                  let children expanded =
-                      withRow (fun row ->
-                          if row.hasChildren && browser.expandedSessions.Contains row.id <> expanded then
-                              toggleTree row)
+                    let withRow action () =
+                        if browser.deletion.IsNone then
+                            current () |> Option.iter action
 
-                  bindings.Bind(KeyPress.Of Key.Left, children false)
-                  bindings.Bind(KeyPress.Of Key.Right, children true)
+                    let children expanded =
+                        withRow (fun row ->
+                            if row.hasChildren && browser.expandedSessions.Contains row.id <> expanded then
+                                toggleTree row)
 
-                  bindings.ListClick <-
-                      Some(fun index args ->
-                          let row = rows[index]
-                          let marker = row.label.IndexOfAny([| '▾'; '▸' |])
+                    bindings.Bind(KeyPress.Of Key.Left, children false)
+                    bindings.Bind(KeyPress.Of Key.Right, children true)
 
-                          if
-                              canAct
-                              && row.hasChildren
-                              && args.LocalColumn = 2 + TextWidth.measure (row.label.Substring(0, marker))
-                          then
-                              toggleTree row
-                              true
-                          else
-                              false)
+                    bindings.ListClick <-
+                        Some(fun index args ->
+                            let row = rows[index]
+                            let marker = row.label.IndexOfAny([| '▾'; '▸' |])
 
-                  bindings.Bind("D", withRow delete)
+                            if
+                                canAct
+                                && row.hasChildren
+                                && args.LocalColumn = 2 + TextWidth.measure (row.label.Substring(0, marker))
+                            then
+                                toggleTree row
+                                true
+                            else
+                                false)
 
-                  bindings.Bind(
-                      "A",
-                      withRow (fun row -> attentionDestination state sessionRows row.id |> Option.iter (visit row))
-                  )
+                    bindings.Bind("D", withRow delete)
 
-                  for follow in Option.toList followUp do
-                      bindings.Bind("F", follow)
+                    bindings.Bind(
+                        "A",
+                        withRow (fun row -> attentionDestination state sessionRows row.id |> Option.iter (visit row))
+                    )
 
-                  bindListFilter frame PanelField.SessionQuery bindings
+                    for follow in Option.toList followUp do
+                        bindings.Bind("F", follow)
 
-                  if canAct then
-                      for cursor in Option.toList cursor do
-                          bindings.Bind("M", more cursor))
-          if not confirmation.IsEmpty then
-              yield Ui.vertical confirmation |> Ui.key (panel.name.key + ":actions")
-          elif not controls.IsEmpty then
-              yield actionBar
-          yield
-              renderMenuHint
-                  frame
-                  (if browser.deletion.IsSome then
-                       "Tab switch · Enter confirm focused · Esc cancel"
-                   else
-                       "↑↓ select · Enter open · ←→ children · d delete · / search · Esc close"
-                       + (if cursor.IsSome then " · m more" else "")) ]
+                    bindListFilter frame PanelField.SessionQuery bindings
+
+                    if canAct then
+                        for cursor in Option.toList cursor do
+                            bindings.Bind("M", more cursor))
+
+            if not confirmation.IsEmpty then
+                yield Ui.vertical confirmation |> Ui.key (panel.name.key + ":actions")
+            elif not controls.IsEmpty then
+                yield actionBar
+
+            yield
+                renderMenuHint
+                    frame
+                    (if browser.deletion.IsSome then
+                         "Tab switch · Enter confirm focused · Esc cancel"
+                     else
+                         "↑↓ select · Enter open · ←→ children · d delete · / search · Esc close"
+                         + (if cursor.IsSome then " · m more" else ""))
+        }

@@ -120,8 +120,10 @@ module internal ChatGptCredentials =
                 readText path |> parse |> Result.map Some |> Result.mapError localError
             else
                 Ok None
-        with ProviderErrors.Failure(error, code) ->
-            Error(error, code)
+        with
+        | ProviderErrors.Failure(error, code) -> Error(error, code)
+        | :? IOException
+        | :? UnauthorizedAccessException -> Error(localError "ChatGPT credentials could not be read.")
 
     let read path = tryRead path |> orRaise
 

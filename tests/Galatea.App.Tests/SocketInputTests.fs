@@ -36,7 +36,7 @@ let private withBackend maximum action =
             use stop = new CancellationTokenSource()
 
             let server =
-                AgentBackend.standalone
+                TestAgentBackend.standalone
                     Fixtures.services
                     directory
                     (fun _ -> SocketInput.create directory maximum ignore)
@@ -94,13 +94,174 @@ let private handlers instance request =
     { request = request
       failed = ignore
       stop = ignore
-      waitForCompletion = fun _ _ -> Task.FromResult(Ok())
       snapshots = fun () -> [ greeting instance ] }
+
+let private subscriptionHandoff socket =
+    withDirectory "channel-handoff-" (fun directory ->
+        task {
+            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+            let snapshot channel : ChannelSnapshot =
+                { channel_id = channel
+                  kind = ChannelKind.Group
+                  title = channel
+                  ttl_budget = 6
+                  coordinator = None
+                  archived = false
+                  created_at = 0L
+                  updated_at = 0L
+                  latest_seq = 0L
+                  members = [] }
+
+            let posted channel =
+                let message: ChannelMessage =
+                    { channel_id = channel
+                      seq = 1L
+                      id = "post"
+                      sender_kind = ChannelActorKind.Human
+                      sender_id = "user"
+                      session_id = None
+                      handle = "user"
+                      content = "during handoff"
+                      mentions = []
+                      created_at = 0L }
+
+                Notification.ChannelMessage(channel, None, "user", message)
+
+            let connection =
+                TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let finished =
+                TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            use transport: ClientTransport =
+                if socket then
+                    SocketInput.create directory 1 ignore
+                else
+                    InProcessTransport.create (fun client _ _ ->
+                        connection.SetResult client
+                        finished.Task)
+
+            let handle request cancellation =
+                task {
+                    match request with
+                    | Request.Channel(id, ChannelRequest.Subscribe(Some channel)) when channel <> "missing" ->
+                        let captured = snapshot channel
+
+                        do!
+                            Task.Run(
+                                Action(fun () ->
+                                    transport.Publish(posted channel)
+
+                                    transport.Publish(
+                                        Notification.ChannelUpdated
+                                            { captured with
+                                                title = "updated"
+                                                latest_seq = 1L }
+                                    )
+
+                                    transport.Publish(Notification.ChannelDeleted channel)),
+                                cancellation
+                            )
+
+                        return Notification.Channel(id, ChannelReply.Subscribed(Some captured))
+                    | Request.Channel(id, ChannelRequest.Subscribe None) ->
+                        return Notification.Channel(id, ChannelReply.Subscribed None)
+                    | _ ->
+                        return
+                            Notification.Problem
+                                { id = Some(Request.id request)
+                                  session = None
+                                  code = ProblemCode.Refused
+                                  text = "missing channel" }
+                }
+
+            let running = transport.Run(handlers transport.Instance handle, stop.Token)
+
+            try
+                let! client =
+                    task {
+                        if socket then
+                            let! path = ready directory running
+                            let! attached = SocketClientConnection.Attach(directory, path, stop.Token)
+                            return attached |> ok
+                        else
+                            return! connection.Task.WaitAsync(stop.Token)
+                    }
+
+                let read () =
+                    task {
+                        let! item = client.Read stop.Token
+                        return item |> Option.defaultWith (fun () -> failtest "connection ended") |> ok
+                    }
+
+                let reply id =
+                    task {
+                        let mutable found = false
+
+                        while not found do
+                            let! item = read ()
+                            found <- Response.requestId item = Some id
+                    }
+
+                for channel in [ "first"; "second" ] do
+                    let! sent = client.Send(Request.Channel("sub", ChannelRequest.Subscribe(Some channel)), stop.Token)
+                    sent |> ok
+
+                    for expected in
+                        [ Notification.Channel("sub", ChannelReply.Subscribed(Some(snapshot channel)))
+                          posted channel
+                          Notification.ChannelUpdated
+                              { snapshot channel with
+                                  title = "updated"
+                                  latest_seq = 1L }
+                          Notification.ChannelDeleted channel ] do
+                        let mutable actual = None
+
+                        while actual.IsNone do
+                            let! item = read ()
+
+                            match item with
+                            | Notification.Host _ -> ()
+                            | other -> actual <- Some other
+
+                        Expect.equal
+                            actual
+                            (Some expected)
+                            "snapshot precedes every handoff event in publication order"
+
+                for target in [ Some "missing"; None ] do
+                    let! sent = client.Send(Request.Channel("clear", ChannelRequest.Subscribe target), stop.Token)
+                    sent |> ok
+                    do! reply "clear"
+
+                    for channel in [ "first"; "second"; "missing" ] do
+                        transport.Publish(posted channel)
+
+                    let marker = Notification.StartupNotice(transport.Instance, 0, "cleared")
+                    transport.Publish marker
+                    let! next = read ()
+                    Expect.equal next marker "refusal and unsubscribe clear the connection subscription"
+
+                do! client.Close()
+            finally
+                finished.TrySetResult(Ok()) |> ignore
+                stop.Cancel()
+
+            let! _ = running.WaitAsync(TimeSpan.FromSeconds 5.)
+            return ()
+        })
 
 let tests =
     testList
         "socket input/integration"
-        [ testCaseTask "bounded NDJSON reports correlated errors and accepts the next request" (fun () ->
+        [ testCaseTask
+              "socket channel posts during snapshot handoff are delivered without holding the publication lock"
+              (fun () -> subscriptionHandoff true)
+          testCaseTask
+              "in-process channel posts during snapshot handoff are delivered without holding the publication lock"
+              (fun () -> subscriptionHandoff false)
+          testCaseTask "bounded NDJSON reports correlated errors and accepts the next request" (fun () ->
               withBackend 2 (fun root _ path _ _ ->
                   task {
                       use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
@@ -170,10 +331,11 @@ let tests =
 
                       let services: Services =
                           { model = fun _ -> failtest "Rename never invokes the model."
-                            tools = []
-                            planTools = []
-                            childTools = []
-                            writableChildTools = []
+                            toolSnapshot =
+                              { tools = []
+                                planTools = []
+                                childTools = []
+                                writableChildTools = [] }
                             stop = fun _ _ _ -> Task.FromResult(Ok())
                             liveTools = None
                             fileTracker = FileTracker()
@@ -192,9 +354,20 @@ let tests =
                                   snapshots =
                                       fun () ->
                                           try
+                                              use attempted = new ManualResetEventSlim()
+
+                                              let competing =
+                                                  Task.Run(fun () ->
+                                                      attempted.Set()
+                                                      transport.ReadPublication(fun () -> ()))
+
                                               Expect.isTrue
-                                                  (Monitor.IsEntered transport.PublicationGate)
-                                                  "snapshot acquisition shares the publication lock"
+                                                  (attempted.Wait(TimeSpan.FromSeconds 3.))
+                                                  "competing reader started"
+
+                                              Expect.isFalse
+                                                  (competing.Wait(TimeSpan.FromMilliseconds 50.))
+                                                  "snapshot acquisition excludes another publication reader"
 
                                               // Rename can commit while the snapshot holds its publication. Run it
                                               // on a dedicated thread so the blocked snapshot needs no pool work.
@@ -535,7 +708,7 @@ let tests =
 
                               let apply event =
                                   task {
-                                      let next, effects = (ClientTransition.update) event state
+                                      let next, effects = (ClientTransition.update 0L) event state
                                       state <- next
 
                                       for effect in effects do

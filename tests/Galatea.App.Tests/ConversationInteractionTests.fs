@@ -84,10 +84,12 @@ let private withConversationActionsWithPalette palette width height entries visi
             app |> Option.iter _.Invalidate()
 
         let setEntries entries =
-            update ((current ()).SetEntries entries)
+            app
+            |> Option.iter (fun ui -> ui.Post(fun () -> update ((current ()).SetEntries entries)))
 
         let setEntriesWithoutRedraw entries =
-            lock gate (fun () -> view <- view.SetEntries entries)
+            app
+            |> Option.iter (fun ui -> ui.Post(fun () -> lock gate (fun () -> view <- view.SetEntries entries)))
 
         let presentation = TestPresentation(width, height)
         let copies = ConcurrentQueue<string>()
@@ -110,19 +112,20 @@ let private withConversationActionsWithPalette palette width height entries visi
 
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
+        let read action =
+            let next, signals = ReaderInteraction.update action (current ())
+            update next
+
+            for signal in signals do
+                match signal with
+                | ReaderSignal.Copy text -> copies.Enqueue text
+                | ReaderSignal.Expand id -> expand id
+                | ReaderSignal.OpenLink target -> onLink target
+                | _ -> ()
+
         let root () =
             let conversation =
-                ConversationView.element
-                    "conversation"
-                    palette
-                    current
-                    update
-                    copies.Enqueue
-                    expand
-                    ignore
-                    onLink
-                    ignore
-                    ignore
+                ConversationView.element "conversation" palette (current ()) read ignore
                 |> Ui.region "conversation"
                 |> Ui.fill
 

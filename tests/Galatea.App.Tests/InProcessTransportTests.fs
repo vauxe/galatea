@@ -14,8 +14,7 @@ let private handlers snapshots failed =
     { request = fun request _ -> Task.FromResult(Notification.Accepted(Request.id request, "session", "input", 1L))
       failed = failed
       snapshots = fun () -> snapshots
-      stop = ignore
-      waitForCompletion = fun _ _ -> Task.FromResult(Ok()) }
+      stop = ignore }
 
 /// The problem code the host fault policy gives one handler outcome.
 let private codeOf (handle: Request -> CancellationToken -> Task<Result<Notification, string>>) =

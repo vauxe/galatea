@@ -13,9 +13,7 @@ module internal TerminalClientView =
           terminalLink: string option
           pulse: int
           dispatch: ClientAction -> unit
-          copy: string -> unit
-          currentReader: ReaderKey -> TranscriptState
-          prepareReader: ReaderKey -> TranscriptState -> unit
+
           nextCompanionDisplay: CellDisplay -> CellDisplay
           renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option }
 
@@ -223,43 +221,27 @@ module internal TerminalClientView =
         |> Ui.composerKey ComposerControl.Editor
         |> Ui.bind configureComposer
 
-    let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) backdropActive =
+    let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) =
         let dispatch = inputs.dispatch
-        let conversation = ClientState.conversation snapshot
         let readerKey = snapshot.readerKey
         let reader = snapshot.interaction.reader readerKey
-        let currentReader () = inputs.currentReader readerKey
 
-        let setReader value =
-            dispatch (ClientAction.SetReader(readerKey, value))
+        let read action =
+            dispatch (ClientAction.Reader(readerKey, action))
 
         let escape () = dispatch ClientAction.Escape
         let framePulse = inputs.pulse
-
-        let emptySigil =
-            if
-                not backdropActive
-                && (snapshot.panel
-                    |> Option.forall (fun panel ->
-                        TerminalLayout.panelSurface panel.name = PanelSurface.InlineShortcuts))
-                && snapshot.activeChannel.IsNone
-                && conversation.session.IsNone
-                && reader.Entries.IsEmpty
-            then
-                Some conversation.workdir
-            else
-                None
 
         let rewindScrub = RewindPanel.rewindScrub snapshot
 
         let spineTip =
             match ClientChrome.activity snapshot with
-            | Some(_, desc) when reader.Follow ->
+            | Some activity when reader.Follow ->
                 let glyph = ClientChrome.pulseGlyph framePulse
 
                 Some(
                     [ Ui.span ("  " + glyph + " ") (TerminalTheme.foreground inputs.palette.Accent)
-                      Ui.span desc (TerminalTheme.foreground inputs.palette.Muted) ]
+                      Ui.span activity.description (TerminalTheme.foreground inputs.palette.Muted) ]
                 )
             | _ -> None
 
@@ -267,17 +249,7 @@ module internal TerminalClientView =
             "conversation"
             inputs.palette
             reader
-            currentReader
-            setReader
-            inputs.copy
-            (fun id ->
-                if snapshot.activeChannel.IsNone then
-                    dispatch (ClientAction.ToggleDetails id))
-            (fun () ->
-                if snapshot.activeChannel.IsNone && conversation.cursor.IsSome then
-                    dispatch (ClientAction.LoadHistory(conversation.cursor, None)))
-            (fun target -> dispatch (ClientAction.OpenConversationLink(snapshot.selected, target)))
-            (fun () -> dispatch (ClientAction.FocusRegion FocusRegion.Composer))
+            read
             (fun bindings ->
                 TerminalKeys.configureNavigation bindings
 
@@ -292,15 +264,13 @@ module internal TerminalClientView =
                 bindings.Remove(KeyPress.Of Key.Space)
                 bindings.Remove(KeyPress.Of Key.Escape)
 
-                bindAction bindings KeyActionId.ConversationSelect (fun () ->
-                    setReader ((currentReader ()).ToggleKeyboardSelection()))
+                bindAction bindings KeyActionId.ConversationSelect (fun () -> read ReaderAction.ToggleSelection)
 
                 bindAction bindings KeyActionId.PanelDismiss escape
 
                 if reader.Selection.IsSome then
                     bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
-                        setReader ((currentReader ()).ClearSelection())))
-            emptySigil
+                        read ReaderAction.ClearSelection))
             spineTip
             rewindScrub
         |> Ui.inRegion FocusRegion.Conversation
@@ -326,7 +296,7 @@ module internal TerminalClientView =
                     Some(text.AsSpan(start, finish - start).TrimStart().ToString()))
 
         match ClientChrome.activity snapshot with
-        | Some(_, desc) ->
+        | Some activity ->
             match latestAssistantLine () with
             | Some line when
                 reader.Entries
@@ -334,7 +304,7 @@ module internal TerminalClientView =
                 |> Option.exists (fun e -> e.kind = TranscriptKind.AssistantMessage && e.state = ItemState.Streaming)
                 ->
                 Some(safe line, true)
-            | _ -> Some(safe desc, false)
+            | _ -> Some(safe activity.description, false)
         | None -> latestAssistantLine () |> Option.map (fun line -> safe line, true)
 
     let private stageDisplayAction (inputs: FrameInputs) stage =
@@ -522,7 +492,6 @@ module internal TerminalClientView =
                           ) ]
                     | _ -> [ Ui.layer screen ]
 
-
         [ yield! conversationLayers
 
           match frameOmni with
@@ -547,16 +516,11 @@ module internal TerminalClientView =
         let reader = snapshot.interaction.reader (snapshot.readerKey)
         let layout = ClientComposer.layout columns lines snapshot
 
-        let frameOmni = snapshot.interaction.omniPalette
-        let frameSlashCompletion = CommandSuggestions.slash snapshot
-
         let emptyLanding =
             snapshot.activeChannel.IsNone
             && reader.Entries.IsEmpty
             && (snapshot.panel
                 |> Option.forall (fun panel -> TerminalLayout.panelSurface panel.name = PanelSurface.InlineShortcuts))
-            && frameOmni.IsNone
-            && frameSlashCompletion.IsNone
             && not (ClientState.hasQuestions snapshot)
 
         let frost amount child =
@@ -586,7 +550,7 @@ module internal TerminalClientView =
                 else
                     landing
             else
-                conversationWidget inputs snapshot backdropActive
+                conversationWidget inputs snapshot
 
         let editorWidget = composerWidget inputs.palette inputs.pulse dispatch snapshot
 
@@ -609,7 +573,7 @@ module internal TerminalClientView =
             | _ -> None
 
         let drawerWidth = columns
-        let drawerLimit = TerminalLayout.sheetHeight (max 0 (lines - layout.headerRows))
+        let drawerLimit = TerminalLayout.sheetHeight lines
 
         let panelWidget (panel: ClientPanel) =
             let width =
@@ -626,16 +590,10 @@ module internal TerminalClientView =
                 | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
                 | PanelSurface.InlineShortcuts -> layout.shortcutRows
 
-            TerminalPanels.render
-                dispatch
-                inputs.palette
-                inputs.terminalLink
-                snapshot
-                panel
-                width
-                height
-                inputs.currentReader
-                inputs.prepareReader
+            TerminalPanels.prepare dispatch inputs.palette inputs.terminalLink snapshot panel width height
+
+        let preparedPanel = snapshot.panel |> Option.map panelWidget
+        let panelWidget (_panel: ClientPanel) = preparedPanel.Value.element
 
         let dockedGate =
             match snapshot.panel with
@@ -658,7 +616,7 @@ module internal TerminalClientView =
 
         let conversationRows =
             drawer
-            |> Option.map (fun (_, _, rows) -> max 0 (lines - layout.headerRows - rows))
+            |> Option.map (fun (_, _, rows) -> max 0 (lines - rows))
             |> Option.defaultValue effectiveWorkRows
 
         let conversationView =
@@ -684,9 +642,10 @@ module internal TerminalClientView =
                 (if backdropActive then Some chrome else None)
                 dispatch
 
-        overlays inputs snapshot columns lines layout cardSurface scrim panelWidget screen
+        overlays inputs snapshot columns lines layout cardSurface scrim panelWidget screen,
+        (preparedPanel |> Option.map _.readers |> Option.defaultValue Map.empty)
 
-    let render (inputs: FrameInputs) (snapshot: ClientSnapshot) =
+    let prepare (inputs: FrameInputs) (snapshot: ClientSnapshot) =
         let dispatch = inputs.dispatch
         let columns, lines = max 1 inputs.columns, max 1 inputs.lines
 
@@ -706,60 +665,73 @@ module internal TerminalClientView =
 
         let escape () = dispatch ClientAction.Escape
 
-        match snapshot.interaction.avatar with
-        | Some { uiHidden = true; display = stage } ->
-            Ui.layers
-                [ match backdrop with
-                  | Some(character, _) -> yield character
-                  | None ->
+        let layers, readers =
+            if snapshot.interaction.avatar |> Option.exists _.uiHidden then
+                [], Map.empty
+            else
+                agentLayers inputs snapshot columns lines backdrop.IsSome
+
+        let element =
+            match snapshot.interaction.avatar with
+            | Some { uiHidden = true; display = stage } ->
+                Ui.layers
+                    [ match backdrop with
+                      | Some(character, _) -> yield character
+                      | None ->
+                          yield
+                              Ui.empty
+                              |> Ui.focusable
+                              |> Ui.inRegion FocusRegion.Avatar
+                              |> Ui.key AvatarControl.Stage.key
+                              |> Ui.fill
+                              |> Ui.backdrop
                       yield
-                          Ui.empty
-                          |> Ui.focusable
-                          |> Ui.inRegion FocusRegion.Avatar
-                          |> Ui.key AvatarControl.Stage.key
-                          |> Ui.fill
-                          |> Ui.backdrop
-                  yield
-                      avatarHint inputs columns backdrop.IsSome stage snapshot
-                      |> Ui.fixedWidth columns
-                      |> Ui.frostedScrim inputs.palette.Scrim 0.72
-                      |> Ui.placed 0 (lines - 1)
-                      |> Ui.layer ]
-            |> Ui.bind (fun bindings ->
-                bindAction bindings KeyActionId.ToggleUiOverlay toggleUi
-                bindAction bindings KeyActionId.PanelDismiss escape
-
-                if backdrop.IsNone then
-                    let reset =
-                        match stage with
-                        | StageDisplay.Pmx _ ->
-                            AvatarView.ConfigureCameraKeys(bindings, ClientAction.Avatar >> dispatch)
-                            Some(fun () -> dispatch (ClientAction.Avatar AvatarAction.ResetCamera))
-                        | StageDisplay.Companion _ -> None
-
-                    TerminalKeys.configureStage
-                        bindings
-                        (fun () -> dispatch (stageDisplayAction inputs stage))
-                        (fun () -> dispatch (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor))
-                        reset)
-        | _ ->
-            Ui.layers
-                [ match backdrop with
-                  | Some(character, diagnostics) ->
-                      yield character
-                      yield! diagnostics |> Option.map Ui.layer |> Option.toList
-                  | None -> ()
-                  yield! agentLayers inputs snapshot columns lines backdrop.IsSome ]
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.configureNavigation bindings
-
-                if backdrop.IsSome then
+                          avatarHint inputs columns backdrop.IsSome stage snapshot
+                          |> Ui.fixedWidth columns
+                          |> Ui.frostedScrim inputs.palette.Scrim 0.72
+                          |> Ui.placed 0 (lines - 1)
+                          |> Ui.layer ]
+                |> Ui.bind (fun bindings ->
                     bindAction bindings KeyActionId.ToggleUiOverlay toggleUi
+                    bindAction bindings KeyActionId.PanelDismiss escape
 
-                if ClientState.panelFree snapshot && snapshot.channelReturn.IsSome then
-                    bindings.Bind("Alt+Left", fun () -> dispatch ClientAction.ReturnToChannel)
+                    if backdrop.IsNone then
+                        let reset =
+                            match stage with
+                            | StageDisplay.Pmx _ ->
+                                AvatarView.ConfigureCameraKeys(bindings, ClientAction.Avatar >> dispatch)
+                                Some(fun () -> dispatch (ClientAction.Avatar AvatarAction.ResetCamera))
+                            | StageDisplay.Companion _ -> None
 
-                bindAction bindings KeyActionId.OpenModelPicker (fun () -> dispatch ClientAction.OpenModelSettings)
-                bindAction bindings KeyActionId.OmniPalette (fun () -> dispatch ClientAction.ToggleOmniPalette)
-                bindAction bindings KeyActionId.PanelDismiss escape
-                bindAction bindings KeyActionId.ComposerInterrupt (fun () -> dispatch ClientAction.DismissOrInterrupt))
+                        TerminalKeys.configureStage
+                            bindings
+                            (fun () -> dispatch (stageDisplayAction inputs stage))
+                            (fun () -> dispatch (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor))
+                            reset)
+            | _ ->
+                Ui.layers
+                    [ match backdrop with
+                      | Some(character, diagnostics) ->
+                          yield character
+                          yield! diagnostics |> Option.map Ui.layer |> Option.toList
+                      | None -> ()
+                      yield! layers ]
+                |> Ui.bind (fun bindings ->
+                    TerminalKeys.configureNavigation bindings
+
+                    if backdrop.IsSome then
+                        bindAction bindings KeyActionId.ToggleUiOverlay toggleUi
+
+                    if ClientState.panelFree snapshot && snapshot.channelReturn.IsSome then
+                        bindings.Bind("Alt+Left", fun () -> dispatch ClientAction.ReturnToChannel)
+
+                    bindAction bindings KeyActionId.OpenModelPicker (fun () -> dispatch ClientAction.OpenModelSettings)
+                    bindAction bindings KeyActionId.OmniPalette (fun () -> dispatch ClientAction.ToggleOmniPalette)
+                    bindAction bindings KeyActionId.PanelDismiss escape
+
+                    bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
+                        dispatch ClientAction.DismissOrInterrupt))
+
+        { element = element; readers = readers }
+
+    let render inputs snapshot = (prepare inputs snapshot).element

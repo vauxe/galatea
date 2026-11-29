@@ -21,7 +21,7 @@ module McpToolAdapters =
     let private maximumMediaBytes = 20 * 1024 * 1024
 
     let internal credential auth =
-        try
+        BoundedIO.tryFile (fun () ->
             let token =
                 match auth with
                 | None -> None
@@ -41,11 +41,9 @@ module McpToolAdapters =
                 && Seq.forall (fun c -> c >= '!' && c <= '~') value
                 ->
                 Ok token
-            | _ -> Error "MCP credential must contain 1 to 16,384 visible ASCII characters."
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException
-        | :? System.Text.DecoderFallbackException -> Error "Cannot read the MCP credential file."
+            | _ -> Error "MCP credential must contain 1 to 16,384 visible ASCII characters.")
+        |> Result.mapError (fun _ -> "Cannot read the MCP credential file.")
+        |> Result.bind id
 
     let private limitError maximum =
         InvalidDataException $"MCP response exceeds the %d{maximum}-byte limit."
@@ -308,14 +306,21 @@ module McpToolAdapters =
 
         member _.Close() = close.Value
 
-    let private isConnectionFailure (failure: exn) =
+    let rec internal isConnectionFailure (failure: exn) =
         match failure with
         | :? ClientTransportClosedException
+        | :? System.Net.Sockets.SocketException
         | :? IOException -> true
-        | :? HttpRequestException as http ->
+        | :? HttpRequestException as http when
             http.StatusCode = Nullable HttpStatusCode.NotFound
             || not http.StatusCode.HasValue
-        | _ -> false
+            ->
+            true
+        | _ ->
+            (match failure with
+             | :? AggregateException as aggregate -> aggregate.InnerExceptions |> Seq.exists isConnectionFailure
+             | _ -> false)
+            || (failure.InnerException |> Option.ofObj |> Option.exists isConnectionFailure)
 
     let private failureReason maximum (failure: exn) =
         match failure.GetBaseException() with
@@ -424,7 +429,7 @@ module McpToolAdapters =
         (spec: ToolSpec)
         : ToolAdapter =
         { spec = spec
-          source = ToolAdapter.mcpSource options.prefix
+          source = ToolSource.External(options.prefix, "MCP (" + options.prefix + ")")
           kind = ToolKind.External
           inlineWait = fun _ -> TimeSpan.FromSeconds 30.
           target = fun _ _ -> Ok Target.Nothing
@@ -472,9 +477,7 @@ module McpToolAdapters =
                                 with failure ->
                                     cancellation.ThrowIfCancellationRequested()
 
-                                    if
-                                        isConnectionFailure failure || isConnectionFailure (failure.GetBaseException())
-                                    then
+                                    if isConnectionFailure failure then
                                         active |> Option.iter _.Retire()
 
                                     return Error(failureReason (responseLimit options.transport) failure)

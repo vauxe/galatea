@@ -61,7 +61,7 @@ module internal ChatDialect =
     let private add model images (rendering: Rendering) (message: Message) =
         match message.body with
         | MessageBody.Result(callId, reply) ->
-            let blocks = Blocks.ofReply model images message.session reply
+            let blocks = Blocks.ofReply images message.session reply
 
             let tool =
                 node
@@ -82,7 +82,7 @@ module internal ChatDialect =
         | MessageBody.Notice _ ->
             let flushed = flush rendering
 
-            match Blocks.ofInput model images message.session message.body with
+            match Blocks.ofInput images message.session message.body with
             | Some blocks ->
                 { flushed with
                     messages = userMessage blocks :: flushed.messages }
@@ -212,7 +212,8 @@ module internal ChatDialect =
 
     /// Stream state. Text lists hold fragments newest first.
     type State =
-        { turn: TurnAccumulator
+        { text: string list
+          reasoning: string list
           refusal: string list
           calls: Map<int, ToolParts>
           stop: string option
@@ -220,7 +221,8 @@ module internal ChatDialect =
           complete: AssistantTurn option }
 
     let initial =
-        { turn = TurnAccumulator.empty
+        { text = []
+          reasoning = []
           refusal = []
           calls = Map.empty
           stop = None
@@ -325,13 +327,6 @@ module internal ChatDialect =
                             (fun acc item -> acc |> Result.bind (fun calls -> toolFragment calls item))
                             (Ok state.calls)
 
-                    let turn =
-                        TurnContribution.Text(Option.toList visible, None)
-                        |> TurnAccumulator.add state.turn
-
-                    let turn =
-                        TurnAccumulator.add turn (TurnContribution.Reasoning(Option.toList reasoning, None))
-
                     let deltas =
                         [ yield!
                               visible
@@ -348,7 +343,8 @@ module internal ChatDialect =
 
                     return
                         { state with
-                            turn = turn
+                            text = Option.toList visible @ state.text
+                            reasoning = Option.toList reasoning @ state.reasoning
                             refusal = Option.toList refusal @ state.refusal
                             calls = calls
                             stop = finish },
@@ -387,8 +383,7 @@ module internal ChatDialect =
         | None, Some reason ->
             let joined values = values |> List.rev |> String.concat ""
 
-            let parts =
-                [ joined state.turn.parts; joined state.refusal ] |> List.filter ((<>) "")
+            let parts = [ joined state.text; joined state.refusal ] |> List.filter ((<>) "")
 
             let acc =
                 state.calls
@@ -410,8 +405,6 @@ module internal ChatDialect =
                     TurnAccumulator.empty
 
             let reasoning =
-                state.turn.summaries
-                |> List.tryHead
-                |> Option.map (fun _ -> joined state.turn.summaries)
+                state.reasoning |> List.tryHead |> Option.map (fun _ -> joined state.reasoning)
 
             Ok(turn model parts reasoning reason state.usage acc)

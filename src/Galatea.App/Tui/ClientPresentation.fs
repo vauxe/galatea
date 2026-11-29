@@ -201,7 +201,7 @@ module ClientPresentation =
     let private entryCache =
         ConditionalWeakTable<ClientItem, Lazy<TranscriptEntry> * Lazy<TranscriptEntry>>()
 
-    let private projectEntry (conversation: Conversation) (item: ClientItem) =
+    let private projectEntry (conversation: ConversationState) (item: ClientItem) =
         let collapsed, expanded =
             entryCache.GetValue(item, fun source -> lazy (createEntry false source), lazy (createEntry true source))
 
@@ -210,7 +210,7 @@ module ClientPresentation =
         else
             collapsed.Value
 
-    let private revealEntry (conversation: Conversation) =
+    let private revealEntry (conversation: ConversationState) =
         conversation.reveal
         |> Option.bind (fun target ->
             conversation.items
@@ -223,12 +223,13 @@ module ClientPresentation =
 
     let private orderedItems conversation = ConversationItems.ordered conversation
 
-    let private projectItems selected (project: ClientItem -> TranscriptEntry) (conversation: Conversation) =
+    let private projectItems selected (project: ClientItem -> TranscriptEntry) (conversation: ConversationState) =
         let revealed = revealEntry conversation
 
         let exploration (item: ClientItem) =
             item.kind = ItemKind.Tool
-            && (item.tool = Some "read" || item.tool = Some "skill")
+            && (item.toolIdentity = Some ToolIdentity.ReadFile
+                || item.toolIdentity = Some ToolIdentity.LoadSkill)
             && (item.state = ItemState.Complete || item.state = ItemState.Returned)
             && not (conversation.expanded.Contains item.id)
             && not (Set.contains item.id selected)
@@ -245,7 +246,10 @@ module ClientPresentation =
                 else
                     let items = first :: group
                     let entries = items |> List.map project
-                    let reads = items |> List.filter (fun item -> item.tool = Some "read")
+
+                    let reads =
+                        items
+                        |> List.filter (fun item -> item.toolIdentity = Some ToolIdentity.ReadFile)
 
                     let files =
                         reads
@@ -290,7 +294,7 @@ module ClientPresentation =
 
         orderedItems conversation |> collect []
 
-    let private projectLabelEntries selected (conversation: Conversation) =
+    let private projectLabelEntries selected (conversation: ConversationState) =
         projectItems
             selected
             (fun item ->
@@ -319,7 +323,7 @@ module ClientPresentation =
     let private cursorIsValid
         (lookup: string -> TranscriptEntry option)
         (lookupSummary: string -> TranscriptEntry option)
-        (conversation: Conversation)
+        (conversation: ConversationState)
         (position: TranscriptPosition)
         =
         match position with
@@ -336,7 +340,11 @@ module ClientPresentation =
             length
             |> Option.exists (fun value -> source.offset >= 0 && source.offset <= value)
 
-    let private projectReader (prior: Conversation option) (conversation: Conversation) (before: TranscriptState) =
+    let private projectReader
+        (prior: ConversationState option)
+        (conversation: ConversationState)
+        (before: TranscriptState)
+        =
         // Capture only projection inputs, not the client snapshot
         // containing the previous reader and its pending projection.
         let selected = before.SelectedEntryIds
@@ -416,7 +424,7 @@ module ClientPresentation =
         previous
         (state: ClientSnapshot)
         (readers: Map<ReaderKey, TranscriptState>)
-        (target, conversation: Conversation)
+        (target, conversation: ConversationState)
         =
         let before =
             readers.TryFind(ReaderKey.Conversation target)

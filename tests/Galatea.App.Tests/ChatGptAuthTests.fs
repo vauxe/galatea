@@ -105,7 +105,93 @@ let private unitTests =
         "ChatGPT authentication"
         [ testList
               "unit"
-              [ testCase "command validation returns refusals before authentication starts"
+              [ testCaseTask "OAuth transport failures distinguish unsent and uncertain rotating grants"
+                <| fun () ->
+                    task {
+                        for sent in [ false; true ] do
+                            use handler =
+                                { new HttpMessageHandler() with
+                                    override _.SendAsync(request, _) =
+                                        task {
+                                            if sent && not (isNull request.Content) then
+                                                do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+
+                                            return
+                                                raise (
+                                                    Net.Sockets.SocketException(
+                                                        int Net.Sockets.SocketError.ConnectionReset
+                                                    )
+                                                )
+                                        } }
+
+                            use client = new HttpClient(handler)
+
+                            let! outcome =
+                                ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
+
+                            match sent, outcome with
+                            | false, ChatGptOAuth.NotSent _
+                            | true, ChatGptOAuth.Uncertain _ -> ()
+                            | _ -> failtestf "Unexpected grant classification: %A" outcome
+
+                            let! discovery =
+                                ChatGptOAuth.getJsonUsing
+                                    client
+                                    []
+                                    None
+                                    "https://example.test/keys"
+                                    CancellationToken.None
+
+                            Expect.isError discovery "discovery transport failure is a Result"
+                    }
+
+                testCaseTask "OAuth response read failures leave a rotating grant uncertain"
+                <| fun () ->
+                    task {
+                        use handler =
+                            { new HttpMessageHandler() with
+                                override _.SendAsync(request, _) =
+                                    task {
+                                        do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+
+                                        let content =
+                                            { new HttpContent() with
+                                                override _.SerializeToStreamAsync(_, _) =
+                                                    Task.FromException(IOException "read failed")
+
+                                                override _.TryComputeLength(length) =
+                                                    length <- 0L
+                                                    false }
+
+                                        return new HttpResponseMessage(HttpStatusCode.OK, Content = content)
+                                    } }
+
+                        use client = new HttpClient(handler)
+
+                        let! outcome =
+                            ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
+
+                        match outcome with
+                        | ChatGptOAuth.Uncertain error ->
+                            Expect.isFalse (error.message.Contains "secret") "no credential disclosure"
+                        | other -> failtestf "Expected uncertain grant, got %A" other
+                    }
+
+                testCaseTask "unsafe ChatGPT lock files return an authorization refusal"
+                <| fun () ->
+                    withFileAsync (fun path ->
+                        task {
+                            ChatGptCredentials.write path (registration (DateTimeOffset.UtcNow.AddHours 1.))
+
+                            let source =
+                                createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
+
+                            File.CreateSymbolicLink(path + ".lock", path) |> ignore
+                            let! result = source.authorize CancellationToken.None
+                            Expect.isError result "credential boundary failure is returned"
+                        })
+
+                testCase "command validation returns refusals before authentication starts"
                 <| fun () ->
                     Expect.equal
                         (AuthCommands.run "unknown" None)
@@ -422,6 +508,76 @@ let private unitTests =
                                 })
 
                     }
+                testCaseTask "uncertain HTTP refresh statuses preserve the rotating-token safety marker"
+                <| fun () ->
+                    task {
+                        for status in
+                            [ HttpStatusCode.RequestTimeout
+                              HttpStatusCode.TooManyRequests
+                              HttpStatusCode.InternalServerError
+                              HttpStatusCode.ServiceUnavailable
+                              HttpStatusCode.BadRequest
+                              HttpStatusCode.Unauthorized
+                              HttpStatusCode.Forbidden ] do
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        ChatGptCredentials.write
+                                            path
+                                            (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
+
+                                        use handler =
+                                            { new HttpMessageHandler() with
+                                                override _.SendAsync(request, _) =
+                                                    task {
+                                                        do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+
+                                                        return
+                                                            new HttpResponseMessage(
+                                                                status,
+                                                                Content =
+                                                                    new StringContent("{\"error\":\"invalid_grant\"}")
+                                                            )
+                                                    } }
+
+                                        use client = new HttpClient(handler)
+                                        let mutable attempts = 0
+
+                                        let refresh _ _ token =
+                                            task {
+                                                attempts <- attempts + 1
+
+                                                match!
+                                                    ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] token
+                                                with
+                                                | ChatGptOAuth.Uncertain error ->
+                                                    return ChatGptAuth.Uncertain(error, None)
+                                                | ChatGptOAuth.Rejected(error, code) ->
+                                                    return ChatGptAuth.Rejected(error, code)
+                                                | other -> return failtestf "Unexpected grant: %A" other
+                                            }
+
+                                        let source = createSourceWith refresh path |> Option.get
+                                        let! authorization = source.authorize CancellationToken.None
+                                        Expect.isError authorization "failed refresh returns an error"
+
+                                        let uncertain =
+                                            status = HttpStatusCode.RequestTimeout
+                                            || status = HttpStatusCode.TooManyRequests
+                                            || int status >= 500
+
+                                        Expect.equal
+                                            (File.Exists(path + ".refreshing"))
+                                            uncertain
+                                            "only uncertain grants retain the safety fence"
+
+                                        if uncertain then
+                                            let! second = source.authorize CancellationToken.None
+                                            Expect.isError second "a possibly consumed refresh token cannot be reused"
+                                            Expect.equal attempts 1 "safety marker prevents a second grant"
+                                    })
+                    }
+
                 testCaseTask "temporary refresh refusal preserves credentials and allows an explicit retry"
                 <| fun () ->
                     task {

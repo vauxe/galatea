@@ -44,7 +44,7 @@ Key storage operations and invariants:
   - `ObserveSummaries` returns metadata ordered by indexed activity time (falling back to creation time for empty Sessions), including unfinished tasks read together and a preview from the first user input on the current branch or queue. The Session stores the attached preview pointer. Each attached message carries its branch pointer so a rewind can restore the preview directly. Handshakes and status queries request open Sessions only; listings can include closed Sessions.
   - `ObserveActive` reads metadata plus the active path from the latest `Summary` onward (including queued input) for context estimates. Live publication uses a prepared or last-known instruction length until the host builds a model request. An uncached Session uses its own instructions for this estimate.
   - `HasUnfinishedTasks`, `DirectChildren`, and `Descendants` use dedicated indexes.
-- **Indexing and classification**: Each insert indexes visible body text from `Transcript.formatBody` in the same transaction. Attaching a queued message makes its index row searchable, and subtree deletion removes its index rows atomically. Message `kind` classification lets queries pick previews and summaries without decoding full transcripts.
+- **Indexing and classification**: Each insert indexes visible body text from `Transcript.formatBody` in the same transaction. Searches can filter `messages.queued = 0` for attached messages. Subtree deletion removes its index rows atomically. Message `kind` classification lets queries pick previews and summaries without decoding full transcripts.
 - **Branching and linkage**: Rewind accepts an attached message belonging to the target Session, or an empty head. It updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag.
 - **Session files and deletion**: Files live under `<data>/agent/sessions/<id>/` in `tasks/<task>.out`, `results/`, and `files/`. Deletion commits descendant rows before ancestor rows in one transaction. The host then removes directories outside its scheduling lock. The affected Session IDs remain reserved until directory cleanup finishes.
 
@@ -84,13 +84,13 @@ Top consumers highlight individual tool results, MCP schema groups by mount pref
 When estimated input plus reserved output reaches `contextWindow`, the host tries microcompaction first without calling the model:
 
 1. Keep the last six messages untouched and locate the most recent finished tool result larger than 1,000 characters before them.
-2. Build a candidate that replaces oversized finished results through that cutoff with placeholders naming their exact result `message_id` for [`session_history`](#session-history). The placeholders keep message IDs, parents, and call IDs. When choosing a cutoff, the newest successful named Skill load per name up to 8,192 characters stays verbatim while earlier copies of the same Skill remain eligible for clearing; an already-pinned prefix preserves its prior decisions.
+2. Build a candidate that replaces oversized finished results through that cutoff with placeholders that query the exact result by `messages.id` with [`session_history`](#session-history). The placeholders keep message IDs, parents, and call IDs. When choosing a cutoff, the newest successful named Skill load per name up to 8,192 characters stays verbatim while earlier copies of the same Skill remain eligible for clearing; an already-pinned prefix preserves its prior decisions.
 3. Estimate the candidate from its built contents. Pin the cutoff only when the estimate plus reserved output is strictly below 80% of `contextWindow`. A rejected candidate can be used in the full-compaction request without changing the pinned view.
 4. Reuse the pinned cutoff on subsequent steps. A summary, rewind, or close clears the cutoff. SQLite retains the original results.
 
 ### Full compaction
 
-Full compaction requests a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections, asking the model to keep exact file paths, identifiers, commands, and key snippets and to reply with text only. The host accepts only a natural completion with nonblank text and no tool calls, suppresses live summary deltas, charges usage for every returned attempt (including discarded fallbacks), and never executes tools or hooks during compaction. On success it appends up to 10 unique recent paths from the path targets reported by tool adapters, deterministically appends budgeted verbatim excerpts for the newest completed exchange (retaining image and saved-text references) and the latest distinct named Skill loads across the attached branch (falling back to saved relative paths or `session_history` `active_branch_only=true` lookup hints on overflow), inserts the `Summary` before any trailing inputs, and copies those trailing inputs after it in order.
+Full compaction requests a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections, asking the model to keep exact file paths, identifiers, commands, and key snippets and to reply with text only. The host accepts only a natural completion with nonblank text and no tool calls, suppresses live summary deltas, charges usage for every returned attempt (including discarded fallbacks), and never executes tools or hooks during compaction. On success it appends up to 10 unique recent paths from the path targets reported by tool adapters, deterministically appends budgeted verbatim excerpts for the newest completed exchange (retaining image and saved-text references) and the latest distinct named Skill loads across the attached branch (falling back to saved relative paths or SQL lookup hints for the active branch on overflow), inserts the `Summary` before any trailing inputs, and copies those trailing inputs after it in order.
 
 Proactive compaction and reactive `ContextLimit` recovery run a lean tool-free summary request over the active or failed messages and retry up to twice on unstarted `ContextLimit` errors: first by microcompacting older results if possible, otherwise by dropping the oldest half of the path (skipping any leading orphaned tool results) as long as original messages remain to remove. An assistant-led suffix receives a synthetic harness input before it so the Messages provider receives a user message first. If a normal step hits `ContextLimit` before generation starts, the host compacts once and retries the normal step once.
 
@@ -151,7 +151,7 @@ Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, 
 |---|---|
 | `Read` | `read`, `web_fetch` |
 | `Edit` | `edit`, `write` |
-| `Shell` | `shell` in the [OS sandbox](execution.md#workspace-write-sandbox), with an offline or network-enabled command target |
+| `Shell` | `shell` with an offline sandbox, network-enabled sandbox, or (root-only, when enabled) unsandboxed host command target |
 | `Agent` | `agent`, `agent_send` |
 | `Harness` | `task_stop`, `ask_user`, [`session_history`](#session-history), `skill`, `channel_send`, `channel_read` |
 | `External` | MCP tools |
@@ -162,7 +162,7 @@ Rules live only in user and host configuration—never in project files—and ta
 
 - **Path patterns**: `*` matches within one path segment and `**` crosses segments. `//` anchors an absolute path, `~/` anchors the home directory, and other patterns resolve relative to the working directory.
 - **Command patterns**: `*` matches any text. Unquoted `&&`, `||`, `&`, `;`, `|`, and newlines split compound commands; redirections stay with their command.
-- **Allow-rule eligibility**: Every command part must match. Calls are ineligible for allow rules or suggestions if they contain unclosed quotes, trailing escapes, quoted newlines, unescaped `$` expansions, ANSI-C quoting (`$'...'`), backticks, unquoted grouping delimiters, process substitutions (`<(` or `>(`), here-documents, here-strings (`<<<`), file redirections, or shell compound keywords (`!`, `if`, `for`, `while`, etc.). Descriptor duplications (`2>&1`, `>&2`, `<&0`) remain eligible.
+- **Allow-rule eligibility**: Shell allow rules apply only to offline and network-enabled sandbox targets. Every command part must match. Calls are ineligible for allow rules or suggestions if they contain unclosed quotes, trailing escapes, quoted newlines, unescaped `$` expansions, ANSI-C quoting (`$'...'`), backticks, unquoted grouping delimiters, process substitutions (`<(` or `>(`), here-documents, here-strings (`<<<`), file redirections, or shell compound keywords (`!`, `if`, `for`, `while`, etc.). Descriptor duplications (`2>&1`, `>&2`, `<&0`) remain eligible.
 - **Deny and ask matching**: May match any part (including normalized command words and arguments after quote removal, escape processing, and skipping leading assignments or redirections). Dollar syntax outside literal quotes, unrecognized assignment prefixes, groups, here-documents, and substitutions make the call opaque. An opaque call is treated as a possible match for any command-specific deny or ask rule. The rule still follows the mode order below.
 
 URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://` or `https://` prefix. Without a port they match the scheme's standard port. A `*.example.com` pattern matches subdomains of `example.com`. Rule matching canonicalizes IDN hosts and IP addresses and collapses repeated slashes in paths. Always allow proposes a rule for the scheme, host, and port. Auto reviews the URL, including its path and query.
@@ -172,7 +172,7 @@ URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://`
 `Permissions.decide` checks in order:
 
 1. Matching deny rule denies the call in every mode.
-2. In `Plan`, edits and network-enabled shell calls are denied. External tools always require approval.
+2. In `Plan`, edits and shell targets outside the offline sandbox are denied. External tools always require approval.
 3. `Bypass` allows the call.
 4. Matching ask rule prompts the user, except for `ask_user`.
 5. Matching allow rule allows the call.
@@ -185,15 +185,15 @@ URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://`
 | `Plan` | Allow in-scope reads, offline read-only shell, and agent and harness calls. Prompt for other calls. |
 | `Bypass` | Allow all calls that pass deny rules and the tool's own boundary. |
 
-In-scope reads include the workspace, Session storage, and workspace memory. Workspace edits exclude application data and Git hooks. Network-enabled shell commands and MCP calls are outside the automatic scope.
+In-scope reads include the workspace, Session storage, and workspace memory. Workspace edits exclude application data and Git hooks. Network-enabled shell commands, unsandboxed shell commands, and MCP calls are outside the automatic scope.
 
 Plan Sessions expose a read-only tool catalog, refuse writable child delegation, and offer only one-time approval for external-tool prompts. A Session must finish or stop its current turn before switching to Plan, and mode changes refresh the cached instruction prefix. Background work already running keeps its original permissions, while background delegation re-checks the current mode before starting or messaging a writable child.
 
 Asked calls record the reviewed working directory in `WaitingForPermission` and publish `Event.PermissionRequested`. Approval requires that directory to match. The resumed turn receives the settled outcome as the original call's result.
 
-In `Auto` mode, App resolves the configured classifier binding for each review, falling back to the Session model. The classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
+In `Auto` mode, App resolves the configured classifier binding for each review, falling back to the Session model. The classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network or runs unsandboxed as the host user. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
 
-For "always allow" answers, `Permissions.suggest` generates a URL rule as described above, an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for ineligible commands or targets containing `*`.
+For "always allow" answers, `Permissions.suggest` generates a URL rule as described above, an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for unsandboxed targets, ineligible commands or targets containing `*`.
 
 ## Delegation
 
@@ -201,7 +201,7 @@ For "always allow" answers, `Permissions.suggest` generates a URL rule as descri
 
 A root or writable child can pass `workdir` as an absolute path or a path relative to its own directory. It must name an existing strict descendant. Galatea resolves the parent directory, rejects symbolic links in the delegated path, and refuses paths in the application data directory or in a `.git` directory. The child keeps its canonical binding across follow-ups and restart. It can also use `edit`, `write`, and an offline workspace-write `shell`. File write targets must stay inside that binding and outside protected paths in every permission mode. [Execution](execution.md#workspace-write-sandbox) defines the kernel shell boundary.
 
-Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Galatea offers `web_fetch`, MCP, network-enabled `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. A read-only child can delegate read-only work, and an omitted `workdir` always creates a read-only child. The maximum depth is 3.
+Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Galatea offers `web_fetch`, MCP, network-enabled and unsandboxed `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. A read-only child can delegate read-only work, and an omitted `workdir` always creates a read-only child. The maximum depth is 3.
 
 The caller prepares independent copies, for example with `git clone --shared`, and owns review, integration, and cleanup. Use distinct, independently writable copies for parallel work.
 
@@ -211,24 +211,27 @@ The child runs in the background. When its initial loop finishes, its final assi
 
 ## Session history
 
-`session_history` is a read-only built-in that inspects any Session in the host's SQLite store. It runs in parallel with other `Harness` calls and is allowed by default in every mode (unless overridden by an ask or deny rule).
+`session_history` accepts `{"sql":"SELECT ..."}` and runs one read-only SQLite statement against the [store tables](#store): `sessions`, `messages`, `messages_fts`, and `tasks`. Bindings `$session_id` and `$workdir` hold the calling Session's ID and working directory. A query can read across Sessions. The tool is allowed by default in every mode and honors explicit ask and deny rules.
 
-| `action` | behavior and limits |
-|---|---|
-| `list` | Lists Sessions newest activity first. Filters: `roots_only`, `since`/`until` (activity time), `workdir` (including descendants, relative to caller), `query` (ID, title, directory, or first-user preview), `include_closed` (default `true`). Limit: default 20, max 100. |
-| `search` | Finds a required nonblank literal substring in visible message bodies across Sessions, newest first. Accepts `list` scope filters plus message filters. Returns Session/message IDs, timestamp, title, directory, and centered snippet. Limit: default 20, max 50. |
-| `inspect` | Defaults to calling Session (override with `session_id`). Shows state, binding, spend, budget, context estimate, message/summary counts, up to 100 indented descendants, and up to 50 tasks (unfinished first, then newest completed) with state, arguments, timestamps, and output paths. |
-| `read` | Defaults to calling Session (override with `session_id`). Reads attached messages in arrival order (or conversation order with `active_branch_only`). `compact` flattens previews to 240 UTF-16 code units per part/argument/outcome with exact-read hints. `message_id` anchors a window (`around`: 0–50 messages each side, no message filters allowed). Without an anchor, `query` filters whole messages. |
+Each query uses a private read snapshot. At most two queries run per Store, with a two-second deadline that includes waiting for a reader. SQL is limited to 16,384 UTF-8 bytes. SQLite limits individual strings, BLOBs and encoded rows to 32 MiB. The single inline JSON result contains `columns`, `rows` (arrays of numbers, strings or nulls), and `truncated`. It holds up to 200 complete rows and fits `HostConfig.inlineChars` (default 30,000 UTF-16 code units), including JSON syntax. Narrow the projection or use `substr` when a large value prevents even the first row from fitting. BLOB results are refused.
 
-Both `search` and `read` match literal text with `OrdinalIgnoreCase`, using the FTS5 trigram index for queries of at least 3 Unicode scalars and a filtered sequence scan for shorter queries or NUL characters. Message filters for `search` and `read` are:
+Use FTS5 `MATCH` for trigram searches of rendered message text. Use `contains_ci(text, literal)` for short or exact .NET ordinal case-insensitive substrings. The `text REGEXP pattern` operator uses culture-invariant, non-backtracking .NET regex with a 512-character pattern limit and a 100 ms match timeout. Both functions return null for null arguments. Use scalar JSON functions on stored values, such as `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage. The table allowlist excludes table-valued functions such as `json_each`. Stored message bodies remain available across summaries and microcompaction.
 
-- `kinds`: nonempty array of distinct kinds from `user`, `assistant`, `result`, `summary`, `notice`, `agent`, `task`, `harness`.
-- `errors_only`: failed, denied, and unknown tool results.
-- `since`, `until`: inclusive ISO-8601 timestamps with explicit offset or `Z` on message creation time.
+```sql
+SELECT id, kind FROM messages
+WHERE session_id = $session_id AND queued = 0 ORDER BY seq DESC LIMIT 20;
 
-Reads number lines from 1 (`offset` starts at 1). Full reads default to 200 lines (max 500); compact reads fill the available character budget unless a smaller limit is requested. Search and read include pre-compaction messages and original stored tool results cleared by microcompaction; saved outputs and images show file references and stored previews.
+SELECT m.id, m.session_id FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
+WHERE messages_fts MATCH '"timeout" OR "retry"' LIMIT 20;
 
-All responses stay inline within `HostConfig.inlineChars` (default 30,000 characters) without creating saved files, reporting truncation or continuation offsets when cut short. Invalid arguments or missing IDs return tool failures.
+WITH RECURSIVE branch(id) AS (
+  SELECT head_id FROM sessions WHERE id = $session_id
+  UNION ALL SELECT m.parent_id FROM messages m JOIN branch b ON m.id = b.id
+)
+SELECT m.id, m.kind FROM branch b JOIN messages m ON m.id = b.id ORDER BY m.seq DESC;
+
+SELECT session_id, count(*) AS unfinished FROM tasks WHERE done = 0 GROUP BY session_id;
+```
 
 ## Questions
 
@@ -245,13 +248,12 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 | field | default | meaning |
 |---|---|---|
 | `model` | — | Resolves a `ModelAdapter` for a Session's settings. |
-| `tools` | — | External tool adapters. Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`. |
-| `planTools` | Read adapters from `tools` | Root adapters for Plan. The Host excludes Edit adapters. The App supplies the read-only shell adapter. |
+| `toolSnapshot` | `ToolSnapshot.defaults tools` | Supplies the current `ToolSnapshot` (`tools`, `planTools`, `childTools`, `writableChildTools`). Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`, and excludes Edit adapters in Plan. |
+| `retainedResult`, `retentionHeading` | none; `"Pinned tool results:"` | Identifies tool calls whose results stay pinned across compaction and names the retention section. |
 | `instructions` | empty | Builds the instruction prefix for a Session. |
-| `childTools` | Read adapters | Supplies adapters for a child sharing its parent's directory. |
-| `writableChildTools` | empty | Supplies adapters for a child with its own writable directory. |
 | `childDirectory` | refuse | Resolves and validates an explicit child directory. |
 | `stop` | no-op | Accepts a completed root turn or returns feedback for another step. |
+| `allowUnsandboxed` | `true` | Supplies the current `permissions.allow_unsandboxed` switch at admission and launch. |
 | `rules` | none | Supplies current permission rules on each decision. |
 | `permissionScope` | `Ok` (no extra protected or readable paths) | `Galatea.App` overrides this to protect application data and `<workdir>/.git/hooks` and grant read access to the workspace memory directory. |
 | `classifier` | none | `Auto` mode classifier; without one, `Auto` asks. |

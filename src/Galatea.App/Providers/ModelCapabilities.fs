@@ -17,11 +17,7 @@ module internal ModelCapabilities =
             |> Seq.map (fun model ->
                 let name = model.GetProperty("slug").GetString() |> nonNull
 
-                let image =
-                    model.GetProperty("input_modalities").EnumerateArray()
-                    |> Seq.exists (fun modality -> modality.GetString() = "image")
-
-                name, (image, model.GetProperty("supports_image_detail_original").GetBoolean()))
+                name, model.GetProperty("supports_image_detail_original").GetBoolean())
             |> Map.ofSeq
 
     let private usesCatalog =
@@ -31,17 +27,8 @@ module internal ModelCapabilities =
         | ProviderKind.OpenAiCompat -> true
         | _ -> false
 
-    let image (configuration: ProviderConfiguration) model =
-        let acceptsImages, supportsOriginal =
-            if
-                configuration.baseUrl.TrimEnd('/') = "https://api.openai.com/v1"
-                && usesCatalog configuration.kind
-            then
-                Map.tryFind model catalog.Value |> Option.defaultValue (true, false)
-            else
-                true, false
-
-        acceptsImages,
-        acceptsImages
+    let supportsOriginalDetail (configuration: ProviderConfiguration) model =
+        configuration.baseUrl.TrimEnd('/') = "https://api.openai.com/v1"
+        && usesCatalog configuration.kind
         && ProviderKinds.dialect configuration.kind = ProviderDialect.Responses
-        && supportsOriginal
+        && (Map.tryFind model catalog.Value |> Option.defaultValue false)

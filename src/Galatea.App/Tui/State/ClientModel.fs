@@ -113,7 +113,7 @@ type ModelPickerDestination =
 [<RequireQualifiedAccess>]
 type ExternalEditTarget =
     | Composer of EditorKey
-    | Panel of scope: obj * field: PanelField
+    | Panel of scope: PanelId * field: PanelField
 
 [<RequireQualifiedAccess>]
 type ModelPickerAction =
@@ -327,7 +327,7 @@ module PanelState =
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
-    { scope: obj
+    { scope: PanelId
       listSelections: Map<PanelListKey, string>
       view: UiViewState
       editors: Map<PanelField, TextEditor>
@@ -379,8 +379,8 @@ type ClientPanel =
         |> Option.defaultValue Map.empty
 
 module ClientPanel =
-    let create owner state =
-        { scope = obj ()
+    let create scope owner state =
+        { scope = scope
           listSelections = Map.empty
           view = UiViewState.Empty
           editors = Map.empty
@@ -541,7 +541,7 @@ type RequestContext =
 type PendingRequest =
     {
         target: string
-        panelScope: obj option
+        panelScope: PanelId option
         context: RequestContext
         /// Latest request for this operation and source; older receipts still retire independently.
         current: bool
@@ -625,17 +625,32 @@ module DraftSetup =
           tools = None
           permissionMode = None }
 
-/// Focus and reading state are client values, independent of rendered controls.
+type ConversationOptions =
+    { provider: BindingChoice
+      model: BindingChoice
+      effort: BindingChoice }
+
+type DraftConversation =
+    { setup: DraftSetup
+      options: ConversationOptions }
+
+type BoundConversation =
+    { session: string
+      options: ConversationOptions
+      permissionMode: SessionPermissionMode option }
+
+[<RequireQualifiedAccess>]
 type Conversation =
-    { session: string option
+    | Draft of DraftConversation
+    | Bound of BoundConversation
+
+/// Focus and reading state are client values, independent of rendered controls.
+type ConversationState =
+    { binding: Conversation
       previousPermissionMode: SessionPermissionMode option
       workdir: string
       gitBranchCache: (string * string option * string option) option
       gitBranchRequest: (string * string * string option) option
-      setup: DraftSetup
-      providerChoice: BindingChoice
-      modelChoice: BindingChoice
-      effortChoice: BindingChoice
       items: Map<string, ClientItem>
       displayOrder: ImmutableList<string>
       cursor: string option
@@ -655,9 +670,77 @@ type Conversation =
       attachments: PendingAttachment list
       capabilities: CapabilityView option }
 
+    member this.session =
+        match this.binding with
+        | Conversation.Draft _ -> None
+        | Conversation.Bound bound -> Some bound.session
+
+    member this.setup =
+        match this.binding with
+        | Conversation.Draft draft -> draft.setup
+        | Conversation.Bound bound ->
+            { DraftSetup.empty with
+                permissionMode = bound.permissionMode }
+
+    member this.options =
+        match this.binding with
+        | Conversation.Draft draft -> draft.options
+        | Conversation.Bound bound -> bound.options
+
+    member this.providerChoice = this.options.provider
+    member this.modelChoice = this.options.model
+    member this.effortChoice = this.options.effort
     member this.provider = this.providerChoice.value
     member this.model = this.modelChoice.value
     member this.effort = this.effortChoice.value
+
+module ConversationState =
+    let private options change (view: ConversationState) =
+        { view with
+            binding =
+                match view.binding with
+                | Conversation.Draft draft ->
+                    Conversation.Draft
+                        { draft with
+                            options = change draft.options }
+                | Conversation.Bound bound ->
+                    Conversation.Bound
+                        { bound with
+                            options = change bound.options } }
+
+    let providerChoice value =
+        options (fun options -> { options with provider = value })
+
+    let modelChoice value =
+        options (fun options -> { options with model = value })
+
+    let effortChoice value =
+        options (fun options -> { options with effort = value })
+
+    let setup value (view: ConversationState) =
+        { view with
+            binding =
+                match view.binding with
+                | Conversation.Draft draft -> Conversation.Draft { draft with setup = value }
+                | Conversation.Bound bound ->
+                    Conversation.Bound
+                        { bound with
+                            permissionMode = value.permissionMode } }
+
+    let unbind (view: ConversationState) =
+        { view with
+            binding =
+                Conversation.Draft
+                    { setup = view.setup
+                      options = view.options } }
+
+    let bind session (view: ConversationState) =
+        { view with
+            binding =
+                Conversation.Bound
+                    { session = session
+                      options = view.options
+                      permissionMode = view.setup.permissionMode } }
 
 /// Record revisions determine freshness; first presentation determines live order.
 module ConversationItems =
@@ -679,7 +762,7 @@ module ConversationItems =
         collect existing incoming []
 
     /// New historical records can fill gaps without reordering already shown items.
-    let ordered (view: Conversation) =
+    let ordered (view: ConversationState) =
         let existing = view.displayOrder |> Seq.choose view.items.TryFind |> List.ofSeq
 
         if existing.Length = view.items.Count then
@@ -695,7 +778,7 @@ module ConversationItems =
 
             merge existing incoming
 
-    let put (item: ClientItem) (view: Conversation) =
+    let put (item: ClientItem) (view: ConversationState) =
         let order =
             if view.items.ContainsKey item.id then
                 view.displayOrder
@@ -710,19 +793,19 @@ module ConversationItems =
             items = items
             displayOrder = order }
 
-    let remove ids (view: Conversation) =
+    let remove ids (view: ConversationState) =
         { view with
             items = view.items |> Map.filter (fun id _ -> not (Set.contains id ids))
             displayOrder = view.displayOrder.RemoveAll(fun id -> Set.contains id ids) }
 
     /// Merge a whole page once; existing display slots never move.
-    let mergeHistory items (view: Conversation) =
+    let mergeHistory items (view: ConversationState) =
         let updated = { view with items = items }
 
         { updated with
             displayOrder = ordered updated |> Seq.map _.id |> ImmutableList.CreateRange }
 
-    let rename oldId newId (view: Conversation) =
+    let rename oldId newId (view: ConversationState) =
         match view.items.TryFind oldId with
         | None -> view
         | Some item ->
@@ -743,77 +826,43 @@ type ClientFocus =
 
     member this.composerControl = this.key |> Option.bind ComposerControl.tryOfKey
 
+[<RequireQualifiedAccess>]
+type FocusIntent =
+    | Unchanged
+    | PanelOpened of PanelKind
+    | Return of ClientFocus * preserveScroll: bool
+    | Composer
+    | ComposerMode
+    | OmniOpened
+    | OmniClosed
+    | StageVisibility of hidden: bool
+
 type SearchReturn =
     { target: string
       bookmark: TranscriptBookmark
       expanded: Set<string> }
 
-[<RequireQualifiedAccess>]
 type FocusReturn =
-    | Surface of ClientFocus
-    | Omni of ClientFocus
-    | AvatarOverlay of ClientFocus
-    | Search of SearchReturn
+    { surface: ClientFocus option
+      omni: ClientFocus option
+      avatarOverlay: ClientFocus option
+      search: SearchReturn option }
 
 module FocusReturns =
-    let surface =
-        List.tryPick (function
-            | FocusReturn.Surface focus -> Some focus
-            | _ -> None)
+    let empty =
+        { surface = None
+          omni = None
+          avatarOverlay = None
+          search = None }
 
-    let omni =
-        List.tryPick (function
-            | FocusReturn.Omni focus -> Some focus
-            | _ -> None)
-
-    let avatarOverlay =
-        List.tryPick (function
-            | FocusReturn.AvatarOverlay focus -> Some focus
-            | _ -> None)
-
-    let search =
-        List.tryPick (function
-            | FocusReturn.Search returning -> Some returning
-            | _ -> None)
-
-    let private replace matches create value trail =
-        let rest = trail |> List.filter (matches >> not)
-
-        match value with
-        | Some next -> create next :: rest
-        | None -> rest
-
-    let setSurface value =
-        replace
-            (function
-            | FocusReturn.Surface _ -> true
-            | _ -> false)
-            FocusReturn.Surface
-            value
-
-    let setOmni value =
-        replace
-            (function
-            | FocusReturn.Omni _ -> true
-            | _ -> false)
-            FocusReturn.Omni
-            value
-
-    let setAvatarOverlay value =
-        replace
-            (function
-            | FocusReturn.AvatarOverlay _ -> true
-            | _ -> false)
-            FocusReturn.AvatarOverlay
-            value
-
-    let setSearch value =
-        replace
-            (function
-            | FocusReturn.Search _ -> true
-            | _ -> false)
-            FocusReturn.Search
-            value
+    let surface (returns: FocusReturn) = returns.surface
+    let omni (returns: FocusReturn) = returns.omni
+    let avatarOverlay (returns: FocusReturn) = returns.avatarOverlay
+    let search (returns: FocusReturn) = returns.search
+    let setSurface value (returns: FocusReturn) = { returns with surface = value }
+    let setOmni value (returns: FocusReturn) = { returns with omni = value }
+    let setAvatarOverlay value (returns: FocusReturn) = { returns with avatarOverlay = value }
+    let setSearch value (returns: FocusReturn) = { returns with search = value }
 
 type ClipboardPending =
     { operation: string
@@ -828,7 +877,7 @@ type StagePreferenceEdit =
 
 [<RequireQualifiedAccess>]
 type PreferenceSaveOrigin =
-    | Config of panelScope: obj option
+    | Config of panelScope: PanelId option
     | Stage
 
 type PreferencesPending =
@@ -874,7 +923,7 @@ type ClientAction =
     | SearchCapabilities
     | ToggleTool of string
     | StepSetting of PanelField * int
-    | PanelGesture of scope: obj * actions: ClientAction list
+    | PanelGesture of scope: PanelId * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
     | NewSession of string
     | SelectSession of string
@@ -909,6 +958,7 @@ type ClientAction =
     | PasteComposerText of string
     | SetExiting of bool
     | SetReader of key: ReaderKey * reader: TranscriptState
+    | Reader of key: ReaderKey * action: ReaderAction
     | OpenOmniPalette
     | ToggleOmniPalette
     | SetOmniEditor of TextEditor
@@ -990,7 +1040,8 @@ type TerminalInteractionState =
       slashDismissed: string option
       readers: Map<ReaderKey, TranscriptState>
       historyPositions: Map<EditorKey, string array * int>
-      focusReturns: FocusReturn list
+      focusReturns: FocusReturn
+      focusIntent: FocusIntent
       referenceOrigin: (string * int) option }
 
     /// The stored reader, or an empty reader that has not been presented.
@@ -1016,12 +1067,57 @@ module TerminalInteractionState =
           slashDismissed = None
           readers = Map.empty
           historyPositions = Map.empty
-          focusReturns = []
+          focusReturns = FocusReturns.empty
+          focusIntent = FocusIntent.Unchanged
           referenceOrigin = None }
 
 type TurnTiming =
     { startedMs: int64
       firstByteReceived: bool }
+
+type DirectorTurn =
+    { startedMs: int64
+      tools: Set<string>
+      failed: bool
+      answered: bool
+      boundaryKnown: bool }
+
+type DirectorCompaction =
+    { requestId: string
+      afterPosition: int64 option }
+
+[<RequireQualifiedAccess>]
+type DirectorConnection =
+    | Initial
+    | Observing of staleCalls: Set<string>
+    | AwaitingRefresh of previous: SessionSnapshot option * staleCalls: Set<string>
+
+type DirectorSignals =
+    { session: string option
+      connection: DirectorConnection
+      turn: DirectorTurn option
+      compaction: DirectorCompaction option
+      hasError: bool
+      streamingChunks: int
+      completedTurns: int
+      completedCompactions: int
+      lastTurnDurationSeconds: float
+      lastTurnToolCount: int
+      lastModelActivityMs: int64 option }
+
+module DirectorSignals =
+    let empty =
+        { session = None
+          connection = DirectorConnection.Initial
+          turn = None
+          compaction = None
+          hasError = false
+          streamingChunks = 0
+          completedTurns = 0
+          completedCompactions = 0
+          lastTurnDurationSeconds = 0.
+          lastTurnToolCount = 0
+          lastModelActivityMs = None }
 
 type ClientSnapshot =
     {
@@ -1029,6 +1125,7 @@ type ClientSnapshot =
         windowFocused: bool
         nowMs: int64
         turnTimings: Map<string, TurnTiming>
+        director: DirectorSignals
         liveSessions: Set<string>
         lastSession: string
         channelReturn: ChannelReturn option
@@ -1038,8 +1135,9 @@ type ClientSnapshot =
         channelQuestion: string option
         requestPrefix: string
         requestSequence: int64
+        panelSequence: int64
         workdir: string
-        conversations: Map<string, Conversation>
+        conversations: Map<string, ConversationState>
         /// Conversation owners enqueue presentation work; the complete transition drains it.
         presentationUpdates: Set<string>
         sessionInstance: string option
@@ -1106,7 +1204,7 @@ type ClientEvent =
     | LoadInitialSession
     | Received of Notification
     | TerminalFocusChanged of bool
-    | ClockAdvanced of milliseconds: int64
+    | Tick
     | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
@@ -1220,15 +1318,21 @@ module internal ClientPanels =
         let merge left right =
             (left, right) ||> Map.fold (fun acc key value -> Map.add key value acc)
 
-        { setView
-              { Lists = merge view.Lists panel.view.Lists
-                Scrolls = merge view.Scrolls panel.view.Scrolls
-                ManualScrolls = Set.union view.ManualScrolls panel.view.ManualScrolls
-                Horizontal = merge view.Horizontal panel.view.Horizontal
-                EditorColumns = merge view.EditorColumns panel.view.EditorColumns
-                EditorSeen = merge view.EditorSeen panel.view.EditorSeen }
-              state with
-            panel = Some { panel with view = UiViewState.Empty } }
+        let next =
+            setView
+                { Lists = merge view.Lists panel.view.Lists
+                  Scrolls = merge view.Scrolls panel.view.Scrolls
+                  ManualScrolls = Set.union view.ManualScrolls panel.view.ManualScrolls
+                  Horizontal = merge view.Horizontal panel.view.Horizontal
+                  EditorColumns = merge view.EditorColumns panel.view.EditorColumns
+                  EditorSeen = merge view.EditorSeen panel.view.EditorSeen }
+                state
+
+        { next with
+            panel = Some { panel with view = UiViewState.Empty }
+            interaction =
+                { next.interaction with
+                    focusIntent = FocusIntent.PanelOpened panel.name } }
 
     let cover (state: ClientSnapshot) =
         let next, covered = deactivate state
@@ -1283,12 +1387,38 @@ module internal ClientPanels =
                     readers = readers } }
         |> evictClosedReaders
 
+    let private returnFocus (state: ClientSnapshot) =
+        FocusReturns.surface state.interaction.focusReturns
+        |> Option.defaultValue
+            { key = None
+              region = FocusRegion.Composer }
+
     let pop (state: ClientSnapshot) =
         let next, _ = deactivate state
 
         match state.coveredPanels with
-        | (panel, _) :: rest -> activate panel { next with coveredPanels = rest } |> evictClosedReaders
-        | [] -> evictClosedReaders next
+        | (panel, focus) :: rest ->
+            let focus =
+                if panel.name = PanelKind.Settings then
+                    { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
+                      region = FocusRegion.Panel }
+                else
+                    focus
+
+            let next = activate panel { next with coveredPanels = rest }
+
+            { next with
+                interaction =
+                    { next.interaction with
+                        focusIntent = FocusIntent.Return(focus, true) } }
+            |> evictClosedReaders
+        | [] ->
+            { next with
+                interaction =
+                    { next.interaction with
+                        focusIntent = FocusIntent.Return(returnFocus state, false)
+                        focusReturns = FocusReturns.setSurface None next.interaction.focusReturns } }
+            |> evictClosedReaders
 
     let showConversation state =
         let next, _ = deactivate state
@@ -1297,6 +1427,12 @@ module internal ClientPanels =
             coveredPanels = []
             interaction =
                 { next.interaction with
+                    focusIntent =
+                        match next.interaction.focusIntent with
+                        | FocusIntent.Composer -> FocusIntent.Composer
+                        | _ when state.panel.IsSome || not state.coveredPanels.IsEmpty ->
+                            FocusIntent.Return(returnFocus state, false)
+                        | intent -> intent
                     focusReturns =
                         next.interaction.focusReturns
                         |> FocusReturns.setSurface None
@@ -1310,7 +1446,26 @@ module internal ClientPanels =
             else
                 deactivate state |> fst |> evictClosedReaders
 
-        activate (ClientPanel.create state.selected page) next
+        let next =
+            if
+                state.panel.IsNone
+                && next.coveredPanels.IsEmpty
+                && (FocusReturns.surface next.interaction.focusReturns).IsNone
+                && state.interaction.focusIntent <> FocusIntent.Composer
+            then
+                let origin =
+                    FocusReturns.omni state.interaction.focusReturns
+                    |> Option.defaultValue state.focusOrigin
+
+                { next with
+                    interaction =
+                        { next.interaction with
+                            focusReturns = FocusReturns.setSurface (Some origin) next.interaction.focusReturns } }
+            else
+                next
+
+        let sequence = state.panelSequence + 1L
+        activate (ClientPanel.create (PanelId sequence) state.selected page) { next with panelSequence = sequence }
 
     let openPanel page state = switch page (cover state)
 

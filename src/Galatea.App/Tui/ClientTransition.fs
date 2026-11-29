@@ -42,7 +42,9 @@ module ClientTransition =
 
                 refreshed, effects @ gitEffects
 
-        ClientPresentation.present next.presentationUpdates (Some state) next, effects
+        ClientPresentation.present next.presentationUpdates (Some state) next
+        |> AvatarDirectorBridge.advance next.nowMs (Some state),
+        effects
 
     let rec private dispatch routed event (state: ClientSnapshot) =
         let act action snapshot =
@@ -66,7 +68,6 @@ module ClientTransition =
             | None when suggestion.action = ClientAction.AskSideQuestion "" ->
                 setComposer ((TextEditor "/btw ").MoveDocumentEnd())
             | None -> setComposer (TextEditor()) |> thenAct suggestion.action
-
 
         let changeOmni change (state: ClientSnapshot) =
             { state with
@@ -120,10 +121,7 @@ module ClientTransition =
             ->
             act ClientAction.ClosePanel state
         | ClientEvent.Act(ClientAction.PanelGesture(scope, actions)) ->
-            if
-                state.panel
-                |> Option.exists (fun panel -> obj.ReferenceEquals(panel.scope, scope))
-            then
+            if state.panel |> Option.exists (fun panel -> panel.scope = scope) then
                 ((state, []), actions)
                 ||> List.fold (fun current action -> thenAct action current)
             else
@@ -272,6 +270,7 @@ module ClientTransition =
                     interaction =
                         { state.interaction with
                             omniPalette = Some(OmniPaletteState.create ())
+                            focusIntent = FocusIntent.OmniOpened
                             focusReturns =
                                 if omniPaletteVisible state then
                                     state.interaction.focusReturns
@@ -460,16 +459,57 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.EditStagePreferences edit) -> finish (actEditStagePreferences edit)
         | ClientEvent.Act(ClientAction.Avatar action) ->
             finish (fun state ->
+                let avatar =
+                    state.interaction.avatar |> Option.map (AvatarInteraction.update action)
+
+                let hidden = avatar |> Option.exists _.uiHidden
+
+                let intent =
+                    if hidden <> (state.interaction.avatar |> Option.exists _.uiHidden) then
+                        FocusIntent.StageVisibility hidden
+                    else
+                        state.interaction.focusIntent
+
                 { state with
                     interaction =
                         { state.interaction with
-                            avatar = state.interaction.avatar |> Option.map (AvatarInteraction.update action) } },
+                            avatar = avatar
+                            focusIntent = intent } },
                 [])
         | ClientEvent.Act(ClientAction.PanAvatar(width, height, dx, dy)) ->
             finish (fun state ->
                 state,
                 [ if state.interaction.avatar.IsSome then
                       ClientEffect.PanAvatar(width, height, dx, dy) ])
+        | ClientEvent.Act(ClientAction.Reader(key, action)) ->
+            let reader, signals = ReaderInteraction.update action (state.interaction.reader key)
+
+            let changed =
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = state.interaction.readers.Add(key, reader) } }
+
+            ((changed, []), signals)
+            ||> List.fold (fun current signal ->
+                match signal, key with
+                | ReaderSignal.Copy text, _ -> current |> thenAct (ClientAction.Copy text)
+                | ReaderSignal.Expand id, ReaderKey.Conversation target when target = state.selected ->
+                    current |> thenAct (ClientAction.ToggleDetails id)
+                | ReaderSignal.LoadEarlier, ReaderKey.Conversation target when target = state.selected ->
+                    let conversation = ClientState.conversation (fst current)
+
+                    if conversation.cursor.IsSome then
+                        current |> thenAct (ClientAction.LoadHistory(conversation.cursor, None))
+                    else
+                        current
+                | ReaderSignal.OpenLink target, ReaderKey.Conversation session ->
+                    current |> thenAct (ClientAction.OpenConversationLink(session, target))
+                | ReaderSignal.OpenLink target, _ -> current |> thenAct (ClientAction.OpenLink target)
+                | ReaderSignal.BlankClick, ReaderKey.Conversation _
+                | ReaderSignal.BlankClick, ReaderKey.Channel _ ->
+                    current |> thenAct (ClientAction.FocusRegion FocusRegion.Composer)
+                | _ -> current)
         | ClientEvent.Act(ClientAction.SetReader(key, reader)) ->
             finish (fun state ->
                 { state with
@@ -482,7 +522,8 @@ module ClientTransition =
                 { state with
                     interaction =
                         { state.interaction with
-                            omniPalette = None } },
+                            omniPalette = None
+                            focusIntent = FocusIntent.OmniClosed } },
                 [])
         | ClientEvent.Act(ClientAction.MoveSlash delta) ->
             finish (fun state ->
@@ -592,11 +633,7 @@ module ClientTransition =
             finish (fun state -> requestSessionMetadata false state.selected state.selected state)
         | ClientEvent.TerminalFocusChanged focused ->
             finish (fun current -> { current with windowFocused = focused }, [])
-        | ClientEvent.ClockAdvanced now ->
-            finish (fun current ->
-                { current with
-                    nowMs = max current.nowMs now },
-                [])
+        | ClientEvent.Tick -> finish (fun current -> current, [])
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)
         | ClientEvent.FrameCopyRetryChanged retry ->
@@ -648,7 +685,11 @@ module ClientTransition =
         | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
         | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)
 
-    let update event state =
+    let update nowMs event state =
+        let state =
+            { state with
+                nowMs = max state.nowMs nowMs }
+
         if not (ClientRequests.accepts event state) then
             state, []
         else
@@ -671,3 +712,13 @@ module ClientTransition =
             interaction =
                 { state.interaction with
                     readers = readers } }
+
+    let commitPreparedReaders prepared (state: ClientSnapshot) =
+        let readers =
+            (state.interaction.readers, prepared)
+            ||> Map.fold (fun readers key reader ->
+                match readers.TryFind key with
+                | Some current when obj.ReferenceEquals(current, reader) -> readers
+                | _ -> readers.Add(key, reader))
+
+        commitReaders readers state

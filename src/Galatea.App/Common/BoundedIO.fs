@@ -12,6 +12,26 @@ open Microsoft.Win32.SafeHandles
 // Complete-value reads fail as a whole on overflow or malformed UTF-8.
 module internal BoundedIO =
 
+    let isMissing (failure: exn) =
+        match failure with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> true
+        | :? IOException ->
+            match failure.InnerException with
+            | :? Win32Exception as error -> error.NativeErrorCode = 2
+            | _ -> false
+        | _ -> false
+
+    let tryFile action =
+        try
+            Ok(action ())
+        with
+        | :? IOException
+        | :? InvalidDataException
+        | :? NotSupportedException
+        | :? UnauthorizedAccessException
+        | :? DecoderFallbackException as failure -> Error failure
+
     let private readChunks maximum (buffer: 'T[]) (read: Memory<'T> -> ValueTask<int>) append =
         task {
             let mutable total = 0L
@@ -161,13 +181,17 @@ module internal BoundedIO =
 
     let readDirectFile maxBytes label path = readFileWith true maxBytes label path
 
-/// Oversized lines drain by default so the next read starts at a frame boundary.
-/// With drainOversizedLine=false, the caller must stop reading after overflow.
-type internal BoundedLineReader(stream: Stream, maximumBytes: int, ?drainOversizedLine: bool) =
+    let tryReadDirectFile maxBytes label path =
+        tryFile (fun () -> readDirectFile maxBytes label path)
+
+    let tryReadUtf8File maxBytes label path =
+        tryFile (fun () -> readUtf8File maxBytes label path)
+
+/// The caller must stop reading after overflow.
+type internal BoundedLineReader(stream: Stream, maximumBytes: int) =
     let buffer = Array.zeroCreate<byte> 4096
     let mutable offset = 0
     let mutable available = 0
-    let drainOversizedLine = defaultArg drainOversizedLine true
 
     do
         if maximumBytes < 1 then
@@ -234,7 +258,7 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int, ?drainOversiz
                             offset <- offset + 1
                             terminated <- true
                             finished <- true
-                        elif exceeded && not drainOversizedLine then
+                        elif exceeded then
                             finished <- true
                         else
                             do! refill cancellation

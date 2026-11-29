@@ -54,6 +54,7 @@ type private TranscriptSnapshot =
       selection: TranscriptSelection option
       cursor: TranscriptPosition option
       keyboardSelecting: bool
+      dragPoint: struct (int * int) option
       horizontal: int
       layoutDirty: bool }
 
@@ -73,6 +74,7 @@ module private TranscriptSnapshot =
           selection = None
           cursor = None
           keyboardSelecting = false
+          dragPoint = None
           horizontal = 0
           layoutDirty = true }
 
@@ -592,6 +594,7 @@ module private TranscriptSnapshot =
                 |> min last
 
         { snapshot with
+            dragPoint = None
             follow = saved.follow
             horizontal = saved.horizontal
             cursor = saved.cursor |> Option.filter valid
@@ -828,6 +831,7 @@ module private TranscriptSnapshot =
 
     let clearSelection (snapshot: TranscriptSnapshot) =
         { snapshot with
+            dragPoint = None
             selection = None
             keyboardSelecting = false }
 
@@ -844,6 +848,8 @@ module private TranscriptSnapshot =
             Some(rowPosition snapshot.rows[min snapshot.top (snapshot.rows.Length - 1)])
 
     let toggleKeyboardSelection snapshot =
+        let snapshot = { snapshot with dragPoint = None }
+
         if snapshot.keyboardSelecting then
             { snapshot with
                 keyboardSelecting = false }
@@ -860,18 +866,48 @@ module private TranscriptSnapshot =
                     | None -> snapshot.selection }
 
     let selectWord (position: TranscriptPosition) snapshot =
+        let snapshot = { snapshot with dragPoint = None }
+
         match findEntry snapshot position.EntryId with
         | None -> snapshot
         | Some entry ->
             let source = textOf entry (regionOf position)
-            let mutable start = min source.Length (max 0 position.Offset)
-            let mutable finish = start
+            let boundaries = System.Globalization.StringInfo.ParseCombiningCharacters source
+            let offset = min source.Length (max 0 position.Offset)
+            let mutable cluster = 0
 
-            while start > 0 && Char.IsLetterOrDigit source[start - 1] do
-                start <- start - 1
+            while cluster < boundaries.Length && boundaries[cluster] < offset do
+                cluster <- cluster + 1
 
-            while finish < source.Length && Char.IsLetterOrDigit source[finish] do
-                finish <- finish + 1
+            if
+                cluster > 0
+                && (cluster = boundaries.Length || boundaries[cluster] > offset)
+                && offset < source.Length
+            then
+                cluster <- cluster - 1
+
+            let isWord index =
+                match System.Text.Rune.TryGetRuneAt(source, boundaries[index]) with
+                | true, rune -> System.Text.Rune.IsLetterOrDigit rune
+                | _ -> false
+
+            let mutable firstCluster = cluster
+            let mutable lastCluster = cluster
+
+            while firstCluster > 0 && isWord (firstCluster - 1) do
+                firstCluster <- firstCluster - 1
+
+            while lastCluster < boundaries.Length && isWord lastCluster do
+                lastCluster <- lastCluster + 1
+
+            let boundary index =
+                if index = boundaries.Length then
+                    source.Length
+                else
+                    boundaries[index]
+
+            let start = boundary firstCluster
+            let finish = boundary lastCluster
 
             let at offset =
                 atRegion
@@ -929,8 +965,7 @@ module private TranscriptSnapshot =
                     && column < inset + marker
                     && row.VisibleCells(0, width)
                        |> Seq.tryFind (fun (x, _) -> x = inset)
-                       |> Option.exists (fun (_, cell) ->
-                           cell.sourceStart < 0 && (cell.text = "▸" || cell.text = "▾" || cell.text = "["))
+                       |> Option.exists (fun (_, cell) -> cell.role = CellRole.Disclosure)
                 then
                     Some row.entryId
                 else
@@ -1410,6 +1445,11 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
 
     member this.ExtendSelection(position: TextPosition) =
         this.Change(TranscriptSnapshot.extendSelection (TranscriptPosition.Text position))
+
+    member internal this.DragPoint = this.Current.dragPoint
+
+    member internal this.WithDragPoint(point) =
+        this.Change(fun snapshot -> { snapshot with dragPoint = point })
 
     member this.BeginSelectionAt(position: TranscriptPosition) =
         this.Change(TranscriptSnapshot.beginSelection position)

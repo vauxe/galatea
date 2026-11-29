@@ -131,6 +131,27 @@ let tests =
                                 "working"
                                 "the command runs in the Session working directory"
                         })
+                integration "hook output truncation never splits a UTF-8 scalar" (fun directory ->
+                    task {
+                        for scalar in [ "é"; "中"; "😀" ] do
+                            for retained in 1 .. System.Text.Encoding.UTF8.GetByteCount scalar - 1 do
+                                let prefix = String('a', 65_536 - retained)
+                                let file = Path.Combine(directory, "output")
+                                File.WriteAllText(file, prefix + scalar + "tail")
+
+                                let runner =
+                                    HookRunner.create
+                                        { HooksConfiguration.empty with
+                                            stop = [ write "cat output" 5_000 ] }
+
+                                let! result =
+                                    runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
+
+                                Expect.equal
+                                    result
+                                    (HookOutcome.Continue(Some prefix))
+                                    "only complete UTF-8 is retained"
+                    })
                 integration "the adapter decorator blocks execution and attaches post-tool feedback" (fun directory ->
                     task {
                         let mutable executions = 0
@@ -159,7 +180,7 @@ let tests =
                                 { name = call.name
                                   description = ""
                                   schema = "{}" }
-                              source = "fixture"
+                              source = ToolSource.Local "fixture"
                               kind = ToolKind.Edit
                               inlineWait = fun _ -> TimeSpan.Zero
                               target = fun _ _ -> Ok Target.Nothing

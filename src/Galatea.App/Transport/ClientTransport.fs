@@ -14,7 +14,6 @@ type internal ClientHandlers =
         request: Request -> CancellationToken -> Task<Notification>
         failed: exn -> unit
         stop: unit -> unit
-        waitForCompletion: string list -> CancellationToken -> Task<Result<unit, string>>
         /// Reads in-memory state under the transport's publication gate.
         snapshots: unit -> Notification list
     }
@@ -77,7 +76,8 @@ type internal ClientTransport =
     abstract Mode: HostMode
     /// Clients currently attached; a supervisor counts them to decide that it is idle.
     abstract Clients: int
-    abstract PublicationGate: obj
+    abstract ReadPublication<'T> : (unit -> 'T) -> 'T
+    abstract PublishPrepared: (unit -> Notification list) -> unit
     abstract Publish: Notification -> unit
     /// The client outcome, or Ok when a shared host stops serving.
     abstract Run: ClientHandlers * CancellationToken -> Task<Result<unit, string>>
@@ -215,3 +215,51 @@ type internal ClientOutput
 
 module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L
+
+// The transport's publication gate owns registration and the bounded snapshot handoff.
+type internal ChannelSubscription(send: Notification -> unit, close: unit -> unit) =
+    let pending = ResizeArray<Notification>()
+    let mutable target: string option = None
+    let mutable capturing = false
+    let mutable bytes = 0L
+
+    member _.Target = target
+
+    member _.Start channel =
+        target <- channel
+        capturing <- true
+        pending.Clear()
+        bytes <- 0L
+
+    member _.Publish notification =
+        if capturing then
+            let size = int64 (Encoding.UTF8.GetByteCount(Protocol.encode notification)) + 1L
+
+            if size > ClientTransports.outputBytes - bytes then
+                pending.Clear()
+                target <- None
+                capturing <- false
+                bytes <- 0L
+                close ()
+            else
+                bytes <- bytes + size
+                pending.Add notification
+        else
+            send notification
+
+    member _.Complete response =
+        target <-
+            match response with
+            | Notification.Channel(_, ChannelReply.Subscribed snapshot) ->
+                snapshot |> Option.map (fun value -> value.channel_id)
+            | _ -> None
+
+        capturing <- false
+        send response
+
+        for notification in pending do
+            if NotificationRouting.detailChannel notification = target then
+                send notification
+
+        pending.Clear()
+        bytes <- 0L

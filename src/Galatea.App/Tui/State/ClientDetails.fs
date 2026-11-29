@@ -9,7 +9,10 @@ module internal ClientDetails =
         ClientPanels.update (fun panel -> { panel with notice = Some text }) state, []
 
     let private setSetup update (state: ClientSnapshot) =
-        ClientConversations.change state.selected (fun view -> { view with setup = update view.setup }) state
+        ClientConversations.change
+            state.selected
+            (fun view -> (view |> ConversationState.setup (update view.setup)))
+            state
 
     let private submitSetup update state =
         match (conversation state).session with

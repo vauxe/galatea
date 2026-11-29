@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Threading.Tasks
+open Galatea.App.Common
 
 type internal LaunchedCommand =
     { stdin: Stream
@@ -50,39 +51,21 @@ module internal ShellProcess =
     let launch (plan: CommandPlan) : LaunchedCommand =
         let info = startInfo plan
 
-        let child = new Process(StartInfo = info)
-
-        try
-            if not (child.Start()) then
-                raise (IOException "shell command did not start")
-        with _ ->
-            child.Dispose()
-            reraise ()
+        let child, input =
+            CommandProcess.StartPrepared(info, plan.processGroup, "shell command did not start")
 
         let completion =
             task {
                 try
-                    do! child.WaitForExitAsync()
-                    return Ok child.ExitCode
+                    let! code = child.WaitForExitAsync Threading.CancellationToken.None
+                    return Ok code
                 // boundary: The completion task carries any process wait failure as its error value.
                 with failure ->
                     return Error failure.Message
             }
 
-        let stop () =
-            try
-                if not child.HasExited then
-                    child.Kill true
-            with :? InvalidOperationException when child.HasExited ->
-                ()
-
-        { stdin = child.StandardInput.BaseStream
-          stdout = child.StandardOutput.BaseStream
-          stop = stop
+        { stdin = input
+          stdout = child.StandardOutput
+          stop = child.Stop
           completion = completion
-          release =
-            fun () ->
-                try
-                    stop ()
-                finally
-                    child.Dispose() }
+          release = child.Dispose }

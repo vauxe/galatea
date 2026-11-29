@@ -18,12 +18,17 @@ type ToolKind =
     /// Configured external services such as MCP tools.
     | External
 
+[<RequireQualifiedAccess>]
+type CommandScope =
+    | OfflineSandbox
+    | NetworkSandbox
+    | Unsandboxed
+
 /// What a call acts on, extracted by its tool adapter.
 [<RequireQualifiedAccess>]
 type Target =
     | Path of string
-    | Command of string
-    | NetworkCommand of string
+    | Command of scope: CommandScope * command: string
     | Url of string
     | Nothing
 
@@ -495,8 +500,7 @@ module Permissions =
            | Some pattern, Target.Path path ->
                glob true (resolvePattern scope pattern) (normalize (Path.GetFullPath path))
            // An unresolved command could contain a match, even in Bypass or Auto.
-           | Some pattern, (Target.Command _ | Target.NetworkCommand _) ->
-               opaque || List.exists (glob false pattern) parts
+           | Some pattern, Target.Command _ -> opaque || List.exists (glob false pattern) parts
            | Some pattern, Target.Url url -> urlMatches pattern url
            | Some _, Target.Nothing -> false
 
@@ -505,7 +509,6 @@ module Permissions =
             match subject.target with
             | Target.Path path -> within directory path
             | Target.Command _
-            | Target.NetworkCommand _
             | Target.Url _
             | Target.Nothing -> false
 
@@ -523,7 +526,7 @@ module Permissions =
         | _, ToolKind.Edit when editable -> Decision.Allow
         | _, ToolKind.Shell when
             (match subject.target with
-             | Target.Command _ -> true
+             | Target.Command(CommandScope.OfflineSandbox, _) -> true
              | _ -> false)
             ->
             Decision.Allow
@@ -554,8 +557,8 @@ module Permissions =
                 Some [ rule (Some("/" + full)) ]
             else
                 None
-        | Target.Command command
-        | Target.NetworkCommand command ->
+        | Target.Command(CommandScope.Unsandboxed, _) -> None
+        | Target.Command(_, command) ->
             match shellParts command with
             | parts, true, _, _ when
                 not parts.IsEmpty
@@ -567,8 +570,7 @@ module Permissions =
     let decide (mode: PermissionMode) (rules: Rules) (scope: Scope) (subject: Subject) =
         let parts, permitsAllow, opaque, restricted =
             match subject.target with
-            | Target.Command command
-            | Target.NetworkCommand command -> shellParts command
+            | Target.Command(_, command) -> shellParts command
             | _ -> [], true, false, []
 
         let any list =
@@ -577,8 +579,8 @@ module Permissions =
         // Each part of a compound command must be covered by some allow rule; other targets need one rule.
         let allowed (list: Rule list) =
             match subject.target with
-            | Target.Command _
-            | Target.NetworkCommand _ ->
+            | Target.Command(CommandScope.Unsandboxed, _) -> false
+            | Target.Command _ ->
                 permitsAllow
                 && not parts.IsEmpty
                 && parts
@@ -595,7 +597,7 @@ module Permissions =
         | _ when any rules.deny -> Decision.Deny $"A deny rule blocks %s{subject.tool}."
         | PermissionMode.Plan, ToolKind.Edit, _ ->
             Decision.Deny "Plan mode is read-only. Switch out of Plan mode to modify files."
-        | PermissionMode.Plan, _, Target.NetworkCommand _ ->
+        | PermissionMode.Plan, _, Target.Command((CommandScope.NetworkSandbox | CommandScope.Unsandboxed), _) ->
             Decision.Deny "Plan mode keeps shell commands offline and read-only."
         | PermissionMode.Plan, ToolKind.External, _ -> Decision.Ask
         | PermissionMode.Bypass, _, _ -> Decision.Allow

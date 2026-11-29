@@ -65,16 +65,17 @@ module internal ClientShell =
                   outputRange = prefix.Length, result.output.Length }
 
         let entry =
-            { ClientConversations.item
-                  ("shell:" + id)
-                  ItemKind.Shell
-                  "User shell"
-                  result.output
-                  ClientItemSource.Local
-                  (if share then ItemState.NotShared else ItemState.LocalOnly) with
-                metadata =
-                    Some
-                        { ItemMetadata.empty with
-                            shell = Some shell } }
+            ((ClientConversations.item
+                ("shell:" + id)
+                ItemKind.Shell
+                "User shell"
+                result.output
+                ClientItemSource.Local
+                (if share then ItemState.NotShared else ItemState.LocalOnly))
+             |> ClientItem.metadata (
+                 Some
+                     { ItemMetadata.empty with
+                         shell = Some shell }
+             ))
 
         entry, prefix + text

@@ -2,8 +2,8 @@
 
 Galatea's terminal interface splits into two layers inside `Galatea.App`:
 
-- **`Galatea.Terminal`** (`src/Galatea.App/Terminal/`): Generic terminal UI runtime—raw-mode I/O, input decoding, grapheme-aware editing, layout, focus routing, differential frame output, and bounded subprocess output capture. Has no dependency on `Galatea.Agent`, `Galatea.Protocol`, or conversation policy.
-- **`Galatea.Tui`** (`src/Galatea.App/Tui/`): Interactive client state, panels, transcript formatting, and local shell integration. Depends on `Galatea.Protocol`, `Galatea.Terminal`, `Galatea.Avatar`, and `Galatea.App.Common`. App injects typed backend operations and owns host lifetime.
+- **`Galatea.Terminal`** (`src/Galatea.App/Terminal/`): Generic terminal UI runtime—raw-mode I/O, input decoding, grapheme-aware editing, layout, focus routing, and differential frame output. Has no dependency on `Galatea.Agent`, `Galatea.Protocol`, or conversation policy.
+- **`Galatea.Tui`** (`src/Galatea.App/Tui/`): Interactive client state, panels, transcript formatting, and local shell integration with bounded subprocess output capture. Depends on `Galatea.Protocol`, `Galatea.Terminal`, `Galatea.Avatar`, and `Galatea.App.Common`. App injects typed backend operations and owns host lifetime.
 
 See [Terminal client](terminal-client.md) for user interactions, [Client protocol](client.md) for wire synchronization, [Avatar architecture](avatar-architecture.md) for the optional GPU worker, and `src/Galatea.App/Galatea.App.fsproj` for the authoritative file list and compile order.
 

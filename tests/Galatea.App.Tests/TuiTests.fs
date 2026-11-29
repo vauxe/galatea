@@ -104,7 +104,7 @@ let private call state _observation sequence =
       problem = None }
 
 let private act action state =
-    (ClientTransition.update) (ClientEvent.Act action) state
+    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private rename title state =
     state
@@ -153,7 +153,7 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let receive notification state =
-                            ClientTransition.update (ClientEvent.Received notification) state |> fst
+                            ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                         let updated =
                             initial
@@ -183,7 +183,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "random-selector"
 
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Session
                                     { session with
@@ -218,7 +218,7 @@ let tests =
                     | other -> failtestf "Unexpected decoded request: %A" other
 
                     let confirmed, receiptEffects =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Renamed(id, "s"))) pending
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Renamed(id, "s"))) pending
 
                     Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
                     Expect.equal confirmed.notice (Some "Session renamed.") "receipt is visible"
@@ -231,7 +231,7 @@ let tests =
                         "title waits for Session update"
 
                     let refreshed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Session
                                     { session with
@@ -249,7 +249,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session { session with title = Some "Before" }))
                             initial
 
@@ -262,7 +262,7 @@ let tests =
                             | _ -> None)
 
                     let refused, retry =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id
@@ -336,7 +336,7 @@ let tests =
                     Expect.equal second.conversations["main"].queued.Length 1 "queued content retained"
 
                     let admitted, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted("one", "s", "input", 1L)))
                             second
 
@@ -372,7 +372,7 @@ let tests =
                         ClientDrafts.beginMessage first.selected "two" "second" MessageOrigin.Composer first
 
                     let refused, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "one"
@@ -401,7 +401,7 @@ let tests =
                         "rejected pending row is removed"
 
                     let _, late =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted("one", "s", "i", 1L)))
                             refused
 
@@ -414,7 +414,7 @@ let tests =
                         ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
 
                     let disconnected, firstEffects =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost") pending
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") pending
 
                     Expect.isEmpty firstEffects "draft recovery is a state transition"
 
@@ -426,12 +426,12 @@ let tests =
                     Expect.isTrue (disconnected.pending.ContainsKey "one") "uncertain request retained"
 
                     let repeated, secondEffects =
-                        (ClientTransition.update) (ClientEvent.Disconnected "again") disconnected
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "again") disconnected
 
                     Expect.isEmpty secondEffects "no repeated draft restoration"
 
                     let reconnected, effects =
-                        (ClientTransition.update) ClientEvent.Reconnected repeated
+                        (ClientTransition.update 0L) ClientEvent.Reconnected repeated
 
                     Expect.isEmpty effects "reconnect never resends an unconfirmed message"
                     let _, retry = act (ClientAction.RetryPending "one") reconnected
@@ -443,7 +443,7 @@ let tests =
                             state = SessionRunState.Running }
 
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session running))
                             (ClientState.create "/tmp" "main")
 
@@ -467,7 +467,7 @@ let tests =
                         "message stays pending until admission"
 
                     let accepted, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted("while-running", "s", "next-input", 2L)))
                             pending
 
@@ -513,7 +513,7 @@ let tests =
                           problem = None }
 
                     let finished, effects =
-                        (ClientTransition.update) (ClientEvent.ShellFinished("main", "run", true, result)) running
+                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) running
 
                     let sent = sentMessage effects
                     Expect.isTrue sent.context_only "a shell result does not wake the model"
@@ -550,7 +550,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let request, effects = act (ClientAction.LoadHistory(None, None)) bound
                     let payload = sentHistoryRead effects
@@ -565,7 +565,7 @@ let tests =
                             | _ -> None)
 
                     let loaded, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, page.RootElement)))
                             request
 
@@ -580,7 +580,7 @@ let tests =
                     use newest = JsonDocument.Parse "{\"entries\":[]}"
 
                     let refreshed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (refreshId, newest.RootElement)))
                             refresh
 
@@ -598,7 +598,7 @@ let tests =
                             | _ -> None)
 
                     let exhausted, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (pageId, newest.RootElement)))
                             paging
 
@@ -611,7 +611,7 @@ let tests =
                     Expect.equal (ClientState.conversation changed).effort (Some "high") "local choice remains"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) changed
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) changed
 
                     let _, effects = act (ClientAction.SetBinding(Some "/other", None, None)) bound
 
@@ -628,7 +628,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let _, effects = act (ClientAction.OpenPanel PanelKind.Settings) bound
 
@@ -656,7 +656,7 @@ let tests =
                                         permission_mode = current } }
 
                         let bound, _ =
-                            (ClientTransition.update)
+                            (ClientTransition.update 0L)
                                 (ClientEvent.Received(Notification.Session snapshot))
                                 (ClientState.create "/tmp" "main")
 
@@ -689,7 +689,7 @@ let tests =
                         "draft returns to Ask"
 
                     let bound, _ =
-                        ClientTransition.update (ClientEvent.Received(Notification.Session session)) draft
+                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) draft
 
                     let entering, effects = act ClientAction.TogglePlanMode bound
 
@@ -709,7 +709,7 @@ let tests =
                                     permission_mode = SessionPermissionMode.Plan } }
 
                     let plan, _ =
-                        ClientTransition.update (ClientEvent.Received(Notification.Session snapshot)) entering
+                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) entering
 
                     let _, effects = act ClientAction.TogglePlanMode plan
                     Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
@@ -717,7 +717,7 @@ let tests =
                 testCase "/plan exits an explicit or configured Bypass through Auto"
                 <| fun () ->
                     let receive snapshot state =
-                        ClientTransition.update (ClientEvent.Received(Notification.Session snapshot)) state
+                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) state
                         |> fst
 
                     let withMode mode =
@@ -751,7 +751,7 @@ let tests =
                 testCase "a changed Session permission mode is confirmed with a typed draft"
                 <| fun () ->
                     let receive notification state =
-                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let bound =
                         ClientState.create "/tmp" "main" |> receive (Notification.Session session)
@@ -797,7 +797,7 @@ let tests =
                 testCase "typed binding controls preserve omitted set and cleared effort"
                 <| fun () ->
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create "/tmp" "main")
 
@@ -838,7 +838,7 @@ let tests =
                 testCase "accepted panel control clears loading while keeping later state authoritative"
                 <| fun _ ->
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create "/tmp" "main")
 
@@ -863,7 +863,7 @@ let tests =
                     Expect.equal requesting.panel.Value.request (Some id) "settings shows pending admission"
 
                     let accepted, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted(id, "s", "control-input", 9L)))
                             requesting
 
@@ -878,7 +878,8 @@ let tests =
                     let state = ClientState.create "/tmp" "main"
                     let chosen, _ = act (ClientAction.SetBinding(None, Some "personal", None)) state
 
-                    let awaiting, effects = ClientTransition.update ClientEvent.LoadConfiguration chosen
+                    let awaiting, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
 
                     let id =
                         effects
@@ -890,7 +891,7 @@ let tests =
                         JsonDocument.Parse "{\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
 
                     let learned, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
                             ))
@@ -914,7 +915,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration initial
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
 
                     let id, request = sentSettings effects
                     Expect.equal (ClientJson.text "workdir" request) "/project" "query names this draft directory"
@@ -932,7 +934,7 @@ let tests =
                     Expect.isNone (Message.reasoningEffort before) "first message need not wait for effort defaults"
 
                     let loaded, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -962,12 +964,13 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration initial
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
 
                     let id, _ = sentSettings effects
 
                     let loaded, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -995,7 +998,7 @@ let tests =
                         "old automatic effort is cleared while loading"
 
                     let refreshed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -1031,7 +1034,7 @@ let tests =
                     let id, _ = sentSettings effects
 
                     let reset, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -1055,7 +1058,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration initial
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
 
                     let firstId, _ = sentSettings effects
                     let second, _ = act (ClientAction.SetBinding(Some "/second", None, None)) loading
@@ -1063,7 +1067,7 @@ let tests =
                     let latestId, _ = sentSettings effects
 
                     let latest, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     latestId,
@@ -1073,7 +1077,7 @@ let tests =
                             back
 
                     let stale, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     firstId,
@@ -1087,14 +1091,15 @@ let tests =
                         (Some "latest-model")
                         "old response from the same directory cannot replace a newer query"
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration stale
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration stale
 
                     let id, _ = sentSettings effects
                     let other, _ = act (ClientAction.NewSession "other") loading
                     let other, _ = act (ClientAction.SetBinding(Some "/third", None, None)) other
 
                     let received, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -1115,15 +1120,16 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration initial
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
 
                     let id, _ = sentSettings effects
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) loading
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) loading
 
                     let after, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -1145,12 +1151,13 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration initial
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
 
                     let id, _ = sentSettings effects
 
                     let loaded, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(
                                     id,
@@ -1162,12 +1169,13 @@ let tests =
                     let chosen, _ =
                         act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration chosen
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
 
                     let id, _ = sentSettings effects
 
                     let failed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id
@@ -1189,9 +1197,10 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
-                    let loading, effects = ClientTransition.update ClientEvent.LoadConfiguration bound
+                    let loading, effects =
+                        ClientTransition.update 0L ClientEvent.LoadConfiguration bound
 
                     let id, request = sentSettings effects
                     Expect.isNone (ClientJson.field "workdir" request) "existing Session queries global configuration"
@@ -1199,7 +1208,7 @@ let tests =
                     use response = JsonDocument.Parse """{"saved":{"model":"global"},"project":null}"""
 
                     let loaded, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
                             ))
@@ -1219,7 +1228,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let loading, effects =
                         act
@@ -1241,15 +1250,15 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let streamed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "partial")))
                             bound
 
                     let settled, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 2L "partial and done"))
                             streamed
 
@@ -1259,12 +1268,12 @@ let tests =
                 testCase "expanding visible reasoning never inserts raw model-call detail into the conversation"
                 <| fun _ ->
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create "/tmp" "main")
 
                     let streamed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Delta("s", Some "turn", true, "Visible summary")))
                             bound
 
@@ -1283,7 +1292,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let result =
                         { command = "pwd"
@@ -1299,7 +1308,7 @@ let tests =
                           problem = None }
 
                     let sharing, effects =
-                        (ClientTransition.update) (ClientEvent.ShellFinished("main", "run", true, result)) bound
+                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) bound
 
                     let message = sentMessage effects
                     Expect.equal message.id "shell-run" "share request tracks local command"
@@ -1333,7 +1342,7 @@ let tests =
                                     ) }
 
                     let admitted, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted(renamed.id, "s", "input-id", 2L)))
                             sharing
 
@@ -1357,7 +1366,7 @@ let tests =
                             "{\"entries\":[{\"id\":\"input:input-id\",\"kind\":\"context\",\"text\":\"retained copy\",\"sequence\":2,\"state\":\"complete\"}]}"
 
                     let retained, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (recallId, page.RootElement)))
                             admitted
 
@@ -1381,7 +1390,7 @@ let tests =
                 testCase "reopened shell copies output separately from the shared model record"
                 <| fun _ ->
                     let bound, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create "/tmp" "main")
 
@@ -1399,18 +1408,18 @@ let tests =
                           problem = None }
 
                     let local, effects =
-                        (ClientTransition.update) (ClientEvent.ShellFinished("main", "run", true, result)) bound
+                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) bound
 
                     let message = sentMessage effects
                     let localItem = local.conversations["main"].items["shell:run"]
                     let retainedText = message.text
 
                     let reopenedItem =
-                        { localItem with
+                        ({ localItem with
                             id = "input:retained"
-                            kind = ItemKind.Context
                             textContent = ClientText.ofString retainedText
                             availability = Some ContentAvailability.Exact }
+                         |> ClientItem.kind (ItemKind.Context))
 
                     let view = bound.conversations["main"]
 
@@ -1466,7 +1475,9 @@ let tests =
                           problem = None }
 
                     let finished, effects =
-                        (ClientTransition.update) (ClientEvent.ShellFinished("main", "terminal", false, result)) initial
+                        (ClientTransition.update 0L)
+                            (ClientEvent.ShellFinished("main", "terminal", false, result))
+                            initial
 
                     Expect.isEmpty effects "local shell does not create a host message"
 
@@ -1484,7 +1495,7 @@ let tests =
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
-                        (ClientTransition.update) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
                     let loading, effects = act (ClientAction.LoadHistory(None, None)) bound
 
@@ -1499,7 +1510,7 @@ let tests =
                             "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}]}"
 
                     let listed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (historyId, page.RootElement)))
                             loading
 
@@ -1557,7 +1568,7 @@ let tests =
                             "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
 
                     let partial, effects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, chunk1.RootElement)))
                             requesting
 
@@ -1579,7 +1590,7 @@ let tests =
                             "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
 
                     let loaded, copied =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             partial
 
@@ -1593,7 +1604,7 @@ let tests =
                         "the original copy action completes without another click"
 
                     let _, duplicate =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             loaded
 
@@ -1603,6 +1614,7 @@ let tests =
 
                     let elsewhere, copied =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             switched
 
@@ -1614,7 +1626,7 @@ let tests =
                         "the pending copy survives switching Sessions"
 
                     let failed, failedEffects =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some secondId
@@ -1629,10 +1641,10 @@ let tests =
                     Expect.equal failed.notice (Some "Content is unavailable.") "failure is visible"
 
                     let disconnected, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "closed") partial
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "closed") partial
 
                     let _, late =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             disconnected
 
@@ -1642,7 +1654,7 @@ let tests =
                     Expect.equal immediate [ ClientEffect.Copy("main", "selected text") ] "new explicit copy wins"
 
                     let _, lateCopy =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             replaced
 
@@ -1733,7 +1745,7 @@ let tests =
                                 let ui = ClientState.create root "main"
 
                                 let bound, _ =
-                                    (ClientTransition.update)
+                                    (ClientTransition.update 0L)
                                         (ClientEvent.Received(
                                             Notification.Session
                                                 { session with

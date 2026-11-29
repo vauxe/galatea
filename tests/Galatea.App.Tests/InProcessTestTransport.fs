@@ -15,6 +15,10 @@ module internal InProcessTransport =
     /// Notifications stay typed in process, so the bound counts them instead of encoding each one.
     let maximumQueued = 4096
 
+    type TestTransport =
+        inherit ClientTransport
+        abstract WaitForCompletion: (string list -> CancellationToken -> Task<Result<unit, string>>) with set
+
     type private StandaloneTransport
         (runClient:
             IClientConnection
@@ -28,11 +32,11 @@ module internal InProcessTransport =
         let sends = new SemaphoreSlim(1, 1)
         let sideQuestions = SideQuestionRequests()
         let mutable handlers: ClientHandlers option = None
+        let mutable waitForCompletion = fun _ _ -> Task.FromResult(Ok())
         let admitted = HashSet<string>()
         let mutable queued = 0
         let mutable closed = false
         let mutable subscribed: string option = None
-        let mutable channelSubscription: string option = None
 
         let closeNotifications () =
             lock gate (fun () ->
@@ -59,19 +63,33 @@ module internal InProcessTransport =
                         queued <- queued + 1
                         notifications.Writer.TryWrite notification |> ignore)
 
+        let channelSubscription =
+            ChannelSubscription(
+                publish,
+                fun () ->
+                    closeNotifications ()
+                    stop.Cancel()
+            )
+
         let respond (current: ClientHandlers) request cancellation =
             task {
+                match request with
+                | Request.Channel(_, ChannelRequest.Subscribe target) ->
+                    lock gate (fun () -> channelSubscription.Start target)
+                | _ -> ()
+
                 let! result = current.request request cancellation
 
                 lock gate (fun () ->
-                    match result with
-                    | Notification.Accepted(_, session, _, _) -> admitted.Add session |> ignore
-                    | Notification.Subscribed(_, target) -> subscribed <- target
-                    | Notification.Channel(_, ChannelReply.Subscribed target) ->
-                        channelSubscription <- target |> Option.map (fun snapshot -> snapshot.channel_id)
-                    | _ -> ()
-
-                    publish result)
+                    match request, result with
+                    | Request.Channel(_, ChannelRequest.Subscribe _), _ -> channelSubscription.Complete result
+                    | _, Notification.Accepted(_, session, _, _) ->
+                        admitted.Add session |> ignore
+                        publish result
+                    | _, Notification.Subscribed(_, target) ->
+                        subscribed <- target
+                        publish result
+                    | _ -> publish result)
 
                 match result with
                 | Notification.Quitting _ -> current.stop ()
@@ -152,11 +170,18 @@ module internal InProcessTransport =
 
                 member _.Close() = complete () }
 
+        interface TestTransport with
+            member _.WaitForCompletion
+                with set value = waitForCompletion <- value
+
         interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Standalone
             member _.Clients = 1
-            member _.PublicationGate = gate
+            member _.ReadPublication read = lock gate read
+
+            member this.PublishPrepared prepare =
+                lock gate (fun () -> prepare () |> List.iter (this :> ClientTransport).Publish)
 
             member _.Publish notification =
                 let session = NotificationRouting.detailSession notification
@@ -165,9 +190,12 @@ module internal InProcessTransport =
                 lock gate (fun () ->
                     if
                         (session.IsNone || subscribed = session)
-                        && (channel.IsNone || channelSubscription = channel)
+                        && (channel.IsNone || channelSubscription.Target = channel)
                     then
-                        publish notification)
+                        if channel.IsSome then
+                            channelSubscription.Publish notification
+                        else
+                            publish notification)
 
             member _.Run(current, cancellation) =
                 task {
@@ -180,7 +208,7 @@ module internal InProcessTransport =
                     let finishInput token =
                         task {
                             let sessions = lock gate (fun () -> List.ofSeq admitted)
-                            let! result = current.waitForCompletion sessions token
+                            let! result = waitForCompletion sessions token
                             do! sideQuestions.Complete().WaitAsync(token)
                             closeNotifications ()
                             return result
@@ -204,4 +232,4 @@ module internal InProcessTransport =
                 sends.Dispose()
 
     let create runClient =
-        new StandaloneTransport(runClient) :> ClientTransport
+        new StandaloneTransport(runClient) :> TestTransport

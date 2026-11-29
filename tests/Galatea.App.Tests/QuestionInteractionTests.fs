@@ -29,7 +29,7 @@ let private snapshot question =
         selector = "main"
         question = question }
 
-let private update event state = ClientTransition.update event state
+let private update event state = ClientTransition.update 0L event state
 
 let private act action state = update (ClientEvent.Act action) state
 
@@ -55,7 +55,7 @@ let private inspect columns lines initial verify =
         let effects = ConcurrentQueue<ClientEffect>()
 
         let dispatch action =
-            let next, output = ClientTransition.update (ClientEvent.Act action) state
+            let next, output = ClientTransition.update 0L (ClientEvent.Act action) state
 
             state <- next
             output |> List.iter effects.Enqueue
@@ -68,11 +68,26 @@ let private inspect columns lines initial verify =
         let presentation = TestPresentation(columns, lines)
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-        let app, running =
-            startView
-                presentation
-                (fun () -> ClientPresentationFixture.renderPanels panels state columns lines)
-                timeout.Token
+        let mutable prepared = Map.empty
+
+        let view () =
+            let frame = ClientPresentationFixture.preparePanels panels state columns lines
+            prepared <- frame.readers
+            frame.element
+
+        let app = UiApp(presentation.Device, view)
+
+        app.LayoutPrepared <-
+            fun bounds ->
+                state <-
+                    ClientTransition.commitPreparedReaders prepared state
+                    |> ClientPresentation.prepareReaderLayouts
+                        (fun height _ -> height)
+                        (prepared |> Map.keys |> Set.ofSeq)
+                        bounds
+
+        presentation.Attach app
+        let running = app.RunAsync timeout.Token
 
         invalidate <- app.Invalidate
 
@@ -336,6 +351,46 @@ let tests =
                                     | _ -> return failtest "Expected answer"
                                 })
 
+                    }
+                testCaseTask "a host shell approval shows the warning before the command and submits only on selection"
+                <| fun () ->
+                    task {
+                        let approval =
+                            { question with
+                                kind = QuestionKind.Approval
+                                text =
+                                    "UNSANDBOXED SHELL — run as the host user?\nWorking directory: /reviewed\nCommand: pwd"
+                                options = [ QuestionSnapshot.denyAnswer; QuestionSnapshot.approveAnswer ] }
+
+                        do!
+                            inspect 80 24 (initialWith approval) (fun terminal token current ->
+                                task {
+                                    do! terminal.TabToMetric("question:body:display", token)
+
+                                    Expect.isTrue
+                                        (terminal.ScreenContains "UNSANDBOXED SHELL")
+                                        "warning appears on opening the panel"
+
+                                    Expect.isEmpty
+                                        (current () |> snd |> answers)
+                                        "opening does not authorize the command"
+
+                                    do! terminal.TabToMetric("question:list", token)
+                                    terminal.Push "\u001b[F\r"
+
+                                    let! received =
+                                        TestWait.Until(
+                                            (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
+                                            TimeSpan.FromSeconds 3.
+                                        )
+
+                                    Expect.isTrue received "explicit choice sent"
+
+                                    match current () |> snd |> answers |> List.exactlyOne with
+                                    | Request.Answer(_, _, _, answer) ->
+                                        Expect.equal answer QuestionSnapshot.approveAnswer "last choice approves once"
+                                    | _ -> failtest "Expected answer"
+                                })
                     }
                 testCaseTask "keyboard selects and submits choices at supported panel sizes"
                 <| fun () ->

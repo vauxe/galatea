@@ -54,15 +54,16 @@ module internal ClientSettingsActions =
                 change
                     state.selected
                     (fun v ->
-                        { v with
-                            workdir = defaultArg workdir v.workdir
-                            providerChoice = choose v.providerChoice None
-                            modelChoice = choose v.modelChoice model
-                            effortChoice =
-                                match effort with
-                                | Some None -> BindingChoice.Inherited((draft state v.workdir).effort)
-                                | Some(Some value) -> BindingChoice.Explicit value
-                                | None -> choose v.effortChoice None })
+                        ({ v with
+                            workdir = defaultArg workdir v.workdir }
+                         |> ConversationState.providerChoice (choose v.providerChoice None)
+                         |> ConversationState.modelChoice (choose v.modelChoice model)
+                         |> ConversationState.effortChoice (
+                             match effort with
+                             | Some None -> BindingChoice.Inherited((draft state v.workdir).effort)
+                             | Some(Some value) -> BindingChoice.Explicit value
+                             | None -> choose v.effortChoice None
+                         )))
                     state
 
             let next =
@@ -94,23 +95,6 @@ module internal ClientSettingsActions =
             setBinding workdir model (Option.map Some effort) state
 
     let private actClearEffort (state: ClientSnapshot) = setBinding None None (Some None) state
-
-    let private applyDefault context version field value state =
-        let operation = ClientOperation.Settings SettingsOperation.Update
-
-        if savingDefaults state then
-            state, []
-        else
-            match state.panel |> Option.bind _.settings with
-            | Some snapshot when version <> "" ->
-                match
-                    SettingFields.defaultEdit field value
-                    |> Result.bind (fun edit -> SettingFields.patch snapshot [ edit ])
-                with
-                | Ok [] -> state, []
-                | Ok sections -> querySettings context (SettingsRequest.Update(version, sections)) state
-                | Error reason -> reportValidation operation reason state
-            | _ -> reportValidation operation "Load configuration before editing defaults." state
 
     let private savePreferences origin updated (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
@@ -307,13 +291,14 @@ module internal ClientSettingsActions =
             change
                 state.selected
                 (fun view ->
-                    { view with
-                        providerChoice = BindingChoice.Explicit name
-                        modelChoice = BindingChoice.Explicit model
-                        effortChoice =
-                            effort
-                            |> Option.map BindingChoice.Explicit
-                            |> Option.defaultValue (BindingChoice.Inherited None) })
+                    (view
+                     |> ConversationState.providerChoice (BindingChoice.Explicit name)
+                     |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                     |> ConversationState.effortChoice (
+                         effort
+                         |> Option.map BindingChoice.Explicit
+                         |> Option.defaultValue (BindingChoice.Inherited None)
+                     )))
                 state,
             []
         | Some _, Some(model, effort) ->
@@ -335,20 +320,9 @@ module internal ClientSettingsActions =
         | SettingField.ReasoningEffort -> actSetBinding None None (Some(value.Trim())) state
         | _ -> state, []
 
-    let applyPickedPath target version value state =
+    let applyPickedPath target value state =
         match target with
         | PanelField.Session field -> actApplySessionField field value state
-        | PanelField.Default field ->
-            let settings = state.panel |> Option.bind _.settings
-
-            if
-                settings
-                |> Option.exists (fun snapshot ->
-                    snapshot.version = version && value = SettingFields.savedField field settings)
-            then
-                state, []
-            else
-                applyDefault RequestContext.Default version field value state
         | PanelField.Avatar AvatarSettingField.Model -> applyAvatarField AvatarSettingField.Model value state
         | _ -> state, []
 
@@ -376,10 +350,11 @@ module internal ClientSettingsActions =
                 change
                     state.selected
                     (fun view ->
-                        { view with
-                            setup =
-                                { view.setup with
-                                    permissionMode = Some mode } })
+                        (view
+                         |> ConversationState.setup (
+                             { view.setup with
+                                 permissionMode = Some mode }
+                         )))
                     state
 
             { next with
@@ -409,11 +384,6 @@ module internal ClientSettingsActions =
                 (conversation state).provider
                 |> Option.map (SettingFields.providerModels settings)
                 |> Option.defaultWith (fun () -> SettingFields.choices settings field)
-            | PanelField.Default SettingField.Model ->
-                settings
-                |> Option.bind _.saved
-                |> Option.map (fun model -> SettingFields.providerModels settings model.provider)
-                |> Option.defaultWith (fun () -> SettingFields.choices settings field)
             | _ -> SettingFields.choices settings field
 
         match field with
@@ -431,14 +401,6 @@ module internal ClientSettingsActions =
             | Some value when value <> current && (name <> SettingField.Model || value <> "") ->
                 actApplySessionField name value state
             | _ -> state, []
-        | PanelField.Default name ->
-            let current = SettingFields.savedField name settings
-
-            match cycleChoice choices current delta with
-            | Some value when value <> current ->
-                let version = settings |> Option.map _.version |> Option.defaultValue ""
-                applyDefault RequestContext.Default version name value state
-            | _ -> state, []
         | PanelField.SettingsRow SettingsRowId.SessionRawPrompt when (conversation state).session.IsNone ->
             let setup = (conversation state).setup
 
@@ -452,9 +414,7 @@ module internal ClientSettingsActions =
             | Some value ->
                 change
                     state.selected
-                    (fun view ->
-                        { view with
-                            setup = { view.setup with rawPrompt = value } })
+                    (fun view -> (view |> ConversationState.setup ({ view.setup with rawPrompt = value })))
                     state,
                 []
             | None -> state, []
@@ -607,14 +567,15 @@ module internal ClientSettingsActions =
                                 change
                                     state.selected
                                     (fun view ->
-                                        { view with
-                                            providerChoice = view.providerChoice.choose provider
-                                            modelChoice = BindingChoice.Explicit model
-                                            effortChoice =
-                                                match changedEffort with
-                                                | Some(Some value) -> BindingChoice.Explicit value
-                                                | Some None -> BindingChoice.Inherited None
-                                                | None -> view.effortChoice })
+                                        (view
+                                         |> ConversationState.providerChoice (view.providerChoice.choose provider)
+                                         |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                                         |> ConversationState.effortChoice (
+                                             match changedEffort with
+                                             | Some(Some value) -> BindingChoice.Explicit value
+                                             | Some None -> BindingChoice.Inherited None
+                                             | None -> view.effortChoice
+                                         )))
                                     state,
                                 []
 

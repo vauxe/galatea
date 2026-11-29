@@ -2,9 +2,9 @@ namespace Galatea.App.Tools
 
 open System
 open System.Collections.Generic
-open System.Net
 open System.Text
-open Galatea.App.Common
+open AngleSharp.Dom
+open AngleSharp.Html.Parser
 
 module internal HtmlToMarkdown =
     let private maximumChars = 100_000
@@ -37,69 +37,6 @@ module internal HtmlToMarkdown =
 
         String('`', max minimum (longest + 1))
 
-    let private tagEnd (html: string) start =
-        let mutable index = start
-        let mutable quote = '\000'
-
-        while index < html.Length && (quote <> '\000' || html[index] <> '>') do
-            let c = html[index]
-
-            if quote = '\000' && (c = '\'' || c = '"') then
-                quote <- c
-            elif quote = c then
-                quote <- '\000'
-
-            index <- index + 1
-
-        index
-
-    let private href (html: string) start ending =
-        let mutable index = start
-        let mutable found = None
-
-        let space () =
-            while index < ending && Char.IsWhiteSpace html[index] do
-                index <- index + 1
-
-        while index < ending && found.IsNone do
-            space ()
-            let name = index
-
-            while index < ending && not (Char.IsWhiteSpace html[index] || html[index] = '=') do
-                index <- index + 1
-
-            let length = index - name
-            space ()
-
-            if index < ending && html[index] = '=' then
-                index <- index + 1
-                space ()
-                let quoted = index < ending && (html[index] = '\'' || html[index] = '"')
-                let quote = if quoted then html[index] else '\000'
-
-                if quoted then
-                    index <- index + 1
-
-                let value = index
-
-                while index < ending
-                      && (if quoted then
-                              html[index] <> quote
-                          else
-                              not (Char.IsWhiteSpace html[index])) do
-                    index <- index + 1
-
-                if
-                    length = 4
-                    && html.AsSpan(name, length).Equals("href".AsSpan(), StringComparison.OrdinalIgnoreCase)
-                then
-                    found <- Some(WebUtility.HtmlDecode(html.Substring(value, index - value)) |> nonNull)
-
-                if quoted && index < ending then
-                    index <- index + 1
-
-        found
-
     let private link (baseUri: Uri) (value: string) =
         match Uri.TryCreate(baseUri, value.Trim()) with
         | true, NonNull uri when (uri.Scheme = "http" || uri.Scheme = "https") && uri.UserInfo = "" ->
@@ -119,6 +56,7 @@ module internal HtmlToMarkdown =
         let mutable firstRow = true
         let mutable cell = false
         let mutable whitespace = false
+        let mutable itemTextStart = false
         let mutable visibleChars = 0
         let mutable overflow = false
 
@@ -130,10 +68,16 @@ module internal HtmlToMarkdown =
         let beginning () =
             output.Length = 0 || output[output.Length - 1] = '\n'
 
-        let write value =
-            if beginning () && quote > 0 then
-                append (String.replicate quote "> ")
+        let prefix () =
+            if beginning () then
+                if quote > 0 then
+                    append (String.replicate quote "> ")
 
+                if lists.Count > 0 && not itemTextStart then
+                    append (String(' ', 4 * lists.Count))
+
+        let write value =
+            prefix ()
             append value
 
         let raw value =
@@ -212,9 +156,13 @@ module internal HtmlToMarkdown =
 
         member _.VisibleChars = visibleChars
 
+        member _.IsFull =
+            overflow || output.Length > maximumChars || code.Length > maximumChars
+
+        member _.Truncate() = overflow <- true
+
         member _.Text(value: string) =
             if not overflow then
-                let value = WebUtility.HtmlDecode value |> nonNull
                 visibleChars <- visibleChars + value.Trim().Length
 
                 if pre || inlineCode then
@@ -233,11 +181,22 @@ module internal HtmlToMarkdown =
                                 append " "
 
                             whitespace <- false
+                            let lineStart = beginning () || itemTextStart
+                            prefix ()
+                            itemTextStart <- false
 
-                            if beginning () && quote > 0 then
-                                append (String.replicate quote "> ")
+                            let inWord =
+                                c = '_'
+                                && output.Length > 0
+                                && Char.IsLetterOrDigit output[output.Length - 1]
+                                && index + 1 < value.Length
+                                && Char.IsLetterOrDigit value[index + 1]
 
-                            if "\\`*_[]<>#~|!&".Contains c || (beginning () && "-+>".Contains c) then
+                            if
+                                "\\`*[]<>~|!&".Contains c
+                                || (c = '_' && not inWord)
+                                || (lineStart && "#-+>".Contains c)
+                            then
                                 append "\\"
 
                             if output.Length <= maximumChars then
@@ -259,7 +218,8 @@ module internal HtmlToMarkdown =
                         flushCode ()
                 else
                     match name, closing with
-                    | ("p" | "div" | "section"), _ -> breaks 2
+                    | ("p" | "div" | "section"), false when itemTextStart -> ()
+                    | ("p" | "div" | "section"), _ -> breaks (if lists.Count > 0 then 1 else 2)
                     | "br", false -> breaks 1
                     | "hr", false ->
                         breaks 2
@@ -300,6 +260,7 @@ module internal HtmlToMarkdown =
                         breaks (if lists.Count = 0 then 2 else 1)
                     | "li", false ->
                         breaks 1
+                        itemTextStart <- true
                         write (String(' ', 4 * max 0 (lists.Count - 1)))
 
                         match Seq.tryLast lists |> Option.flatten with
@@ -346,171 +307,98 @@ module internal HtmlToMarkdown =
     let private discarded =
         set [ "script"; "style"; "svg"; "noscript"; "template"; "nav"; "footer"; "head" ]
 
-    let private rawText = set [ "script"; "style" ]
-
-    let private containers =
-        set
-            [ "body"
-              "main"
-              "article"
-              "pre"
-              "code"
-              "a"
-              "strong"
-              "b"
-              "em"
-              "i"
-              "blockquote"
-              "ul"
-              "ol"
-              "table"
-              "td"
-              "th"
-              "h1"
-              "h2"
-              "h3"
-              "h4"
-              "h5"
-              "h6"
-              "li"
-              "tr" ]
-
     let convert (baseUri: Uri) (html: string) =
-        let document = Markdown()
-        let mutable body: Markdown option = None
-        let mutable inBody = false
-        let mutable preferred = None
-        let mutable candidate: (string * int * Markdown) option = None
-        let hidden = Stack<string>()
-        let hiddenCounts = Dictionary<string, int>()
-        let mutable index = 0
+        use parsed = (HtmlParser()).ParseDocument(html)
 
-        let send action =
-            action document
+        let maxVisits = 100_000
+        let maxDepth = 256
+        let discoveryVisits = maxVisits / 2
+        let mutable remaining = discoveryVisits
+        let mutable truncated = false
 
-            if inBody then
-                Option.iter action body
+        let render (root: INode) rootDepth =
+            let markdown = Markdown()
+            let pending = Stack<INode * bool * int>()
+            pending.Push(root, false, rootDepth)
 
-            candidate |> Option.iter (fun (_, _, renderer) -> action renderer)
+            while pending.Count > 0 && not markdown.IsFull && remaining > 0 do
+                let node, closing, depth = pending.Pop()
+                remaining <- remaining - 1
 
-        let closeRaw name start =
-            let closing = "</" + name
-            let mutable found = html.IndexOf(closing, start, StringComparison.OrdinalIgnoreCase)
+                if not closing && depth > rootDepth then
+                    match node.NextSibling with
+                    | null -> ()
+                    | sibling -> pending.Push(sibling, false, depth)
 
-            while found >= 0
-                  && found + closing.Length < html.Length
-                  && not (
-                      Char.IsWhiteSpace html[found + closing.Length]
-                      || html[found + closing.Length] = '>'
-                      || html[found + closing.Length] = '/'
-                  ) do
-                found <- html.IndexOf(closing, found + closing.Length, StringComparison.OrdinalIgnoreCase)
-
-            if found < 0 then
-                html.Length
-            else
-                let ending = html.IndexOf('>', found + closing.Length)
-                if ending < 0 then html.Length else ending + 1
-
-        while index < html.Length do
-            let start = html.IndexOf('<', index)
-            let ending = if start < 0 then html.Length else start
-
-            if ending > index && hidden.Count = 0 then
-                let value = html.Substring(index, ending - index)
-                send (fun renderer -> renderer.Text value)
-
-            if start < 0 then
-                index <- html.Length
-            elif html.AsSpan(start).StartsWith("<!--".AsSpan(), StringComparison.Ordinal) then
-                let ending = html.IndexOf("-->", start + 4, StringComparison.Ordinal)
-                index <- if ending < 0 then html.Length else ending + 3
-            else
-                let closing = start + 1 < html.Length && html[start + 1] = '/'
-                let nameStart = start + (if closing then 2 else 1)
-                let mutable nameEnd = nameStart
-
-                while nameEnd < html.Length
-                      && (Char.IsAsciiLetterOrDigit html[nameEnd] || html[nameEnd] = '-') do
-                    nameEnd <- nameEnd + 1
-
-                if nameEnd = nameStart || not (Char.IsAsciiLetter html[nameStart]) then
-                    if nameStart < html.Length && (html[nameStart] = '!' || html[nameStart] = '?') then
-                        index <- min html.Length (tagEnd html (nameStart + 1) + 1)
-                    else
-                        if hidden.Count = 0 then
-                            send (fun renderer -> renderer.Text "<")
-
-                        index <- start + 1
-                else
-                    let ending = tagEnd html nameEnd
-
-                    let name =
-                        if nameEnd - nameStart > 32 then
-                            ""
-                        else
-                            html.Substring(nameStart, nameEnd - nameStart).ToLowerInvariant()
-
-                    let selfClosing = ending > nameEnd && html[ending - 1] = '/'
-                    index <- min html.Length (ending + 1)
-
-                    if rawText.Contains name && not closing && not selfClosing then
-                        index <- closeRaw name index
-                    elif discarded.Contains name then
-                        if not closing && not selfClosing then
-                            hidden.Push name
-                            let _, count = hiddenCounts.TryGetValue name
-                            hiddenCounts[name] <- count + 1
-                        elif closing && hiddenCounts.ContainsKey name then
-                            let mutable matched = false
-
-                            while not matched do
-                                let popped = hidden.Pop()
-                                let count = hiddenCounts[popped] - 1
-
-                                if count = 0 then
-                                    hiddenCounts.Remove popped |> ignore
-                                else
-                                    hiddenCounts[popped] <- count
-
-                                matched <- popped = name
-                    elif
-                        hidden.Count = 0
-                        && (closing || not selfClosing || not (containers.Contains name))
-                    then
-                        if name = "body" then
-                            inBody <- not closing
-
-                            if inBody && body.IsNone then
-                                body <- Some(Markdown())
-
-                        if preferred.IsNone && (name = "main" || name = "article") then
-                            match candidate with
-                            | None when not closing -> candidate <- Some(name, 1, Markdown())
-                            | Some(tag, depth, renderer) when name = tag ->
-                                if closing && depth = 1 then
-                                    if renderer.VisibleChars >= 200 then
-                                        preferred <- Some(renderer.Finish())
-
-                                    candidate <- None
-                                else
-                                    candidate <- Some(tag, depth + (if closing then -1 else 1), renderer)
-                            | _ -> ()
-
+                match node with
+                | :? IText as text -> markdown.Text text.Data
+                | :? IElement as element when discarded.Contains element.LocalName -> ()
+                | _ ->
+                    match node with
+                    | :? IElement as element ->
                         let target =
-                            if name = "a" && not closing then
-                                href html nameEnd ending |> Option.bind (link baseUri)
-                            else
-                                None
+                            element.GetAttribute("href") |> Option.ofObj |> Option.bind (link baseUri)
 
-                        send (fun renderer -> renderer.Tag(name, closing, target))
+                        markdown.Tag(element.LocalName, closing, target)
+                    | _ -> ()
+
+                    if not closing then
+                        if depth >= maxDepth then
+                            truncated <- true
+                            markdown.Truncate()
+                        else
+                            pending.Push(node, true, depth)
+
+                            match node.FirstChild with
+                            | null -> ()
+                            | child -> pending.Push(child, false, depth + 1)
+
+            if pending.Count > 0 then
+                truncated <- true
+
+            if truncated then
+                markdown.Truncate()
+
+            markdown.VisibleChars, markdown.Finish()
+
+        let root =
+            parsed.Body
+            |> Option.ofObj
+            |> Option.map (fun body -> body :> INode)
+            |> Option.defaultValue parsed
+
+        let pending = Stack<INode * int>()
+        pending.Push(root, 0)
+        let mutable preferred = None
+
+        while pending.Count > 0 && remaining > 0 && preferred.IsNone do
+            let node, depth = pending.Pop()
+            remaining <- remaining - 1
+
+            if depth > 0 then
+                match node.NextSibling with
+                | null -> ()
+                | sibling -> pending.Push(sibling, depth)
+
+            match node with
+            | :? IElement as element when discarded.Contains element.LocalName -> ()
+            | :? IElement as element when element.LocalName = "main" || element.LocalName = "article" ->
+                let visible, value = render element depth
+
+                if visible >= 200 then
+                    preferred <- Some value
+            | _ ->
+                if depth >= maxDepth then
+                    truncated <- true
+                else
+                    match node.FirstChild with
+                    | null -> ()
+                    | child -> pending.Push(child, depth + 1)
+
+        if remaining = 0 && pending.Count > 0 then
+            truncated <- true
 
         preferred
-        |> Option.orElseWith (fun () ->
-            candidate
-            |> Option.bind (fun (_, _, renderer) ->
-                if renderer.VisibleChars >= 200 then
-                    Some(renderer.Finish())
-                else
-                    None))
-        |> Option.defaultWith (fun () -> (defaultArg body document).Finish())
+        |> Option.defaultWith (fun () ->
+            remaining <- remaining + maxVisits - discoveryVisits
+            render root 0 |> snd)

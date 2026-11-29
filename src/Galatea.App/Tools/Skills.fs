@@ -108,7 +108,8 @@ module Skills =
             | _ -> invalidSkill source "metadata must occur at most once")
 
     let private metadata source (body: string) =
-        let lines = body.Replace("\r\n", "\n", StringComparison.Ordinal).Split '\n'
+        let lines =
+            body.TrimStart('\uFEFF').Replace("\r\n", "\n", StringComparison.Ordinal).Split '\n'
 
         if lines.Length < 3 || lines[0].Trim() <> "---" then
             invalidSkill source "SKILL.md must start with YAML frontmatter"
@@ -149,18 +150,20 @@ module Skills =
                     invalidSkill source ("frontmatter is invalid YAML: " + failure.Message)
 
     let private readInstructions maximumBytes source =
-        try
+        BoundedIO.tryFile (fun () ->
             if containsLink source then
                 invalidSkill source "SKILL.md path must not contain links"
             else
                 let bytes = BoundedIO.readDirectFile maximumBytes "skill instructions" source
-                Ok(Utf8.decode bytes)
-        with
-        | :? DecoderFallbackException -> invalidSkill source "SKILL.md must be strict UTF-8"
-        | :? InvalidDataException as failure -> invalidSkill source failure.Message
-        | :? IOException as failure -> invalidSkill source failure.Message
-        | :? NotSupportedException as failure -> invalidSkill source failure.Message
-        | :? UnauthorizedAccessException as failure -> invalidSkill source failure.Message
+                Ok(Utf8.decode bytes))
+        |> Result.mapError (fun failure ->
+            let reason =
+                match failure with
+                | :? DecoderFallbackException -> "SKILL.md must be strict UTF-8"
+                | _ -> failure.Message
+
+            SkillsFailure.InvalidSkill(source + ": " + reason))
+        |> Result.bind id
 
     let private notice source =
         function

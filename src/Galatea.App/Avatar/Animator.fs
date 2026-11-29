@@ -96,9 +96,10 @@ module Animator =
         let expressionTargets = Array.zeroCreate<float32> model.Morphs.Length
 
         let hasGroupMorphs =
-            model.Morphs |> Array.exists (fun m -> m.GroupOffsets.Length > 0)
+            model.Morphs |> Array.exists (fun m -> (Morph.groups m).Length > 0)
 
-        let hasBoneMorphs = model.Morphs |> Array.exists (fun m -> m.BoneOffsets.Length > 0)
+        let hasBoneMorphs =
+            model.Morphs |> Array.exists (fun m -> (Morph.bones m).Length > 0)
 
         let hasGrantsOrIk =
             model.Bones
@@ -211,17 +212,17 @@ module Animator =
                     for m in 0 .. model.Morphs.Length - 1 do
                         let w = scratchWeights[m]
 
-                        if w <> 0.f && model.Morphs[m].GroupOffsets.Length > 0 then
+                        if w <> 0.f && (Morph.groups model.Morphs[m]).Length > 0 then
                             scratchWeights[m] <- 0.f
 
-                            for target, factor in model.Morphs[m].GroupOffsets do
+                            for target, factor in (Morph.groups model.Morphs[m]) do
                                 if target >= 0 && target < weights.Length && target <> m then
                                     let prev = weights[target]
                                     let next = Math.Clamp(prev + w * factor, 0.f, 2.f)
                                     weights[target] <- next
                                     let applied = next - prev
 
-                                    if applied <> 0.f && model.Morphs[target].GroupOffsets.Length > 0 then
+                                    if applied <> 0.f && (Morph.groups model.Morphs[target]).Length > 0 then
                                         scratchWeights[target] <- scratchWeights[target] + applied
                                         anyPropagated <- true
 
@@ -679,8 +680,8 @@ module Animator =
                 for m in 0 .. model.Morphs.Length - 1 do
                     let w = weights[m]
 
-                    if w > 0.f && model.Morphs[m].BoneOffsets.Length > 0 then
-                        for bo in model.Morphs[m].BoneOffsets do
+                    if w > 0.f && (Morph.bones model.Morphs[m]).Length > 0 then
+                        for bo in (Morph.bones model.Morphs[m]) do
                             translations[bo.Bone] <- translations[bo.Bone] + bo.Translation * w
 
                             let scaledRot = scaleRotation bo.Rotation w

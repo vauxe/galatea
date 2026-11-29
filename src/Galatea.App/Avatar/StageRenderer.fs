@@ -19,15 +19,8 @@ module StageRenderer =
         let springs = motion |> Option.filter (fun profile -> profile.Springs.Length > 0)
         Animator.Evaluator(model, ?motion = springs, ?vmd = vmd)
 
-    type Renderer
-        (
-            model: Model,
-            ?gpu: string,
-            ?materialProfile: string,
-            ?motionProfile: string,
-            ?fontPath: string,
-            ?bounds: Vector3 array
-        ) =
+    type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?motionProfile: string, ?bounds: Vector3 array)
+        =
         do
             let backend =
                 Environment.GetEnvironmentVariable("GALATEA_GPU_BACKEND")
@@ -40,20 +33,9 @@ module StageRenderer =
         let animator = createAnimator model motionProfile
 
         let gpu =
-            new GpuRaster.Renderer(
-                model,
-                ?gpu = gpu,
-                ?materialProfile = materialProfile,
-                ?fontPath = fontPath,
-                ?bounds = bounds
-            )
+            new GpuRaster.Renderer(model, ?gpu = gpu, ?materialProfile = materialProfile, ?bounds = bounds)
 
-        let gate = obj ()
         let mutable previous: SceneState option = None
-        let mutable disposed = false
-
-        let check () =
-            ObjectDisposedException.ThrowIf(disposed, "StageRenderer.Renderer")
 
         let isCameraJump (old: SceneState) (next: SceneState) =
             let yawDelta = abs (MathF.IEEERemainder(next.Yaw - old.Yaw, MathF.Tau))
@@ -70,8 +52,6 @@ module StageRenderer =
             || panDelta > max 0.05f (model.Height * 0.25f)
 
         let prepare state =
-            check ()
-
             match previous with
             | Some old when
                 old.Composition <> state.Composition
@@ -90,27 +70,17 @@ module StageRenderer =
         member _.Anisotropy = gpu.Anisotropy
 
         member _.Reset() =
-            lock gate (fun () ->
-                check ()
+            gpu.ResetAnimation(fun () ->
                 previous <- None
-                animator.Reset()
-                gpu.Reset())
+                animator.Reset())
 
         /// Transfers ownership to the caller, which must dispose the frame.
         member _.RenderFrame(state, columns, rows, ?cancellationToken: CancellationToken) =
-            lock gate (fun () ->
-                check ()
-                let token = defaultArg cancellationToken CancellationToken.None
-                token.ThrowIfCancellationRequested()
-                gpu.RenderFrame(state, prepare state, columns, rows, token))
+            gpu.RenderFrame(state, (fun () -> prepare state), columns, rows, ?cancellationToken = cancellationToken)
 
         /// Captures source pixels and fitted cells from the same scene submission.
         member _.CaptureFrame(state, columns, rows, ?cancellationToken: CancellationToken) =
-            lock gate (fun () ->
-                check ()
-                let token = defaultArg cancellationToken CancellationToken.None
-                token.ThrowIfCancellationRequested()
-                gpu.CaptureFrame(state, prepare state, columns, rows, token))
+            gpu.CaptureFrame(state, (fun () -> prepare state), columns, rows, ?cancellationToken = cancellationToken)
 
         member internal _.RenderGraphicsFrame
             (
@@ -123,34 +93,21 @@ module StageRenderer =
                 ?graphicsFormat: GraphicsFormat,
                 ?cancellationToken: CancellationToken
             ) =
-            lock gate (fun () ->
-                check ()
-                let token = defaultArg cancellationToken CancellationToken.None
-                token.ThrowIfCancellationRequested()
-
-                gpu.RenderGraphicsFrame(
-                    state,
-                    prepare state,
-                    columns,
-                    rows,
-                    cellPixelWidth,
-                    cellPixelHeight,
-                    encodeUtf8,
-                    token,
-                    ?graphicsFormat = graphicsFormat
-                ))
+            gpu.RenderGraphicsFrame(
+                state,
+                (fun () -> prepare state),
+                columns,
+                rows,
+                cellPixelWidth,
+                cellPixelHeight,
+                encodeUtf8,
+                defaultArg cancellationToken CancellationToken.None,
+                ?graphicsFormat = graphicsFormat
+            )
 
         /// Transfers ownership of a pixel frame without running glyph matching.
         member _.RenderPixels(state, width, height, ?cancellationToken: CancellationToken) =
-            lock gate (fun () ->
-                check ()
-                let token = defaultArg cancellationToken CancellationToken.None
-                token.ThrowIfCancellationRequested()
-                gpu.RenderPixels(state, prepare state, width, height, token))
+            gpu.RenderPixels(state, (fun () -> prepare state), width, height, ?cancellationToken = cancellationToken)
 
         interface IDisposable with
-            member _.Dispose() =
-                lock gate (fun () ->
-                    if not disposed then
-                        disposed <- true
-                        (gpu :> IDisposable).Dispose())
+            member _.Dispose() = (gpu :> IDisposable).Dispose()

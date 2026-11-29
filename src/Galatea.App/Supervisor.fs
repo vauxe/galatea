@@ -1,6 +1,7 @@
 namespace Galatea.App.Transport
 
 open System
+open Galatea.App.Common
 open System.ComponentModel
 open System.Diagnostics
 open System.IO
@@ -54,22 +55,8 @@ module internal Supervisor =
         Console.SetError writer
 
     let private launch directory =
-        let executable =
-            Environment.ProcessPath |> Option.ofObj |> Option.defaultValue "dotnet"
-
-        let info =
-            ProcessStartInfo(executable, UseShellExecute = false, CreateNoWindow = true)
-
-        // A framework-dependent run names the application assembly; an apphost is the application itself.
-        if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
-            info.ArgumentList.Add(typeof<ClientTransport>.Assembly.Location)
-
-        info.ArgumentList.Add "host"
-        info.ArgumentList.Add "--background"
+        let info = HelperProcess.startInfo [ "host"; "--background" ]
         info.Environment["GALATEA_HOME"] <- directory
-        info.RedirectStandardInput <- true
-        info.RedirectStandardOutput <- true
-        info.RedirectStandardError <- true
         let child = Process.Start info |> Option.ofObj |> Option.get
         child.StandardInput.Close()
         child

@@ -128,24 +128,19 @@ module RecordProjection =
             ContentAvailability.Chunked
 
     let private baseItem (message: MessageSnapshot) id kind label text complete : ClientItem =
-        { id = id
-          record = Some(RecordId.create message.id)
-          source = ClientItemSource.Record message.sequence
-          kind = kind
-          label = label
-          tool = None
-          textContent = ClientText.ofString (defaultArg text "")
-          state = ItemState.None
-          call = None
-          turn = None
-          parts = []
-          partCount = Some 0L
-          arguments = None
-          summary = None
-          metadata = None
-          diff = None
-          fullText = Map.empty
-          availability = Some(availability complete) }
+        ({ id = id
+           record = Some(RecordId.create message.id)
+           source = ClientItemSource.Record message.sequence
+           label = label
+           textContent = ClientText.ofString (defaultArg text "")
+           state = ItemState.None
+           call = None
+           turn = None
+           parts = []
+           partCount = Some 0L
+           fullText = Map.empty
+           availability = Some(availability complete)
+           body = ClientItemBody.create kind (defaultArg text "") })
 
     let private withParts (content: PartsPreview) (item: ClientItem) =
         { item with
@@ -180,27 +175,29 @@ module RecordProjection =
         let item =
             baseItem entry.assistant ("call:" + key) ItemKind.Tool entry.call.name text true
 
-        { item with
+        ({ item with
             record = Some(RecordId.create key)
             source = ClientItemSource.Record sequence
-            tool = Some entry.call.name
             state = state
             call = Some key
             turn = Some(turnAfter entry.assistant.session entry.assistant.parent)
-            diff = outcome |> Option.bind _.diff
-            arguments = Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments)
-            summary =
-                entry.task
-                |> Option.map _.summary
-                |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
-            metadata =
-                if state = ItemState.Blocked then
-                    Some
-                        { ItemMetadata.empty with
-                            awaiting_approval = true }
-                else
-                    None
             availability = Some(availability (entry.call.arguments_complete && (outcome |> Option.forall _.complete))) }
+         |> ClientItem.toolIdentity (Some(ToolIdentity.ofName entry.call.name))
+         |> ClientItem.arguments (Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments))
+         |> ClientItem.summary (
+             entry.task
+             |> Option.map _.summary
+             |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
+         )
+         |> ClientItem.diff (outcome |> Option.bind _.diff)
+         |> ClientItem.metadata (
+             if state = ItemState.Blocked then
+                 Some
+                     { ItemMetadata.empty with
+                         awaiting_approval = true }
+             else
+                 None
+         ))
 
     /// Every display item of a conversation, oldest first. `chain` is the active path followed by queued input.
     let internal itemsMatching includeRecord (chain: MessageSnapshot list) (tasks: TaskSnapshot list) =
@@ -216,12 +213,13 @@ module RecordProjection =
                       let text = textOf content.parts
 
                       yield
-                          { baseItem message inputId ItemKind.User "You" (Some text) content.complete with
-                              state = ItemState.Included
-                              metadata =
-                                  Some
-                                      { ItemMetadata.empty with
-                                          starts_turn = Some true } }
+                          ({ baseItem message inputId ItemKind.User "You" (Some text) content.complete with
+                              state = ItemState.Included }
+                           |> ClientItem.metadata (
+                               Some
+                                   { ItemMetadata.empty with
+                                       starts_turn = Some true }
+                           ))
                           |> withParts content
                   | MessageContent.Input(InputSource.Agent _, content, _) ->
                       yield
@@ -237,19 +235,20 @@ module RecordProjection =
                       let text = textOf content.parts
 
                       yield
-                          { baseItem message inputId ItemKind.Context name (Some text) content.complete with
+                          ({ baseItem message inputId ItemKind.Context name (Some text) content.complete with
                               state =
                                   if name = "user-shell" then
                                       ItemState.Shared
                                   else
-                                      ItemState.None
-                              metadata =
-                                  if name = "user-shell" then
-                                      Some
-                                          { ItemMetadata.empty with
-                                              shell = Some(ShellMetadata.Retained None) }
-                                  else
-                                      None }
+                                      ItemState.None }
+                           |> ClientItem.metadata (
+                               if name = "user-shell" then
+                                   Some
+                                       { ItemMetadata.empty with
+                                           shell = Some(ShellMetadata.Retained None) }
+                               else
+                                   None
+                           ))
                           |> withParts content
                   | MessageContent.Input _ -> ()
                   | MessageContent.Assistant(content, reasoning, _) ->
@@ -318,6 +317,7 @@ module RecordProjection =
         | TaskRunState.Pending -> CallRunState.Admitted
         | TaskRunState.Waiting -> CallRunState.Blocked
         | TaskRunState.Running -> CallRunState.Running
+        | TaskRunState.Done outcome when outcome.kind = OutcomeKind.Unknown -> CallRunState.Unknown
         | TaskRunState.Done _ -> CallRunState.Settled
 
     let internal taskCall (issuing: MessageSnapshot option) (task: TaskSnapshot) : CallSnapshot =
@@ -332,7 +332,7 @@ module RecordProjection =
             issuing
             |> Option.map (fun message -> callKey message.id task.call_id)
             |> Option.defaultValue ("task/" + task.id)
-          target = CallTargetView.Tool task.name
+          target = CallTargetView.Tool(ToolIdentity.ofName task.name)
           state = callState task.state
           sequence = issuing |> Option.map _.sequence |> Option.defaultValue 0L
           arguments = Some task.arguments

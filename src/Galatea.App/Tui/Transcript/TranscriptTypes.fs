@@ -194,10 +194,19 @@ type TranscriptRegion =
     | Summary
     | Body
 
+[<RequireQualifiedAccess>]
+type CellRole =
+    | Source
+    | Decoration
+    | QuoteRail
+    | Disclosure
+    | CompactionEmblem
+
 /// One displayed grapheme and its source range.
 [<Struct>]
 type TranscriptCell =
     {
+        role: CellRole
         text: string
         copyText: string
         width: int

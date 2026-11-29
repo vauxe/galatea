@@ -85,22 +85,25 @@ module ShellTool =
         { command: string
           timeoutMs: int option
           background: bool
-          access: ShellAccess }
+          launch: ShellLaunch }
 
     // ---- pure core ----
 
-    let internal parse shellAccess arguments =
+    let private disabled =
+        "Unsandboxed commands are disabled by permissions.allow_unsandboxed."
+
+    let internal parse allowUnsandboxed shellAccess arguments =
         result {
             let fields = [ "command"; "timeout_ms"; "description"; "background" ]
 
             let fields =
                 match shellAccess with
-                | ShellAccess.Workspace _ -> "network" :: fields
+                | ShellAccess.Workspace _ -> "network" :: "unsandboxed" :: fields
                 | _ -> fields
 
             let! root = ToolJson.parseObject fields arguments
             let! command = ToolJson.requiredString root "command"
-            let! _ = ToolJson.optionalString root "description"
+            let! description = ToolJson.optionalString root "description"
 
             let flag name =
                 match root.TryGetProperty(name: string) with
@@ -110,13 +113,35 @@ module ShellTool =
                 | _ -> Error $"'%s{name}' must be a boolean."
 
             let! background = flag "background"
-            let! network = flag "network"
+            let! unsandboxed = flag "unsandboxed"
 
-            let access =
-                if network then
-                    ShellAccess.Workspace NetworkAccess.Online
-                else
-                    shellAccess
+            let! launch =
+                result {
+                    if unsandboxed then
+                        do! check allowUnsandboxed disabled
+
+                        do!
+                            check
+                                (not (root.TryGetProperty "network" |> fst))
+                                "'unsandboxed' cannot be combined with 'network'."
+
+                        do!
+                            check
+                                (description |> Option.exists (String.IsNullOrWhiteSpace >> not))
+                                "Unsandboxed commands require a nonblank 'description'."
+
+                        return ShellLaunch.Unsandboxed
+                    else
+                        let! network = flag "network"
+
+                        return
+                            ShellLaunch.Sandboxed(
+                                if network then
+                                    ShellAccess.Workspace NetworkAccess.Online
+                                else
+                                    shellAccess
+                            )
+                }
 
             let! timeout = ToolJson.optionalInt root "timeout_ms" 1 Int32.MaxValue
             do! check (not (String.IsNullOrWhiteSpace command)) "'command' must not be blank."
@@ -126,15 +151,17 @@ module ShellTool =
                 { command = command
                   timeoutMs = timeout
                   background = background
-                  access = access }
+                  launch = launch }
         }
 
-    let internal target shellAccess arguments =
-        parse shellAccess arguments
+    let internal target allowUnsandboxed shellAccess arguments =
+        parse allowUnsandboxed shellAccess arguments
         |> Result.map (fun request ->
-            match request.access with
-            | ShellAccess.Workspace NetworkAccess.Online -> Target.NetworkCommand request.command
-            | _ -> Target.Command request.command)
+            match request.launch with
+            | ShellLaunch.Unsandboxed -> Target.Command(CommandScope.Unsandboxed, request.command)
+            | ShellLaunch.Sandboxed(ShellAccess.Workspace NetworkAccess.Online) ->
+                Target.Command(CommandScope.NetworkSandbox, request.command)
+            | ShellLaunch.Sandboxed _ -> Target.Command(CommandScope.OfflineSandbox, request.command))
 
     let private captureNote capture =
         match capture with
@@ -173,12 +200,17 @@ module ShellTool =
 
         launched
 
-    let private start sandbox access keepEnvironment directory command =
+    let private start sandbox launch keepEnvironment directory command =
         let temp = Directory.CreateTempSubdirectory "gt-"
+
+        let removeTemp () =
+            if Directory.Exists temp.FullName then
+                temp.Delete true
+
         let mutable launched = false
 
         try
-            ExecutionEnvironment.plan sandbox access keepEnvironment directory temp.FullName command
+            ExecutionEnvironment.plan sandbox launch keepEnvironment directory temp.FullName command
             |> Result.map (fun plan ->
                 let child = fromPlan plan
                 launched <- true
@@ -189,10 +221,10 @@ module ShellTool =
                             try
                                 child.release ()
                             finally
-                                temp.Delete true })
+                                removeTemp () })
         finally
             if not launched then
-                temp.Delete true
+                removeTemp ()
 
     /// Decodes one pipe as UTF-8 and passes each chunk on as it arrives. The loop state is local to this task.
     let private pump (stream: Stream) (sink: string -> unit) =
@@ -236,6 +268,7 @@ module ShellTool =
     /// Cancellation and timeout stop the process tree; cancellation then propagates to the core.
     let internal execute
         backend
+        allowUnsandboxed
         keepEnvironment
         (context: ToolContext)
         (request: Request)
@@ -246,11 +279,15 @@ module ShellTool =
 
             let started =
                 result {
-                    if request.access <> ShellAccess.ReadOnly then
+                    if request.launch <> ShellLaunch.Sandboxed ShellAccess.ReadOnly then
                         do! context.CommitIfActive ignore
 
                     cancellation.ThrowIfCancellationRequested()
-                    return! start backend request.access keepEnvironment context.directory request.command
+
+                    if request.launch = ShellLaunch.Unsandboxed then
+                        do! check (allowUnsandboxed ()) disabled
+
+                    return! start backend request.launch keepEnvironment context.directory request.command
                 }
 
             match started with
@@ -332,7 +369,7 @@ module ShellTool =
                     release.Value |> ignore
         }
 
-    let create sandbox environment shellAccess : ToolAdapter =
+    let internal createWithPolicy offered sandbox environment allowUnsandboxed shellAccess : ToolAdapter =
         let sandboxDescription, properties =
             match shellAccess with
             | ShellAccess.ReadOnly -> "Run a shell command in a read-only, offline OS sandbox.", ""
@@ -343,10 +380,19 @@ module ShellTool =
                 "Run a shell command in the offline workspace write sandbox. Set network: true only when needed. Network access requires separate authorization.",
                 ""","network":{"type":"boolean","description":"Enable network access while keeping the workspace write sandbox."}"""
 
+        let description, properties =
+            match shellAccess with
+            | ShellAccess.Workspace _ when offered ->
+                sandboxDescription
+                + " Set unsandboxed: true with a justification when host access is required.",
+                properties
+                + ""","unsandboxed":{"type":"boolean","description":"Run directly as the host user outside the OS sandbox when host access is required. Requires a nonblank description and cannot be combined with network."}"""
+            | _ -> sandboxDescription, properties
+
         { spec =
             { name = "shell"
               description =
-                sandboxDescription
+                description
                 + " stdout and stderr are combined. "
                 + "Input is closed. Use background: true to return a task handle immediately. In the final tool batch, commands still running after 3 seconds continue in the background. "
                 + "Read the task output file with `read` and stop it with `task_stop`. "
@@ -356,16 +402,20 @@ module ShellTool =
                 """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."},"background":{"type":"boolean","description":"Run in the background immediately and report completion as a notification."}"""
                 + properties
                 + """},"required":["command"],"additionalProperties":false}""" }
-          source = "Galatea"
+          source = ToolSource.Local "Galatea"
           kind = ToolKind.Shell
           inlineWait =
             fun arguments ->
-                match parse shellAccess arguments with
+                match parse (allowUnsandboxed ()) shellAccess arguments with
                 | Ok request when request.background -> TimeSpan.Zero
                 | _ -> TimeSpan.FromSeconds 3.
-          target = fun _ arguments -> target shellAccess arguments
+          target = fun _ arguments -> target (allowUnsandboxed ()) shellAccess arguments
           run =
             fun context arguments cancellation ->
-                match parse shellAccess arguments with
+                match parse (allowUnsandboxed ()) shellAccess arguments with
                 | Error reason -> Task.FromResult(Outcome.Failed reason)
-                | Ok request -> execute sandbox (environment context.settings) context request cancellation }
+                | Ok request ->
+                    execute sandbox allowUnsandboxed (environment context.settings) context request cancellation }
+
+    let create sandbox environment allowUnsandboxed shellAccess =
+        createWithPolicy (allowUnsandboxed ()) sandbox environment allowUnsandboxed shellAccess

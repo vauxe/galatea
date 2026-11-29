@@ -98,6 +98,7 @@ module internal ClientState =
           windowFocused = true
           nowMs = 0L
           turnTimings = Map.empty
+          director = DirectorSignals.empty
           liveSessions = Set.empty
           lastSession = selector
           channelReturn = None
@@ -107,6 +108,7 @@ module internal ClientState =
           channelQuestion = None
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
+          panelSequence = 0L
           workdir = workdir
           conversations = Map.ofList [ selector, fresh workdir ]
           presentationUpdates = Set.singleton selector
@@ -146,10 +148,10 @@ module internal ClientState =
                     | None -> None, None, None
             | None -> None, None, None
 
-        { fresh workdir with
-            providerChoice = BindingChoice.Inherited provider
-            modelChoice = BindingChoice.Inherited model
-            effortChoice = BindingChoice.Inherited effort }
+        ((fresh workdir)
+         |> ConversationState.providerChoice (BindingChoice.Inherited provider)
+         |> ConversationState.modelChoice (BindingChoice.Inherited model)
+         |> ConversationState.effortChoice (BindingChoice.Inherited effort))
 
     let conversation state = state.conversations[state.selected]
 
@@ -1117,6 +1119,9 @@ module internal ClientState =
 
         { next with
             active = ActiveSurface.Session id
+            interaction =
+                { next.interaction with
+                    focusIntent = FocusIntent.Composer }
             lastSession = id
             channelReturn = None
             feedback =
@@ -1126,10 +1131,11 @@ module internal ClientState =
             conversations =
                 next.conversations.Add(
                     id,
-                    { draft next workdir with
-                        setup =
-                            { DraftSetup.empty with
-                                profile = Some profile } }
+                    ((draft next workdir)
+                     |> ConversationState.setup (
+                         { DraftSetup.empty with
+                             profile = Some profile }
+                     ))
                 )
             presentationUpdates = Set.add id next.presentationUpdates }
         |> ClientPanels.showConversation
@@ -1211,8 +1217,8 @@ module internal ClientState =
                 let snapshot = state.sessions.TryFind id
 
                 let view =
-                    { draft state (snapshot |> Option.map _.binding.workdir |> Option.defaultValue "") with
-                        session = Some id }
+                    ((draft state (snapshot |> Option.map _.binding.workdir |> Option.defaultValue ""))
+                     |> ConversationState.bind (id))
 
                 { state with
                     conversations = state.conversations.Add(key, view)
@@ -1221,6 +1227,13 @@ module internal ClientState =
         let next =
             { next with
                 active = ActiveSurface.Session key
+                interaction =
+                    { next.interaction with
+                        focusIntent =
+                            if selectionChanged || state.activeChannel.IsSome then
+                                FocusIntent.Composer
+                            else
+                                next.interaction.focusIntent }
                 lastSession = key
                 channelReturn =
                     if state.active = ActiveSurface.Session key then
@@ -1268,6 +1281,7 @@ module internal ClientState =
                     interaction =
                         { selected.interaction with
                             terminal = next.interaction.terminal
+                            focusIntent = next.interaction.focusIntent
                             focusReturns = next.interaction.focusReturns } }
                 |> ClientPanels.restoreReaders next,
                 effects

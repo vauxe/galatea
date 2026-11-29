@@ -7,6 +7,7 @@ open Galatea.Agent
 open Galatea.App
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
+open Galatea.App.Tools
 
 /// One Session as storage shows it to a client: the full active chain with sequences, its tasks, and positions.
 /// `historyPosition` is the latest sequence of any of its messages. `pathPosition` is the latest sequence that
@@ -23,6 +24,7 @@ type internal SessionView =
 type internal FieldText =
     | Inline of string
     | Stored of FileRef
+    | Parts of FieldText list
 
 /// Backend facts the projection reads.
 type internal ProjectionContext =
@@ -227,11 +229,20 @@ module internal BackendProjection =
             | Outcome.Cancelled -> OutcomeKind.Cancelled
             | Outcome.Unknown _ -> OutcomeKind.Unknown
 
+        let hasSaved =
+            match outcome with
+            | Outcome.Returned parts ->
+                parts
+                |> List.exists (function
+                    | Part.Saved _ -> true
+                    | _ -> false)
+            | _ -> false
+
         let text, cut = capped partTextBytes (outcomeText outcome)
 
         { kind = kind
           text = text
-          complete = not cut
+          complete = not hasSaved && not cut
           diff =
             outcomeDiff outcome
             |> Option.map (fun (preview, saved) ->
@@ -331,7 +342,18 @@ module internal BackendProjection =
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
     let questionId (task: TaskRecord) = callKey task.turn task.callId
 
-    let suggestedRules context (session: Session) (task: TaskRecord) directory =
+    let private hostCommand (task: TaskRecord) =
+        if task.name <> "shell" then
+            None
+        else
+            ToolJson.parseAnyObject task.arguments
+            |> Result.toOption
+            |> Option.bind (fun root ->
+                match ToolJson.optionalBool root "unsandboxed" with
+                | Ok(Some true) -> Some root
+                | _ -> None)
+
+    let private suggestedRules context (session: Session) (task: TaskRecord) directory =
         if
             session.settings.mode = PermissionMode.Plan
             && context.toolKind task.name = Some ToolKind.External
@@ -339,6 +361,12 @@ module internal BackendProjection =
             None
         else
             context.suggest (task.session, directory) task.name task.arguments
+
+    let persistableRules context session task directory =
+        if (hostCommand task).IsSome then
+            None
+        else
+            suggestedRules context session task directory
 
     let question context (session: Session) (task: TaskRecord) : QuestionSnapshot option =
         match task.state with
@@ -351,20 +379,41 @@ module internal BackendProjection =
                   text = text
                   options = options })
         | TaskState.WaitingForPermission directory ->
-            let arguments, _ = capped 24_576L task.arguments
+            let text, rules =
+                match hostCommand task with
+                | Some root ->
+                    let field name limit =
+                        let value = ToolJson.requiredString root name |> Result.defaultValue "(missing)"
+                        let prefix, truncated = capped limit value
+                        if truncated then prefix + " […]" else prefix
 
-            let rules = suggestedRules context session task directory
+                    let cwd, truncated = capped 4_096L directory
+                    let cwd = if truncated then cwd + " […]" else cwd
 
-            let text =
-                "Authorize "
-                + task.name
-                + "?\nWorking directory: "
-                + directory
-                + "\n"
-                + arguments
-                + (match rules with
-                   | Some rules -> "\n\nAlways allow adds: " + String.concat ", " rules
-                   | None -> "")
+                    String.concat
+                        "\n"
+                        [ "UNSANDBOXED SHELL — run as the host user?"
+                          "This command can access host files, Galatea data including credentials, host.sock, and the network."
+                          "Working directory: " + cwd
+                          "Command: " + field "command" 20_480L
+                          "Justification: " + field "description" 7_168L ],
+                    None
+                | None ->
+                    let arguments, _ = capped 24_576L task.arguments
+                    let rules = suggestedRules context session task directory
+
+                    let text =
+                        "Authorize "
+                        + task.name
+                        + "?\nWorking directory: "
+                        + directory
+                        + "\n"
+                        + arguments
+                        + (match rules with
+                           | Some rules -> "\n\nAlways allow adds: " + String.concat ", " rules
+                           | None -> "")
+
+                    text, rules
 
             Some
                 { id = questionId task
@@ -386,7 +435,11 @@ module internal BackendProjection =
         |> Option.defaultValue ""
 
     let binding (settings: Settings) : BindingSnapshot =
-        { provider = Config.sessionModel settings |> Option.map _.provider
+        { provider =
+            Config.sessionModel settings
+            |> Result.toOption
+            |> Option.flatten
+            |> Option.map _.provider
           model = settings.model
           reasoning_effort = settings.effort
           workdir = settings.directory
@@ -548,7 +601,7 @@ module internal BackendProjection =
                     messages
                     |> List.collect (fun stored ->
                         match stored.message.body with
-                        | MessageBody.Assistant turn -> turn.calls |> List.map _.id
+                        | MessageBody.Assistant turn -> turn.calls |> List.map (fun call -> stored.message.id, call.id)
                         | _ -> [])
                     |> Set.ofList
 
@@ -561,7 +614,7 @@ module internal BackendProjection =
                     |> Set.ofList
 
                 view.tasks
-                |> List.filter (fun task -> started.Contains task.id || calls.Contains task.callId)
+                |> List.filter (fun task -> started.Contains task.id || calls.Contains(task.turn, task.callId))
                 |> List.map (taskRecord context)
 
             let rec build size =
@@ -607,6 +660,16 @@ module internal BackendProjection =
                 | None -> return! Error "Conversation record is unavailable."
             | RecordField.Text, Some _, MessageBody.Assistant _ ->
                 match outcome with
+                | Some(Outcome.Returned parts) ->
+                    return
+                        FieldText.Parts(
+                            parts
+                            |> List.choose (function
+                                | Part.Text text -> Some(FieldText.Inline text)
+                                | Part.Saved(reference, _) -> Some(FieldText.Stored reference)
+                                | Part.Image _
+                                | Part.Diff _ -> None)
+                        )
                 | Some outcome -> return FieldText.Inline(outcomeText outcome)
                 | None -> return! Error "This call has no result yet."
             | RecordField.Diff, Some _, MessageBody.Assistant _ ->

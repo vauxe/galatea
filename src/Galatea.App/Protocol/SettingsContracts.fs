@@ -34,6 +34,7 @@ type McpMountDto =
 
 type PermissionsDto =
     { mode: string option
+      allow_unsandboxed: bool option
       allow: string list option
       ask: string list option
       deny: string list option }
@@ -59,15 +60,15 @@ type ConfigDto =
       permissions: PermissionsDto option
       hooks: HooksDto option }
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; WireContract("")>]
 type ConfigurationSection =
-    | Providers of Map<string, ProviderDto> option
-    | Model of ModelDto option
-    | ClassifierModel of ModelDto option
-    | Permissions of PermissionsDto option
-    | Shell of ShellDto option
-    | Mcp of McpMountDto list option
-    | Hooks of HooksDto option
+    | [<WireCase("", "providers?")>] Providers of Map<string, ProviderDto> option
+    | [<WireCase("", "model?")>] Model of ModelDto option
+    | [<WireCase("", "classifier_model?")>] ClassifierModel of ModelDto option
+    | [<WireCase("", "permissions?")>] Permissions of PermissionsDto option
+    | [<WireCase("", "shell?")>] Shell of ShellDto option
+    | [<WireCase("", "mcp?")>] Mcp of McpMountDto list option
+    | [<WireCase("", "hooks?")>] Hooks of HooksDto option
 
 module ConfigurationSection =
     let key =
@@ -79,42 +80,6 @@ module ConfigurationSection =
         | ConfigurationSection.Shell _ -> "shell"
         | ConfigurationSection.Mcp _ -> "mcp"
         | ConfigurationSection.Hooks _ -> "hooks"
-
-    let value =
-        function
-        | ConfigurationSection.Providers value -> HostJson.serializeToElement value
-        | ConfigurationSection.Model value -> HostJson.serializeToElement value
-        | ConfigurationSection.ClassifierModel value -> HostJson.serializeToElement value
-        | ConfigurationSection.Permissions value -> HostJson.serializeToElement value
-        | ConfigurationSection.Shell value -> HostJson.serializeToElement value
-        | ConfigurationSection.Mcp value -> HostJson.serializeToElement value
-        | ConfigurationSection.Hooks value -> HostJson.serializeToElement value
-
-    let private decodeField (field: JsonProperty) =
-        let decode make =
-            if field.Value.ValueKind = JsonValueKind.Null then
-                Ok(make None)
-            else
-                StrictJson.decodeMember ("$.values." + field.Name) field.Value
-                |> Result.map (Some >> make)
-
-        match field.Name with
-        | "providers" -> decode ConfigurationSection.Providers
-        | "model" -> decode ConfigurationSection.Model
-        | "classifier_model" -> decode ConfigurationSection.ClassifierModel
-        | "permissions" -> decode ConfigurationSection.Permissions
-        | "shell" -> decode ConfigurationSection.Shell
-        | "mcp" -> decode ConfigurationSection.Mcp
-        | "hooks" -> decode ConfigurationSection.Hooks
-        | name -> Error("$.values." + name + " is not a known section.")
-
-    let decode (root: JsonElement) =
-        if root.ValueKind <> JsonValueKind.Object then
-            Error "$.values must be an object."
-        else
-            match root.EnumerateObject() |> Seq.toList with
-            | [] -> Error "$.values must contain at least one section."
-            | fields -> traverse decodeField fields
 
 [<RequireQualifiedAccess>]
 type SettingsOperation =
@@ -131,48 +96,23 @@ module SettingsOperation =
         | SettingsOperation.Reload -> "reload"
         | SettingsOperation.Capabilities -> "capabilities"
 
+[<WireContract("")>]
 type CapabilityQuery =
     { session_id: string
+      [<WireField("query=\"\"")>]
       query: string
       cursor: string option
+      [<WireField("page_size=30")>]
       page_size: int }
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
 type SettingsRequest =
     | Get of workdir: string option
-    | Update of expectedVersion: string * sections: ConfigurationSection list
+    | [<WireCase("update", "expected_version", "values*")>] Update of
+        expectedVersion: string *
+        sections: ConfigurationSection list
     | Reload
-    | Capabilities of CapabilityQuery
-
-/// Shapes of the `settings` requests. Field names are the JSON member names.
-/// `values` members are `JsonElement` so that null (restore the default) differs from a value.
-module SettingsWire =
-    type Get =
-        { kind: string
-          id: string
-          operation: string
-          workdir: string option }
-
-    type Update =
-        { kind: string
-          id: string
-          operation: string
-          expected_version: string
-          values: JsonElement }
-
-    type Reload =
-        { kind: string
-          id: string
-          operation: string }
-
-    type Capabilities =
-        { kind: string
-          id: string
-          operation: string
-          session_id: string
-          query: string option
-          cursor: string option
-          page_size: int64 option }
+    | [<WireCase("capabilities", "")>] Capabilities of CapabilityQuery
 
 module SettingsRequest =
     let operation =
@@ -182,96 +122,23 @@ module SettingsRequest =
         | SettingsRequest.Reload -> SettingsOperation.Reload
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
 
-    let private nonBlank (path: string) (value: string) =
-        check (not (RequestChecks.isBlank value)) (path + " must not be empty.")
-        |> Result.map (fun () -> value)
-
-    let private get root =
-        StrictJson.decodeElement<SettingsWire.Get> root
-        |> Result.map (fun wire -> SettingsRequest.Get wire.workdir)
-
-    let private setDefaults root =
+    let validate request =
         result {
-            let! wire = StrictJson.decodeElement<SettingsWire.Update> root
-            let! expected = nonBlank "$.expected_version" wire.expected_version
-            let! edits = ConfigurationSection.decode wire.values
-            return SettingsRequest.Update(expected, edits)
+            match request with
+            | SettingsRequest.Update(expected, sections) ->
+                do! check (not (RequestChecks.isBlank expected)) "$.expected_version must not be empty."
+                do! check (not sections.IsEmpty) "$.values must contain at least one section."
+            | SettingsRequest.Capabilities query ->
+                do! check (query.query.Length <= 256) "$.query is too long."
+                let! _ = RequestChecks.size "$.page_size" 30 100 (Some(int64 query.page_size))
+                do! check (not (RequestChecks.isBlank query.session_id)) "$.session_id must not be empty."
+            | _ -> ()
+
+            return request
         }
 
-    let private capabilities root =
-        result {
-            let! wire = StrictJson.decodeElement<SettingsWire.Capabilities> root
-            let query = defaultArg wire.query ""
-            do! check (query.Length <= 256) "$.query is too long."
-            let! size = RequestChecks.size "$.page_size" 30 100 wire.page_size
-            let! session = nonBlank "$.session_id" wire.session_id
-
-            return
-                SettingsRequest.Capabilities
-                    { session_id = session
-                      query = query
-                      cursor = wire.cursor
-                      page_size = size }
-        }
-
-    let private reload root =
-        StrictJson.decodeElement<SettingsWire.Reload> root
-        |> Result.map (fun _ -> SettingsRequest.Reload)
-
-    let decode (root: JsonElement) : Result<SettingsRequest, string> =
-        StrictJson.decodeTaggedElement
-            "operation"
-            [ "get", get
-              "update", setDefaults
-              "reload", reload
-              "capabilities", capabilities ]
-            root
-
-    let encode id request =
-        let kind = "settings"
-        let name = operation request |> SettingsOperation.name
-
-        match request with
-        | SettingsRequest.Get workdir ->
-            HostJson.serialize (
-                { kind = kind
-                  id = id
-                  operation = name
-                  workdir = workdir }
-                : SettingsWire.Get
-            )
-        | SettingsRequest.Update(version, edits) ->
-            let values = Dictionary<string, JsonElement>(StringComparer.Ordinal)
-
-            for section in edits do
-                values.Add(ConfigurationSection.key section, ConfigurationSection.value section)
-
-            HostJson.serialize (
-                { kind = kind
-                  id = id
-                  operation = name
-                  expected_version = version
-                  values = HostJson.serializeToElement values }
-                : SettingsWire.Update
-            )
-        | SettingsRequest.Reload ->
-            HostJson.serialize (
-                { kind = kind
-                  id = id
-                  operation = name }
-                : SettingsWire.Reload
-            )
-        | SettingsRequest.Capabilities query ->
-            HostJson.serialize (
-                { kind = kind
-                  id = id
-                  operation = name
-                  session_id = query.session_id
-                  query = Some query.query
-                  cursor = query.cursor
-                  page_size = Some(int64 query.page_size) }
-                : SettingsWire.Capabilities
-            )
+    let decode root =
+        HostJson.decode<SettingsRequest> root |> Result.bind validate
 
 type ProviderSettings =
     { provider: string

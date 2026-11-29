@@ -84,13 +84,17 @@ type MaterialMorphOffset =
       EdgeSize: float32
       TextureTint: Vector4 }
 
-type Morph =
-    { Name: string
-      Offsets: (int * Vector3) array
-      UvOffsets: (int * Vector2) array
-      BoneOffsets: BoneMorphOffset array
-      GroupOffsets: (int * float32) array
-      MaterialOffsets: MaterialMorphOffset array }
+[<RequireQualifiedAccess>]
+type MorphData =
+    | Vertex of (int * Vector3) array
+    | Uv of (int * Vector2) array
+    | Bone of BoneMorphOffset array
+    | Group of (int * float32) array
+    | Material of MaterialMorphOffset array
+    | AdditionalUv
+
+type Morph = { Name: string; Data: MorphData }
+
 
 [<Struct>]
 type RigidBody =
@@ -149,11 +153,33 @@ module Bone =
 module Morph =
     let vertex name offsets =
         { Name = name
-          Offsets = offsets
-          UvOffsets = [||]
-          BoneOffsets = [||]
-          GroupOffsets = [||]
-          MaterialOffsets = [||] }
+          Data = MorphData.Vertex offsets }
+
+    let vertices morph =
+        match morph.Data with
+        | MorphData.Vertex offsets -> offsets
+        | _ -> Array.empty
+
+    let uvs morph =
+        match morph.Data with
+        | MorphData.Uv offsets -> offsets
+        | _ -> Array.empty
+
+    let bones morph =
+        match morph.Data with
+        | MorphData.Bone offsets -> offsets
+        | _ -> Array.empty
+
+    let groups morph =
+        match morph.Data with
+        | MorphData.Group offsets -> offsets
+        | _ -> Array.empty
+
+    let materials morph =
+        match morph.Data with
+        | MorphData.Material offsets -> offsets
+        | _ -> Array.empty
+
 
 module Model =
     // Picking stores material + 1 in one byte; zero identifies the background.
@@ -561,19 +587,19 @@ module Model =
                                 let linkBone = index 5 false
                                 let hasLimits = r.ReadByte() <> 0uy
 
-                                let lo, hi =
+                                let validLimits, lo, hi =
                                     if hasLimits then
                                         let a, b = v3 (), v3 ()
 
                                         if finiteVec3 a && finiteVec3 b then
-                                            Vector3.Min(a, b), Vector3.Max(a, b)
+                                            true, Vector3.Min(a, b), Vector3.Max(a, b)
                                         else
-                                            Vector3.Zero, Vector3.Zero
+                                            false, Vector3.Zero, Vector3.Zero
                                     else
-                                        Vector3.Zero, Vector3.Zero
+                                        false, Vector3.Zero, Vector3.Zero
 
                                 { Bone = linkBone
-                                  HasLimits = hasLimits && (lo <> Vector3.Zero || hi <> Vector3.Zero)
+                                  HasLimits = validLimits
                                   MinimumAngle = lo
                                   MaximumAngle = hi })
 
@@ -611,29 +637,41 @@ module Model =
                 let kind = r.ReadByte()
                 let n = count remainingMorphEntries
                 remainingMorphEntries <- remainingMorphEntries - n
-                let offsets = ResizeArray<int * Vector3>()
-                let uvOffsets = ResizeArray<int * Vector2>()
-                let boneOffsets = ResizeArray<BoneMorphOffset>()
-                let groupOffsets = ResizeArray<int * float32>()
-                let materialOffsets = ResizeArray<MaterialMorphOffset>()
+
+                let data =
+                    match kind with
+                    | 0uy -> MorphData.Group(Array.zeroCreate n)
+                    | 1uy -> MorphData.Vertex(Array.zeroCreate n)
+                    | 2uy -> MorphData.Bone(Array.zeroCreate n)
+                    | 3uy -> MorphData.Uv(Array.zeroCreate n)
+                    | 4uy
+                    | 5uy
+                    | 6uy
+                    | 7uy -> MorphData.AdditionalUv
+                    | 8uy -> MorphData.Material(Array.zeroCreate n)
+                    | _ -> failwithf "Unsupported morph type %d" kind
+
+                let mutable entries = 0
 
                 for _ in 1..n do
-                    match kind with
-                    | 0uy ->
+                    match data with
+                    | MorphData.Group groupOffsets ->
                         let target = index 6 false
                         let factor = r.ReadSingle()
 
                         if target >= 0 && Single.IsFinite factor && factor <> 0.f then
-                            groupOffsets.Add(target, Math.Clamp(factor, -4.f, 4.f))
-                    | 1uy ->
+                            groupOffsets[entries] <- target, Math.Clamp(factor, -4.f, 4.f)
+                            entries <- entries + 1
+                    | MorphData.Vertex offsets ->
                         let i = index 2 true
                         let delta = v3 ()
 
                         if i < 0 || i >= vertices.Length then
                             failwith "Invalid morph vertex."
 
-                        offsets.Add(i, delta)
-                    | 2uy ->
+                        offsets[entries] <- i, delta
+                        entries <- entries + 1
+                    | MorphData.Bone boneOffsets ->
                         let b = index 5 false
                         let translation = v3 ()
                         let rawQ = v4 ()
@@ -648,11 +686,13 @@ module Model =
                                 else
                                     Quaternion.Identity
 
-                            boneOffsets.Add
+                            boneOffsets[entries] <-
                                 { Bone = b
                                   Translation = translation
                                   Rotation = normQ }
-                    | 3uy ->
+
+                            entries <- entries + 1
+                    | MorphData.Uv uvOffsets ->
                         let i = index 2 true
                         let delta = v4 ()
 
@@ -664,14 +704,12 @@ module Model =
                             && Single.IsFinite delta.Y
                             && (delta.X <> 0.f || delta.Y <> 0.f)
                         then
-                            uvOffsets.Add(i, Vector2(delta.X, delta.Y))
-                    | 4uy
-                    | 5uy
-                    | 6uy
-                    | 7uy ->
+                            uvOffsets[entries] <- i, Vector2(delta.X, delta.Y)
+                            entries <- entries + 1
+                    | MorphData.AdditionalUv ->
                         index 2 true |> ignore
                         skip 16
-                    | 8uy ->
+                    | MorphData.Material materialOffsets ->
                         let targetMaterial = index 4 false
                         let op = r.ReadByte()
                         let diffuse = v4 ()
@@ -696,7 +734,7 @@ module Model =
                             && Single.IsFinite edgeSize
                             && finiteVec4 textureTint
                         then
-                            materialOffsets.Add
+                            materialOffsets[entries] <-
                                 { Material = targetMaterial
                                   IsAdditive = (op = 1uy)
                                   Diffuse = diffuse
@@ -706,14 +744,18 @@ module Model =
                                   EdgeColor = edgeColor
                                   EdgeSize = edgeSize
                                   TextureTint = textureTint }
-                    | _ -> failwithf "Unsupported morph type %d" kind
+
+                            entries <- entries + 1
 
                 { Name = name
-                  Offsets = offsets.ToArray()
-                  UvOffsets = uvOffsets.ToArray()
-                  BoneOffsets = boneOffsets.ToArray()
-                  GroupOffsets = groupOffsets.ToArray()
-                  MaterialOffsets = materialOffsets.ToArray() })
+                  Data =
+                    match data with
+                    | MorphData.Group offsets -> MorphData.Group offsets[.. entries - 1]
+                    | MorphData.Vertex offsets -> MorphData.Vertex offsets
+                    | MorphData.Bone offsets -> MorphData.Bone offsets[.. entries - 1]
+                    | MorphData.Uv offsets -> MorphData.Uv offsets[.. entries - 1]
+                    | MorphData.Material offsets -> MorphData.Material offsets[.. entries - 1]
+                    | MorphData.AdditionalUv -> data })
 
         // Optional trailing PMX sections: DisplayFrames, RigidBodies, Joints.
         if stream.Position < stream.Length then

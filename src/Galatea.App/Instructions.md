@@ -81,10 +81,15 @@ entries.
 
 ## shell
 
-Use shell for searches, builds, and other commands. The shell runs offline by
-default. Set `network: true` only when needed and offered by the `shell` schema.
-Shell calls with `background: true` return immediately. In the final batch shell
-waits up to three seconds. Long-running calls return a task handle and an output file.
+Use shell for searches, builds, and other commands. The shell runs offline in
+the OS sandbox by default. Set `network: true` only when needed and offered by
+the `shell` schema. Set `unsandboxed: true` with a nonblank `description` only
+when host access outside the sandbox is required and offered by the `shell`
+schema; do not combine `unsandboxed` with `network`, and do not automatically
+retry a failed sandboxed command unsandboxed. Omit `network` and `unsandboxed`
+when the schema does not offer them. Shell calls with `background: true` return
+immediately. In the final batch shell waits up to three seconds. Long-running
+calls return a task handle and an output file.
 
 ## web_fetch
 
@@ -116,16 +121,37 @@ trusting the results.
 
 ## session_history
 
-When context fills, older results may be cleared or earlier conversation may
-be summarized. Use session_history action "search" with literal text to find
-original messages across Sessions. Use kinds, errors_only, or an inclusive
-since/until timestamp range to narrow the results. Use "list" with roots_only
-to find top-level Sessions and "inspect" to see their descendants and tasks.
-Use "read" with compact=true to scan message IDs or active_branch_only=true
-to follow the current branch. Read a hit with its session_id and message_id.
-Add around for up to 50 messages on either side. For a cleared result in the
-current Session, its message_id is enough. Continue a bounded read with the
-reported offset.
+Pass `{"sql":"SELECT ..."}` to query these tables.
+
+```sql
+sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write, first_user_id)
+messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)
+messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
+tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
+```
+
+Use `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage.
+`$session_id` and `$workdir` are bound to the current Session. Use `contains_ci(text, literal)`
+for short or Unicode case-insensitive substrings, or `text REGEXP pattern` for a non-backtracking regex.
+Up to two calls run at once. Each call has two seconds, including time spent waiting for a reader. Read `columns`, `rows` and `truncated` in the inline
+JSON result (200 complete rows, 30,000 UTF-16 code units by default). Select specific columns or use
+`substr` to page long bodies. For a forked Skill, filter the active branch by `json_extract(m.body, '$.Result[0]')`.
+
+```sql
+SELECT id, kind FROM messages
+WHERE session_id = $session_id AND queued = 0 ORDER BY seq DESC LIMIT 20;
+
+SELECT m.id, m.session_id FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
+WHERE messages_fts MATCH '"timeout" OR "retry"' LIMIT 20;
+
+WITH RECURSIVE branch(id) AS (
+  SELECT head_id FROM sessions WHERE id = $session_id
+  UNION ALL SELECT m.parent_id FROM messages m JOIN branch b ON m.id = b.id
+)
+SELECT m.id, m.kind FROM branch b JOIN messages m ON m.id = b.id ORDER BY m.seq DESC;
+
+SELECT session_id, count(*) AS unfinished FROM tasks WHERE done = 0 GROUP BY session_id;
+```
 
 ## ask_user
 

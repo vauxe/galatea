@@ -55,40 +55,30 @@ module private EditorBoundaries =
         | Some value when value <> cursor -> Some(struct (min value cursor, max value cursor))
         | _ -> None
 
-/// A private transaction builder. Only its immutable snapshot leaves an edit.
-type private EditorBuffer(snapshot: EditorSnapshot) =
-    let mutable text = snapshot.Text
-    let mutable boundaries = snapshot.Boundaries
-    let mutable cursor = snapshot.Cursor
-    let mutable anchor = snapshot.Anchor
-    let mutable preferredColumn = snapshot.PreferredColumn
-    let mutable typing = snapshot.Typing
-    let mutable undo = snapshot.Undo
-    let maximumHistory = 256
-
-    /// The cluster boundary at or before `offset`.
-    let boundaryAtOrBefore offset =
-        let offset = max 0 (min text.Length offset)
-        let positions = boundaries.Value
+module private EditorText =
+    let boundaryAtOrBefore (state: EditorSnapshot) offset =
+        let offset = max 0 (min state.Text.Length offset)
+        let positions = state.Boundaries.Value
         let found = Array.BinarySearch(positions, offset)
+        positions[if found >= 0 then found else (~~~found) - 1]
 
-        if found >= 0 then
-            positions[found]
+    let previousBoundary state offset =
+        if offset <= 0 then
+            0
         else
-            positions[(~~~found) - 1]
+            boundaryAtOrBefore state (offset - 1)
 
-    let previousBoundary offset =
-        if offset <= 0 then 0 else boundaryAtOrBefore (offset - 1)
-
-    let nextBoundary offset =
-        if offset >= text.Length then
-            text.Length
+    let nextBoundary (state: EditorSnapshot) offset =
+        if offset >= state.Text.Length then
+            state.Text.Length
         else
-            let positions = boundaries.Value
+            let positions = state.Boundaries.Value
             let found = Array.BinarySearch(positions, offset)
             positions[if found >= 0 then found + 1 else ~~~found]
 
-    let wordMove offset direction =
+    let wordMove (state: EditorSnapshot) offset direction =
+        let text = state.Text
+        let boundaries = state.Boundaries
         let positions = boundaries.Value
         let found = Array.BinarySearch(positions, offset)
         let mutable boundary = if found >= 0 then found else ~~~found
@@ -124,30 +114,29 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
 
         positions[boundary]
 
-    let wordLeft offset = wordMove offset -1
-    let wordRight offset = wordMove offset 1
+    let wordLeft state offset = wordMove state offset -1
+    let wordRight state offset = wordMove state offset 1
 
-    let selectionRange () =
-        EditorBoundaries.selectionRange cursor anchor
+    let selectionRange state =
+        EditorBoundaries.selectionRange state.Cursor state.Anchor
 
     let replace (source: string) start removedLength (inserted: string) =
         source.Substring(0, start) + inserted + source.Substring(start + removedLength)
 
-    let remember change continuing =
-        undo <-
-            match undo with
-            | ({ Changes = latest :: _ } as previous) :: rest when
-                continuing && latest.Start + latest.InsertedLength = change.Start
-                ->
-                { previous with
-                    Changes = change :: previous.Changes }
-                :: rest
-            | _ ->
-                { Changes = [ change ]
-                  Cursor = cursor
-                  Anchor = anchor }
-                :: undo
-                |> List.truncate maximumHistory
+    let remember state change continuing =
+        match state.Undo with
+        | ({ Changes = latest :: _ } as previous) :: rest when
+            continuing && latest.Start + latest.InsertedLength = change.Start
+            ->
+            { previous with
+                Changes = change :: previous.Changes }
+            :: rest
+        | _ ->
+            { Changes = [ change ]
+              Cursor = state.Cursor
+              Anchor = state.Anchor }
+            :: state.Undo
+            |> List.truncate 256
 
     // A typing run only contains adjacent insertions. Applying its pieces as
     // one replacement keeps a long run's undo linear in text length.
@@ -160,222 +149,183 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
             let insertedLength = changes |> List.sumBy (fun change -> change.InsertedLength)
             replace source oldest.Start insertedLength ""
 
-    /// Replace `start .. finish` with `value` as one undo step.
-    let edit start finish (value: string) isTyping =
+    let edit start finish (value: string) isTyping state =
         let removedLength = finish - start
 
-        if
-            removedLength = value.Length
-            && String.CompareOrdinal(text, start, value, 0, removedLength) = 0
-        then
-            cursor <- finish
-        else
-            let change =
-                { Start = start
-                  Removed = text.Substring(start, removedLength)
-                  InsertedLength = value.Length }
+        let next =
+            if
+                removedLength = value.Length
+                && String.CompareOrdinal(state.Text, start, value, 0, removedLength) = 0
+            then
+                { state with Cursor = finish }
+            else
+                let change =
+                    { Start = start
+                      Removed = state.Text.Substring(start, removedLength)
+                      InsertedLength = value.Length }
 
-            remember change (isTyping && typing)
-            text <- replace text start removedLength value
-            boundaries <- EditorBoundaries.create text
-            let position = start + value.Length
+                let text = replace state.Text start removedLength value
+                let boundaries = EditorBoundaries.create text
+                let position = start + value.Length
 
-            cursor <-
-                if position = text.Length then
-                    position
-                else
-                    let found = Array.BinarySearch(boundaries.Value, position)
-                    boundaries.Value[if found >= 0 then found else ~~~found]
-
-        typing <- isTyping
-        anchor <- None
-        preferredColumn <- None
-
-    let move position extend =
-        typing <- false
-        preferredColumn <- None
-
-        if extend then
-            if anchor.IsNone then
-                anchor <- Some cursor
-        else
-            anchor <- None
-
-        cursor <- boundaryAtOrBefore position
-
-    member _.TrySnapshot() =
-        let textChanged = text <> snapshot.Text
-
-        if
-            textChanged
-            || cursor <> snapshot.Cursor
-            || anchor <> snapshot.Anchor
-            || preferredColumn <> snapshot.PreferredColumn
-            || typing <> snapshot.Typing
-            || not (obj.ReferenceEquals(undo, snapshot.Undo))
-        then
-            ValueSome
-                { Text = text
-                  Boundaries = boundaries
-                  Cursor = cursor
-                  Anchor = anchor
-                  PreferredColumn = preferredColumn
-                  Version =
-                    if textChanged then
-                        EditorRevision.next ()
+                let cursor =
+                    if position = text.Length then
+                        position
                     else
-                        snapshot.Version
-                  Typing = typing
-                  Undo = undo }
+                        let found = Array.BinarySearch(boundaries.Value, position)
+                        boundaries.Value[if found >= 0 then found else ~~~found]
+
+                { state with
+                    Text = text
+                    Boundaries = boundaries
+                    Cursor = cursor
+                    Undo = remember state change (isTyping && state.Typing) }
+
+        { next with
+            Typing = isTyping
+            Anchor = None
+            PreferredColumn = None }
+
+    let move position extend state =
+        { state with
+            Typing = false
+            PreferredColumn = None
+            Anchor =
+                if extend then
+                    state.Anchor |> Option.orElse (Some state.Cursor)
+                else
+                    None
+            Cursor = boundaryAtOrBefore state position }
+
+    let clearSelection state =
+        { state with
+            Anchor = None
+            PreferredColumn = None }
+
+    let selectAll state =
+        { state with
+            Typing = false
+            PreferredColumn = None
+            Anchor = Some 0
+            Cursor = state.Text.Length }
+
+    let selectWordAt offset state =
+        let offset = boundaryAtOrBefore state offset
+
+        let anchor, cursor =
+            if offset < state.Text.Length && not (Char.IsWhiteSpace state.Text[offset]) then
+                Some(
+                    if offset = 0 then
+                        0
+                    else
+                        wordLeft state (nextBoundary state offset)
+                ),
+                wordRight state offset
+            else
+                None, offset
+
+        { state with
+            Typing = false
+            PreferredColumn = None
+            Anchor = anchor
+            Cursor = cursor }
+
+    let insert (value: string) state =
+        match selectionRange state with
+        | Some(struct (start, finish)) -> edit start finish value false state
+        | None when value.Length > 0 -> edit state.Cursor state.Cursor value (not (value.Contains '\n')) state
+        | None -> state
+
+    let replaceAll value state =
+        let next =
+            if value <> state.Text then
+                edit 0 state.Text.Length value false state
+            else
+                state
+
+        { next with
+            Anchor = None
+            Cursor = next.Text.Length
+            PreferredColumn = None }
+
+    let deleteRange start finish state =
+        if start < finish then
+            edit start finish "" false state
         else
-            ValueNone
+            state
 
-    member _.SetCursor(offset: int, ?extend: bool) = move offset (defaultArg extend false)
-
-    /// Move between displayed rows while retaining the original cell column.
-    member _.SetVerticalCursor(offset: int, column: int, ?extend: bool) =
-        move offset (defaultArg extend false)
-        preferredColumn <- Some(max 0 column)
-
-    member _.ClearSelection() =
-        anchor <- None
-        preferredColumn <- None
-
-    member _.SelectAll() =
-        typing <- false
-        preferredColumn <- None
-        anchor <- Some 0
-        cursor <- text.Length
-
-    /// Select the word or run of punctuation around an offset.
-    member _.SelectWordAt(offset: int) =
-        typing <- false
-        preferredColumn <- None
-        let offset = boundaryAtOrBefore offset
-
-        if offset < text.Length && not (Char.IsWhiteSpace text[offset]) then
-            anchor <- Some(if offset = 0 then 0 else wordLeft (nextBoundary offset))
-            cursor <- wordRight offset
-        else
-            anchor <- None
-            cursor <- offset
-
-    /// Insert text at the cursor, replacing any selection.
-    member _.Insert(value: string) =
-        match selectionRange () with
-        | Some(struct (start, finish)) -> edit start finish value false
-        | None when value.Length > 0 -> edit cursor cursor value (not (value.Contains '\n'))
-        | None -> ()
-
-    /// Replace all text as one undo step, leaving the cursor at the end.
-    member _.Replace(value: string) =
-        if value <> text then
-            edit 0 text.Length value false
-
-        anchor <- None
-        cursor <- text.Length
-        preferredColumn <- None
-
-    member _.DeleteBackward() =
-        match selectionRange () with
-        | Some(struct (start, finish)) -> edit start finish "" false
-        | None when cursor > 0 -> edit (previousBoundary cursor) cursor "" false
-        | None -> ()
-
-    member _.DeleteForward() =
-        match selectionRange () with
-        | Some(struct (start, finish)) -> edit start finish "" false
-        | None when cursor < text.Length -> edit cursor (nextBoundary cursor) "" false
-        | None -> ()
-
-    member _.DeleteWordBackward() =
-        match selectionRange () with
-        | Some(struct (start, finish)) -> edit start finish "" false
+    let delete backward boundary state =
+        match selectionRange state with
+        | Some(struct (start, finish)) -> edit start finish "" false state
         | None ->
-            let start = wordLeft cursor
+            let other = boundary state state.Cursor
 
-            if start < cursor then
-                edit start cursor "" false
+            if backward then
+                deleteRange other state.Cursor state
+            else
+                deleteRange state.Cursor other state
 
-    member _.DeleteWordForward() =
-        match selectionRange () with
-        | Some(struct (start, finish)) -> edit start finish "" false
-        | None ->
-            let finish = wordRight cursor
+    let deleteToLineStart state =
+        deleteRange (EditorBoundaries.lineStart state.Text state.Cursor) state.Cursor state
 
-            if finish > cursor then
-                edit cursor finish "" false
+    let deleteToLineEnd state =
+        let next =
+            deleteRange state.Cursor (EditorBoundaries.lineEnd state.Text state.Cursor) state
 
-    /// Delete from the start of the current line to the cursor.
-    member _.DeleteToLineStart() =
-        let start = EditorBoundaries.lineStart text cursor
+        { next with Cursor = state.Cursor }
 
-        if start < cursor then
-            edit start cursor "" false
+    let moveHorizontal backward extend state =
+        let position =
+            match selectionRange state with
+            | Some(struct (start, finish)) when not extend -> if backward then start else finish
+            | _ ->
+                if backward then
+                    previousBoundary state state.Cursor
+                else
+                    nextBoundary state state.Cursor
 
-    /// Delete from the cursor to the end of the current line.
-    member _.DeleteToLineEnd() =
-        let finish = EditorBoundaries.lineEnd text cursor
+        move position extend state
 
-        if finish > cursor then
-            let kept = cursor
-            edit cursor finish "" false
-            cursor <- kept
-
-    member _.MoveLeft(?extend: bool) =
-        let extend = defaultArg extend false
-
-        match selectionRange () with
-        | Some(struct (start, _)) when not extend -> move start false
-        | _ -> move (previousBoundary cursor) extend
-
-    member _.MoveRight(?extend: bool) =
-        let extend = defaultArg extend false
-
-        match selectionRange () with
-        | Some(struct (_, finish)) when not extend -> move finish false
-        | _ -> move (nextBoundary cursor) extend
-
-    member _.MoveWordLeft(?extend: bool) =
-        move (wordLeft cursor) (defaultArg extend false)
-
-    member _.MoveWordRight(?extend: bool) =
-        move (wordRight cursor) (defaultArg extend false)
-
-    member _.MoveLineStart(?extend: bool) =
-        move (EditorBoundaries.lineStart text cursor) (defaultArg extend false)
-
-    member _.MoveLineEnd(?extend: bool) =
-        move (EditorBoundaries.lineEnd text cursor) (defaultArg extend false)
-
-    member _.MoveDocumentStart(?extend: bool) = move 0 (defaultArg extend false)
-
-    member _.MoveDocumentEnd(?extend: bool) =
-        move text.Length (defaultArg extend false)
-
-    member _.Undo() =
-        match undo with
+    let undo state =
+        match state.Undo with
         | previous :: rest ->
-            undo <- rest
-            typing <- false
-            text <- undoChanges text previous.Changes
+            let text = undoChanges state.Text previous.Changes
 
-            boundaries <- EditorBoundaries.create text
-            cursor <- previous.Cursor
-            anchor <- previous.Anchor
-            preferredColumn <- None
-        | [] -> ()
+            { state with
+                Undo = rest
+                Typing = false
+                Text = text
+                Boundaries = EditorBoundaries.create text
+                Cursor = previous.Cursor
+                Anchor = previous.Anchor
+                PreferredColumn = None }
+        | [] -> state
 
 /// An immutable text, selection, cursor, and undo history. A change returns
 /// a replacement; an operation that leaves the state unchanged reuses it.
 type TextEditor private (snapshot: EditorSnapshot) =
     let update this action =
-        let transaction = EditorBuffer(snapshot)
-        action transaction
+        let next = action snapshot
+        let textChanged = next.Text <> snapshot.Text
 
-        match transaction.TrySnapshot() with
-        | ValueSome next -> TextEditor(next)
-        | ValueNone -> this
+        if
+            textChanged
+            || next.Cursor <> snapshot.Cursor
+            || next.Anchor <> snapshot.Anchor
+            || next.PreferredColumn <> snapshot.PreferredColumn
+            || next.Typing <> snapshot.Typing
+            || not (obj.ReferenceEquals(next.Undo, snapshot.Undo))
+        then
+            TextEditor(
+                { next with
+                    Version =
+                        if textChanged then
+                            EditorRevision.next ()
+                        else
+                            snapshot.Version }
+            )
+        else
+            this
 
     new(?initial: string) =
         let text = defaultArg initial ""
@@ -412,67 +362,67 @@ type TextEditor private (snapshot: EditorSnapshot) =
         let struct (start, finish) = this.Selection
         snapshot.Text.Substring(start, finish - start)
 
-    member this.ClearSelection() =
-        update this (fun edit -> edit.ClearSelection())
-
-    member this.SelectAll() =
-        update this (fun edit -> edit.SelectAll())
+    member this.ClearSelection() = update this EditorText.clearSelection
+    member this.SelectAll() = update this EditorText.selectAll
 
     member this.DeleteBackward() =
-        update this (fun edit -> edit.DeleteBackward())
+        update this (EditorText.delete true EditorText.previousBoundary)
 
     member this.DeleteForward() =
-        update this (fun edit -> edit.DeleteForward())
+        update this (EditorText.delete false EditorText.nextBoundary)
 
     member this.DeleteWordBackward() =
-        update this (fun edit -> edit.DeleteWordBackward())
+        update this (EditorText.delete true EditorText.wordLeft)
 
     member this.DeleteWordForward() =
-        update this (fun edit -> edit.DeleteWordForward())
+        update this (EditorText.delete false EditorText.wordRight)
 
     member this.DeleteToLineStart() =
-        update this (fun edit -> edit.DeleteToLineStart())
+        update this EditorText.deleteToLineStart
 
-    member this.DeleteToLineEnd() =
-        update this (fun edit -> edit.DeleteToLineEnd())
-
-    member this.Undo() = update this (fun edit -> edit.Undo())
+    member this.DeleteToLineEnd() = update this EditorText.deleteToLineEnd
+    member this.Undo() = update this EditorText.undo
 
     member this.MoveLeft(?extend: bool) =
-        update this (fun edit -> edit.MoveLeft(?extend = extend))
+        update this (EditorText.moveHorizontal true (defaultArg extend false))
 
     member this.MoveRight(?extend: bool) =
-        update this (fun edit -> edit.MoveRight(?extend = extend))
+        update this (EditorText.moveHorizontal false (defaultArg extend false))
 
     member this.MoveWordLeft(?extend: bool) =
-        update this (fun edit -> edit.MoveWordLeft(?extend = extend))
+        update this (fun state ->
+            EditorText.move (EditorText.wordLeft state state.Cursor) (defaultArg extend false) state)
 
     member this.MoveWordRight(?extend: bool) =
-        update this (fun edit -> edit.MoveWordRight(?extend = extend))
+        update this (fun state ->
+            EditorText.move (EditorText.wordRight state state.Cursor) (defaultArg extend false) state)
 
     member this.MoveLineStart(?extend: bool) =
-        update this (fun edit -> edit.MoveLineStart(?extend = extend))
+        update this (fun state ->
+            EditorText.move (EditorBoundaries.lineStart state.Text state.Cursor) (defaultArg extend false) state)
 
     member this.MoveLineEnd(?extend: bool) =
-        update this (fun edit -> edit.MoveLineEnd(?extend = extend))
+        update this (fun state ->
+            EditorText.move (EditorBoundaries.lineEnd state.Text state.Cursor) (defaultArg extend false) state)
 
     member this.MoveDocumentStart(?extend: bool) =
-        update this (fun edit -> edit.MoveDocumentStart(?extend = extend))
+        update this (EditorText.move 0 (defaultArg extend false))
 
     member this.MoveDocumentEnd(?extend: bool) =
-        update this (fun edit -> edit.MoveDocumentEnd(?extend = extend))
+        update this (fun state -> EditorText.move state.Text.Length (defaultArg extend false) state)
 
     member this.SetCursor(offset: int, ?extend: bool) =
-        update this (fun edit -> edit.SetCursor(offset, ?extend = extend))
+        update this (EditorText.move offset (defaultArg extend false))
 
     member this.SetVerticalCursor(offset: int, column: int, ?extend: bool) =
-        update this (fun edit -> edit.SetVerticalCursor(offset, column, ?extend = extend))
+        update this (fun state ->
+            { EditorText.move offset (defaultArg extend false) state with
+                PreferredColumn = Some(max 0 column) })
 
     member this.SelectWordAt(offset: int) =
-        update this (fun edit -> edit.SelectWordAt(offset))
+        update this (EditorText.selectWordAt offset)
 
-    member this.Insert(text: string) =
-        update this (fun edit -> edit.Insert(text))
+    member this.Insert(text: string) = update this (EditorText.insert text)
 
     member this.Replace(text: string) =
-        update this (fun edit -> edit.Replace(text))
+        update this (EditorText.replaceAll text)

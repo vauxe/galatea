@@ -113,7 +113,13 @@ module internal HookRunner =
                 length <- length + keep
                 reading <- count <> 0
 
-            return Encoding.UTF8.GetString(retained, 0, length)
+            let decoder = Encoding.UTF8.GetDecoder()
+            let chars = Array.zeroCreate<char> (Encoding.UTF8.GetMaxCharCount length)
+
+            let count =
+                decoder.GetChars(retained, 0, length, chars, 0, (length < maximumOutputBytes))
+
+            return String(chars, 0, count)
         }
 
     let private send (input: byte array) (stream: Stream) (cancellation: CancellationToken) =
@@ -143,6 +149,7 @@ module internal HookRunner =
                           hostWorkingDirectory = workdir
                           keepEnvironment = None
                           additionalEnvironment = []
+                          processGroup = false
                           seccomp = None }
 
                 try

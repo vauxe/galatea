@@ -6,7 +6,7 @@ open System
 open Galatea.Terminal
 
 module ConversationView =
-    let private copyCodeLabel = "[Copy]"
+    let private copyCodeLabel = ReaderInteraction.copyCodeLabel
 
     let private workspaceName (workspace: string) =
         let trimmed = workspace.TrimEnd('/', '\\')
@@ -18,7 +18,6 @@ module ConversationView =
             | null
             | "" -> trimmed
             | name -> name
-
 
     let private landingHero (palette: TerminalPalette) (snapshot: ClientSnapshot) focusable =
         let view = ClientState.conversation snapshot
@@ -206,34 +205,6 @@ module ConversationView =
             Attributes = attributes
             Link = link }
 
-    let private drawSigil (palette: TerminalPalette) (workspace: string) (painter: Painter) =
-        let mark = "◇ Galatea"
-
-        let folder = workspaceName workspace
-
-        let hints = "/ commands · @ reference · ! shell"
-
-        let textLines =
-            [ yield mark, (Style.foreground palette.Accent |> Style.withAttributes TextAttributes.Bold), false
-              if folder <> "" then
-                  yield folder, Style.foreground palette.Muted, false
-              if painter.Width >= 24 then
-                  let ruleLen = min 32 (max 12 (painter.Width / 3))
-                  yield String.replicate ruleLen "─", Style.foreground palette.Hairline, true
-              if painter.Width >= 48 then
-                  yield hints, Style.foreground palette.Muted, false ]
-
-        let startY = max 0 ((painter.Height - textLines.Length) / 2)
-
-        for index = 0 to textLines.Length - 1 do
-            let text, style, decoration = textLines[index]
-            let y = startY + index
-
-            if y >= 0 && y < painter.Height then
-                let measured = TextWidth.measure text
-                let x = max 0 ((painter.Width - measured) / 2)
-                painter.Write(x, y, text, style, noSelect = decoration) |> ignore
-
     let internal transcriptHeight hasTip height (reader: TranscriptState) =
         if hasTip && reader.Follow && not reader.Entries.IsEmpty && height > 1 then
             height - 1
@@ -242,7 +213,6 @@ module ConversationView =
 
     let private draw
         (palette: TerminalPalette)
-        (emptySigil: string option)
         (spineTip: Span list option)
         (rewindScrub: (string * Set<string>) option)
         (state: TranscriptState)
@@ -252,11 +222,6 @@ module ConversationView =
             spineTip |> Option.exists (fun spans -> not spans.IsEmpty && state.Follow)
 
         let rows = state.VisibleRows
-
-        match emptySigil with
-        | Some sigil when state.Entries.IsEmpty && painter.Height >= 4 && painter.Width >= 20 ->
-            drawSigil palette sigil painter
-        | _ -> ()
 
         let cursorPosition = state.Cursor
 
@@ -400,10 +365,7 @@ module ConversationView =
                         let normal =
                             match row.style with
                             | AlertHeader kind
-                            | AlertBody kind when
-                                cell.sourceStart < 0
-                                && (cell.text = "▎" || (index >= 2 && row.cells[index - 2].text = "▎"))
-                                ->
+                            | AlertBody kind when cell.role = CellRole.QuoteRail ->
                                 { normal with
                                     Foreground = if muted then palette.Muted else alertColor palette kind }
                             | _ when
@@ -420,7 +382,7 @@ module ConversationView =
                             | DetailHeader when row.kind = Compacted && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground =
-                                        if cell.text = "✦" || cell.text = "*" then
+                                        if cell.role = CellRole.CompactionEmblem then
                                             palette.Accent
                                         else
                                             palette.Hairline }
@@ -535,363 +497,106 @@ module ConversationView =
                     tipX <- painter.Write(tipX, tipY, part.Text, part.Style)
         | _ -> ()
 
-    let private configureReadingKeys
-        (state: unit -> TranscriptState)
-        onChange
-        expand
-        onLoadEarlier
-        (bindings: Bindings)
-        =
-        let change action = onChange (action (state ()))
-
-        let scroll amount =
-            let next = (state ()).Scroll amount
-            onChange next
-
-            if amount < 0 && next.AtStart then
-                onLoadEarlier ()
-
-        let key k action = bindings.Bind(KeyPress.Of k, action)
+    let private configureReadingKeys dispatch (bindings: Bindings) =
+        let key k action =
+            bindings.Bind(KeyPress.Of k, fun () -> dispatch action)
 
         let shifted k action =
-            bindings.Bind(KeyPress.Of(k, Modifiers.Shift), action)
+            bindings.Bind(KeyPress.Of(k, Modifiers.Shift), fun () -> dispatch action)
 
-        bindings.Wheel <- Some(fun delta _ -> scroll delta)
-        key Key.Up (fun () -> change (fun value -> value.MoveCursor(-1, false)))
-        key Key.Down (fun () -> change (fun value -> value.MoveCursor(1, false)))
-        shifted Key.Up (fun () -> change (fun value -> value.MoveCursor(-1, true)))
-        shifted Key.Down (fun () -> change (fun value -> value.MoveCursor(1, true)))
-        key Key.PageUp (fun () -> scroll -(max 1 (state ()).VisibleRows.Length))
-        key Key.PageDown (fun () -> scroll (max 1 (state ()).VisibleRows.Length))
-        key Key.End (fun () -> change _.JumpToLatest())
-        key Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, false)))
-        key Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, false)))
-        shifted Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, true)))
-        shifted Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, true)))
-        key Key.Space (fun () -> change _.ToggleKeyboardSelection())
-        key Key.Enter (fun () -> (state ()).FocusedEntryId |> Option.iter expand)
+        bindings.Wheel <- Some(fun delta _ -> dispatch (ReaderAction.Scroll delta))
+        key Key.Up (ReaderAction.MoveCursor(-1, false))
+        key Key.Down (ReaderAction.MoveCursor(1, false))
+        shifted Key.Up (ReaderAction.MoveCursor(-1, true))
+        shifted Key.Down (ReaderAction.MoveCursor(1, true))
+        key Key.PageUp (ReaderAction.Page -1)
+        key Key.PageDown (ReaderAction.Page 1)
+        key Key.End ReaderAction.JumpToLatest
+        key Key.Left (ReaderAction.MoveHorizontal(-1, false))
+        key Key.Right (ReaderAction.MoveHorizontal(1, false))
+        shifted Key.Left (ReaderAction.MoveHorizontal(-1, true))
+        shifted Key.Right (ReaderAction.MoveHorizontal(1, true))
+        key Key.Space ReaderAction.ToggleSelection
+        key Key.Enter ReaderAction.ExpandFocused
+        bindings.Bind(KeyPress.Of(Key.Home, Modifiers.Ctrl), fun () -> dispatch ReaderAction.MoveToStart)
+        bindings.Bind(KeyPress.Of(Key.End, Modifiers.Ctrl), fun () -> dispatch ReaderAction.MoveToEnd)
+        key Key.Escape ReaderAction.ClearSelection
 
-        bindings.Bind(
-            KeyPress.Of(Key.Home, Modifiers.Ctrl),
-            fun () ->
-                change _.MoveToStart()
-                onLoadEarlier ()
-        )
-
-        bindings.Bind(KeyPress.Of(Key.End, Modifiers.Ctrl), fun () -> change _.MoveToEnd())
-        key Key.Escape (fun () -> change _.ClearSelection())
-
-
-    let private configurePointer
-        (displayed: unit -> TranscriptState)
-        (current: int -> int -> TranscriptState)
-        onChange
-        onCopy
-        expand
-        onLoadEarlier
-        onLink
-        onBlankClick
-        (bindings: Bindings)
-        =
-        let mutable completedLink: (int * int * string * TranscriptPosition) option = None
-
-        let state () =
-            current bindings.Bounds.Width bindings.Bounds.Height
-
-        let sourceStillAt (column: int) (row: int) (position: TranscriptPosition) =
-            let before =
-                (displayed ()).Entries
-                |> List.tryFind (fun entry -> entry.id = position.EntryId)
-
-            let after =
-                (state ()).Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
-
-            match before, after with
-            | Some original, Some latest when
-                original.kind = latest.kind
-                && (match position with
-                    | TranscriptPosition.Text _ -> original.text = latest.text
-                    | TranscriptPosition.Summary _ -> original.label = latest.label && original.state = latest.state)
-                ->
-                (state ()).HitTest(column, row) = Some position
-            | _ -> false
-
-        let change action = onChange (action (state ()))
-
-        let finishSelection () =
-            let next = state ()
-
-            let selected = next.SelectedText
-
-            if selected <> "" then
-                onCopy selected
-            elif selected = "" then
-                onChange (next.ClearSelection())
-
-        bindings.DoubleClick <-
-            Some(fun args ->
-                completedLink <- None
-
-                match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
-                | None when
-                    (state ()).HitTest(args.LocalColumn, args.LocalRow).IsNone
-                    && (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow).IsNone
-                    ->
-                    onBlankClick ()
-                | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
-                    change (fun value -> value.SelectWordAt position)
-                    finishSelection ()
-                | _ -> ())
-
-        let codeCopyHit (args: MouseArgs) (reader: TranscriptState) =
-            if
-                args.Bounds.Width >= 12
-                && args.LocalColumn >= args.Bounds.Width - copyCodeLabel.Length
-                && args.LocalRow >= 0
-            then
-                reader.CodeHeaderSource(args.LocalRow)
-            else
-                None
-
-        bindings.AcceptClick <-
-            fun args ->
-                let shown = displayed ()
-
-                match codeCopyHit args shown with
-                | Some source ->
-                    let live = state ()
-
-                    codeCopyHit args live = Some source
-                    && shown.Entry source.entryId = live.Entry source.entryId
-                | None ->
-                    let column, row = args.LocalColumn, args.LocalRow
-
-                    shown.HitDisclosure(column, row)
-                    |> Option.forall (fun id -> (state ()).HitDisclosure(column, row) = Some id)
-
-        bindings.Click <-
-            Some(fun args ->
-                let link =
-                    completedLink
-                    |> Option.filter (fun (column, row, _, position) ->
-                        column = args.LocalColumn
-                        && row = args.LocalRow
-                        && sourceStillAt column row position)
-                    |> Option.map (fun (_, _, target, _) -> target)
-
-                completedLink <- None
-
-                let shown = displayed ()
-                let live = state ()
-                let column, row = args.LocalColumn, args.LocalRow
-
-                match link, codeCopyHit args shown with
-                | Some target, _ -> onLink target
-                | None, Some _ -> shown.CopyCodeAtHeader(row) |> Option.iter onCopy
-                | None, None when column >= 0 && row >= 0 ->
-                    match shown.HitDisclosure(column, row) with
-                    | Some id -> expand id
-                    | None ->
-                        match shown.HitTest(column, row) with
-                        | None when live.HitTest(column, row).IsNone -> onBlankClick ()
-                        | Some position when sourceStillAt column row position ->
-                            change (fun value -> value.SetCursor position)
-                        | _ -> ()
-                | _ -> ())
-
-        bindings.Drag <-
-            Some(fun start ->
-                completedLink <- None
-
-                let pressed =
-                    (displayed ()).HitTest(start.LocalColumn, start.LocalRow)
-                    |> Option.filter (sourceStillAt start.LocalColumn start.LocalRow)
-
-                let mutable pressedLink =
-                    pressed
-                    |> Option.bind (fun position ->
-                        (displayed ()).LinkAt(start.LocalColumn, start.LocalRow)
-                        |> Option.map (fun target -> start.LocalColumn, start.LocalRow, target, position))
-
-                match pressed with
-                | None -> None
-                | Some position ->
-                    change (fun value -> value.BeginSelectionAt position)
-
-                    let mutable last = struct (start.Column, start.Row)
-
-                    let move (moved: MouseArgs) =
-                        last <- struct (moved.Column, moved.Row)
-                        pressedLink <- None
-                        let initial = current moved.Bounds.Width moved.Bounds.Height
-
-                        let vertical =
-                            if moved.LocalRow < 0 then -1
-                            elif moved.LocalRow >= initial.VisibleRows.Length then 1
-                            else 0
-
-                        let next = if vertical = 0 then initial else initial.Scroll vertical
-
-                        let horizontal =
-                            if moved.LocalColumn < 0 then -1
-                            elif moved.LocalColumn >= moved.Bounds.Width then 1
-                            else 0
-
-                        let next =
-                            if horizontal = 0 then
-                                next
-                            else
-                                next.ScrollHorizontal horizontal
-
-                        let line = max 0 (min (next.VisibleRows.Length - 1) moved.LocalRow)
-
-                        let hit =
-                            next.HitTest(moved.LocalColumn, line)
-                            |> Option.bind (fun endpoint ->
-                                let origin = position
-                                let target = endpoint
-
-                                let forward =
-                                    if target.EntryId = origin.EntryId then
-                                        let key value =
-                                            match value with
-                                            | TranscriptPosition.Summary pos -> 0, pos.offset
-                                            | TranscriptPosition.Text pos -> 1, pos.offset
-
-                                        key target > key origin
-                                        || (key target = key origin && moved.LocalColumn > start.LocalColumn)
-                                    else
-                                        let index id =
-                                            next.Entries |> List.tryFindIndex (fun entry -> entry.id = id)
-
-                                        match index origin.EntryId, index target.EntryId with
-                                        | Some first, Some last -> last > first
-                                        | _ -> false
-
-                                if forward then
-                                    next.HitTestAfter(moved.LocalColumn, line)
-                                else
-                                    Some endpoint)
-
-                        let next =
-                            hit
-                            |> Option.map (fun position -> next.ExtendSelectionAt position)
-                            |> Option.defaultValue next
-
-                        onChange next
-
-                        if vertical < 0 && next.AtStart then
-                            onLoadEarlier ()
-
-                    Some
-                        { Move = move
-                          Finish =
-                            fun released ->
-                                if last <> struct (released.Column, released.Row) then
-                                    move released
-
-                                completedLink <-
-                                    pressedLink
-                                    |> Option.filter (fun (column, row, target, position) ->
-                                        column = released.LocalColumn
-                                        && row = released.LocalRow
-                                        && sourceStillAt column row position
-                                        && (state ()).LinkAt(column, row) = Some target)
-
-                                pressedLink <- None
-                                finishSelection () })
-
-
-    /// A focusable reading surface for a transcript with optional zero-state sigil and active spine tip.
     let private readingElement
-        (key: string)
-        (palette: TerminalPalette)
+        key
+        palette
         (snapshot: TranscriptState)
-        (current: unit -> TranscriptState)
-        (onChange: TranscriptState -> unit)
-        (onCopy: string -> unit)
-        (onExpand: string -> unit)
-        (onLoadEarlier: unit -> unit)
-        (onLink: string -> unit)
-        (onBlankClick: unit -> unit)
-        (configureKeys: Bindings -> unit)
-        (emptySigil: string option)
+        dispatch
+        configureKeys
         (spineTip: Span list option)
-        (rewindScrub: (string * Set<string>) option)
-        : Element =
-        let expand id =
-            (current ()).Entries
-            |> List.tryFind (fun entry -> entry.id = id)
-            |> Option.iter (fun entry ->
-                if
-                    entry.kind = Tool
-                    || entry.kind = Reasoning
-                    || entry.kind = Shell
-                    || entry.kind = Compacted
-                then
-                    onExpand id)
-
+        rewindScrub
+        =
         let hasTip = spineTip |> Option.exists (fun spans -> not spans.IsEmpty)
 
-        let layout (reader: TranscriptState) width height =
-            reader.Layout(width, transcriptHeight hasTip height reader)
+        let layout width height =
+            snapshot.Layout(width, transcriptHeight hasTip height snapshot)
 
-        let live width height = layout (current ()) width height
+        let hit (bounds: Rect) column row =
+            let shown = layout bounds.Width bounds.Height
 
-        let configure (bindings: Bindings) =
-            let state () =
-                live bindings.Bounds.Width bindings.Bounds.Height
+            let code =
+                if bounds.Width >= 12 && column >= bounds.Width - copyCodeLabel.Length && row >= 0 then
+                    shown.CodeHeaderSource row
+                else
+                    None
 
-            configureReadingKeys state onChange expand onLoadEarlier bindings
-            configureKeys bindings
-
-        let pointer displayed =
-            configurePointer (fun () -> displayed) live onChange onCopy expand onLoadEarlier onLink onBlankClick
+            match code with
+            | Some source -> PointerHit.Action(source.entryId, (shown.Entry source.entryId).Value.text, source.offset)
+            | None ->
+                match shown.HitDisclosure(column, row) with
+                | Some id -> PointerHit.Action(id, "", 0)
+                | None ->
+                    match shown.HitTest(column, row) with
+                    | Some(TranscriptPosition.Text source) ->
+                        PointerHit.Content(source.entryId, (shown.Entry source.entryId).Value.text, source.offset)
+                    | Some(TranscriptPosition.Summary source) ->
+                        PointerHit.Header(source.entryId, (shown.Entry source.entryId).Value.label, source.offset)
+                    | None -> PointerHit.Empty
 
         Ui.canvas
-            { Draw =
-                fun painter ->
-                    let reader = layout snapshot painter.Width painter.Height
-                    draw palette emptySigil spineTip rewindScrub reader painter
+            { Draw = fun painter -> draw palette spineTip rewindScrub (layout painter.Width painter.Height) painter
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
-        |> Ui.bind configure
-        |> Ui.prepareCanvas (fun bounds ->
-            let displayed = live bounds.Width bounds.Height
-            (draw palette emptySigil spineTip rewindScrub displayed), pointer displayed)
+        |> Ui.pointerHit hit
+        |> Ui.bind (fun bindings ->
+            let displayed = layout bindings.Bounds.Width bindings.Bounds.Height
+
+            let point (args: MouseArgs) =
+                { displayed = displayed
+                  column = args.LocalColumn
+                  row = args.LocalRow
+                  width = args.Bounds.Width
+                  height = transcriptHeight hasTip args.Bounds.Height snapshot
+                  screenPoint = struct (args.Column, args.Row) }
+
+            configureReadingKeys dispatch bindings
+            bindings.Click <- Some(point >> ReaderAction.Click >> dispatch)
+            bindings.DoubleClick <- Some(point >> ReaderAction.SelectWord >> dispatch)
+
+            bindings.Drag <-
+                Some(fun start ->
+                    let origin = point start
+
+                    match displayed.HitTest(origin.column, origin.row) with
+                    | None -> None
+                    | Some _ ->
+                        dispatch (ReaderAction.BeginDrag origin)
+
+                        Some
+                            { Move = fun moved -> dispatch (ReaderAction.Drag(origin, point moved))
+                              Finish = fun released -> dispatch (ReaderAction.FinishDrag(origin, point released)) })
+
+            configureKeys bindings)
 
     let elementWithChrome = readingElement
 
-    let elementFromSnapshot
-        (key: string)
-        (palette: TerminalPalette)
-        (snapshot: TranscriptState)
-        (current: unit -> TranscriptState)
-        (onChange: TranscriptState -> unit)
-        (onCopy: string -> unit)
-        (onExpand: string -> unit)
-        (onLoadEarlier: unit -> unit)
-        (onLink: string -> unit)
-        (onBlankClick: unit -> unit)
-        (configureKeys: Bindings -> unit)
-        : Element =
-        readingElement
-            key
-            palette
-            snapshot
-            current
-            onChange
-            onCopy
-            onExpand
-            onLoadEarlier
-            onLink
-            onBlankClick
-            configureKeys
-            None
-            None
-            None
+    let elementFromSnapshot key palette snapshot dispatch configureKeys =
+        readingElement key palette snapshot dispatch configureKeys None None
 
-
-    let element key palette current =
-        elementFromSnapshot key palette (current ()) current
+    let element = elementFromSnapshot

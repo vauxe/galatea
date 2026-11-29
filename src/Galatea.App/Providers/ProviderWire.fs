@@ -1,7 +1,6 @@
 namespace Galatea.App.Providers
 
 open System
-open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -72,13 +71,15 @@ module internal Json =
         field name value
         |> Option.filter (fun found -> found.ValueKind <> JsonValueKind.Null)
 
-    let text name value =
-        match field name value with
+    let textValue name value =
+        match value with
         | None -> Error(Fault.malformed ("Missing " + name))
         | Some found ->
             StrictJson.text found
             |> Option.map Ok
             |> Option.defaultValue (Error(Fault.malformed (name + " must be a JSON string.")))
+
+    let text name value = textValue name (field name value)
 
     let optText name value =
         match present name value with
@@ -127,31 +128,29 @@ module internal Json =
     let int32 name value =
         required name value
         |> Result.bind (fun found ->
-            match found.ValueKind, found.TryGetInt32() with
-            | JsonValueKind.Number, (true, number) -> Ok number
-            | _ -> Error(Fault.malformed (name + " must be a 32-bit JSON integer.")))
+            if found.ValueKind = JsonValueKind.Number then
+                match found.TryGetInt32() with
+                | true, number -> Ok number
+                | _ -> Error(Fault.malformed (name + " must be a 32-bit JSON integer."))
+            else
+                Error(Fault.malformed (name + " must be a 32-bit JSON integer.")))
 
     /// A non-negative token count; other shapes read as unreported.
-    let count name value =
-        match field name value with
-        | Some found when found.ValueKind = JsonValueKind.Number ->
-            match found.TryGetInt64() with
+    let countValue (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.Number then
+            match value.TryGetInt64() with
             | true, number when number >= 0L -> Some number
             | _ -> None
-        | _ -> None
+        else
+            None
+
+    let count name value =
+        field name value |> Option.bind countValue
 
     let check condition detail =
         if condition then Ok() else Error(Fault.malformed detail)
 
-    /// Applies `step` to each value in order, stopping at the first error.
-    let traverse (step: 'a -> Result<'b, Fault>) (values: 'a list) =
-        values
-        |> List.fold
-            (fun acc value ->
-                acc
-                |> Result.bind (fun found -> step value |> Result.map (fun next -> next :: found)))
-            (Ok [])
-        |> Result.map List.rev
+    let traverse = ResultWorkflow.traverse
 
     let element (value: JsonNode) = JsonSerializer.SerializeToElement value
 
@@ -195,7 +194,12 @@ module internal Native =
 
     let private items (value: JsonElement) =
         if value.ValueKind = JsonValueKind.Array then
-            Some(value.EnumerateArray() |> Seq.toList)
+            let values = value.EnumerateArray() |> Seq.toList
+
+            if values |> List.forall (fun item -> item.ValueKind = JsonValueKind.Object) then
+                Some values
+            else
+                None
         else
             None
 
@@ -286,15 +290,8 @@ module internal Presentation =
     /// Visible reasoning is display text; it is bounded and never contains opaque replay data.
     let visibleReasoning (values: string seq) =
         let value = String.concat "" values
-        let n = min 65_536 value.Length
-
-        let n =
-            if n > 0 && Char.IsHighSurrogate value[n - 1] then
-                n - 1
-            else
-                n
-
-        if n = 0 then None else Some(value.Substring(0, n))
+        let bounded = TextBoundary.prefix 65_536 value
+        if bounded = "" then None else Some bounded
 
     /// Assistant text for neutral (non-native) replay.
     let assistantText (parts: Part list) =
@@ -316,21 +313,12 @@ type internal Block =
     | Image of mediaType: string * data: byte array
 
 module internal Blocks =
-    let acceptsImages (model: RequestModel) =
-        fst (ModelCapabilities.image model.configuration model.model)
-
-    /// Whether rendering presents this image, so the shell reads its bytes.
-    let presents model mediaType =
-        acceptsImages model && Presentation.isImageType mediaType
-
-    let ofParts (model: RequestModel) (images: Images) (session: SessionId) (parts: Part list) =
+    let ofParts (images: Images) (session: SessionId) (parts: Part list) =
         parts
         |> List.choose (function
             | Part.Diff _ -> None
             | Part.Text value -> Some(Block.Text value)
             | Part.Saved(file, preview) -> Some(Block.Text(Presentation.saved file preview))
-            | Part.Image(file, _) when not (acceptsImages model) ->
-                Some(Block.Text(Presentation.imageNote file "omitted; the selected model does not accept images"))
             | Part.Image(file, mediaType) when not (Presentation.isImageType mediaType) ->
                 Some(Block.Text(Presentation.imageNote file $"omitted; media type %s{mediaType} cannot be presented"))
             | Part.Image(file, mediaType) ->
@@ -363,20 +351,20 @@ module internal Blocks =
         $"data:%s{mediaType};base64,%s{encoded}"
 
     /// Blocks of an input-like message: user input, summary, or notice.
-    let ofInput model images session body =
+    let ofInput images session body =
         match body with
-        | MessageBody.Input(source, parts) -> Some(ofParts model images session parts |> withHeader source)
+        | MessageBody.Input(source, parts) -> Some(ofParts images session parts |> withHeader source)
         | MessageBody.Summary value -> Some [ Block.Text(Presentation.summary value) ]
         | MessageBody.Notice value -> Some(withHeader Presentation.noticeSource [ Block.Text value ])
         | MessageBody.Assistant _
         | MessageBody.Result _ -> None
 
     /// Tool result blocks for a call reply.
-    let ofReply model images session reply =
+    let ofReply images session reply =
         match reply with
         | TaskReply.Started(task, output) -> [ Block.Text(Presentation.started task output) ]
         | TaskReply.Finished(Outcome.Returned parts) ->
-            match ofParts model images session parts with
+            match ofParts images session parts with
             | [] -> [ Block.Text Presentation.emptyResult ]
             | blocks -> blocks
         | TaskReply.Finished outcome ->
@@ -392,11 +380,11 @@ module internal Blocks =
         | TaskReply.Started _ -> false
 
     /// Every image reference rendering may present, with its owning Session.
-    let references model (request: ModelRequest) =
+    let references (request: ModelRequest) =
         let images session parts =
             parts
             |> List.choose (function
-                | Part.Image(file, mediaType) when presents model mediaType -> Some(session, file)
+                | Part.Image(file, mediaType) when Presentation.isImageType mediaType -> Some(session, file)
                 | Part.Image _
                 | Part.Text _
                 | Part.Saved _
@@ -543,7 +531,7 @@ module internal TurnAccumulator =
 
 module internal Digest =
     let hex (value: string) =
-        SHA256.HashData(Encoding.UTF8.GetBytes value) |> Convert.ToHexStringLower
+        Encoding.UTF8.GetBytes value |> ContentDigest.compute |> ContentDigest.toText
 
 module internal Failures =
     /// Whether a stream event shows that generation produced output.

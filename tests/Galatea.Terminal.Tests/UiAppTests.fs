@@ -900,6 +900,130 @@ let tests =
                                     })
                     }
 
+                testCaseTask "input layout and dragging never prepare a frame while output is pending"
+                <| fun () ->
+                    task {
+                        let inner = TestTerminalDevice(40, 10)
+                        use writing = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(false)
+                        let device = BlockingFrameDevice(inner, writing, release)
+                        use checkpoint = new InputCheckpoint(inner)
+                        let sample = Sample()
+                        let mutable marker = "READY"
+                        let mutable clickedSnapshot = None
+                        let mutable layouts, frames, beforeFrames, drags = 0, 0, 0, 0
+
+                        let tree () =
+                            let painted = marker
+
+                            Ui.vertical
+                                [ Ui.text marker
+                                  Ui.canvas
+                                      { Measure = (fun _ -> 1)
+                                        Focusable = false
+                                        Draw = ignore }
+                                  |> Ui.key "drag"
+                                  |> Ui.bind (fun bindings ->
+                                      bindings.Drag <-
+                                          Some(fun _ ->
+                                              Some
+                                                  { Move = (fun _ -> drags <- drags + 1)
+                                                    Finish = ignore }))
+                                  Ui.canvas
+                                      { Measure = (fun _ -> 1)
+                                        Focusable = false
+                                        Draw = ignore }
+                                  |> Ui.key "pixels"
+                                  |> Ui.bind (fun bindings ->
+                                      bindings.Click <- Some(fun _ -> clickedSnapshot <- Some painted))
+                                  view sample () ]
+                            |> checkpoint.Bind
+
+                        let app =
+                            UiApp(
+                                device,
+                                (fun () ->
+                                    layouts <- layouts + 1
+                                    tree ()),
+                                frameView =
+                                    (fun () ->
+                                        frames <- frames + 1
+                                        tree ())
+                            )
+
+                        app.BeforeFrame <- fun () -> beforeFrames <- beforeFrames + 1
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            (withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitScreen inner "READY"
+                                        app.Post(fun () -> marker <- "BLOCK")
+                                        let! blocked = TestWait.ForSignal(writing.WaitHandle, TimeSpan.FromSeconds 3.)
+                                        Expect.isTrue blocked "the next frame is waiting for output"
+                                        let prepared = frames
+                                        let preparedBeforeFrames = beforeFrames
+                                        let oldLayouts = layouts
+                                        do! checkpoint.Push "ab\u001b[D\u001b[200~c\u001b[201~"
+                                        let bounds = app.Bounds("drag").Value
+                                        let x, y = bounds.X + 1, bounds.Y + 1
+
+                                        do!
+                                            checkpoint.Push(
+                                                sprintf
+                                                    "\u001b[<0;%d;%dM\u001b[<32;%d;%dM\u001b[<0;%d;%dm"
+                                                    x
+                                                    y
+                                                    (x + 1)
+                                                    y
+                                                    (x + 1)
+                                                    y
+                                            )
+
+                                        let pixelBounds = app.Bounds("pixels").Value
+
+                                        do!
+                                            checkpoint.Push(
+                                                sprintf
+                                                    "\u001b[<0;%d;%dM\u001b[<0;%d;%dm"
+                                                    (pixelBounds.X + 1)
+                                                    (pixelBounds.Y + 1)
+                                                    (pixelBounds.X + 1)
+                                                    (pixelBounds.Y + 1)
+                                            )
+
+                                        Expect.equal
+                                            clickedSnapshot
+                                            (Some "READY")
+                                            "pixel hit handlers belong to the displayed frame"
+
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "acb"
+                                            "keyboard and paste use current editor state"
+
+                                        Expect.equal drags 1 "the displayed pointer target still owns the drag"
+                                        Expect.isGreaterThan layouts oldLayouts "input rebuilt the current layout"
+                                        Expect.equal frames prepared "input never builds another drawing view"
+
+                                        Expect.equal
+                                            beforeFrames
+                                            preparedBeforeFrames
+                                            "input does not invoke before-frame"
+
+                                        release.Set()
+                                        do! waitScreen inner "acb"
+                                    })
+                                (fun () ->
+                                    task {
+                                        release.Set()
+                                        app.Stop()
+                                        do! awaitRun running
+                                    }))
+                    }
+
                 testCaseTask "updates publish before drawing and completion follows output"
                 <| fun () ->
                     task {
@@ -1347,6 +1471,53 @@ let tests =
                         device.Push "\u001b[Z\u001b[Z"
                         do! waitUntil "reverse traversal" (fun () -> app.FocusedKey = "editor")
                         do! finish app running cancellation
+                    }
+
+                testCaseTask "enhanced Space and Shift Space insert text after explicit bindings"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(40, 10)
+                        let sample = Sample()
+                        use checkpoint = new InputCheckpoint(device)
+                        let mutable bound = false
+                        let mutable activations = 0
+
+                        let view () =
+                            view sample ()
+                            |> Ui.bind (fun bindings ->
+                                if bound then
+                                    bindings.Bind("Shift+Space", fun () -> activations <- activations + 1))
+                            |> checkpoint.Bind
+
+                        let app = UiApp(device, view)
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitUntil "editor focus" (fun () -> app.FocusedKey = "editor")
+                                        do! checkpoint.Push "a\u001b[32;2ub\u001b[32;1uc\u001b[32;5u\u001b[32;3u"
+
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "a b c"
+                                            "only plain and shifted spaces insert text"
+
+                                        app.Post(fun () -> bound <- true)
+                                        do! checkpoint.Push "\u001b[32;2u"
+                                        Expect.equal activations 1 "explicit Shift Space binding takes precedence"
+                                        Expect.equal sample.Editor.Text "a b c" "bound Space is consumed"
+                                        app.Post(fun () -> bound <- false)
+                                        do! checkpoint.Push "\t\u001b[32;1u"
+
+                                        Expect.equal
+                                            (List.ofSeq sample.Activated)
+                                            [ "ok" ]
+                                            "Space still activates a button"
+                                    })
+                                (fun () -> finish app running cancellation)
                     }
 
                 testCaseTask "typed runs commit together and a bound character redirects the remaining batch"
@@ -2538,7 +2709,12 @@ let tests =
                         let device = TestTerminalDevice(40, 10)
                         let app, running, cancellation = start device (Sample())
                         do! waitScreen device "Type here"
-                        Expect.equal app.Capabilities.ColorUpdateMode (Some 0) "unsupported mode report"
+
+                        Expect.equal
+                            app.Capabilities.ColorUpdateMode
+                            (Some ModeSetting.Unsupported)
+                            "unsupported mode report"
+
                         Expect.contains (device.Read _.Queries) "DECRQM 2031" "mode was probed"
                         Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 2031)) "mode remains disabled"
                         Expect.isFalse (device.Output.Contains "\u001b[?2031h") "no unsupported mode enable command"
@@ -2553,7 +2729,12 @@ let tests =
 
                         let app, running, cancellation = start device (Sample())
                         do! waitScreen device "Type here"
-                        Expect.equal app.Capabilities.ColorUpdateMode (Some 1) "preexisting enabled state"
+
+                        Expect.equal
+                            app.Capabilities.ColorUpdateMode
+                            (Some ModeSetting.Enabled)
+                            "preexisting enabled state"
+
                         device.SetColors((240uy, 240uy, 240uy), (20uy, 20uy, 20uy))
                         device.Push "\u001b[?997;2n"
 
@@ -2639,7 +2820,11 @@ let tests =
                                 device.Starts = 2 && device.Read(fun screen -> screen.ModeEnabled 2031))
 
                         do! waitScreen device "Type here"
-                        Expect.equal app.Capabilities.ColorUpdateMode (Some 2) "fresh capability report"
+
+                        Expect.equal
+                            app.Capabilities.ColorUpdateMode
+                            (Some ModeSetting.Disabled)
+                            "fresh capability report"
 
                         Expect.equal
                             (device.Read _.Queries |> List.filter ((=) "DECRQM 2031") |> List.length)

@@ -5,12 +5,24 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <webgpu/webgpu.h>
+#ifdef _WIN32
+#include <windows.h>
+typedef SRWLOCK DeviceMutex;
+#define DEVICE_MUTEX_INIT SRWLOCK_INIT
+static void device_mutex_lock(DeviceMutex *gate) { AcquireSRWLockExclusive(gate); }
+static void device_mutex_unlock(DeviceMutex *gate) { ReleaseSRWLockExclusive(gate); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t DeviceMutex;
+#define DEVICE_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static void device_mutex_lock(DeviceMutex *gate) { pthread_mutex_lock(gate); }
+static void device_mutex_unlock(DeviceMutex *gate) { pthread_mutex_unlock(gate); }
+#endif
 
 typedef enum { DEVICE_CREATING, DEVICE_READY, DEVICE_FAILED, DEVICE_CLOSING } DevicePhase;
 typedef struct DeviceState {
   atomic_int phase;
   atomic_bool failed;
-  atomic_flag error_lock;
   char error[4096];
   WGPUDevice requested_device;
   uintptr_t token;
@@ -18,28 +30,28 @@ typedef struct DeviceState {
 } DeviceState;
 
 /* Only registration and callbacks use this gate; the rendering path never does. */
-static atomic_flag device_registry_gate = ATOMIC_FLAG_INIT;
+static DeviceMutex device_registry_gate = DEVICE_MUTEX_INIT;
+static DeviceMutex device_error_gate = DEVICE_MUTEX_INIT;
 static DeviceState *device_registry;
 static uintptr_t device_next_token = 1;
 static void device_registry_lock(void) {
-  while (atomic_flag_test_and_set(&device_registry_gate)) { }
+  device_mutex_lock(&device_registry_gate);
 }
 static void device_registry_unlock(void) {
-  atomic_flag_clear(&device_registry_gate);
+  device_mutex_unlock(&device_registry_gate);
 }
 static int device_state_fail(DeviceState *state, const char *message) {
-  while (atomic_flag_test_and_set(&state->error_lock)) { }
+  device_mutex_lock(&device_error_gate);
   if (!atomic_load(&state->failed))
     snprintf(state->error, sizeof(state->error), "%s", message);
   atomic_store(&state->failed, 1);
   atomic_store(&state->phase, DEVICE_FAILED);
-  atomic_flag_clear(&state->error_lock);
+  device_mutex_unlock(&device_error_gate);
   return 0;
 }
 static int device_state_init(DeviceState *state) {
   atomic_init(&state->phase, DEVICE_CREATING);
   atomic_init(&state->failed, 0);
-  atomic_flag_clear(&state->error_lock);
   state->error[0] = '\0';
   device_registry_lock();
   if (!device_next_token) {

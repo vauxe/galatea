@@ -57,25 +57,39 @@ module internal ProviderHttpStream =
             content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
             use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
 
-            for name, value in ("Accept", "text/event-stream") :: headers do
-                let valid = value |> Seq.forall (fun c -> c >= ' ' && c <= '~')
+            let headers = ("Accept", "text/event-stream") :: headers
 
-                if
-                    String.IsNullOrWhiteSpace name
-                    || not valid
-                    || not (request.Headers.TryAddWithoutValidation(name, value))
-                then
-                    invalidOp $"provider authorization produced an invalid HTTP header '%s{name}'"
+            let invalid =
+                headers
+                |> List.tryPick (fun (name, value) ->
+                    let validName =
+                        name.Length > 0
+                        && name
+                           |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || "!#$%&'*+-.^_`|~".Contains c)
 
-            let! response =
-                ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+                    let validValue = value |> Seq.forall (fun c -> c >= ' ' && c <= '~')
 
-            if response.IsSuccessStatusCode then
-                return Ok response
-            else
-                use failed = response
-                let! details = failureDetails model.maxEventBytes failed.Content cancellation
-                return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
+                    if validName && validValue && request.Headers.TryAddWithoutValidation(name, value) then
+                        None
+                    else
+                        Some(
+                            Fault.create
+                                ProviderErrorKind.Authentication
+                                "Provider authorization produced an invalid HTTP header."
+                        ))
+
+            match invalid with
+            | Some failure -> return Error failure
+            | None ->
+                let! response =
+                    ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+
+                if response.IsSuccessStatusCode then
+                    return Ok response
+                else
+                    use failed = response
+                    let! details = failureDetails model.maxEventBytes failed.Content cancellation
+                    return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
         }
 
     /// Posts `body` and passes each parsed event to `onEvent` until it stops or the stream ends.

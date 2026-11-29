@@ -15,7 +15,11 @@
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Galatea.Build.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Wcwidth" />
+    <PackageReference Include="Markdig" />
     <Reference Include="FSharp.Compiler.Service">
       <HintPath>$(MSBuildToolsPath)/FSharp/FSharp.Compiler.Service.dll</HintPath>
     </Reference>

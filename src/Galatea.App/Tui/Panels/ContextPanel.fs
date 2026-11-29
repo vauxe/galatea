@@ -90,72 +90,75 @@ module internal ContextPanel =
         let counts rows =
             renderKvGrid frame (List.map (fun (label, count) -> label, plain (tokens count)) rows)
 
-        [ match breakdown with
-          | None ->
-              let message =
-                  if frame.state.activeChannel.IsSome then
-                      "Open a private Session to inspect its context."
-                  elif (ClientState.conversation frame.state).session.IsNone then
-                      "Send a message to inspect context usage."
-                  elif not frame.state.connected then
-                      "Reconnect to inspect context usage."
-                  elif frame.panel.request.IsSome then
-                      "Loading context usage…"
-                  else
-                      "Context usage is unavailable."
+        PanelContent.build {
 
-              yield mutedNote frame message
-          | Some value ->
-              yield bar frame value
+            match breakdown with
+            | None ->
+                let message =
+                    if frame.state.activeChannel.IsSome then
+                        "Open a private Session to inspect its context."
+                    elif (ClientState.conversation frame.state).session.IsNone then
+                        "Send a message to inspect context usage."
+                    elif not frame.state.connected then
+                        "Reconnect to inspect context usage."
+                    elif frame.panel.request.IsSome then
+                        "Loading context usage…"
+                    else
+                        "Context usage is unavailable."
 
-              let breakdown =
-                  [ "▓ System instructions", value.system_instructions_tokens
-                    "█ Built-in tools", value.builtin_tools_tokens
-                    "█ MCP tools", value.mcp_tools_tokens
-                    "▒ User & assistant", value.user_tokens + value.assistant_tokens
-                    "▥ Tool results", value.tool_results_tokens
-                    "▒ Summaries & notices", value.summary_and_notices_tokens
-                    "· Microcompacted", int64 value.microcompacted_results
-                    "Image parts", int64 value.image_parts ]
-                  |> List.map (fun (label, count) -> label, plain (tokens count))
+                yield mutedNote frame message
+            | Some value ->
+                yield bar frame value
 
-              let spend =
-                  [ "Input", plain (tokens value.spent.input)
-                    "Output", plain (tokens value.spent.output)
-                    "Cache read", plain (tokens value.spent.cache_read)
-                    "Cache write", plain (tokens value.spent.cache_write)
-                    "Cache hit", plain (percent value.spent.cache_read value.spent.input) ]
+                let breakdown =
+                    [ "▓ System instructions", value.system_instructions_tokens
+                      "█ Built-in tools", value.builtin_tools_tokens
+                      "█ MCP tools", value.mcp_tools_tokens
+                      "▒ User & assistant", value.user_tokens + value.assistant_tokens
+                      "▥ Tool results", value.tool_results_tokens
+                      "▒ Summaries & notices", value.summary_and_notices_tokens
+                      "· Microcompacted", int64 value.microcompacted_results
+                      "Image parts", int64 value.image_parts ]
+                    |> List.map (fun (label, count) -> label, plain (tokens count))
 
-              yield renderSectionHeader frame "Breakdown"
-              yield renderKvGrid frame breakdown
-              yield renderSectionHeader frame "Session spend"
-              yield renderKvGrid frame spend
+                let spend =
+                    [ "Input", plain (tokens value.spent.input)
+                      "Output", plain (tokens value.spent.output)
+                      "Cache read", plain (tokens value.spent.cache_read)
+                      "Cache write", plain (tokens value.spent.cache_write)
+                      "Cache hit", plain (percent value.spent.cache_read value.spent.input) ]
 
-              for audit in Option.toList value.cache_audit do
-                  yield
-                      mutedNote
-                          frame
-                          ("Estimated prior-input shortfall "
-                           + tokens audit.estimated_prior_input_shortfall
-                           + " tokens")
+                yield renderSectionHeader frame "Breakdown"
+                yield renderKvGrid frame breakdown
+                yield renderSectionHeader frame "Session spend"
+                yield renderKvGrid frame spend
 
-              if value.anchored_to_reported then
-                  yield mutedNote frame "Total anchored to provider-reported input. Categories are approximate."
+                for audit in Option.toList value.cache_audit do
+                    yield
+                        mutedNote
+                            frame
+                            ("Estimated prior-input shortfall "
+                             + tokens audit.estimated_prior_input_shortfall
+                             + " tokens")
 
-              if not value.top_consumers.IsEmpty then
-                  yield renderSectionHeader frame "Largest consumers"
+                if value.anchored_to_reported then
+                    yield mutedNote frame "Total anchored to provider-reported input. Categories are approximate."
 
-                  yield
-                      counts (
-                          value.top_consumers
-                          |> List.map (fun consumer -> consumer.label, consumer.estimated_tokens)
-                      )
+                if not value.top_consumers.IsEmpty then
+                    yield renderSectionHeader frame "Largest consumers"
 
-          let actions = controls frame
+                    yield
+                        counts (
+                            value.top_consumers
+                            |> List.map (fun consumer -> consumer.label, consumer.estimated_tokens)
+                        )
 
-          if not actions.IsEmpty then
-              yield
-                  renderActions
-                      frame
-                      [ for _, button, label, action in actions ->
-                            renderButton frame button label (fun () -> renderDispatch frame action) ] ]
+            let actions = controls frame
+
+            if not actions.IsEmpty then
+                yield
+                    renderActions
+                        frame
+                        [ for _, button, label, action in actions ->
+                              renderButton frame button label (fun () -> renderDispatch frame action) ]
+        }

@@ -32,6 +32,21 @@ type MouseEvent =
       Row: int
       Modifiers: Modifiers }
 
+[<RequireQualifiedAccess>]
+type TerminalColor =
+    | Foreground
+    | Background
+    | Palette of index: int
+
+[<RequireQualifiedAccess>]
+type ModeSetting =
+    | Unsupported
+    | Enabled
+    | Disabled
+    | PermanentlyEnabled
+    | PermanentlyDisabled
+    | Unrecognized of int
+
 /// An answer to a capability query the client sent.
 type TerminalReply =
     /// Primary device attributes, which every terminal answers; it marks the
@@ -39,11 +54,9 @@ type TerminalReply =
     | DeviceAttributes of string
     /// The terminal's current enhanced keyboard flags.
     | KeyboardFlags of int
-    /// OSC 10 (foreground, index -1), OSC 11 (background, index -2), or a
-    /// palette entry.
-    | ColorReport of index: int * red: byte * green: byte * blue: byte
-    /// DECRPM: 1 set, 2 reset, 3 permanently set, 4 permanently reset, 0 unknown.
-    | ModeReport of mode: int * setting: int
+    /// OSC 10 foreground, OSC 11 background, or an OSC 4 palette entry.
+    | ColorReport of color: TerminalColor * red: byte * green: byte * blue: byte
+    | ModeReport of mode: int * setting: ModeSetting
     /// A DEC mode 2031 notification: 1 is dark, 2 is light.
     | ColorSchemeChanged of preference: int
     /// XTVERSION: the terminal's name and version.
@@ -72,6 +85,7 @@ type InputDecoder() =
     let paste = List<byte>()
     // Bytes that may begin the paste end marker, held until it matches or not.
     let held = List<byte>()
+    let mutable discardingCsi = false
     let mutable pasting = false
     let mutable pasteOverflow = false
     let maximumPasteBytes = 16 * 1024 * 1024
@@ -204,14 +218,25 @@ type InputDecoder() =
             | "10"
             | "11" ->
                 parseColor rest
-                |> Option.map (fun (r, g, b) -> Reply(ColorReport((if command = "10" then -1 else -2), r, g, b)))
+                |> Option.map (fun (r, g, b) ->
+                    Reply(
+                        ColorReport(
+                            (if command = "10" then
+                                 TerminalColor.Foreground
+                             else
+                                 TerminalColor.Background),
+                            r,
+                            g,
+                            b
+                        )
+                    ))
             | "4" ->
                 let parts = rest.Split(';', 2)
 
                 match parts with
                 | [| index; color |] ->
                     match parseNumber index, parseColor color with
-                    | Some index, Some(r, g, b) -> Some(Reply(ColorReport(index, r, g, b)))
+                    | Some index, Some(r, g, b) -> Some(Reply(ColorReport(TerminalColor.Palette index, r, g, b)))
                     | _ -> None
                 | _ -> None
             | _ -> None
@@ -267,7 +292,17 @@ type InputDecoder() =
         | '?', "", 'c' -> Some(Reply(DeviceAttributes parameters))
         | '?', "$", 'y' ->
             match numbers () with
-            | [| Some mode; Some setting |] -> Some(Reply(ModeReport(mode, setting)))
+            | [| Some mode; Some setting |] ->
+                let setting =
+                    match setting with
+                    | 0 -> ModeSetting.Unsupported
+                    | 1 -> ModeSetting.Enabled
+                    | 2 -> ModeSetting.Disabled
+                    | 3 -> ModeSetting.PermanentlyEnabled
+                    | 4 -> ModeSetting.PermanentlyDisabled
+                    | other -> ModeSetting.Unrecognized other
+
+                Some(Reply(ModeReport(mode, setting)))
             | _ -> None
         | '?', "", 'n' ->
             match numbers () with
@@ -369,9 +404,9 @@ type InputDecoder() =
     /// The length of a complete UTF-8 sequence starting with this lead byte.
     let sequenceLength (lead: byte) =
         if lead < 0x80uy then 1
-        elif lead >= 0xF0uy then 4
-        elif lead >= 0xE0uy then 3
-        elif lead >= 0xC0uy then 2
+        elif lead >= 0xF0uy && lead <= 0xF4uy then 4
+        elif lead >= 0xE0uy && lead <= 0xEFuy then 3
+        elif lead >= 0xC2uy && lead <= 0xDFuy then 2
         else 1
 
     let keep (value: byte) =
@@ -403,7 +438,17 @@ type InputDecoder() =
         let emit event = events.Add event
 
         while not incomplete && index < pending.Count do
-            if pasting then
+            if discardingCsi then
+                let value = pending[index]
+
+                if value >= 0x40uy && value <= 0x7Euy then
+                    discardingCsi <- false
+                    index <- index + 1
+                elif value >= 0x20uy && value <= 0x3Fuy then
+                    index <- index + 1
+                else
+                    discardingCsi <- false
+            elif pasting then
                 // Paste content is raw: no key, mouse, or reply decoding.
                 let finished = pasteByte pending[index]
                 index <- index + 1
@@ -452,8 +497,10 @@ type InputDecoder() =
                                 j <- j + 1
 
                             if j >= pending.Count then
-                                if final || j - index > 256 then
-                                    // Not a sequence after all: report Alt+[ and continue.
+                                if j - index > 256 then
+                                    discardingCsi <- not final
+                                    index <- j
+                                elif final then
                                     emit (key (Key.Character "[") Modifiers.Alt)
                                     index <- index + 2
                                 else
@@ -600,6 +647,9 @@ type InputDecoder() =
                     else
                         emit (TextInput(decodeText pending index (complete - index)))
                         index <- complete
+
+        if final then
+            discardingCsi <- false
 
         pending.RemoveRange(0, index)
 

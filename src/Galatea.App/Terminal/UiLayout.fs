@@ -2,267 +2,6 @@ namespace Galatea.Terminal
 
 open System
 open System.Collections.Generic
-open System.Collections.Immutable
-open System.Runtime.CompilerServices
-
-/// One visual row of an editor: the UTF-16 range it shows.
-[<Struct>]
-type EditorRow = { Start: int; Finish: int }
-
-[<Struct>]
-type internal EditorBoundary =
-    { Offset: int
-      Measured: int
-      Cells: int }
-
-type internal EditorGeometry =
-    {
-        Rows: ImmutableArray<EditorRow>
-        /// Unwrapped rows have their own immutable grapheme/column index.
-        Columns: ImmutableArray<ImmutableArray<EditorBoundary>> option
-    }
-
-/// Soft-wrap and hit-testing for editor text, shared by drawing and input.
-module EditorLayout =
-    type private CacheEntry() =
-        let gate = obj ()
-        let mutable latest: (int * bool * EditorGeometry) option = None
-
-        member _.Get columns wrap create =
-            lock gate (fun () ->
-                match latest with
-                | Some(width, wrapped, value) when width = columns && wrapped = wrap -> value
-                | _ ->
-                    let value = create ()
-                    latest <- Some(columns, wrap, value)
-                    value)
-
-    // Each live immutable text has at most one width/wrap result. The weak key
-    // drops old revisions when no editor or snapshot retains their text.
-    let private cache = ConditionalWeakTable<string, CacheEntry>()
-
-    /// Visual rows for text at a width. Wrapping splits between grapheme
-    /// clusters; a full last row gets an empty row for the insertion cursor.
-    let private build (text: string) (columns: int) (wrap: bool) =
-        let columns = max 1 columns
-        let result = List<EditorRow>()
-        let lineColumns = List<ImmutableArray<EditorBoundary>>()
-        let mutable lineStart = 0
-
-        while lineStart <= text.Length do
-            let found = text.IndexOf('\n', lineStart)
-            let lineEnd = if found < 0 then text.Length else found
-
-            if not wrap then
-                result.Add { Start = lineStart; Finish = lineEnd }
-                let boundaries = List<EditorBoundary>()
-                let mutable position = lineStart
-                let mutable measured = 0
-                let mutable cells = 0
-
-                boundaries.Add
-                    { Offset = position
-                      Measured = 0
-                      Cells = 0 }
-
-                while position < lineEnd do
-                    let length =
-                        min (lineEnd - position) (Globalization.StringInfo.GetNextTextElementLength(text, position))
-
-                    let width = TextWidth.cluster text position length
-                    measured <- measured + width
-                    cells <- cells + max 1 width
-                    position <- position + length
-
-                    boundaries.Add
-                        { Offset = position
-                          Measured = measured
-                          Cells = cells }
-
-                lineColumns.Add(ImmutableArray.CreateRange boundaries)
-            else
-                let mutable start = lineStart
-                let mutable cells = 0
-                let mutable position = lineStart
-
-                while position < lineEnd do
-                    let length =
-                        min (lineEnd - position) (Globalization.StringInfo.GetNextTextElementLength(text, position))
-
-                    let size = max 1 (TextWidth.cluster text position length)
-
-                    if cells > 0 && cells + size > columns then
-                        result.Add { Start = start; Finish = position }
-                        start <- position
-                        cells <- 0
-
-                    cells <- cells + size
-                    position <- position + length
-
-                if cells >= columns then
-                    result.Add { Start = start; Finish = lineEnd }
-                    start <- lineEnd
-
-                result.Add { Start = start; Finish = lineEnd }
-
-            lineStart <- lineEnd + 1
-
-        { Rows = ImmutableArray.CreateRange result
-          Columns =
-            if wrap then
-                None
-            else
-                Some(ImmutableArray.CreateRange lineColumns) }
-
-    let internal geometry (text: string) (columns: int) (wrap: bool) =
-        let columns = max 1 columns
-        cache.GetValue(text, fun _ -> CacheEntry()).Get columns wrap (fun () -> build text columns wrap)
-
-    /// Return a caller-owned array; changing it cannot change cached layout.
-    let rows (text: string) (columns: int) (wrap: bool) =
-        (geometry text columns wrap).Rows |> Seq.toArray
-
-    /// The row showing an offset; an offset at a wrap point belongs to the later row.
-    let rowOf (rows: IReadOnlyList<EditorRow>) offset =
-        let mutable low = 0
-        let mutable high = rows.Count
-
-        while low < high do
-            let middle = (low + high) / 2
-
-            if rows[middle].Start <= offset then
-                low <- middle + 1
-            else
-                high <- middle
-
-        max 0 (low - 1)
-
-    /// The display column of an offset within its row.
-    let columnOf (text: string) (row: EditorRow) offset =
-        TextWidth.measure (text.Substring(row.Start, max 0 (min offset row.Finish - row.Start)))
-
-    /// The offset at a display column of a row, rounding to the nearer side of a cluster.
-    let hit (text: string) (row: EditorRow) column =
-        let mutable position = row.Start
-        let mutable cells = 0
-        let mutable result = -1
-
-        while result < 0 && position < row.Finish do
-            let length =
-                min (row.Finish - position) (Globalization.StringInfo.GetNextTextElementLength(text, position))
-
-            let size = max 1 (TextWidth.cluster text position length)
-
-            if column < cells + size then
-                result <-
-                    if column - cells >= (size + 1) / 2 && size > 1 then
-                        position + length
-                    else
-                        position
-            else
-                cells <- cells + size
-                position <- position + length
-
-        if result < 0 then row.Finish else result
-
-    let private findOffset (boundaries: ImmutableArray<EditorBoundary>) offset =
-        let mutable low = 0
-        let mutable high = boundaries.Length - 1
-
-        while low < high do
-            let middle = (low + high + 1) / 2
-
-            if boundaries[middle].Offset <= offset then
-                low <- middle
-            else
-                high <- middle - 1
-
-        low
-
-    let internal columnAt (geometry: EditorGeometry) rowIndex offset (text: string) =
-        match geometry.Columns with
-        | Some lines ->
-            let boundaries = lines[rowIndex]
-
-            let finish =
-                max geometry.Rows[rowIndex].Start (min geometry.Rows[rowIndex].Finish offset)
-
-            let index = findOffset boundaries finish
-            let boundary = boundaries[index]
-
-            // An insertion can join the following text into a grapheme. Keep
-            // the same prefix-column semantics until the next cursor movement
-            // snaps that insertion point to a complete boundary.
-            boundary.Measured
-            + (if finish = boundary.Offset then
-                   0
-               else
-                   TextWidth.measure (text.Substring(boundary.Offset, finish - boundary.Offset)))
-        | None -> columnOf text geometry.Rows[rowIndex] offset
-
-    let internal visibleStart (geometry: EditorGeometry) rowIndex left =
-        match geometry.Columns with
-        | None -> struct (geometry.Rows[rowIndex].Start, 0)
-        | Some lines ->
-            let boundaries = lines[rowIndex]
-            let mutable low = 0
-            let mutable high = boundaries.Length - 1
-
-            while low < high do
-                let middle = (low + high) / 2
-
-                if boundaries[middle].Cells < left then
-                    low <- middle + 1
-                else
-                    high <- middle
-
-            struct (boundaries[low].Offset, boundaries[low].Cells)
-
-    let internal hitAt (geometry: EditorGeometry) rowIndex column (text: string) =
-        match geometry.Columns with
-        | None -> hit text geometry.Rows[rowIndex] column
-        | Some lines ->
-            let boundaries = lines[rowIndex]
-            let mutable low = 0
-            let mutable high = boundaries.Length - 1
-
-            while low < high do
-                let middle = (low + high) / 2
-
-                if boundaries[middle].Cells <= column then
-                    low <- middle + 1
-                else
-                    high <- middle
-
-            if low = 0 then
-                boundaries[0].Offset
-            elif low = boundaries.Length - 1 && boundaries[low].Cells <= column then
-                boundaries[low].Offset
-            else
-                let previous = boundaries[low - 1]
-                let current = boundaries[low]
-                let width = current.Cells - previous.Cells
-
-                if column - previous.Cells >= (width + 1) / 2 && width > 1 then
-                    current.Offset
-                else
-                    previous.Offset
-
-    let internal moveVertical columns wrap delta extend (editor: TextEditor) =
-        let geometry = geometry editor.Text columns wrap
-        let row = rowOf geometry.Rows editor.Cursor
-        let target = row + delta
-
-        let column =
-            editor.PreferredColumn
-            |> Option.defaultWith (fun () -> columnAt geometry row editor.Cursor editor.Text)
-
-        let offset =
-            if target < 0 then 0
-            elif target >= geometry.Rows.Length then editor.Length
-            else hitAt geometry target column editor.Text
-
-        editor.SetVerticalCursor(offset, column, extend)
 
 /// A laid-out element with its screen bounds.
 type Arranged =
@@ -388,7 +127,39 @@ module internal UiLayout =
     let buttonText label = "[" + label + "]"
 
     let lineWidth (line: Span list) =
-        line |> List.sumBy (fun part -> TextWidth.measure part.Text)
+        line |> List.map _.Text |> String.concat "" |> TextWidth.measure
+
+    // A style boundary may split a grapheme; the leading span owns the whole cluster.
+    let private styledClusters (line: Span list) =
+        let source = line |> List.map _.Text |> String.concat ""
+        let mutable endOffset = 0
+
+        let ranges =
+            [| for part in line do
+                   endOffset <- endOffset + part.Text.Length
+
+                   if part.Text <> "" then
+                       yield struct (endOffset, part) |]
+
+        let clusters =
+            [| let mutable range = 0
+
+               for struct (start, length) in TextWidth.clusters source do
+                   while range < ranges.Length - 1
+                         && (let struct (ending, _) = ranges[range] in start >= ending) do
+                       range <- range + 1
+
+                   let struct (_, span) = ranges[range]
+                   yield struct (start, start + length, span, TextWidth.cluster source start length) |]
+
+        source, clusters
+
+    let graphemeSpans line =
+        let source, clusters = styledClusters line
+
+        [ for struct (start, finish, span, _) in clusters ->
+              { span with
+                  Text = source.Substring(start, finish - start) } ]
 
     /// Wrap prose at spaces or grapheme boundaries, keeping Chinese punctuation
     /// with an adjacent character where the available cells allow it.
@@ -397,7 +168,7 @@ module internal UiLayout =
         let rows = List<struct (Span list * int * int)>()
         let current = List<struct (int * int * Span * int)>()
         let mutable used = 0
-        let source = line |> List.map _.Text |> String.concat ""
+        let source, clusters = styledClusters line
 
         let isOpening start =
             "（［｛「『【〈《〔｟“‘([{".Contains source[start]
@@ -479,32 +250,13 @@ module internal UiLayout =
 
             add cluster
 
-        // Cluster the full source before applying span styles: a style boundary
-        // may fall inside a joined or combining sequence.
-        let mutable endOffset = 0
-
-        let styleRanges =
-            [| for part in line do
-                   endOffset <- endOffset + part.Text.Length
-
-                   if part.Text <> "" then
-                       yield struct (endOffset, part) |]
-
-        let styleEnds = styleRanges |> Array.map (fun struct (ending, _) -> ending)
-
-        // Split at whole graphemes, including spaces followed by combining marks.
         let pieces =
             [ let group = List<struct (int * int * Span * int)>()
               let mutable spaces = false
               let mutable groupSpan = Ui.span "" Style.Default
-              let mutable range = 0
 
-              for struct (start, length) in TextWidth.clusters source do
-                  while range < styleRanges.Length - 1 && start >= styleEnds[range] do
-                      range <- range + 1
-
-                  let struct (_, span) = styleRanges[range]
-                  let isSpace = length = 1 && source[start] = ' '
+              for struct (start, finish, span, width) in clusters do
+                  let isSpace = finish - start = 1 && source[start] = ' '
 
                   if
                       group.Count > 0
@@ -515,7 +267,7 @@ module internal UiLayout =
                       yield List.ofSeq group, spaces
                       group.Clear()
 
-                  group.Add(struct (start, start + length, span, TextWidth.cluster source start length))
+                  group.Add(struct (start, finish, span, width))
                   spaces <- isSpace
                   groupSpan <- span
 
@@ -978,8 +730,27 @@ module internal UiLayout =
             | ListBox _ -> true
             | _ -> List.exists (hitsHoverTarget column row) arranged.Children)
 
-/// Calculate interaction layout state explicitly before drawing. The input
-/// snapshot and arranged tree remain unchanged and can be rendered repeatedly.
+    /// Calculate interaction layout state explicitly before drawing. The input
+    /// snapshot and arranged tree remain unchanged and can be rendered repeatedly.
+    let rec controlMetadata (view: UiViewState) (arranged: Arranged) =
+        let ranges, selections =
+            match arranged.Element.Node with
+            | ListBox spec ->
+                let rows = max 1 arranged.Bounds.Height
+
+                if spec.Items.Length > rows then
+                    let top = view.ListTop(arranged.Element.Key, spec, rows)
+                    [ (top + 1, min spec.Items.Length (top + rows), spec.Items.Length) ], []
+                else
+                    [], []
+            | Edit spec when spec.Editor.HasSelection -> [], [ arranged.Element.Key, spec.Editor.SelectedText ]
+            | _ -> [], []
+
+        ((ranges, selections), arranged.Children)
+        ||> List.fold (fun (ranges, selections) child ->
+            let childRanges, childSelections = controlMetadata view child
+            ranges @ childRanges, selections @ childSelections)
+
 module internal UiPrepare =
     let rec update (state: UiViewState) (arranged: Arranged) =
         let element = arranged.Element
@@ -1057,407 +828,6 @@ module internal UiPrepare =
             | _ -> state
 
         List.fold update state arranged.Children
-
-/// Drawing of arranged elements.
-module internal UiDraw =
-    let private resolve (inherited: Style) (style: Style) =
-        { style with
-            Foreground =
-                if style.Foreground = Default then
-                    inherited.Foreground
-                else
-                    style.Foreground
-            Background =
-                if style.Background = Default then
-                    inherited.Background
-                else
-                    style.Background }
-
-    let private borderGlyphs = "╭", "╮", "╰", "╯", "─", "│"
-
-    let private fittingPrefix (text: string) limit =
-        let mutable finish = 0
-        let mutable used = 0
-        let mutable fitting = true
-
-        while fitting && finish < text.Length do
-            let length = Globalization.StringInfo.GetNextTextElementLength(text, finish)
-            let size = TextWidth.cluster text finish length
-
-            if used + size <= limit then
-                finish <- finish + length
-                used <- used + size
-            else
-                fitting <- false
-
-        struct (finish, used)
-
-    let private ellipsize (line: Span list) width =
-        if UiLayout.lineWidth line <= width then
-            line
-        else
-            let marker = if width > 0 then "…" else ""
-            let mutable remaining = max 0 (width - TextWidth.measure marker)
-
-            let kept =
-                [ for part in line do
-                      if remaining > 0 then
-                          let struct (finish, used) = fittingPrefix part.Text remaining
-
-                          if finish = part.Text.Length then
-                              remaining <- remaining - used
-
-                              if finish > 0 then
-                                  yield part
-                          else
-                              remaining <- 0
-
-                              if finish > 0 then
-                                  yield
-                                      { part with
-                                          Text = part.Text.Substring(0, finish) } ]
-
-            let style =
-                match List.tryLast line with
-                | Some part -> part.Style
-                | None -> Style.Default
-
-            if marker <> "" then
-                kept @ [ Ui.span marker style ]
-            else
-                kept
-
-    /// Draw the tree. Returns the terminal cursor position for a focused editor.
-    let rec draw
-        (theme: Theme)
-        (state: UiViewState)
-        (focused: string)
-        (focusWithin: HashSet<Arranged>)
-        (hover: struct (int * int) voption)
-        (inherited: Style)
-        (buffer: CellBuffer)
-        (arranged: Arranged)
-        : struct (int * int) voption =
-        let element = arranged.Element
-        let painter = Painter(buffer, arranged.Bounds, arranged.Clip)
-
-        let hovered =
-            hover |> ValueOption.exists (fun struct (x, y) -> arranged.Clip.Contains(x, y))
-
-        let isFocused = element.Key <> "" && element.Key = focused
-
-        let children inheritedStyle =
-            arranged.Children
-            |> List.fold
-                (fun cursor child ->
-                    match draw theme state focused focusWithin hover inheritedStyle buffer child with
-                    | ValueSome position -> ValueSome position
-                    | ValueNone -> cursor)
-                ValueNone
-
-        match element.Node with
-        | Empty -> ValueNone
-        | Label(lines, mode) ->
-            let writeRow y (softWrap: int voption) (line: Span list) =
-                let mutable x = 0
-
-                for part in line do
-                    x <- painter.Write(x, y, part.Text, resolve inherited part.Style, noSelect = part.NoSelect)
-
-                match softWrap with
-                | ValueSome spaces when x > 0 -> painter.MarkSoftWrap(x - 1, y, spaces)
-                | _ when
-                    buffer.HasBackdrop
-                    && not element.NoSelect
-                    && (line |> List.forall (fun span -> String.IsNullOrWhiteSpace span.Text))
-                    ->
-                    painter.MarkBlankLine y
-                | _ -> ()
-
-            match mode with
-            | Wrap ->
-                UiLayout.wrappedLines lines painter.Width
-                |> List.iteri (fun y (line, softWrap) -> writeRow y softWrap line)
-            | Ellipsis ->
-                lines
-                |> List.iteri (fun y line -> ellipsize line painter.Width |> writeRow y ValueNone)
-            | Clip -> lines |> List.iteri (fun y line -> writeRow y ValueNone line)
-
-            if element.NoSelect then
-                painter.MarkNoSelect()
-
-            ValueNone
-        | Painted(style, _) ->
-            let style = resolve inherited style
-            painter.FillAll style
-            children style
-        | FrostedScrim(tint, amount, _) ->
-            let area = arranged.Clip
-            buffer.DimRect(area.X, area.Y, area.Width, area.Height, tint, amount)
-            children inherited
-        | Bordered(spec, _) ->
-            let style =
-                match spec.FocusedStyle with
-                | Some focusedStyle when focusWithin.Contains arranged -> focusedStyle
-                | _ -> spec.Style
-                |> resolve inherited
-
-            let topLeft, topRight, bottomLeft, bottomRight, horizontal, vertical = borderGlyphs
-
-            let width, height = painter.Width, painter.Height
-
-            if width >= 2 && height >= 2 then
-                let line = String.replicate (width - 2) horizontal
-                painter.Write(0, 0, topLeft + line + topRight, style, noSelect = true) |> ignore
-
-                painter.Write(0, height - 1, bottomLeft + line + bottomRight, style, noSelect = true)
-                |> ignore
-
-                for y = 1 to height - 2 do
-                    painter.Write(0, y, vertical, style, noSelect = true) |> ignore
-                    painter.Write(width - 1, y, vertical, style, noSelect = true) |> ignore
-
-                if spec.Title <> "" && width > 4 then
-                    let title = ellipsize [ Ui.span (" " + spec.Title + " ") style ] (width - 4)
-
-                    let mutable x = 2
-
-                    for part in title do
-                        x <- painter.Write(x, 0, part.Text, style)
-
-            children inherited
-        | Button spec ->
-            if isFocused then
-                let style = resolve inherited theme.Selected
-
-                let label =
-                    if theme.Surface <> Default then
-                        " " + spec.Label + " "
-                    else
-                        UiLayout.buttonText spec.Label
-
-                painter.Write(0, 0, label, style) |> ignore
-            elif hovered then
-                let style = resolve inherited theme.Hover
-                painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
-            elif theme.Accent.Foreground <> Default then
-                let labelStyle = defaultArg spec.Style theme.Text |> resolve inherited
-                let bracketStyle = resolve inherited theme.Muted
-
-                let col1 = painter.Write(0, 0, "[", bracketStyle)
-                let col2 = painter.Write(col1, 0, spec.Label, labelStyle)
-                painter.Write(col2, 0, "]", bracketStyle) |> ignore
-            else
-                let style = defaultArg spec.Style theme.Text |> resolve inherited
-                painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
-
-            ValueNone
-        | ListBox spec ->
-            let count = spec.Items.Length
-            let current = state.ListIndex(element.Key, spec)
-            let height = max 1 painter.Height
-
-            let top =
-                state.Scrolls
-                |> Map.tryFind (spec.StateKey element.Key)
-                |> Option.defaultValue 0
-
-            for y = 0 to height - 1 do
-                let index = top + y
-
-                if index < count && spec.Dividers.Contains index then
-                    painter.Write(
-                        0,
-                        y,
-                        String.replicate painter.Width "─",
-                        resolve inherited theme.Border,
-                        noSelect = true
-                    )
-                    |> ignore
-                elif index < count then
-                    let header = spec.SectionHeaders.Contains index
-                    let selected = not header && index = current
-
-                    let rowHovered =
-                        not header
-                        && (hover
-                            |> ValueOption.exists (fun struct (x, row) ->
-                                arranged.Clip.Contains(x, row) && row = arranged.Bounds.Y + y))
-
-                    let style =
-                        if header then
-                            { theme.Muted with
-                                Attributes = theme.Muted.Attributes ||| TextAttributes.Bold }
-                        elif selected && isFocused then
-                            theme.ListSelected
-                        elif rowHovered then
-                            theme.Hover
-                        elif selected then
-                            Style.withAttributes TextAttributes.Bold theme.Text
-                        else
-                            theme.Text
-                        |> resolve inherited
-
-                    if (selected && isFocused || rowHovered) && style.Background <> Default then
-                        painter.Fill(0, y, painter.Width, 1, style)
-
-                    let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
-
-                    let marker =
-                        if not selected then "  "
-                        elif showActiveBeam then "❯ "
-                        else "• "
-
-                    painter.Write(
-                        0,
-                        y,
-                        marker,
-                        { style with
-                            Foreground = theme.Accent.Foreground
-                            Attributes = style.Attributes &&& ~~~TextAttributes.Reverse }
-                    )
-                    |> ignore
-
-                    let itemText = spec.Items[index]
-
-                    let valueSplit = spec.ValueColumns |> List.tryItem index |> Option.flatten
-
-                    match valueSplit with
-                    | Some(valStart, tone) when
-                        valStart > 0 && valStart < itemText.Length && theme.Accent.Foreground <> Default
-                        ->
-                        let leftPart = itemText.Substring(0, valStart)
-                        let valPart = itemText.Substring valStart
-
-                        let valStyle =
-                            if selected && isFocused then
-                                if style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse then
-                                    style
-                                elif tone = ListValueTone.Attention then
-                                    { (resolve inherited theme.Attention) with
-                                        Attributes = TextAttributes.Bold }
-                                elif theme.SecondaryAccent.Foreground <> Default then
-                                    { (resolve inherited theme.SecondaryAccent) with
-                                        Attributes = TextAttributes.Bold }
-                                else
-                                    style
-                            elif rowHovered then
-                                style
-                            else
-                                match tone with
-                                | ListValueTone.Attention -> resolve inherited theme.Attention
-                                | ListValueTone.Muted -> resolve inherited theme.Muted
-                                | ListValueTone.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
-                                    resolve inherited theme.SecondaryAccent
-                                | _ -> resolve inherited theme.Accent
-
-                        let x1 = painter.Write(2, y, leftPart, style)
-                        painter.Write(x1, y, valPart, valStyle) |> ignore
-                    | _ -> painter.Write(2, y, itemText, style) |> ignore
-
-            ValueNone
-        | Edit spec ->
-            let editor = spec.Editor
-            let text = editor.Text
-            let promptWidth = TextWidth.measure spec.Prompt
-            let columns = max 1 (painter.Width - promptWidth)
-            let geometry = EditorLayout.geometry text columns spec.Wrap
-            let rows = geometry.Rows
-            let height = max 1 painter.Height
-            let cursorRow = EditorLayout.rowOf rows editor.Cursor
-            let cursorColumn = EditorLayout.columnAt geometry cursorRow editor.Cursor text
-            let top = state.Scrolls |> Map.tryFind element.Key |> Option.defaultValue 0
-            let left = state.Horizontal |> Map.tryFind element.Key |> Option.defaultValue 0
-
-            let textStyle = resolve inherited theme.Text
-
-            painter.FillAll
-                { textStyle with
-                    Attributes = TextAttributes.None }
-
-            painter.Write(0, 0, spec.Prompt, resolve inherited spec.PromptStyle) |> ignore
-            let struct (selectionStart, selectionEnd) = editor.Selection
-            let selectedStyle = resolve inherited theme.Selected
-
-            for y = 0 to height - 1 do
-                let index = top + y
-
-                if index < rows.Length then
-                    let row = rows[index]
-                    let struct (positionStart, cells) = EditorLayout.visibleStart geometry index left
-                    let mutable x = promptWidth + cells - left
-                    let mutable position = positionStart
-
-                    while position < row.Finish && x < painter.Width do
-                        let length =
-                            min
-                                (row.Finish - position)
-                                (Globalization.StringInfo.GetNextTextElementLength(text, position))
-
-                        let style =
-                            if position >= selectionStart && position < selectionEnd then
-                                selectedStyle
-                            else
-                                textStyle
-
-                        let cluster = text.Substring(position, length)
-
-                        if x >= promptWidth then
-                            x <- painter.Write(x, y, cluster, style)
-                        else
-                            x <- x + max 1 (TextWidth.measure cluster)
-
-                        position <- position + length
-
-            if text = "" && spec.Placeholder <> "" && columns > 1 then
-                let struct (finish, _) = fittingPrefix spec.Placeholder columns
-                let hint = spec.Placeholder.Substring(0, finish)
-
-                painter.Write(promptWidth, 0, hint, resolve inherited theme.Placeholder)
-                |> ignore
-
-            if isFocused && cursorRow >= top && cursorRow < top + height then
-                let x = arranged.Bounds.X + promptWidth + cursorColumn - left
-                let y = arranged.Bounds.Y + cursorRow - top
-
-                if
-                    arranged.Clip.Contains(x, y)
-                    || (x = arranged.Clip.Right && arranged.Clip.Contains(x - 1, y))
-                then
-                    ValueSome(struct (min x (buffer.Width - 1), y))
-                else
-                    ValueNone
-            else
-                ValueNone
-        | Canvas spec ->
-            spec.Draw painter
-
-            if element.NoSelect then
-                painter.MarkNoSelect()
-
-            ValueNone
-        | Layers layers ->
-            List.zip layers arranged.Children
-            |> List.fold
-                (fun cursor (layer, child) ->
-                    if layer.Modal && not buffer.HasBackdrop then
-                        buffer.Dim(theme.Scrim, 0.52)
-
-                    let position = draw theme state focused focusWithin hover inherited buffer child
-
-                    match layer.Kind with
-                    | LayerKind.Backdrop -> buffer.CaptureBackdrop()
-                    | _ -> ()
-
-                    match position with
-                    | ValueSome _ -> position
-                    | ValueNone -> cursor)
-                ValueNone
-        | Stack _
-        | Flow _
-        | Padded _
-        | Scroll _
-        | Placed _ -> children inherited
 
 module UiMeasure =
     /// The rows an element needs at a width, as a stack would give it.

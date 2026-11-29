@@ -102,7 +102,15 @@ type ClientCondition =
       dismissed: bool
       order: int64 }
 
-type ClientProgress = { text: string; details: bool }
+[<RequireQualifiedAccess>]
+type NoticeSeverity =
+    | Confirmation
+    | Attention
+
+type ClientProgress =
+    { text: string
+      details: bool
+      severity: NoticeSeverity }
 
 type ClientFeedback =
     { conditions: Map<FeedbackOwner, ClientCondition>
@@ -122,7 +130,7 @@ type ClientFeedback =
 
 module ClientFeedback =
     [<Literal>]
-    let unconfiguredModelHint = "! No model configured · Enter or /setup"
+    let unconfiguredModelHint = "No model configured · Enter or /setup"
 
     let defaultsSavedNotice = "Configuration saved"
 
@@ -162,14 +170,27 @@ module ClientFeedback =
 
     let progress text feedback =
         { feedback with
-            progress = Some { text = text; details = true } }
+            progress =
+                Some
+                    { text = text
+                      details = true
+                      severity = NoticeSeverity.Confirmation } }
+
+    let attention text feedback =
+        { feedback with
+            progress =
+                Some
+                    { text = text
+                      details = true
+                      severity = NoticeSeverity.Attention } }
 
     let permissionMode (mode: SessionPermissionMode) feedback =
         { feedback with
             progress =
                 Some
                     { text = sprintf "Permission mode: %s." mode.key
-                      details = false } }
+                      details = false
+                      severity = NoticeSeverity.Confirmation } }
 
     let dismiss feedback =
         match feedback.current with

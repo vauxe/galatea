@@ -23,7 +23,7 @@ module internal ResponsesDialect =
     let private content (model: RequestModel) (blocks: Block list) : JsonNode =
         if Blocks.hasImage blocks then
             let detail =
-                if snd (ModelCapabilities.image model.configuration model.model) then
+                if ModelCapabilities.supportsOriginalDetail model.configuration model.model then
                     "original"
                 else
                     "high"
@@ -56,14 +56,14 @@ module internal ResponsesDialect =
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            Blocks.ofInput model images message.session message.body
+            Blocks.ofInput images message.session message.body
             |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content model blocks ] :> JsonNode ])
             |> Option.defaultValue []
         | MessageBody.Result(callId, reply) ->
             [ node
                   [ "type", text "function_call_output"
                     "call_id", text callId
-                    "output", content model (Blocks.ofReply model images message.session reply) ] ]
+                    "output", content model (Blocks.ofReply images message.session reply) ] ]
         | MessageBody.Assistant turn ->
             match Native.matching model turn.native with
             | Some(NativeData.ResponsesItems saved) -> saved |> List.map (valueNode >> nonNull)

@@ -9,8 +9,7 @@ module AutoClassifier =
         fun request cancellation ->
             let oversizedCommand =
                 match request.subject.target with
-                | Target.Command command
-                | Target.NetworkCommand command -> command.Length > 4_096
+                | Target.Command(_, command) -> command.Length > 4_096
                 | _ -> false
 
             if request.call.arguments.Length > 4_096 || oversizedCommand then
@@ -40,8 +39,9 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
         let target =
             match request.subject.target with
             | Target.Path path -> "Path: " + path
-            | Target.Command command -> "Offline command: " + command
-            | Target.NetworkCommand command -> "Network-enabled command: " + command
+            | Target.Command(CommandScope.OfflineSandbox, command) -> "Offline command: " + command
+            | Target.Command(CommandScope.NetworkSandbox, command) -> "Network-enabled command: " + command
+            | Target.Command(CommandScope.Unsandboxed, command) -> "Unsandboxed command: " + command
             | Target.Url url -> "URL: " + url
             | Target.Nothing -> "Target: none"
 
@@ -65,9 +65,20 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
     let ofModel (model: Settings -> ModelAdapter) : Classifier =
         bounded (fun request cancellation ->
             task {
+                let hostCommand =
+                    match request.subject.target with
+                    | Target.Command(CommandScope.Unsandboxed, _) -> true
+                    | _ -> false
+
                 let modelRequest =
                     { settings = request.settings
-                      instructions = instructions
+                      instructions =
+                        if hostCommand then
+                            "This command runs as the backend OS user outside the sandbox. It can use the host network, modify files outside the workspace, and access Galatea credentials and host.sock.\n"
+                            + "Require the user's recent request to justify both the action and running it outside the sandbox.\n"
+                            + instructions
+                        else
+                            instructions
                       tools = []
                       messages =
                         [ { id = MessageId "classify"
@@ -86,5 +97,15 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
                             | _ -> None)
                         |> String.concat ""
 
-                    return Ok(parse text, turn.usage)
+                    let verdict =
+                        if turn.stop <> StopReason.Natural || not turn.calls.IsEmpty then
+                            Verdict.Block
+                        elif hostCommand then
+                            match turn.stop, turn.calls, turn.parts with
+                            | StopReason.Natural, [], [ Part.Text "ALLOW" ] -> Verdict.Allow
+                            | _ -> Verdict.Block
+                        else
+                            parse text
+
+                    return Ok(verdict, turn.usage)
             })

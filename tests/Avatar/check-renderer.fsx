@@ -452,8 +452,9 @@ let checkSdef () =
         use actual =
             gpu.RenderPixels(
                 state,
-                { Matrices = matrices
-                  MorphWeights = [| 1.f |] },
+                (fun () ->
+                    { Matrices = matrices
+                      MorphWeights = [| 1.f |] }),
                 640,
                 384
             )
@@ -463,8 +464,9 @@ let checkSdef () =
         use reference =
             oracle.RenderPixels(
                 state,
-                { Matrices = Array.create 2 Matrix4x4.Identity
-                  MorphWeights = [||] },
+                (fun () ->
+                    { Matrices = Array.create 2 Matrix4x4.Identity
+                      MorphWeights = [||] }),
                 640,
                 384
             )
@@ -1089,18 +1091,20 @@ let checkAnimeAndPipelineExtensions () =
                            Diffuse = Vector4.One } |]
                 Morphs =
                     [| { Morph.vertex "にこり" [||] with
-                           UvOffsets = [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |] }
+                           Data =
+                               MorphData.Uv [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |] }
                        { Morph.vertex "びっくり" [||] with
-                           MaterialOffsets =
-                               [| { Material = 0
-                                    IsAdditive = false
-                                    Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
-                                    Specular = Vector3.Zero
-                                    Shininess = 0.f
-                                    Ambient = Vector3.Zero
-                                    EdgeColor = Vector4.One
-                                    EdgeSize = 1.f
-                                    TextureTint = Vector4.One } |] } |] }
+                           Data =
+                               MorphData.Material
+                                   [| { Material = 0
+                                        IsAdditive = false
+                                        Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
+                                        Specular = Vector3.Zero
+                                        Shininess = 0.f
+                                        Ambient = Vector3.Zero
+                                        EdgeColor = Vector4.One
+                                        EdgeSize = 1.f
+                                        TextureTint = Vector4.One } |] } |] }
 
         do
             use r = new StageRenderer.Renderer(uvMatModel)
@@ -1149,16 +1153,17 @@ let checkAnimeAndPipelineExtensions () =
                            Diffuse = Vector4(1.f, 0.35f, 0.45f, 0.f) } |]
                 Morphs =
                     [| { Morph.vertex "照れ" [||] with
-                           MaterialOffsets =
-                               [| { Material = 0
-                                    IsAdditive = true
-                                    Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
-                                    Specular = Vector3.Zero
-                                    Shininess = 0.f
-                                    Ambient = Vector3.Zero
-                                    EdgeColor = Vector4.Zero
-                                    EdgeSize = 0.f
-                                    TextureTint = Vector4.Zero } |] } |] }
+                           Data =
+                               MorphData.Material
+                                   [| { Material = 0
+                                        IsAdditive = true
+                                        Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
+                                        Specular = Vector3.Zero
+                                        Shininess = 0.f
+                                        Ambient = Vector3.Zero
+                                        EdgeColor = Vector4.Zero
+                                        EdgeSize = 0.f
+                                        TextureTint = Vector4.Zero } |] } |] }
 
         do
             use r = new StageRenderer.Renderer(hiddenDecalModel)

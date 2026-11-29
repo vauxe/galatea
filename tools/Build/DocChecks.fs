@@ -4,22 +4,22 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Text
-open System.Text.RegularExpressions
+open Markdig
+open Markdig.Syntax
+open Markdig.Syntax.Inlines
 
 type DocCheck =
     { FilesChecked: int
       LinksChecked: int
       Failures: string array }
 
-let private headingPattern = Regex(@"^#{1,6}\s+(.*)$", RegexOptions.Compiled)
-let private codeSpanPattern = Regex(@"`([^`]*)`", RegexOptions.Compiled)
-let private linkPattern = Regex(@"\[[^\]]*\]\(([^)]+)\)", RegexOptions.Compiled)
+let private pipeline = MarkdownPipelineBuilder().UsePreciseSourceLocation().Build()
 
 let private ignoredDirectories =
     HashSet<string>([ "artifacts"; "bin"; "obj"; "vendor" ], StringComparer.Ordinal)
 
 let internal headingAnchor (heading: string) =
-    let stripped = codeSpanPattern.Replace(heading.Trim().ToLowerInvariant(), "$1")
+    let stripped = heading.Trim().ToLowerInvariant()
     let builder = StringBuilder(stripped.Length)
     let mutable inSpace = false
 
@@ -34,34 +34,41 @@ let internal headingAnchor (heading: string) =
 
     builder.ToString().TrimEnd('-')
 
-let private extractAnchors (content: string) =
+let private extractAnchors (document: MarkdownDocument) =
     let anchors = HashSet<string>(StringComparer.Ordinal)
-    let counts = Dictionary<string, int>(StringComparer.Ordinal)
-    let mutable inCode = false
 
-    for rawLine in content.Split '\n' do
-        let line = rawLine.TrimEnd '\r'
-        let trimmed = line.TrimStart()
+    for heading in document.Descendants<HeadingBlock>() do
+        let text = StringBuilder()
 
-        if trimmed.StartsWith("```", StringComparison.Ordinal) then
-            inCode <- not inCode
-        elif not inCode then
-            let m = headingPattern.Match line
+        for (node: MarkdownObject) in ((nonNull heading.Inline) :> MarkdownObject).Descendants() do
+            match node with
+            | :? LiteralInline as literal -> text.Append(literal.Content.ToString()) |> ignore
+            | :? CodeInline as code -> text.Append(code.Content) |> ignore
+            | :? AutolinkInline as autolink -> text.Append(autolink.Url) |> ignore
+            | :? LineBreakInline -> text.Append(' ') |> ignore
+            | _ -> ()
 
-            if m.Success then
-                let baseAnchor = headingAnchor m.Groups[1].Value
+        let baseAnchor = headingAnchor (text.ToString())
 
-                if baseAnchor.Length > 0 then
-                    match counts.TryGetValue baseAnchor with
-                    | true, seen ->
-                        let next = seen + 1
-                        counts[baseAnchor] <- next
-                        anchors.Add $"{baseAnchor}-{next}" |> ignore
-                    | false, _ ->
-                        counts[baseAnchor] <- 0
-                        anchors.Add baseAnchor |> ignore
+        if baseAnchor.Length > 0 then
+            let mutable suffix = 0
+            let mutable anchor = baseAnchor
+
+            while not (anchors.Add anchor) do
+                suffix <- suffix + 1
+                anchor <- $"{baseAnchor}-{suffix}"
 
     anchors
+
+let private links (document: MarkdownDocument) =
+    seq {
+        for (node: MarkdownObject) in (document :> MarkdownObject).Descendants() do
+            match node with
+            | :? LinkInline as link when isNull link.Reference -> yield link.Line + 1, link.Url |> nonNull
+            | :? LinkReferenceDefinition as reference -> yield reference.Line + 1, reference.Url |> nonNull
+            | _ -> ()
+    }
+    |> Seq.sortBy fst
 
 let private normalizeRelative (path: string) =
     let parts = Stack<string>()
@@ -88,7 +95,8 @@ let private resolveTarget (sourceFile: string) (targetPath: string) =
 
 let checkFiles (docs: (string * string) list) (exists: string -> bool) =
     let normalizedDocs =
-        docs |> List.map (fun (path, content) -> normalizeRelative path, content)
+        docs
+        |> List.map (fun (path, content) -> normalizeRelative path, Markdown.Parse(content, pipeline))
 
     let anchorsByFile =
         normalizedDocs
@@ -98,54 +106,42 @@ let checkFiles (docs: (string * string) list) (exists: string -> bool) =
     let failures = ResizeArray<string>()
     let mutable linksChecked = 0
 
-    for sourcePath, content in normalizedDocs do
-        let mutable inCode = false
-        let lines = content.Split '\n'
+    for sourcePath, document in normalizedDocs do
+        for lineNumber, target in links document do
+            if
+                not (
+                    String.IsNullOrEmpty target
+                    || target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    || target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                    || target.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)
+                )
+            then
+                linksChecked <- linksChecked + 1
 
-        for index in 0 .. lines.Length - 1 do
-            let line = lines[index].TrimEnd '\r'
-            let trimmed = line.TrimStart()
+                let pathPart, anchorPart =
+                    match target.IndexOf '#' with
+                    | hash when hash >= 0 -> target.Substring(0, hash), Some(target.Substring(hash + 1))
+                    | _ -> target, None
 
-            if trimmed.StartsWith("```", StringComparison.Ordinal) then
-                inCode <- not inCode
-            elif not inCode then
-                for m in linkPattern.Matches line do
-                    let rawTarget = m.Groups[1].Value.Trim()
+                let decode (value: string) =
+                    try
+                        Uri.UnescapeDataString value
+                    with :? UriFormatException ->
+                        value
 
-                    let target =
-                        match rawTarget.IndexOf ' ' with
-                        | space when space > 0 -> rawTarget.Substring(0, space)
-                        | _ -> rawTarget
+                let resolved = resolveTarget sourcePath (decode pathPart)
+                let anchorPart = anchorPart |> Option.map decode
 
-                    if
-                        not (
-                            String.IsNullOrEmpty target
-                            || target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                            || target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-                            || target.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)
-                        )
-                    then
-                        linksChecked <- linksChecked + 1
-
-                        let pathPart, anchorPart =
-                            match target.IndexOf '#' with
-                            | hash when hash >= 0 -> target.Substring(0, hash), Some(target.Substring(hash + 1))
-                            | _ -> target, None
-
-                        let resolved = resolveTarget sourcePath pathPart
-                        let lineNumber = index + 1
-
-                        if resolved.StartsWith("..", StringComparison.Ordinal) || not (exists resolved) then
-                            failures.Add $"{sourcePath}:{lineNumber}: broken link target '{target}'."
-                        else
-                            match anchorPart with
-                            | Some anchor when not (String.IsNullOrEmpty anchor) ->
-                                match anchorsByFile.TryGetValue resolved with
-                                | true, anchors when not (anchors.Contains anchor) ->
-                                    failures.Add
-                                        $"{sourcePath}:{lineNumber}: missing anchor '#{anchor}' in '{resolved}'."
-                                | _ -> ()
-                            | _ -> ()
+                if resolved.StartsWith("..", StringComparison.Ordinal) || not (exists resolved) then
+                    failures.Add $"{sourcePath}:{lineNumber}: broken link target '{target}'."
+                else
+                    match anchorPart with
+                    | Some anchor when not (String.IsNullOrEmpty anchor) ->
+                        match anchorsByFile.TryGetValue resolved with
+                        | true, anchors when not (anchors.Contains anchor) ->
+                            failures.Add $"{sourcePath}:{lineNumber}: missing anchor '#{anchor}' in '{resolved}'."
+                        | _ -> ()
+                    | _ -> ()
 
     { FilesChecked = normalizedDocs.Length
       LinksChecked = linksChecked

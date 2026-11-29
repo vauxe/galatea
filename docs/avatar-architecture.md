@@ -154,7 +154,7 @@ Source lives under `src/Galatea.App/Avatar/` (native C/WGSL in `Native/` and `As
 | resource | limit / contract |
 |---|---|
 | PMX file | Version `2.0` only, ≤ 128 MiB, 1–255 materials covering the index buffer in complete triangles, ≤ 1,000,000 Morph entries, finite vertices/weights, positive height |
-| Skinning & Morphs | Supports BDEF1/2/4, SDEF (rigid transforms only), Group/Vertex/Bone/primary-UV/Material Morphs, grants, and CCD IK. Skips `UV1`–`UV4`; unsupported skinning types and Flip/Impulse Morphs fail loading |
+| Skinning & Morphs | Supports BDEF1/2/4, SDEF (rigid transforms only), Group/Vertex/Bone/primary-UV Morphs, Material Morphs (diffuse/texture RGB and alpha), grants, and CCD IK. Skips `UV1`–`UV4`; unsupported skinning types and Flip/Impulse Morphs fail loading |
 | Textures | Decoded via StbImageSharp; ≤ 128 MiB per file; ≤ 8192×8192 (model textures), ≤ 4096×4096 (`roughnessMap`, `normalMap`, `sdfMap`); shared 256 Mi-pixel base-level budget (duplicate paths reuse storage) |
 | Viewport targets | 512 MiB GPU budget; integer supersampling scale of the 8×16 cell grid (`2×` for cells and captures on hardware, `1×` on software, up to `3×` for high-DPI Kitty/Sixel), lowered automatically to stay ≤ 2,400,000 target pixels |
 | Shadows & studio assets | Enabled shadows add one `Depth32Float` and one `RGBA8Unorm` target (32 MiB on hardware, 8 MiB on software). `studio.bin` (magic `0x31545347`, generated at build time by `tools/Avatar/studio-assets.c`) uses < 0.5 MiB |

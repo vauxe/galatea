@@ -40,7 +40,7 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
     do owner.Start()
     do owner.LoadPreferences()
 
-    let ui = owner.CreateUi(fun () -> owner.PrepareFrame TerminalClientView.render)
+    let ui = owner.CreateUi TerminalClientView.prepare
 
     do owner.Attach(ui, terminal.Attach)
     let running = owner.Run(ui, owner.Receive())
@@ -282,7 +282,7 @@ let private integrationTests =
                               avatar = Some options } }
 
               let act action state =
-                  ClientTransition.update (ClientEvent.Act action) state |> fst
+                  ClientTransition.update 0L (ClientEvent.Act action) state |> fst
 
               let stage =
                   initial
@@ -292,6 +292,7 @@ let private integrationTests =
 
               match
                   ClientTransition.update
+                      0L
                       (ClientEvent.Act(ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor))
                       stage
               with
@@ -299,7 +300,7 @@ let private integrationTests =
                   Expect.equal saved.avatar.Value.Color StageColor.Mono "requested color"
 
                   let failed, effects =
-                      ClientTransition.update (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
 
                   Expect.isEmpty effects "render worker remains in place"
                   Expect.equal failed.interaction.avatar stage.interaction.avatar "stage state is untouched"

@@ -2,6 +2,7 @@ namespace Galatea.App
 
 open System
 open System.IO
+open System.Runtime.CompilerServices
 open System.Text
 open Galatea.Protocol
 open Galatea.App.Common
@@ -24,17 +25,14 @@ module internal PermissionModes =
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =
     { mode: Galatea.Agent.PermissionMode
+      allowUnsandboxed: bool
       rules: Galatea.Agent.Rules }
 
 module PermissionPolicy =
     let defaults =
         { mode = Galatea.Agent.PermissionMode.Auto
+          allowUnsandboxed = true
           rules = Galatea.Agent.Permissions.empty }
-
-type ProviderDefinition =
-    { kind: ProviderKind
-      baseUrl: string
-      auth: ProviderAuth }
 
 type HostConfiguration =
     { document: ConfigDto
@@ -158,10 +156,8 @@ module Config =
 
     let private modelConfiguration name (definition: ProviderDefinition) model effort contextWindow maxTokens =
         { provider = name
-          kind = definition.kind
+          definition = definition
           model = model
-          baseUrl = definition.baseUrl
-          auth = definition.auth
           maxOutputTokens = maxTokens
           contextWindow = contextWindow
           reasoningEffort = effort
@@ -198,23 +194,35 @@ module Config =
 
             HostJson.serialize profile)
 
+    let private profiles =
+        ConditionalWeakTable<string, Lazy<Result<ProviderProfile * ProviderDefinition, string>>>()
+
+    let private readProfile raw =
+        profiles
+            .GetValue(
+                raw,
+                fun raw ->
+                    lazy
+                        (result {
+                            let! profile = StrictJson.decode<ProviderProfile> raw
+                            let! definition = validateProvider "$.provider" profile.definition
+                            return profile, definition
+                        })
+            )
+            .Value
+
     let sessionModel (settings: Galatea.Agent.Settings) =
         settings.providerProfile
-        |> Option.map (fun raw ->
-            result {
-                let! profile = StrictJson.decode<ProviderProfile> raw
-                let! definition = validateProvider "$.provider" profile.definition
-
-                return
-                    modelConfiguration
-                        profile.name
-                        definition
-                        settings.model
-                        settings.effort
-                        profile.context_window
-                        profile.max_tokens
-            }
-            |> Result.defaultWith invalidOp)
+        |> traverseOption (fun raw ->
+            readProfile raw
+            |> Result.map (fun (profile, definition) ->
+                modelConfiguration
+                    profile.name
+                    definition
+                    settings.model
+                    settings.effort
+                    profile.context_window
+                    profile.max_tokens))
 
     let secretEnvironment (config: HostConfiguration) =
         [ for KeyValue(_, definition) in config.providers do
@@ -327,6 +335,10 @@ module Config =
 
             return
                 { mode = mode
+                  allowUnsandboxed =
+                    dto
+                    |> Option.bind _.allow_unsandboxed
+                    |> Option.defaultValue PermissionPolicy.defaults.allowUnsandboxed
                   rules =
                     { allow = allow
                       ask = ask
@@ -435,16 +447,11 @@ module Config =
         StrictJson.decode<ConfigDto> raw |> Result.bind validate
 
     /// Reads a bounded file as strict UTF-8. Only file-system and decoding failures become messages.
-    let private readText (read: unit -> byte[]) =
-        try
+    let private readText read =
+        BoundedIO.tryFile (fun () ->
             let bytes = read ()
-            Ok(bytes, Utf8.decode bytes)
-        with
-        | :? IOException
-        | :? InvalidDataException
-        | :? UnauthorizedAccessException
-        | :? DecoderFallbackException
-        | :? NotSupportedException as failure -> Error failure.Message
+            bytes, Utf8.decode bytes)
+        |> Result.mapError _.Message
 
     let configurationPath directory = Path.Combine(directory, "config.json")
 

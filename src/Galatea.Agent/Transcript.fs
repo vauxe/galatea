@@ -10,33 +10,30 @@ module Transcript =
         | Part.Saved(FileRef path, preview) -> $"[saved: %s{path}]\n%s{preview}"
         | Part.Image(FileRef path, mediaType) -> $"[image: %s{path} (%s{mediaType})]"
 
-    let private lines preview body =
+    let private lines body =
         let parts values =
-            values
-            |> List.map part
-            |> List.filter (String.IsNullOrEmpty >> not)
-            |> List.map preview
+            values |> List.map part |> List.filter (String.IsNullOrEmpty >> not)
 
         match body with
         | MessageBody.Input(_, values) -> parts values
         | MessageBody.Assistant turn ->
             parts turn.parts
-            @ [ for call in turn.calls -> $"[tool_call %s{call.id}: %s{call.name} %s{preview call.arguments}]" ]
+            @ [ for call in turn.calls -> $"[tool_call %s{call.id}: %s{call.name} %s{call.arguments}]" ]
         | MessageBody.Result(callId, reply) ->
             $"[tool_result %s{callId}]"
             :: (match reply with
-                | TaskReply.Started(TaskId id, FileRef path) -> [ preview $"[started %s{id}: %s{path}]" ]
+                | TaskReply.Started(TaskId id, FileRef path) -> [ $"[started %s{id}: %s{path}]" ]
                 | TaskReply.Finished outcome ->
                     match outcome with
                     | Outcome.Returned values -> parts values
-                    | Outcome.Failed text -> [ "[failed]"; preview text ]
-                    | Outcome.Denied text -> [ "[denied]"; preview text ]
+                    | Outcome.Failed text -> [ "[failed]"; text ]
+                    | Outcome.Denied text -> [ "[denied]"; text ]
                     | Outcome.Cancelled -> [ "[cancelled]" ]
-                    | Outcome.Unknown text -> [ "[unknown]"; preview text ])
-        | MessageBody.Summary text -> [ "[summary]"; preview text ]
-        | MessageBody.Notice text -> [ "[notice]"; preview text ]
+                    | Outcome.Unknown text -> [ "[unknown]"; text ])
+        | MessageBody.Summary text -> [ "[summary]"; text ]
+        | MessageBody.Notice text -> [ "[notice]"; text ]
 
-    let formatBody body = lines id body |> String.concat "\n"
+    let formatBody body = lines body |> String.concat "\n"
 
     let private role =
         function
@@ -49,26 +46,14 @@ module Transcript =
         | MessageBody.Summary _ -> "summary"
         | MessageBody.Notice _ -> "notice"
 
-    let private preview id (text: string) =
-        let line (value: string) =
-            value.ReplaceLineEndings(" ").Replace('\t', ' ')
-
-        if text.Length <= 240 then
-            line text
-        else
-            let keep = TextBoundary.beforeSurrogatePair text 240
-            $"%s{line (text.Substring(0, keep))}… [%d{text.Length - keep} chars omitted; read message_id=%s{id} for full content]"
-
-    let formatMessages compact anchor (messages: Message list) =
+    let formatMessages (messages: Message list) =
         messages
         |> List.mapi (fun index message ->
             let (MessageId messageId) = message.id
             let timestamp = message.at.ToString("O")
-            let marker = if Some message.id = anchor then " (anchor)" else ""
 
             let header =
-                $"### [%d{index + 1}] %s{role message.body} (%s{messageId}, %s{timestamp})%s{marker}"
+                $"### [%d{index + 1}] %s{role message.body} (%s{messageId}, %s{timestamp})"
 
-            let render = if compact then preview messageId else id
-            String.concat "\n" (header :: lines render message.body))
+            String.concat "\n" (header :: lines message.body))
         |> String.concat "\n\n"

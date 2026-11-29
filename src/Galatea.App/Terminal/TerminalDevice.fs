@@ -51,23 +51,139 @@ module internal Libc =
     extern int close(int descriptor)
 
     [<DllImport("libc", SetLastError = true)>]
+    extern int pipe([<Out>] int[] descriptors)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int fcntl(int descriptor, int command, int argument)
+
+    [<DllImport("libc", EntryPoint = "write", SetLastError = true)>]
+    extern nativeint writeBytes(int descriptor, byte[] buffer, unativeint count)
+
+    [<DllImport("libc", SetLastError = true)>]
     extern int poll([<In; Out>] PollDescriptor[] descriptors, unativeint count, int timeout)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int isatty(int descriptor)
 
-type private TerminalReader(read: CancellationToken -> CancellationToken -> byte array) =
+type private WakePipe() =
+    let descriptors = Array.zeroCreate<int> 2
+    let gate = obj ()
+    let mutable disposed = false
+    let pulse = [| 1uy |]
+    let drain = Array.zeroCreate<byte> 128
+
+    do
+        if Libc.pipe descriptors <> 0 then
+            raise (IOException "Cannot create terminal wake pipe.")
+
+        try
+            let nonblocking = if OperatingSystem.IsMacOS() then 0x4 else 0x800
+
+            for descriptor in descriptors do
+                // F_SETFD/FD_CLOEXEC and F_SETFL/O_NONBLOCK on both Unix hosts.
+                if Libc.fcntl (descriptor, 2, 1) < 0 || Libc.fcntl (descriptor, 4, nonblocking) < 0 then
+                    raise (IOException "Cannot configure terminal wake pipe.")
+        with _ ->
+            Libc.close descriptors[0] |> ignore
+            Libc.close descriptors[1] |> ignore
+            reraise ()
+
+    member _.Descriptor = descriptors[0]
+
+    member _.Wake() =
+        lock gate (fun () ->
+            if not disposed then
+                let mutable written = Libc.writeBytes (descriptors[1], pulse, 1un)
+
+                while written < 0n && Marshal.GetLastPInvokeError() = 4 do
+                    written <- Libc.writeBytes (descriptors[1], pulse, 1un)
+
+                if written < 0n then
+                    let error = Marshal.GetLastPInvokeError()
+
+                    if error <> 11 && error <> 35 then
+                        raise (IOException $"Cannot wake terminal input (errno %d{error})."))
+
+    member _.Drain() =
+        let mutable reading = true
+
+        while reading do
+            let count = Libc.read (descriptors[0], drain, unativeint drain.Length)
+
+            if count = 0n then
+                reading <- false
+            elif count < 0n then
+                let error = Marshal.GetLastPInvokeError()
+
+                if error = 11 || error = 35 then
+                    reading <- false
+                elif error <> 4 then
+                    raise (IOException "Cannot drain terminal wake pipe.")
+
+    interface IDisposable with
+        member _.Dispose() =
+            lock gate (fun () ->
+                if not disposed then
+                    disposed <- true
+                    Libc.close descriptors[0] |> ignore
+                    Libc.close descriptors[1] |> ignore)
+
+type internal TerminalReader(input: int) =
     let stop = new CancellationTokenSource()
+    let wake = new WakePipe()
+    let buffer = Array.zeroCreate<byte> 8192
 
     let requests =
         new BlockingCollection<CancellationToken * TaskCompletionSource<byte array>>(1)
+
+    let mutable disposed = 0
+
+    let read (cancellation: CancellationToken) =
+        use _cancel = cancellation.Register(fun () -> wake.Wake())
+        use _stop = stop.Token.Register(fun () -> wake.Wake())
+
+        let descriptors =
+            [| PollDescriptor(Descriptor = input, Events = 1s)
+               PollDescriptor(Descriptor = wake.Descriptor, Events = 1s) |]
+
+        let mutable result = None
+
+        while result.IsNone do
+            stop.Token.ThrowIfCancellationRequested()
+            cancellation.ThrowIfCancellationRequested()
+            descriptors[0].Returned <- 0s
+            descriptors[1].Returned <- 0s
+            let ready = Libc.poll (descriptors, 2un, -1)
+
+            if ready < 0 then
+                if Marshal.GetLastPInvokeError() <> 4 then
+                    raise (IOException "Cannot wait for terminal input.")
+            else
+                if descriptors[1].Returned <> 0s then
+                    wake.Drain()
+
+                stop.Token.ThrowIfCancellationRequested()
+                cancellation.ThrowIfCancellationRequested()
+
+                if descriptors[0].Returned <> 0s then
+                    let count = Libc.read (input, buffer, unativeint buffer.Length)
+
+                    if count >= 0n then
+                        result <- Some(Array.sub buffer 0 (int count))
+                    else
+                        let error = Marshal.GetLastPInvokeError()
+
+                        if error <> 4 && error <> 11 && error <> 35 then
+                            raise (IOException "Cannot read from the terminal.")
+
+        result.Value
 
     let thread =
         Thread(
             ThreadStart(fun () ->
                 for cancellation, reply in requests.GetConsumingEnumerable() do
                     try
-                        reply.SetResult(read stop.Token cancellation)
+                        reply.SetResult(read cancellation)
                     with
                     | :? OperationCanceledException as error -> reply.SetCanceled error.CancellationToken
                     // boundary: Report a native read failure to the UI loop that owns the device.
@@ -78,6 +194,8 @@ type private TerminalReader(read: CancellationToken -> CancellationToken -> byte
         thread.IsBackground <- true
         thread.Name <- "terminal-input"
         thread.Start()
+
+    member _.Wake() = wake.Wake()
 
     member _.Read cancellation =
         let reply =
@@ -90,11 +208,13 @@ type private TerminalReader(read: CancellationToken -> CancellationToken -> byte
 
     interface IDisposable with
         member _.Dispose() =
-            stop.Cancel()
-            requests.CompleteAdding()
-            thread.Join()
-            requests.Dispose()
-            stop.Dispose()
+            if Interlocked.Exchange(&disposed, 1) = 0 then
+                stop.Cancel()
+                requests.CompleteAdding()
+                thread.Join()
+                requests.Dispose()
+                stop.Dispose()
+                (wake :> IDisposable).Dispose()
 
 /// A Unix terminal on standard input and output. It uses the terminal
 /// directly rather than System.Console, whose input handling changes terminal
@@ -109,7 +229,7 @@ type UnixTerminalDevice() =
     let gate = obj ()
     let mutable registration: PosixSignalRegistration option = None
     let mutable reader: TerminalReader option = None
-    let buffer = Array.zeroCreate<byte> 8192
+    let mutable disposed = false
 
     let sizeRequest = if OperatingSystem.IsMacOS() then 0x40087468un else 0x5413un
 
@@ -119,39 +239,20 @@ type UnixTerminalDevice() =
                 Libc.tcsetattr (input, 0, original) |> ignore
                 raw <- false)
 
-    let read (stop: CancellationToken) (cancellation: CancellationToken) =
-        let descriptors = [| PollDescriptor(Descriptor = input, Events = 1s) |]
-        let mutable result = None
+    let onExit = EventHandler(fun _ _ -> restore ())
+    do AppDomain.CurrentDomain.ProcessExit.AddHandler onExit
 
-        // Poll briefly so cancellation, such as a terminal handoff, stops reading.
-        while result.IsNone do
-            stop.ThrowIfCancellationRequested()
-            cancellation.ThrowIfCancellationRequested()
-            descriptors[0].Returned <- 0s
+    let stopDevice () =
+        lock gate (fun () ->
+            registration |> Option.iter _.Dispose()
+            registration <- None
+            reader |> Option.iter (fun active -> (active :> IDisposable).Dispose())
+            reader <- None
+            restore ()
 
-            let ready = Libc.poll (descriptors, 1un, 50)
-
-            if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
-                raise (IOException "Cannot wait for terminal input.")
-            elif ready > 0 then
-                let count = Libc.read (input, buffer, unativeint buffer.Length)
-
-                if count > 0n then
-                    result <- Some(Array.sub buffer 0 (int count))
-                elif count = 0n then
-                    result <- Some [||]
-                elif
-                    match Marshal.GetLastPInvokeError() with
-                    | 4 -> false
-                    | 11 when OperatingSystem.IsLinux() -> false
-                    | 35 when OperatingSystem.IsMacOS() -> false
-                    | _ -> true
-                then
-                    raise (IOException "Cannot read from the terminal.")
-
-        result.Value
-
-    do AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> restore ())
+            if writer >= 0 then
+                Libc.close writer |> ignore
+                writer <- -1)
 
     /// Whether standard input and output are both terminals.
     static member Available = Libc.isatty 0 = 1 && Libc.isatty 1 = 1
@@ -171,6 +272,8 @@ type UnixTerminalDevice() =
 
         member _.Start() =
             lock gate (fun () ->
+                ObjectDisposedException.ThrowIf(disposed, "UnixTerminalDevice")
+
                 if not raw then
                     if Libc.tcgetattr (input, original) <> 0 then
                         raise (IOException "Cannot read terminal settings.")
@@ -204,24 +307,24 @@ type UnixTerminalDevice() =
                     if writer < 0 then
                         raise (IOException "Cannot open cancellable terminal output.")
 
-                if registration.IsNone then
-                    registration <-
-                        Some(PosixSignalRegistration.Create(PosixSignal.SIGWINCH, fun _ -> resized.Trigger()))
-
                 if reader.IsNone then
-                    reader <- Some(new TerminalReader(read)))
+                    reader <- Some(new TerminalReader(input))
 
-        member _.Stop() =
-            lock gate (fun () ->
-                reader |> Option.iter (fun active -> (active :> IDisposable).Dispose())
-                reader <- None
-                restore ()
-                registration |> Option.iter _.Dispose()
-                registration <- None
+                if registration.IsNone then
+                    let active = reader.Value
 
-                if writer >= 0 then
-                    Libc.close writer |> ignore
-                    writer <- -1)
+                    registration <-
+                        Some(
+                            PosixSignalRegistration.Create(
+                                PosixSignal.SIGWINCH,
+                                fun context ->
+                                    context.Cancel <- true
+                                    active.Wake()
+                                    resized.Trigger()
+                            )
+                        ))
+
+        member _.Stop() = stopDevice ()
 
         member _.Read(cancellation) =
             lock gate (fun () ->
@@ -277,12 +380,20 @@ type UnixTerminalDevice() =
         [<CLIEvent>]
         member _.Resized = resized.Publish
 
+    interface IDisposable with
+        member _.Dispose() =
+            lock gate (fun () ->
+                if not disposed then
+                    disposed <- true
+                    stopDevice ()
+                    AppDomain.CurrentDomain.ProcessExit.RemoveHandler onExit)
+
 module TerminalDevice =
     /// The terminal of this process, or an error when it has none.
     let console () : Result<ITerminalDevice, string> =
         if Console.IsInputRedirected || Console.IsOutputRedirected then
             Error "An interactive terminal is required."
         elif UnixTerminalDevice.Available then
-            Ok(UnixTerminalDevice() :> ITerminalDevice)
+            Ok(new UnixTerminalDevice() :> ITerminalDevice)
         else
             Error "Standard input and output are not a terminal."

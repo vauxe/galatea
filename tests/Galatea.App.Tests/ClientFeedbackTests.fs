@@ -7,10 +7,10 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private act action state =
-    (ClientTransition.update) (ClientEvent.Act action) state |> fst
+    (ClientTransition.update 0L) (ClientEvent.Act action) state |> fst
 
 let private event notification state =
-    (ClientTransition.update) (ClientEvent.Received notification) state |> fst
+    (ClientTransition.update 0L) (ClientEvent.Received notification) state |> fst
 
 let private query text state =
     let state, effects =
@@ -79,17 +79,18 @@ let tests =
                         { initial with
                             conversations =
                                 initial.conversations
-                                    .Add("draft-a", { view with session = Some "a" })
-                                    .Add("B", { view with session = Some "b" }) }
+                                    .Add("draft-a", (view |> ConversationState.bind ("a")))
+                                    .Add("B", (view |> ConversationState.bind ("b"))) }
 
                     let ready =
                         { ready with
                             panel =
                                 Some
-                                    { ClientPanel.create ready.selected PanelState.Status with
+                                    { ClientPanel.create (PanelId 0L) ready.selected PanelState.Status with
                                         notice = Some "existing panel note" }
                             coveredPanels =
                                 [ ClientPanel.create
+                                      (PanelId 0L)
                                       ready.selected
                                       ((PanelState.tryCreate PanelKind.Settings |> Option.get)),
                                   { key = None
@@ -147,7 +148,7 @@ let tests =
                 testCase "clipboard completion retains its owner and retry clears only its failure"
                 <| fun () ->
                     let update change state =
-                        (ClientTransition.update) change state |> fst
+                        (ClientTransition.update 0L) change state |> fst
 
                     let initial = ClientState.create (absolutePath "/project") "A"
                     let started = initial |> update (ClientEvent.ClipboardStarted("one", "A", None))
@@ -234,7 +235,7 @@ let tests =
                     let rename title state =
                         state
                         |> ClientEditors.setPanelText state.selected PanelField.SessionTitle title
-                        |> ClientTransition.update (ClientEvent.Act ClientAction.SubmitSessionTitle)
+                        |> ClientTransition.update 0L (ClientEvent.Act ClientAction.SubmitSessionTitle)
 
                     let invalid = rename "title" initial |> fst
                     Expect.stringContains invalid.notice.Value "Send a message" "draft cannot be renamed"
@@ -272,7 +273,8 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let offline =
-                        (ClientTransition.update) (ClientEvent.Disconnected "wire lost") initial |> fst
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "wire lost") initial
+                        |> fst
 
                     let copied = act (ClientAction.Progress "Copied.") offline
                     Expect.equal copied.notice offline.notice "unresolved failure wins over success"
@@ -281,7 +283,8 @@ let tests =
                     Expect.isNone dismissed.notice "dismissal hides announcement"
                     Expect.stringContains (ClientState.noticeDetails dismissed) "wire lost" "dismissal retains source"
 
-                    let reconnected = (ClientTransition.update) ClientEvent.Reconnected dismissed |> fst
+                    let reconnected =
+                        (ClientTransition.update 0L) ClientEvent.Reconnected dismissed |> fst
 
                     Expect.isFalse
                         (reconnected.feedback.conditions.ContainsKey FeedbackOwner.Connection)
@@ -308,7 +311,7 @@ let tests =
                     Expect.equal dismissed.notice (Some "Plugin unavailable.") "the second notice remains"
 
                     let reconnected =
-                        (ClientTransition.update) ClientEvent.Reconnected dismissed
+                        (ClientTransition.update 0L) ClientEvent.Reconnected dismissed
                         |> fst
                         |> event host
                         |> event (notice 0 "Optional server unavailable.")
@@ -417,7 +420,7 @@ let tests =
                         "active query is tracked"
 
                     let offline =
-                        (ClientTransition.update) (ClientEvent.Disconnected "wire lost") requested
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "wire lost") requested
                         |> fst
 
                     Expect.isEmpty offline.pending "query no longer awaits a reply"

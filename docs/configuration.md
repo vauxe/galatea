@@ -203,7 +203,7 @@ Each model section requires a configured `provider` name and a nonblank `model` 
 
 `/config` lets you select a named provider for the Session or for Global defaults. Its provider details edit named definitions, and its model and classifier details set context and output limits. These forms use the [settings protocol](client.md#settings).
 
-The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. Saving the MCP section in Config also reloads mounts and rescans user Skills. Use `/reload` to apply manual configuration edits to mounts or to rescan Skills. If a required mount fails, the new settings stay saved and the previous tool catalog stays active.
+The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. Saving the MCP section in Config also reloads mounts and rescans user Skills. Use `/reload` to apply manual configuration edits to mounts or to rescan Skills. Changing `permissions.allow_unsandboxed` through a settings update or `/reload` refreshes the root `shell` schema and invalidates frozen instruction snapshots for active root Sessions, even if a required MCP mount fails to reload (leaving the previous MCP mounts active).
 
 ### Permissions
 
@@ -220,11 +220,13 @@ The host publishes provider, model, classifier, permission, shell, and hook chan
 
 `mode` accepts `auto` (the default), `ask`, `plan`, or `bypass`. New Sessions inherit the latest saved mode unless creation settings or the selected profile specify a mode. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode defaults.
 
-Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` (refusing if `config.json` changed concurrently) and applies them immediately without restarting the host.
+`permissions.allow_unsandboxed` accepts a JSON boolean and defaults to `true`. When `true`, the root `shell` schema outside Plan offers `unsandboxed: true` for host execution. Setting it to `false` removes `unsandboxed` from the root `shell` schema on settings update or `/reload` and refuses unsandboxed commands at admission and right before launch. The Allow rules form edits this setting. See [Shell](execution.md#shell) for execution behavior.
+
+Shell allow rules, including bare `shell` and `shell(*)`, apply only to sandboxed commands. Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` (refusing if `config.json` changed concurrently) and applies them immediately without restarting the host.
 
 ### Shell environment
 
-`shell.pass_env` lists host variable names for the sandboxed tool. For example, `{"shell":{"pass_env":["BUILD_CACHE_URL"]}}` opts in to `BUILD_CACHE_URL` if the host has it. The list accepts unique names using ASCII letters, digits, and underscores, beginning with a letter or underscore. Galatea adds the selected values inside the sandbox and sets the temporary directory variables. See [Shell](execution.md#shell) for the default environment.
+`shell.pass_env` lists host variable names for the sandboxed tool. For example, `{"shell":{"pass_env":["BUILD_CACHE_URL"]}}` opts in to `BUILD_CACHE_URL` if the host has it. The list accepts unique names using ASCII letters, digits, and underscores, beginning with a letter or underscore. Galatea adds the selected values inside the sandbox and sets the temporary directory variables. Unsandboxed shell commands ignore `shell.pass_env`. See [Shell](execution.md#shell) for the default environment.
 
 ### Skills
 

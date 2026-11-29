@@ -328,5 +328,6 @@ module internal TranscriptSummaryLayout =
                 else
                     InlineStyle.None
               token = Plain
+              role = CellRole.Source
               link = "" })
         |> List.toArray

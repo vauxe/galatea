@@ -56,9 +56,9 @@ let private state () =
         conversations =
             initial.conversations.Add(
                 "main",
-                { initial.conversations["main"] with
-                    session = Some "abcd-one"
-                    modelChoice = BindingChoice.Inherited(Some "fixture") }
+                ((initial.conversations["main"])
+                 |> ConversationState.bind ("abcd-one")
+                 |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
             ) }
 
 let private spanText (spans: Span list) =
@@ -99,8 +99,7 @@ let tests =
                             conversations =
                                 missing.conversations.Add(
                                     "main",
-                                    { missing.conversations["main"] with
-                                        session = None }
+                                    ConversationState.unbind missing.conversations["main"]
                                 ) }
 
                     Expect.equal (ClientChrome.execution draft) "Shell running" "new draft has no backend work"
@@ -109,7 +108,7 @@ let tests =
                 <| fun () ->
                     let initial, _ =
                         state ()
-                        |> (ClientTransition.update) (
+                        |> (ClientTransition.update 0L) (
                             ClientEvent.Act(
                                 ClientAction.SetEditor((EditorKey.Message "main"), TextEditor "unsent draft")
                             )
@@ -118,7 +117,7 @@ let tests =
                     for mode in [ HostMode.Standalone; HostMode.Shared ] do
                         let current, effects =
                             initial
-                            |> (ClientTransition.update) (
+                            |> (ClientTransition.update 0L) (
                                 ClientEvent.Received(Notification.Host { instance = "fixture"; mode = mode })
                             )
 
@@ -149,19 +148,20 @@ let tests =
 
                         let stale, _ =
                             current
-                            |> (ClientTransition.update) (
+                            |> (ClientTransition.update 0L) (
                                 ClientEvent.Received(Notification.Host { instance = "old"; mode = mode })
                             )
 
                         Expect.equal stale.host current.host "a stale host cannot replace current ownership"
 
-                        let reconnecting, _ = current |> (ClientTransition.update) ClientEvent.Reconnected
+                        let reconnecting, _ =
+                            current |> (ClientTransition.update 0L) ClientEvent.Reconnected
 
                         Expect.isNone reconnecting.host "reconnection waits for fresh host metadata"
 
                         let refreshed, _ =
                             reconnecting
-                            |> (ClientTransition.update) (
+                            |> (ClientTransition.update 0L) (
                                 ClientEvent.Received(Notification.Host { instance = "new"; mode = mode })
                             )
 
@@ -345,9 +345,9 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "draft",
-                                    { initial.conversations["draft"] with
-                                        session = Some "archived"
+                                    ({ initial.conversations["draft"] with
                                         workdir = "" }
+                                     |> ConversationState.bind ("archived"))
                                 ) }
 
                     let details = statusText selected
@@ -368,8 +368,7 @@ let tests =
                             conversations =
                                 original.conversations.Add(
                                     "main",
-                                    { original.conversations["main"] with
-                                        session = Some "abcd-two" }
+                                    ((original.conversations["main"]) |> ConversationState.bind ("abcd-two"))
                                 ) }
 
                     Expect.notEqual
@@ -394,8 +393,7 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "main",
-                                    { initial.conversations["main"] with
-                                        session = Some firstId }
+                                    ((initial.conversations["main"]) |> ConversationState.bind (firstId))
                                 ) }
 
                     let second =
@@ -403,8 +401,7 @@ let tests =
                             conversations =
                                 first.conversations.Add(
                                     "main",
-                                    { first.conversations["main"] with
-                                        session = Some secondId }
+                                    ((first.conversations["main"]) |> ConversationState.bind (secondId))
                                 ) }
 
                     Expect.notEqual

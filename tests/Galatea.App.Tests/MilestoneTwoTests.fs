@@ -15,7 +15,7 @@ let private ok =
     | Ok value -> value
     | Error error -> failtestf "%A" error
 
-let private update event state = ClientTransition.update event state
+let private update event state = ClientTransition.update 0L event state
 let private act action state = update (ClientEvent.Act action) state
 let private apply action state = act action state |> fst
 
@@ -84,9 +84,9 @@ let private frame width height dispatch state =
               palette = palette
               pulse = 0
               dispatch = dispatch
-              copy = ignore
-              currentReader = state.interaction.reader
-              prepareReader = (fun _ _ -> ())
+
+
+
               terminalLink = None
               nextCompanionDisplay = fun display -> display.Next
               renderAvatar = None }
@@ -454,9 +454,9 @@ let tests =
                         ClientConversations.change
                             empty.selected
                             (fun view ->
-                                { view with
-                                    modelChoice = BindingChoice.Explicit "model"
-                                    providerChoice = BindingChoice.Explicit "provider" })
+                                (view
+                                 |> ConversationState.modelChoice (BindingChoice.Explicit "model")
+                                 |> ConversationState.providerChoice (BindingChoice.Explicit "provider")))
                             empty
 
                     Expect.isFalse (ClientState.modelUnconfigured bound) "explicit binding counts"
@@ -464,9 +464,7 @@ let tests =
                     let modelOnly =
                         ClientConversations.change
                             empty.selected
-                            (fun view ->
-                                { view with
-                                    modelChoice = BindingChoice.Explicit "model" })
+                            (fun view -> (view |> ConversationState.modelChoice (BindingChoice.Explicit "model")))
                             empty
 
                     Expect.isTrue
@@ -571,9 +569,7 @@ let tests =
                           empty |> apply (ClientAction.SetShellMode true)
                           ClientConversations.change
                               empty.selected
-                              (fun view ->
-                                  { view with
-                                      session = Some "loading-session" })
+                              (fun view -> (view |> ConversationState.bind ("loading-session")))
                               empty
                           empty |> apply (ClientAction.OpenPanel PanelKind.Status)
                           empty |> apply ClientAction.ToggleOmniPalette ]
@@ -714,10 +710,10 @@ let tests =
                     let draft =
                         initial ()
                         |> ClientConversations.change "draft" (fun view ->
-                            { view with
-                                providerChoice = BindingChoice.Explicit "old-provider"
-                                modelChoice = BindingChoice.Explicit "old-model"
-                                effortChoice = BindingChoice.Explicit "high" })
+                            (view
+                             |> ConversationState.providerChoice (BindingChoice.Explicit "old-provider")
+                             |> ConversationState.modelChoice (BindingChoice.Explicit "old-model")
+                             |> ConversationState.effortChoice (BindingChoice.Explicit "high")))
 
                     let complete, effects =
                         draft |> openSetupWith SettingsFixtures.unconfigured |> saveSetup
@@ -737,8 +733,7 @@ let tests =
                         { initial () with
                             sessions = Map.ofList [ session.session, session ] }
                         |> ClientConversations.change "draft" (fun view ->
-                            { view with
-                                session = Some session.session })
+                            (view |> ConversationState.bind (session.session)))
                         |> openSetupWith SettingsFixtures.unconfigured
 
                     let saved, effects = saveSetup state
@@ -972,8 +967,7 @@ let tests =
                     let state =
                         initial ()
                         |> ClientConversations.change "draft" (fun view ->
-                            { view with
-                                session = Some "context-session" })
+                            (view |> ConversationState.bind ("context-session")))
                         |> ClientPanels.openPanel (PanelState.Context(Some value))
 
                     let actions = ResizeArray<ClientAction>()

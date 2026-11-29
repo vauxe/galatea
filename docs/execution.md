@@ -12,12 +12,12 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `edit` | `Edit` | 30 s | `path`, `old_string`, `new_string`, optional `replace_all`. Strict UTF-8 up to 20 MiB; `old_string` must match once unless `replace_all` is true. |
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or atomically replaces a file. |
 | `web_fetch` | `Read` | 30 s | Root-only HTTP or HTTPS GET with `url` and optional `max_chars` (1,000–100,000, default 30,000). See [Web fetch](#web-fetch). |
-| `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, and root-only `network`. See [Shell](#shell). |
+| `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, root-only `network`, and root-only `unsandboxed` (when `permissions.allow_unsandboxed` is `true`). See [Shell](#shell). |
 | `skill` | `Harness` | 30 s | Optional `name`. Lists available Skills or loads one Skill's instructions. |
 | `mcp__<prefix>__<server_tool>` | `External` | 30 s | Mounted MCP server tool. See [MCP](#mcp). |
 | `agent` | `Agent` | none | Spawns a child Session in the background. See [Delegation](agent.md#delegation). |
 | `agent_send`, `task_stop` | `Agent`, `Harness` | 10 s | Sends follow-up input to a child or stops a task. See [Delegation](agent.md#delegation). |
-| `session_history` | `Harness` | 10 s | Read-only inspection and search across stored Sessions. See [Session history](agent.md#session-history). |
+| `session_history` | `Harness` | 10 s | Read-only SQL over `sessions`, `messages`, `messages_fts` and `tasks` with `$session_id`, `$workdir`, `contains_ci` and `REGEXP`. Each query gets 2 s and returns up to 200 rows within 30,000 characters by default. See [SQL examples](agent.md#session-history). |
 | `channel_send` | `Harness` | 3 s | Posts a message to a channel or DM. See [Channel messages](#channel-messages). |
 | `channel_read` | `Harness` | 3 s | Reads channel history. See [Channel messages](#channel-messages). |
 | `ask_user` | `Harness` | none | Opens a user prompt with `question` and up to 6 `options`. See [Questions](agent.md#questions). |
@@ -53,13 +53,15 @@ Responses have a 30-second total timeout and a 5 MiB decoded body limit. The too
 
 ## Shell
 
-`shell` runs one command with stdout and stderr combined and stdin closed. It inherits a fixed set of development variables such as `PATH`, locale, and toolchain paths. Galatea removes configured credential variable names from that set. An explicit [`shell.pass_env`](configuration.md#shell-environment) entry passes the current host value inside the OS sandbox. Galatea sets `TMPDIR`, `TMP`, and `TEMP` for the command. Other missing host variables stay absent.
+`shell` runs one command with stdout and stderr combined and stdin closed. It inherits a fixed set of development variables such as `PATH`, locale, and toolchain paths. Galatea removes configured credential variable names from that set. An explicit [`shell.pass_env`](configuration.md#shell-environment) entry passes the current host value inside the OS sandbox only; unsandboxed commands do not receive `shell.pass_env`. Galatea sets `TMPDIR`, `TMP`, and `TEMP` to a per-command private temporary directory removed on launch failure or settlement. Other missing host variables stay absent.
 
 - **Backgrounding**: `background` defaults to `false`. With `background: true`, the call returns a task handle immediately even when later batches follow in the same turn. In the final batch, any command still running after 3 seconds moves to the background and delivers a task notification on exit.
 - **Output and timeouts**: Every byte streams to `tasks/<task>.out`; the settled task outcome retains up to 1,000,000 characters plus exit code. Without `timeout_ms`, commands run until completion, `task_stop`, Session close, or host exit. With `timeout_ms`, the process tree is terminated and the result reports the timeout.
 - **Interruption and cancellation**: Interrupting the Session stops its active step or suspended turn. Background shell tasks continue. Stopping an already running task via `task_stop`, Session close, or host shutdown terminates its process tree and settles the task as `Unknown` (tasks stopped before starting settle as `Cancelled`).
 
-Root commands run offline by default. A root call can set `network: true` and retains the workspace write sandbox. This is an explicit permission boundary. Plan Sessions use the read-only offline shell and its schema omits the network option. Child Sessions use the offline sandbox with read-only or workspace-write access according to their [delegated binding](agent.md#delegation). On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly. A descendant holding stdout open past the capture deadline produces a note.
+Root commands run offline inside the OS sandbox by default. A root call can set `network: true` and retain the workspace write sandbox, which is an explicit permission boundary. Plan and child shells omit and reject any supplied `network` or `unsandboxed` field, including an explicit `false`. Plan Sessions use the read-only offline shell. Child Sessions use the offline sandbox with read-only or workspace-write access according to their [delegated binding](agent.md#delegation).
+
+When [`permissions.allow_unsandboxed`](configuration.md#permissions) is `true` (the default), the root `shell` schema outside Plan also offers `unsandboxed: true` to run directly as the host user in the Session working directory with no OS sandbox wrapper. An unsandboxed call requires a nonblank `description`, rejects any supplied `network` field (even `false`), and never runs automatically as a fallback after a sandboxed failure. Galatea re-checks `permissions.allow_unsandboxed` right before launch and preserves lifecycle hooks, the 3-second inline wait, live `tasks/<task>.out` streaming, foreground interrupts, background delivery, and `task_stop`. On Linux and WSL2, sandboxed commands run in a fresh PID namespace so killing `bwrap` stops every descendant, while unsandboxed commands require `setsid` and run in a dedicated process group that Galatea terminates on timeout, cancellation, disposal, and leader exit before draining output. On macOS, Galatea terminates the process tree directly and bounds output drain; a descendant holding stdout open past the capture deadline produces a note.
 
 ## Workspace write sandbox
 
@@ -109,6 +111,7 @@ See [Agent core](agent.md#lifecycle-hooks) for how the loop applies hook feedbac
 ## Subprocess lifetime
 
 - **Sandboxed agent shell (Linux/WSL2)**: Contained by a kernel PID namespace.
+- **Unsandboxed agent shell (Linux/WSL2)**: Runs in a dedicated process group via `/usr/bin/setsid` (or an executable `setsid` on `PATH`; launch fails cleanly if unavailable). Galatea sends `SIGKILL` to the process group on timeout, cancellation, disposal, and leader exit before draining stdout and stderr.
 - **Terminal `!` commands and stdio MCP servers (Linux/WSL2)**: Run in a dedicated process group via `/usr/bin/setsid` when available. Galatea sends `SIGKILL` to the process group on stop, disposal, or exit of the spawned command process to close pipes held by background descendants.
 - **Lifecycle hooks and macOS/fallback processes**: Use process-tree termination (`child.Kill(true)`), which may miss detached descendants that outlived their parent.
 
@@ -127,7 +130,7 @@ The optional avatar runs in a helper process under the client account, owning PM
 | adapter | effective boundary |
 |---|---|
 | `read`, `edit`, `write` | Backend account permissions, gated by permission mode and rules |
-| `shell` | OS workspace-write or read-only sandbox. Roots may request network access. |
+| `shell` | OS workspace-write or read-only sandbox by default. Roots may request network access inside the sandbox, or `unsandboxed: true` under the backend account when `permissions.allow_unsandboxed` is `true`. |
 | `web_fetch` | Root-only GET to validated public IP addresses with URL permission rules |
 | lifecycle hooks | User-configured commands under the backend account (unsandboxed) |
 | stdio MCP | Configured server command under the backend account (unsandboxed) |

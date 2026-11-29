@@ -5,7 +5,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update) (ClientEvent.Act action) state
+    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private requests effects =
     effects
@@ -48,7 +48,7 @@ let tests =
                           Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
                           historyReply "another-id" ] do
                         let after, effects =
-                            ClientTransition.update (ClientEvent.Received notification) waiting
+                            ClientTransition.update 0L (ClientEvent.Received notification) waiting
 
                         Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
                         Expect.equal after.feedback waiting.feedback "feedback is unchanged"
@@ -56,12 +56,12 @@ let tests =
                         Expect.isEmpty effects "no effects follow a mismatched response"
 
                     let completed, _ =
-                        (ClientTransition.update) (ClientEvent.Received(historyReply id)) waiting
+                        (ClientTransition.update 0L) (ClientEvent.Received(historyReply id)) waiting
 
                     Expect.isFalse (completed.pending.ContainsKey id) "matching response completes the request"
 
                     let failed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id

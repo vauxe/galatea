@@ -218,7 +218,7 @@ module Context =
         | _ -> false
 
     // Only the issuing turn can identify its result. Later calls may reuse the same ID.
-    let private namedResults loadedSkill (path: Message list) =
+    let private namedResults retainedResult (path: Message list) =
         let mutable calls = Map.empty
 
         [ for message in path do
@@ -227,10 +227,10 @@ module Context =
                   calls <- turn.calls |> List.map (fun call -> call.id, call) |> Map.ofList
                   yield message, None
               | MessageBody.Result(id, TaskReply.Finished(Outcome.Returned _)) ->
-                  yield message, calls.TryFind id |> Option.bind loadedSkill
+                  yield message, calls.TryFind id |> Option.bind retainedResult
               | _ -> yield message, None ]
 
-    let internal selectMicrocompaction loadedSkill (previous: Microcompaction option) (path: Message list) =
+    let internal selectMicrocompaction retainedResult (previous: Microcompaction option) (path: Message list) =
         let eligible = List.truncate (max 0 (path.Length - microcompactKeepRecent)) path
 
         let pinned =
@@ -238,26 +238,26 @@ module Context =
             |> Option.bind (fun plan -> path |> List.tryFindIndex (fun message -> message.id = plan.cutoff))
             |> Option.defaultValue -1
 
-        let mutable latestSkills = Map.empty
+        let mutable latestResults = Map.empty
         let mutable last = pinned
 
         let mutable cleared =
             previous |> Option.map _.cleared |> Option.defaultValue Set.empty
 
-        for index, (message, skill) in namedResults loadedSkill eligible |> List.indexed |> List.rev do
+        for index, (message, retained) in namedResults retainedResult eligible |> List.indexed |> List.rev do
             if index > pinned then
                 let newer =
-                    skill
+                    retained
                     |> Option.bind (fun name ->
-                        match latestSkills |> Map.tryFind name with
+                        match latestResults |> Map.tryFind name with
                         | Some newer -> Some newer
                         | None ->
-                            latestSkills <- Map.add name index latestSkills
+                            latestResults <- Map.add name index latestResults
                             None)
 
                 if isOversizedResult message.body then
                     let required =
-                        if skill.IsNone || bodyChars message.body > 8_192L then
+                        if retained.IsNone || bodyChars message.body > 8_192L then
                             Some index
                         else
                             newer
@@ -284,7 +284,7 @@ module Context =
                     let (MessageId id) = message.id
 
                     let tombstone =
-                        $"[Previous tool result cleared to save context (message %s{id}). Use session_history to read it if needed.]"
+                        $"[Result cleared. session_history SQL: SELECT body FROM messages WHERE id='%s{id}']"
 
                     { message with
                         body = MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned [ Part.Text tombstone ])) }

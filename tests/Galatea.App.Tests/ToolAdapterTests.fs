@@ -103,6 +103,57 @@ let private png () =
 let private quote (text: string) =
     "'" + text.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'"
 
+let private atomicWriteTests =
+    [ fileCase "atomic write prepares its temporary file before acquiring the commit gate"
+      <| fun h ->
+          task {
+              let mutable prepared = false
+
+              let context =
+                  { h.context with
+                      commitObservation =
+                          fun commit ->
+                              let temporary = Directory.GetFiles(h.directory, "*.galatea.tmp") |> Array.exactlyOne
+
+                              Expect.equal
+                                  (File.ReadAllText temporary)
+                                  "prepared"
+                                  "the complete file exists before commit"
+
+                              prepared <- true
+                              commit () }
+
+              let! result =
+                  (FileTools.write h.tracker).run
+                      context
+                      (args
+                          {| path = "a.txt"
+                             content = "prepared" |})
+                      CancellationToken.None
+
+              returnedText result |> ignore
+              Expect.isTrue prepared "commit was called"
+              Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "rename consumed the temporary file"
+          }
+      fileCase "an inactive atomic write discards its prepared temporary file"
+      <| fun h ->
+          task {
+              let context =
+                  { h.context with
+                      commitObservation = ignore }
+
+              let! result =
+                  (FileTools.write h.tracker).run
+                      context
+                      (args
+                          {| path = "a.txt"
+                             content = "discard" |})
+                      CancellationToken.None
+
+              Expect.stringContains (failedText result) "no longer active" "inactive turn is refused"
+              Expect.isEmpty (Directory.GetFiles h.directory) "neither destination nor temporary file survives"
+          } ]
+
 let private readTests =
     [ fileCase "read numbers lines and honors offset and limit"
       <| fun h ->
@@ -182,7 +233,9 @@ let private readTests =
                   Expect.stringContains error.message "/config" "setup guidance"
               | Ok _ -> failtest "unconfigured host returned a model reply"
 
-              let read = services.tools |> List.find (fun tool -> tool.spec.name = "read")
+              let read =
+                  services.toolSnapshot.tools |> List.find (fun tool -> tool.spec.name = "read")
+
               let! outcome = run read h {| path = "pixel.png" |}
               do! services.close ()
 
@@ -193,19 +246,11 @@ let private readTests =
                   let saved = File.ReadAllBytes(Path.Combine(h.sessionDirectory, file))
                   Expect.equal saved bytes "the prepared image is saved in the Session"
 
-                  let provider =
-                      (Config.parse
-                          """{"providers":{"openai":{"kind":"openai","key_env":"IMAGE_TEST_KEY"}},"model":{"provider":"openai","model":"gpt-5.5"}}"""
-                       |> Result.defaultWith failtest)
-                          .model.Value
-
-                  let vision = RequestModel.resolve provider settings
-
                   let images = Map.ofList [ (h.context.session, FileRef file), Ok saved ]
                   let reply = TaskReply.Finished outcome
 
                   Expect.equal
-                      (Blocks.ofReply vision images h.context.session reply)
+                      (Blocks.ofReply images h.context.session reply)
                       [ Block.Text text; Block.Image(mediaType, saved) ]
                       "a vision-capable Session request presents the same saved image"
               | other -> failtestf "unexpected image outcome: %A" other
@@ -336,6 +381,26 @@ let private editTests =
 
               Expect.stringContains (returnedText all) "replaced 3 occurrences" "every occurrence is replaced"
               Expect.equal (File.ReadAllText path) "z z z" "replace_all edits every occurrence"
+          }
+
+      fileCase "replace_all refuses expansion beyond 20 MiB before writing"
+      <| fun h ->
+          task {
+              let path = Path.Combine(h.directory, "expansion.txt")
+              let original = String('x', 32 * 1024)
+              File.WriteAllText(path, original)
+
+              let! outcome =
+                  run
+                      (FileTools.edit h.tracker)
+                      h
+                      {| path = path
+                         old_string = "x"
+                         new_string = String('y', 1024)
+                         replace_all = true |}
+
+              Expect.stringContains (failedText outcome) "20 MiB" "expansion refuses through the tool result"
+              Expect.equal (File.ReadAllText path) original "refusal never writes the expanded file"
           }
 
       fileCase "edit refuses an oversized file before decoding it"
@@ -631,9 +696,10 @@ let private targetTests =
 
               Expect.equal
                   (ShellTool.target
+                      true
                       (ShellAccess.Workspace NetworkAccess.Offline)
                       (args {| command = "git status && ls" |}))
-                  (Ok(Target.Command "git status && ls"))
+                  (Ok(Target.Command(CommandScope.OfflineSandbox, "git status && ls")))
                   "shell targets the command"
 
               Expect.isError
@@ -642,6 +708,7 @@ let private targetTests =
 
               Expect.isError
                   (ShellTool.target
+                      true
                       (ShellAccess.Workspace NetworkAccess.Offline)
                       (args {| command = "ls"; timeout_ms = 0 |}))
                   "timeouts are positive"
@@ -941,7 +1008,26 @@ let private pathPermissionTests =
           } ]
 
 let private skillTests =
-    [ fileCase "skill lists installed Skills and loads one"
+    [ fileCase "BOM Skills load and removed Skill files return the intended refusal"
+      <| fun h ->
+          task {
+              let directory = Path.Combine(h.directory, "skills", "demo")
+              Directory.CreateDirectory directory |> ignore
+              let file = Path.Combine(directory, "SKILL.md")
+              File.WriteAllText(file, "\uFEFF---\nname: demo\ndescription: A demo Skill.\n---\nInstructions.")
+
+              let adapter, notices =
+                  SkillTool.create [ Path.GetDirectoryName directory |> nonNull ] |> ok
+
+              Expect.isEmpty notices "BOM is accepted"
+              let adapter = adapter.Value
+              let! loaded = run adapter h {| name = "demo" |}
+              Expect.stringContains (returnedText loaded) "Instructions." "skill loads"
+              File.Delete file
+              let! missing = run adapter h {| name = "demo" |}
+              Expect.stringContains (failedText missing) "no longer exists." "missing files have a useful refusal"
+          }
+      fileCase "skill lists installed Skills and loads one"
       <| fun h ->
           task {
               let skills = Path.Combine(h.directory, "skills")
@@ -1066,6 +1152,7 @@ let private mountPolicyTests =
 
               let options =
                   { shell = sandbox
+                    allowUnsandboxed = fun () -> true
                     shellEnvironment = fun _ -> Set.empty, Set.empty
                     hooks = fun () -> HooksConfiguration.empty
                     mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
@@ -1073,7 +1160,11 @@ let private mountPolicyTests =
                     webRedirectDecision = fun _ _ -> Decision.Ask
                     prepareImage = fun _ -> failtest "The mount has no tools."
                     mcp = [ invalid ]
-                    providerName = Config.sessionModel >> Option.map _.provider
+                    providerName =
+                      Config.sessionModel
+                      >> Result.toOption
+                      >> Option.flatten
+                      >> Option.map _.provider
                     profileNames = fun () -> Ok []
                     skillDirectories = [] }
 
@@ -1161,6 +1252,7 @@ let private optionalToolTests =
 
               let options =
                   { shell = sandbox
+                    allowUnsandboxed = fun () -> true
                     shellEnvironment = fun _ -> Set.empty, Set.empty
                     hooks = fun () -> HooksConfiguration.empty
                     mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
@@ -1168,7 +1260,11 @@ let private optionalToolTests =
                     webRedirectDecision = fun _ _ -> Decision.Ask
                     prepareImage = fun _ -> failwith "No MCP tools were mounted."
                     mcp = []
-                    providerName = Config.sessionModel >> Option.map _.provider
+                    providerName =
+                      Config.sessionModel
+                      >> Result.toOption
+                      >> Option.flatten
+                      >> Option.map _.provider
                     profileNames = fun () -> Ok []
                     skillDirectories = [ Path.Combine(h.directory, "skills") ] }
 
@@ -1209,7 +1305,12 @@ let private optionalToolTests =
 let private shellRun (h: Harness) (value: obj) cancellation =
     let sandbox = Sandbox.require h.sessionDirectory |> requireOk "workspace sandbox"
 
-    (ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (ShellAccess.Workspace NetworkAccess.Offline)).run
+    (ShellTool.create
+        sandbox
+        (fun _ -> Set.empty, Set.empty)
+        (fun () -> true)
+        (ShellAccess.Workspace NetworkAccess.Offline))
+        .run
         h.context
         (args value)
         cancellation
@@ -1236,7 +1337,9 @@ let private shellPassEnvironment =
                 { new IAsyncDisposable with
                     member _.DisposeAsync() = ValueTask(services.close ()) }
 
-            let shell = services.tools |> List.find (fun tool -> tool.spec.name = "shell")
+            let shell =
+                services.toolSnapshot.tools |> List.find (fun tool -> tool.spec.name = "shell")
+
             let allowed = "GALATEA_SHELL_TEST_ALLOWED"
             let hidden = "GALATEA_SHELL_TEST_HIDDEN"
 
@@ -1268,6 +1371,16 @@ let private shellPassEnvironment =
                     (returnedText after)
                     (value + "\nExit code: 0")
                     "same adapter passes the exact opted-in value"
+
+                let! direct =
+                    run
+                        shell
+                        h
+                        {| command = absent
+                           description = "check fixture variables"
+                           unsandboxed = true |}
+
+                Expect.equal (returnedText direct) "(no output)\nExit code: 0" "configured pass_env is sandbox-only"
 
                 let view = configuration.Get None |> requireOk "settings with shell"
 
@@ -1308,10 +1421,11 @@ let private shellBoundary =
                     ShellTool.create
                         sandbox
                         (fun _ -> set [ "CC" ], Set.empty)
+                        (fun () -> true)
                         (ShellAccess.Workspace NetworkAccess.Offline)
 
                 let child =
-                    ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) ShellAccess.ReadOnly
+                    ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) (fun () -> true) ShellAccess.ReadOnly
 
                 let command = $"curl --silent --show-error --max-time 2 telnet://127.0.0.1:%d{port}"
 
@@ -1388,6 +1502,232 @@ let private shellBoundary =
 
 let private shellTests =
     [ testSequenced shellPassEnvironment
+      fileCase "host launch checks the active turn and the live permission after commit"
+      <| fun h ->
+          task {
+              let mutable allowed = true
+              let root = ShellAccess.Workspace NetworkAccess.Offline
+              let sandbox = Sandbox.require h.sessionDirectory |> requireOk "sandbox"
+
+              let adapter =
+                  ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (fun () -> allowed) root
+
+              let input =
+                  args
+                      {| command = "touch ran"
+                         description = "create a fixture"
+                         unsandboxed = true |}
+
+              Expect.isOk (adapter.target (scope h) input) "admitted"
+
+              let run commit =
+                  adapter.run
+                      { h.context with
+                          commitObservation = commit }
+                      input
+                      CancellationToken.None
+
+              let! abandoned = run ignore
+              Expect.stringContains (failedText abandoned) "no longer active" "stale turn"
+
+              let! disabled =
+                  run (fun commit ->
+                      commit ()
+                      allowed <- false)
+
+              Expect.equal
+                  disabled
+                  (Outcome.Failed "Unsandboxed commands are disabled by permissions.allow_unsandboxed.")
+                  "policy changed after admission"
+
+              Expect.isFalse (File.Exists(Path.Combine(h.directory, "ran"))) "neither refusal starts the shell"
+          }
+
+      testSequenced (
+          fileCase "host shell uses its private temp directory, closed input and filtered environment"
+          <| fun h ->
+              task {
+                  let sandbox = Sandbox.require h.sessionDirectory |> requireOk "sandbox"
+
+                  let adapter =
+                      ShellTool.create
+                          sandbox
+                          (fun _ -> set [ "CC" ], set [ "CC"; "GALATEA_PASS_FIXTURE" ])
+                          (fun () -> true)
+                          (ShellAccess.Workspace NetworkAccess.Offline)
+
+                  let prior =
+                      [ "CC"; "GALATEA_PASS_FIXTURE"; "TMPDIR" ]
+                      |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
+
+                  let tempRoot = Directory.CreateDirectory(Path.Combine(h.directory, "temp")).FullName
+
+                  try
+                      Environment.SetEnvironmentVariable("CC", "credential")
+                      Environment.SetEnvironmentVariable("GALATEA_PASS_FIXTURE", "sandbox-only")
+                      Environment.SetEnvironmentVariable("TMPDIR", tempRoot)
+
+                      let host command =
+                          run
+                              adapter
+                              h
+                              {| command = command
+                                 description = "inspect fixture"
+                                 unsandboxed = true |}
+
+                      let! result =
+                          host
+                              """test -z "${CC+x}${GALATEA_PASS_FIXTURE+x}" && ! read line && test "$TMP" = "$TEMP" && test "$TEMP" = "$TMPDIR" && touch "$TMPDIR/test" && pwd && echo merged >&2 && echo "$TMPDIR" """
+
+                      let output = (returnedText result).Split '\n'
+                      Expect.equal output.Length 4 "stdout, stderr, temp path and exit code"
+
+                      Expect.equal
+                          (output[0], output[1], output[3])
+                          (h.directory, "merged", "Exit code: 0")
+                          "working directory and combined output"
+
+                      Expect.equal (Path.GetDirectoryName output[2]) tempRoot "per-command directory"
+                      Expect.isFalse (Directory.Exists output[2]) "private temp was removed"
+                      let! removed = host """rmdir "$TMPDIR" """
+                      Expect.equal (returnedText removed) "(no output)\nExit code: 0" "shell can delete its own temp"
+
+                      let! missing =
+                          adapter.run
+                              { h.context with
+                                  directory = Path.Combine(h.directory, "missing") }
+                              (args
+                                  {| command = "true"
+                                     description = "invalid cwd"
+                                     unsandboxed = true |})
+                              CancellationToken.None
+
+                      Expect.stringContains (failedText missing) "working directory" "invalid launch"
+                      Expect.isEmpty (Directory.GetFileSystemEntries tempRoot) "failed launch removed its temp"
+                  finally
+                      for name, value in prior do
+                          Environment.SetEnvironmentVariable(name, value)
+              }
+      )
+
+      fileCase "only an explicit host launch can read the protected fixture and hooks observe it"
+      <| fun h ->
+          task {
+              let path = Path.Combine(h.sessionDirectory, "sentinel")
+              File.WriteAllText(path, "host sentinel")
+              let command = "cat " + quote path
+
+              let host =
+                  {| command = command
+                     description = "read fixture"
+                     unsandboxed = true |}
+
+              let! sandboxed =
+                  shellRun
+                      h
+                      {| command = "if " + command + "; then exit 1; else echo hidden; fi" |}
+                      CancellationToken.None
+
+              Expect.stringContains (returnedText sandboxed) "hidden\nExit code: 0" "sandbox hides Galatea data"
+
+              let adapter =
+                  ShellTool.create
+                      (Sandbox.require h.sessionDirectory |> requireOk "sandbox")
+                      (fun _ -> Set.empty, Set.empty)
+                      (fun () -> true)
+                      (ShellAccess.Workspace NetworkAccess.Offline)
+
+              let hook command =
+                  { matcher = Some "shell"
+                    command = command
+                    timeoutMs = 5000 }
+
+              let feedback =
+                  { HooksConfiguration.empty with
+                      postToolUse = [ hook "echo inspected" ] }
+
+              let! passed = run (HookRunner.decorate feedback adapter) h host
+
+              Expect.equal
+                  passed
+                  (Outcome.Returned
+                      [ Part.Text "host sentinel\nExit code: 0"
+                        Part.Text "\n[Hook feedback]\ninspected" ])
+                  "host output and post hook"
+
+              let guarded =
+                  HookRunner.decorate
+                      { feedback with
+                          preToolUse = [ hook "echo blocked; exit 2" ] }
+                      adapter
+
+              let! denied = run guarded h {| host with command = "touch denied" |}
+              Expect.equal denied (Outcome.Denied "blocked") "pre hook denied"
+              Expect.isFalse (File.Exists(Path.Combine(h.directory, "denied"))) "no command ran"
+          }
+
+      for ending in [ "leader exit"; "timeout"; "cancel" ] do
+          fileCase ("host process group releases a descendant's pipe and lock on " + ending)
+          <| fun h ->
+              task {
+                  if not (OperatingSystem.IsLinux()) then
+                      skiptest "Linux process group"
+
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
+                  let lockPath = Path.Combine(h.directory, "child.lock")
+
+                  let command =
+                      """flock -F child.lock sh -c 'echo ready; touch ready; exec sleep 60' & while [ ! -e ready ]; do sleep 0.02; done; """
+                      + (if ending = "leader exit" then
+                             "echo leader-done"
+                         else
+                             "wait")
+
+                  let timeout = if ending = "timeout" then 2500 else 10000
+
+                  let pending =
+                      shellRun
+                          h
+                          {| command = command
+                             unsandboxed = true
+                             description = "lock test"
+                             timeout_ms = timeout |}
+                          deadline.Token
+
+                  match ending with
+                  | "cancel" ->
+                      do! Fixtures.eventually 5. "stream before completion" (fun () -> h.output().Contains "ready")
+                      Expect.isFalse (Fixtures.lockReleased lockPath) "descendant owns lock while running"
+                      deadline.Cancel()
+
+                      do!
+                          Galatea.TestSupport.throwsTask<OperationCanceledException>
+                              (fun () ->
+                                  task {
+                                      let! _ = pending
+                                      return ()
+                                  })
+                              "foreground cancellation"
+                  | "timeout" ->
+                      let! result = pending.WaitAsync(TimeSpan.FromSeconds 10.)
+
+                      Expect.stringContains
+                          (failedText result)
+                          $"timed out after %d{timeout} ms"
+                          "timeout terminated command"
+
+                      Expect.stringContains (h.output ()) "ready" "descendant started"
+                  | _ ->
+                      let! result = pending.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                      Expect.equal
+                          (returnedText result)
+                          "ready\nleader-done\nExit code: 0"
+                          "capture reached EOF before drain deadline"
+
+                  do! Fixtures.eventually 3. "descendant released its lock" (fun () -> Fixtures.lockReleased lockPath)
+              }
+
       fileCase "writable shell refuses an abandoned turn before starting a process"
       <| fun h ->
           task {
@@ -1544,6 +1884,7 @@ let private shellTests =
                           ShellTool.create
                               sandbox
                               (fun _ -> Set.empty, Set.empty)
+                              (fun () -> true)
                               (ShellAccess.Workspace NetworkAccess.Offline)
 
                       Expect.equal shell.kind ToolKind.Shell "shell is always sandboxed"
@@ -1716,15 +2057,19 @@ let private propertyTests =
                       edited.Length = source.Length + n * (newText.Length - oldText.Length)
 
                   let all =
-                      match FileText.replace source oldText newText Occurrences.All with
+                      match FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.All with
                       | Error EditRefusal.NotFound -> count = 0
                       | Ok(edited, n) -> n = count && n > 0 && grown edited n
-                      | Error(EditRefusal.Ambiguous _) -> false
+                      | Error(EditRefusal.Ambiguous _)
+                      | Error EditRefusal.TooLarge -> false
 
                   let unique =
-                      match FileText.replace source oldText newText Occurrences.Unique with
+                      match
+                          FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.Unique
+                      with
                       | Error EditRefusal.NotFound -> count = 0
                       | Error(EditRefusal.Ambiguous n) -> n = count && count > 1
+                      | Error EditRefusal.TooLarge -> false
                       | Ok(edited, n) ->
                           let index = source.IndexOf(oldText, StringComparison.Ordinal)
 
@@ -1837,6 +2182,111 @@ let private propertyTests =
               Expect.stringContains text "process failed: lost" "process failure is unknown"
           | other -> failtestf "unexpected outcome: %A" other
 
+      testCase "Plan and child shells reject root fields even when explicitly false"
+      <| fun () ->
+          let sandbox =
+              Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
+              |> requireOk "sandbox"
+
+          for access in [ ShellAccess.ReadOnly; ShellAccess.ChildWorkspace ] do
+              let shell =
+                  ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (fun () -> true) access
+
+              use schema = JsonDocument.Parse shell.spec.schema
+              let properties = schema.RootElement.GetProperty "properties"
+
+              for name in [ "network"; "unsandboxed" ] do
+                  Expect.isFalse (properties.TryGetProperty(name) |> fst) name
+
+                  for value in [ "true"; "false"; "null" ] do
+                      let arguments = sprintf """{"command":"pwd","%s":%s}""" name value
+                      Expect.isError (ShellTool.target true access arguments) "refused at admission"
+                      Expect.isError (ShellTool.parse true access arguments) "refused at dispatch"
+
+      testCase "only an enabled root shell advertises and admits unsandboxed commands"
+      <| fun () ->
+          let access = ShellAccess.Workspace NetworkAccess.Offline
+
+          let sandbox =
+              Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
+              |> requireOk "fixture"
+
+          let input =
+              """{"command":"pwd","unsandboxed":true,"background":true,"description":"inspect host"}"""
+
+          for enabled in [ true; false ] do
+              let adapter =
+                  ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (fun () -> enabled) access
+
+              use schema = JsonDocument.Parse adapter.spec.schema
+
+              let present, property =
+                  schema.RootElement.GetProperty("properties").TryGetProperty "unsandboxed"
+
+              Expect.equal present enabled "root schema follows policy"
+              Expect.equal (adapter.spec.description.Contains "unsandboxed") enabled "root description follows policy"
+
+              if enabled then
+                  Expect.equal (property.GetProperty("type").GetString()) "boolean" "boolean schema"
+
+                  Expect.equal
+                      (ShellTool.target true access input)
+                      (Ok(Target.Command(CommandScope.Unsandboxed, "pwd")))
+                      "host target"
+
+                  Expect.equal (adapter.inlineWait input) TimeSpan.Zero "background host command"
+              else
+                  Expect.equal
+                      (ShellTool.target false access input)
+                      (Error "Unsandboxed commands are disabled by permissions.allow_unsandboxed.")
+                      "host policy disabled"
+
+                  Expect.equal
+                      (ShellTool.target false access """{"command":"pwd","unsandboxed":false}""")
+                      (Ok(Target.Command(CommandScope.OfflineSandbox, "pwd")))
+                      "explicit sandbox"
+
+          for fields in
+              [ for description in
+                    [ ""
+                      ""","description":null"""
+                      ""","description": "" """
+                      ""","description":"  " """ ] do
+                    yield """"unsandboxed":true""" + description
+                for network in [ "true"; "false"; "null" ] do
+                    yield """"unsandboxed":true,"description":"reason","network":""" + network
+                for value in [ "null"; "0"; "[]"; "{}"; JsonSerializer.Serialize "true" ] do
+                    yield """"description":"reason","unsandboxed":""" + value ] do
+              Expect.isError (ShellTool.parse true access ("""{"command":"pwd",""" + fields + "}")) fields
+
+      testCase "setsid resolution prefers the system program then executable PATH entries"
+      <| fun () ->
+          let fallback = "/second/setsid"
+
+          let resolve paths =
+              ExecutionEnvironment.resolveSetsid (fun name -> List.contains name paths) "/first:/second"
+
+          Expect.equal (resolve [ fallback; "/usr/bin/setsid" ]) (Ok "/usr/bin/setsid") "system path first"
+          Expect.equal (resolve [ fallback ]) (Ok fallback) "PATH fallback"
+          Expect.isError (resolve []) "no process-group launcher"
+
+      testCase "Linux setsid candidates must be regular executable files"
+      <| fun () ->
+          if not (OperatingSystem.IsLinux()) then
+              skiptest "Linux setsid"
+
+          Fixtures.withDirectorySync "setsid" (fun directory ->
+              let path = Path.Combine(directory, "setsid")
+              let fifo = Path.Combine(directory, "fifo")
+              File.WriteAllText(path, "fixture")
+              File.SetUnixFileMode(path, UnixFileMode.UserRead)
+              Expect.isFalse (HostFilePath.linuxExecutable path) "no execute bits"
+              File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+              Expect.isTrue (HostFilePath.linuxExecutable path) "regular executable"
+              Expect.isFalse (HostFilePath.linuxExecutable directory) "directory"
+              Expect.equal (Fifo.create (fifo, 0o700u)) 0 "executable FIFO created"
+              Expect.isFalse (HostFilePath.linuxExecutable fifo) "executable FIFO")
+
       testCase "shell background is an optional boolean and controls the inline wait"
       <| fun () ->
           let sandbox =
@@ -1844,14 +2294,18 @@ let private propertyTests =
               |> requireOk "fixture sandbox"
 
           let adapter =
-              ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (ShellAccess.Workspace NetworkAccess.Offline)
+              ShellTool.create
+                  sandbox
+                  (fun _ -> Set.empty, Set.empty)
+                  (fun () -> true)
+                  (ShellAccess.Workspace NetworkAccess.Offline)
 
           for arguments, background in
               [ """{"command":"ls"}""", false
                 """{"command":"ls","background":false}""", false
                 """{"command":"ls","background":true}""", true ] do
               let request =
-                  ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) arguments
+                  ShellTool.parse true (ShellAccess.Workspace NetworkAccess.Offline) arguments
                   |> Result.defaultWith failtest
 
               Expect.equal request.background background arguments
@@ -1868,26 +2322,26 @@ let private propertyTests =
               let arguments = """{"command":"ls","background":""" + value + "}"
 
               Expect.equal
-                  (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) arguments)
+                  (ShellTool.parse true (ShellAccess.Workspace NetworkAccess.Offline) arguments)
                   (Error "'background' must be a boolean.")
                   arguments
 
       testCase "argument parsers refuse invalid input as values"
       <| fun () ->
           Expect.isError
-              (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"  "}""")
+              (ShellTool.parse true (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"  "}""")
               "blank commands"
 
           Expect.isError
-              (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls","timeout_ms":0}""")
+              (ShellTool.parse true (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls","timeout_ms":0}""")
               "timeouts start at 1"
 
-          match ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls"}""" with
+          match ShellTool.parse true (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls"}""" with
           | Ok request -> Expect.isNone request.timeoutMs "without timeout_ms a command has no time bound"
           | Error reason -> failtest reason
 
           Expect.isError
-              (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls","command":"pwd"}""")
+              (ShellTool.parse true (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls","command":"pwd"}""")
               "duplicate members"
 
           Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"x","new_string":"x"}""") "identical edits"
@@ -1986,6 +2440,56 @@ let private diffTests =
               | Outcome.Returned [ Part.Text _ ] -> ()
               | result -> failtestf "Binary predecessor must not be shown in a diff: %A" result
           }
+
+      for operation in [ "edit"; "write" ] do
+          fileCase (operation + " cancellation after staging prevents commit")
+          <| fun h ->
+              task {
+                  let path = Path.Combine(h.directory, "target.txt")
+                  File.WriteAllText(path, "before")
+                  use cancellation = new CancellationTokenSource()
+                  let mutable staged = false
+
+                  let context =
+                      { h.context with
+                          commitObservation =
+                              fun commit ->
+                                  staged <- Directory.GetFiles(h.directory, "*.galatea.tmp").Length = 1
+                                  cancellation.Cancel()
+                                  commit () }
+
+                  let adapter, arguments =
+                      if operation = "edit" then
+                          FileTools.edit h.tracker,
+                          args
+                              {| path = path
+                                 old_string = "before"
+                                 new_string = "after" |}
+                      else
+                          FileTools.write h.tracker, args {| path = path; content = "after" |}
+
+                  do!
+                      Galatea.TestSupport.throwsTask<OperationCanceledException>
+                          (fun () ->
+                              task {
+                                  let! _ = adapter.run context arguments cancellation.Token
+                                  return ()
+                              })
+                          "cancellation inside the commit gate reaches the caller"
+
+                  Expect.isTrue staged "temporary file was staged before cancellation"
+                  Expect.equal (File.ReadAllText path) "before" "the destination is unchanged"
+                  Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "temporary file is removed"
+
+                  Expect.isEmpty
+                      (Directory.GetFiles(h.sessionDirectory, "*diff.patch", SearchOption.AllDirectories))
+                      "no patch was saved"
+
+                  Expect.equal
+                      (h.tracker.VerifyUnchanged(h.context.session, path))
+                      (Ok None)
+                      "tracker has no committed observation"
+              }
 
       fileCase "cancelled or failed writes and edits leave no saved patch"
       <| fun h ->
@@ -2333,6 +2837,134 @@ let private webTests =
 
           Expect.stringContains fallback "also shown" "short main falls back to body"
 
+      testCase "HTML DOM lists keep paragraphs inline and indent nested items"
+      <| fun () ->
+          let convert = HtmlToMarkdown.convert (Uri "https://example.com/")
+          Expect.equal (convert "<ul><li><p>one</p></li></ul>") "- one" "paragraph starts after marker"
+
+          Expect.equal
+              (convert "<ul><li></li><li><p>two</p><p>three</p></li></ul>")
+              "- \n- two\n    three"
+              "empty items and continuation paragraphs preserve list structure"
+
+          Expect.equal
+              (convert "<ul><li><p>one</p><ul><li><p>two</p></li></ul></li><li>three</li></ul>")
+              "- one\n    - two\n- three"
+              "nested indentation"
+
+      testCase "HTML literal elements preserve tags and decode entities once"
+      <| fun () ->
+          let convert = HtmlToMarkdown.convert (Uri "https://example.com/")
+
+          Expect.equal
+              (convert "<textarea>alpha <b>beta</b></textarea>")
+              "alpha \\<b\\>beta\\</b\\>"
+              "literal tags stay prose"
+
+          Expect.equal (convert "<p>&amp;lt;b&amp;gt;</p>") "\\&lt;b\\&gt;" "entities are decoded once"
+          Expect.equal (convert "<head><title><b>hidden</b></title><p>shown</p>") "shown" "native omitted head closure"
+
+      testSequenced (
+          testCase "HTML content-root discovery bounds deeply nested wrappers and short articles"
+          <| fun () ->
+              let html =
+                  "<body>"
+                  + String.replicate 2_000 "<div>"
+                  + String.replicate 20_000 "<article>brief</article>"
+                  + String.replicate 2_000 "</div>"
+                  + "</body>"
+
+              let timer = System.Diagnostics.Stopwatch.StartNew()
+              let markdown = HtmlToMarkdown.convert (Uri "https://example.com/") html
+              timer.Stop()
+              Expect.stringEnds markdown "[Content truncated.]" "depth exhaustion is reported"
+
+              Expect.isLessThan
+                  timer.Elapsed
+                  (TimeSpan.FromSeconds 1.)
+                  "discovery never walks unbounded ancestor chains"
+
+              printfn "Adversarial HTML (nested wrappers): %.1f ms" timer.Elapsed.TotalMilliseconds
+      )
+
+      for count, fragment, label in
+          [ 25_000, "<article>brief</article>", "short articles"
+            50_000, "<span>x</span>", "spans" ] do
+          testSequenced (
+              testCase $"HTML fallback preserves opening prose after discovery exhausts its budget ({label})"
+              <| fun () ->
+                  let html =
+                      "<body><p>Useful opening text</p>" + String.replicate count fragment + "</body>"
+
+                  let timer = System.Diagnostics.Stopwatch.StartNew()
+                  let markdown = HtmlToMarkdown.convert (Uri "https://example.com/") html
+                  timer.Stop()
+                  Expect.stringContains markdown "Useful opening text" "fallback retains opening prose"
+                  Expect.stringEnds markdown "[Content truncated.]" "visit exhaustion is reported"
+
+                  Expect.isLessThan
+                      timer.Elapsed
+                      (TimeSpan.FromSeconds 1.)
+                      "discovery and fallback rendering stay bounded"
+
+                  printfn "Adversarial HTML (%s): %.1f ms" label timer.Elapsed.TotalMilliseconds
+          )
+
+      testCase "HTML DOM traversal and code output truncate within the character budget"
+      <| fun () ->
+          for html in
+              [ "<p>" + String.replicate 100_010 "a" + "</p>"
+                "<pre>" + String.replicate 100_010 "a" + "</pre>"
+                String.replicate 100_010 "<span>x</span>" ] do
+              let markdown = HtmlToMarkdown.convert (Uri "https://example.com/") html
+              Expect.isLessThanOrEqual markdown.Length 100_000 "hard output bound"
+              Expect.stringEnds markdown "[Content truncated.]" "explicit truncation"
+
+      testCase "HTML optional head closure preserves body prose without excess escaping"
+      <| fun () ->
+          let convert = HtmlToMarkdown.convert (Uri "https://example.com/")
+
+          for body in
+              [ "<body><p>one_two and C# are prose</p>"
+                "<p>one_two and C# are prose</p>"
+                "<main><p>one_two and C# are prose</p></main>" ] do
+              Expect.equal
+                  (convert ("<html><head><title>Hidden</title><meta charset='utf-8'>" + body))
+                  "one_two and C# are prose"
+                  "optional head closure"
+
+          Expect.equal
+              (convert "<blockquote># Literal</blockquote>")
+              "> \\# Literal"
+              "quote prefixes preserve literal heading text"
+
+          Expect.equal
+              (convert "<ul><li># Literal</li></ul>")
+              "- \\# Literal"
+              "list prefixes preserve literal heading text"
+
+          Expect.equal
+              (convert "<p># Heading</p><p>*literal* _word_ [link]</p>")
+              "\\# Heading\n\n\\*literal\\* \\_word\\_ \\[link\\]"
+              "Markdown syntax remains literal"
+
+      testCase "wrapped socket and aggregate MCP failures retire dead connections"
+      <| fun () ->
+          let socket = SocketException(int SocketError.ConnectionReset)
+
+          let wrapped =
+              ModelContextProtocol.McpException("outer", InvalidOperationException("middle", socket))
+
+          Expect.isTrue (McpToolAdapters.isConnectionFailure wrapped) "full inner chain"
+
+          Expect.isTrue
+              (McpToolAdapters.isConnectionFailure (AggregateException(InvalidOperationException "first", wrapped)))
+              "all aggregate branches"
+
+          Expect.isFalse
+              (McpToolAdapters.isConnectionFailure (ModelContextProtocol.McpException "tool refused"))
+              "ordinary tool refusal is not a disconnect"
+
       testCase "HTML formatting recovers after discarded and self-closing containers"
       <| fun () ->
           let convert = HtmlToMarkdown.convert (Uri "https://example.com/")
@@ -2340,39 +2972,46 @@ let private webTests =
           for html in
               [ "<head><noscript><link></head><body>ok</body>"
                 "<script>ignored</script/>ok"
-                "<script>ignored</script ' >ok"
-                "<script/>ok" ] do
+                "<script>ignored</script ' >ok" ] do
               Expect.equal (convert html) "ok" html
 
-          for name in
-              [ "pre"
-                "code"
-                "a href='/docs'"
-                "main"
-                "article"
-                "strong"
-                "b"
-                "em"
-                "i"
-                "blockquote"
-                "ul"
-                "ol"
-                "table"
-                "td"
-                "th"
-                "h1"
-                "h2"
-                "h3"
-                "h4"
-                "h5"
-                "h6"
-                "li"
-                "tr" ] do
-              Expect.equal (convert ("<" + name + "/>ok")) "ok" name
+          Expect.equal (convert "<script/>ok") "" "non-void script stays open and consumes the remaining text"
+          Expect.equal (convert "<svg/>ok") "ok" "foreign SVG self-closes and leaves following prose visible"
+
+          for name, expected in
+              [ "pre", "```\nok\n```"
+                "code", "`ok`"
+                "a href='/docs'", "[ok](<https://example.com/docs>)"
+                "main", "ok"
+                "article", "ok"
+                "strong", "**ok**"
+                "b", "**ok**"
+                "em", "*ok*"
+                "i", "*ok*"
+                "blockquote", "> ok"
+                "ul", "ok"
+                "ol", "ok"
+                "table", "ok"
+                "td", "ok"
+                "th", "ok"
+                "h1", "# ok"
+                "h2", "## ok"
+                "h3", "### ok"
+                "h4", "#### ok"
+                "h5", "##### ok"
+                "h6", "###### ok"
+                "li", "- ok"
+                "tr", "ok" ] do
+              Expect.equal (convert ("<" + name + "/>ok")) expected (name + " follows HTML5 tree construction")
 
           let prose = String.replicate 45 "inside "
           let preferred = convert ("<main/>outside<article>" + prose + "</article>")
-          Expect.equal preferred (prose.Trim()) "self-closing main leaves the article eligible"
+          Expect.equal preferred ("outside" + prose.Trim()) "non-void main stays open and contains the article"
+
+          Expect.equal
+              (convert ("<main></main>outside<article>" + prose + "</article>"))
+              (prose.Trim())
+              "explicitly closed main leaves the article eligible"
 
           Expect.stringContains
               (convert """<a href="/docs?tail=\">link</a>""")
@@ -2387,6 +3026,7 @@ let tests =
         [ testList
               "unit"
               (propertyTests
+               @ atomicWriteTests
                @ readTests
                @ editTests
                @ fileTrackingTests

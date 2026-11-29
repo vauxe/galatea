@@ -127,6 +127,7 @@
       "galatea.app": {
         "type": "Project",
         "dependencies": {
+          "AngleSharp": "[1.11.0, )",
           "FSharp.SystemTextJson": "[1.4.36, )",
           "Galatea.Agent": "[1.0.0, )",
           "Markdig": "[1.5.0, )",
@@ -138,6 +139,12 @@
           "Wcwidth": "[4.0.1, )",
           "YamlDotNet": "[18.1.0, )"
         }
+      },
+      "AngleSharp": {
+        "type": "CentralTransitive",
+        "requested": "[1.11.0, )",
+        "resolved": "1.11.0",
+        "contentHash": "1wEWfvt74q9RNAgWYLC9lfS1rT/CNfFw2rvjLJTaZEKRJ3qf35iTbwjH15VTQDwv48CjekHQIcVbxuD/GSiWcQ=="
       },
       "FSharp.Core": {
         "type": "CentralTransitive",

@@ -482,10 +482,10 @@ let private completionTests =
                       connected = false }
 
               let slash, _ =
-                  ClientTransition.update (ClientEvent.Act(ClientAction.TypeComposerText "/")) state
+                  ClientTransition.update 0L (ClientEvent.Act(ClientAction.TypeComposerText "/")) state
 
               let omni, _ =
-                  ClientTransition.update (ClientEvent.Act ClientAction.ToggleOmniPalette) state
+                  ClientTransition.update 0L (ClientEvent.Act ClientAction.ToggleOmniPalette) state
 
               let slashNames =
                   CommandSuggestions.slash slash
@@ -836,8 +836,8 @@ let private editorSocketBurstTest =
                                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                                 app.Post(fun () ->
-                                    app.NotifyAttention("Bell during the edit", true)
-                                    app.NotifyAttention("Live notification during the edit", false)
+                                    app.NotifyAttention("galatea", "Bell during the edit", true)
+                                    app.NotifyAttention("galatea", "Live notification during the edit", false)
                                     attention.SetResult())
 
                                 do! attention.Task.WaitAsync burst.Token
@@ -1497,17 +1497,24 @@ let tests =
                     let unsafeText = "  test  \u001b\u0007\u009c\u007f  text " + String('a', 150)
 
                     let control =
-                        TerminalCapabilities.formatNotification NotificationProtocol.Osc9 unsafeText
+                        TerminalCapabilities.formatNotification "galatea" NotificationProtocol.Osc9 unsafeText
 
                     Expect.stringStarts control "\u001b]9;test text " "controls are stripped and spaces collapse"
                     Expect.equal control.Length 125 "payload contains at most 120 UTF-16 code units"
 
                     Expect.equal
-                        (TerminalCapabilities.formatNotification NotificationProtocol.Osc99 "plain")
+                        (TerminalCapabilities.formatNotification "galatea" NotificationProtocol.Osc99 "plain")
                         "\u001b]99;i=galatea:d=1;plain\u001b\\"
                         "Kitty displays the completed notification"
 
-                    let format = TerminalCapabilities.formatNotification NotificationProtocol.Osc9
+                    Expect.equal
+                        (TerminalCapabilities.formatNotification "custom-editor" NotificationProtocol.Osc99 "plain")
+                        "\u001b]99;i=custom-editor:d=1;plain\u001b\\"
+                        "the caller supplies the application identity"
+
+                    let format =
+                        TerminalCapabilities.formatNotification "galatea" NotificationProtocol.Osc9
+
                     let frame value = "\u001b]9;" + value + "\u0007"
                     let prefix = String('a', 119)
 
@@ -1561,7 +1568,7 @@ let tests =
                                         terminal.Push "\u001b[O"
                                         do! lost.Task.WaitAsync deadline.Token
                                         Expect.isFalse ui.WindowFocused "focus-out reaches the UI"
-                                        ui.NotifyAttention("first", false)
+                                        ui.NotifyAttention("galatea", "first", false)
 
                                         do!
                                             waitUntil
@@ -1569,8 +1576,8 @@ let tests =
                                                 (fun _ -> Task.FromResult(sent "first"))
                                                 "first attention emitted"
 
-                                        ui.NotifyAttention("older", false)
-                                        ui.NotifyAttention("newer", false)
+                                        ui.NotifyAttention("galatea", "older", false)
+                                        ui.NotifyAttention("galatea", "newer", false)
                                         Expect.isFalse (sent "newer") "second attention cannot go out immediately"
 
                                         terminal.Push "\u001b[I"
@@ -1633,7 +1640,7 @@ let tests =
                                 task {
                                     terminal.Push "\u001b[O"
                                     do! lost.Task.WaitAsync deadline.Token
-                                    ui.NotifyAttention("before", true)
+                                    ui.NotifyAttention("galatea", "before", true)
                                     do! waitUntil (TimeSpan.FromSeconds 2.) (fun _ -> sent 1) "first bell"
                                 })
 
@@ -1642,7 +1649,7 @@ let tests =
                                 task {
                                     do! gained.Task.WaitAsync deadline.Token
                                     Expect.isTrue ui.WindowFocused "a fresh run starts focused"
-                                    ui.NotifyAttention("after", true)
+                                    ui.NotifyAttention("galatea", "after", true)
                                     do! waitUntil (TimeSpan.FromSeconds 1.) (fun _ -> sent 2) "bell in the new run"
                                 })
                     }

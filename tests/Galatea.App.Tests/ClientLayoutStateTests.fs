@@ -9,7 +9,7 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private act action state =
-    (ClientTransition.update) (ClientEvent.Act action) state
+    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private sentId effects =
     effects
@@ -27,7 +27,7 @@ let private reply kind id data state =
              else
                  QueryResponseFixtures.notification (kind, id, data))
 
-    (ClientTransition.update) (ClientEvent.Received notification) state |> fst
+    (ClientTransition.update 0L) (ClientEvent.Received notification) state |> fst
 
 let private json value = HostJson.serializeToElement value
 
@@ -80,8 +80,7 @@ let private withSession sessionState _runningCalls _blockedCalls =
         conversations =
             initial.conversations.Add(
                 "first",
-                { initial.conversations["first"] with
-                    session = Some session.session }
+                ((initial.conversations["first"]) |> ConversationState.bind (session.session))
             ) }
 
 let tests =
@@ -111,9 +110,9 @@ let tests =
                               palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
                               pulse = 0
                               dispatch = ignore
-                              copy = ignore
-                              currentReader = state.interaction.reader
-                              prepareReader = fun _ _ -> ()
+
+
+
                               terminalLink = None
                               nextCompanionDisplay = fun display -> display.Next
                               renderAvatar =
@@ -224,9 +223,9 @@ let tests =
                               palette = palette
                               pulse = 0
                               dispatch = ignore
-                              copy = ignore
-                              currentReader = state.interaction.reader
-                              prepareReader = fun _ _ -> ()
+
+
+
                               terminalLink = None
                               nextCompanionDisplay = fun display -> display.Next
                               renderAvatar =
@@ -355,7 +354,7 @@ let tests =
                     let failed =
                         match act (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor) companion with
                         | pending, [ ClientEffect.SavePreferences(id, _) ] ->
-                            ClientTransition.update (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
+                            ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
                             |> fst
                         | _, effects -> failtestf "Expected a preference save, got %A" effects
 
@@ -423,7 +422,11 @@ let tests =
                             (SettingsFixtures.update
                                 { SettingsFixtures.defaults with
                                     version = "old" }
-                                [ SettingEdit.Model(Some "new") ])
+                                [ ConfigurationSection.Model(
+                                      Some
+                                          { SettingsFixtures.defaults.config.model.Value with
+                                              model = "new" }
+                                  ) ])
                             state
 
                     let applying, applyEffects = apply loaded
@@ -441,7 +444,7 @@ let tests =
                     Expect.isNone retrying.panel.Value.notice "another save clears the previous confirmation"
 
                     let failed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(sentId retryEffects)
@@ -467,7 +470,6 @@ let tests =
                     let short = TerminalLayout.calculate 12 6
                     let compact = TerminalLayout.calculate 7 6
 
-                    Expect.equal ordinary.headerRows 0 "conversation starts at row zero"
                     Expect.equal ordinary.composerRows 6 "ordinary editor stops at six rows"
                     Expect.equal ordinary.composerGapRows 1 "ordinary input retains the horizon"
                     Expect.equal short.composerGapRows 1 "12-row layout retains the horizon"
@@ -512,6 +514,7 @@ let tests =
                           "quit", "exit" ] do
                         let typed, _ =
                             ClientTransition.update
+                                0L
                                 (ClientEvent.Act(ClientAction.TypeComposerText("/" + legacy)))
                                 initial
 

@@ -111,13 +111,13 @@ let private tool name kind inlineWait (run: string -> CancellationToken -> Task<
         { name = name
           description = name
           schema = "{}" }
-      source = "Test adapter"
+      source = ToolSource.Local "Test adapter"
       kind = kind
       inlineWait = fun _ -> inlineWait
       target =
         fun _ arguments ->
             match kind with
-            | ToolKind.External -> Ok(Target.Command arguments)
+            | ToolKind.External -> Ok(Target.Command(CommandScope.OfflineSandbox, arguments))
             | _ -> Ok(Target.Path "/work/file")
       run =
         fun context arguments cancellation ->
@@ -302,7 +302,13 @@ let private batchCase name batches =
                             return Outcome.Returned [ Part.Text id ]
                         }))
 
-            use f = fixture (fun config -> { config with tools = tools })
+            use f =
+                fixture (fun config ->
+                    { config with
+                        toolSnapshot =
+                            fun () ->
+                                { config.toolSnapshot () with
+                                    tools = tools } })
 
             let settings =
                 { settings PermissionMode.Bypass with
@@ -386,7 +392,7 @@ let private seedCompaction (f: Fixture) id recentSize =
 let private summaryWithHistory text =
     MessageBody.Summary(
         text
-        + "\n\nUse session_history to search or read earlier messages from before this summary."
+        + "\n\nQuery earlier messages with session_history SQL, including rows before this summary."
     )
 
 let private expectNoArchive (f: Fixture) id =
@@ -418,6 +424,11 @@ let private historyCalls (f: Fixture) caller arguments =
                     | MessageBody.Result(id, TaskReply.Finished outcome) when id = call.id -> Some outcome
                     | _ -> None))
     }
+
+let private sqlCall (sql: string) = Json.write {| sql = sql |}
+
+let private historyRows (text: string) =
+    (Json.read<System.Text.Json.JsonElement> text).GetProperty("rows")
 
 let private historyText =
     function
@@ -509,7 +520,7 @@ let private crashRecoveryTest =
                     new Host(store, HostConfig.defaults (fun _ -> { stream = adapter }) [ effect ])
 
                 let guidance =
-                    "The host stopped before this child agent finished. Its final answer is unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
+                    "The host stopped before this child agent finished. Its final answer is unknown. Use session_history to query messages and tasks by the child session_id, then either resume it with agent_send or start a new agent."
 
                 Expect.equal
                     (store.Task parentTask.id).Value.state
@@ -543,20 +554,22 @@ let private crashRecoveryTest =
                         | _ -> None)
 
                 parentModel.Reply(fun _ ->
-                    turn "find child" [ call "inspect" "session_history" """{"action":"inspect"}""" ])
+                    turn
+                        "find child"
+                        [ call
+                              "inspect"
+                              "session_history"
+                              (sqlCall "SELECT id FROM sessions WHERE parent_id = $session_id") ])
 
                 parentModel.Reply(fun request ->
-                    let prefix = "  session_id="
-
                     let target =
-                        (result "inspect" request).Split '\n'
-                        |> Array.find (fun line -> line.StartsWith(prefix, StringComparison.Ordinal))
-                        |> fun line -> line.Substring(prefix.Length).Split(' ')[0]
+                        (result "inspect" request |> historyRows).[0].[0].GetString() |> nonNull
 
-                    Expect.equal target (sessionText child.id) "inspect yields the persisted child ID"
+                    Expect.equal target (sessionText child.id) "query yields the persisted child ID"
 
                     let arguments =
-                        $"""{{"action":"read","session_id":"{target}","query":"child checkpoint"}}"""
+                        sqlCall
+                            $"SELECT body FROM messages WHERE session_id = '%s{target}' AND contains_ci(body, 'child checkpoint')"
 
                     turn "read child progress" [ call "read" "session_history" arguments ])
 
@@ -612,17 +625,6 @@ let private crashRecoveryTest =
                 if Directory.Exists directory then
                     Directory.Delete(directory, true)
         }
-
-let private historyHitIds (text: string) =
-    [ for line in text.Split '\n' do
-          if line.StartsWith("session_id=", StringComparison.Ordinal) then
-              let fields = line.Split ' '
-
-              let message =
-                  fields
-                  |> Array.find (fun field -> field.StartsWith("message_id=", StringComparison.Ordinal))
-
-              yield fields[0].Substring("session_id=".Length), message.Substring("message_id=".Length) ]
 
 let private compactionTests =
     [ testCase "request preview reads the cold prefix, attached branch and queue without changing the next request"
@@ -695,6 +697,41 @@ let private compactionTests =
           Expect.equal (f.store.PreviewInputs s.id) before "head and queued input stayed intact"
           Expect.isEmpty f.model.Requests "no model call"
 
+      testCase "context tool groups use structured origins independently of display labels"
+      <| fun () ->
+          let remote =
+              { tool "remote" ToolKind.External TimeSpan.Zero (fun _ _ -> returned "remote") with
+                  source = ToolSource.External("fixture", "Remote tools") }
+
+          let local =
+              { tool "local" ToolKind.Read TimeSpan.Zero (fun _ _ -> returned "local") with
+                  source = ToolSource.Local "MCP (misleading label)" }
+
+          use f =
+              fixture (fun config ->
+                  { config with
+                      toolSnapshot = fun () -> ToolSnapshot.defaults [ remote; local ] })
+
+          let session =
+              createdIn
+                  f
+                  { settings PermissionMode.Ask with
+                      tools = Set.ofList [ "remote"; "local" ] }
+
+          let report = f.host.ContextBreakdown(session.id).Value
+
+          let remoteOnly =
+              f.host.PreviewRequest(session.id).Value
+              |> fun preview ->
+                  { preview with
+                      request =
+                          { preview.request with
+                              tools = [ remote.spec ] } }
+              |> Context.breakdown (fun name -> if name = "remote" then Some "fixture" else None)
+
+          Expect.equal report.mcpToolsTokens remoteOnly.mcpToolsTokens "only the structured external group is counted"
+          Expect.isGreaterThan report.mcpToolsTokens 0L "custom display labels retain external accounting"
+
       testCaseTask "microcompaction pins the cutoff across turns without changing retained results"
       <| fun () ->
           task {
@@ -724,7 +761,7 @@ let private compactionTests =
               expectNoArchive f s.id
 
               let tombstone =
-                  $"[Previous tool result cleared to save context (message %s{oldId}). Use session_history to read it if needed.]"
+                  $"[Result cleared. session_history SQL: SELECT body FROM messages WHERE id='%s{oldId}']"
 
               let cleared =
                   { old with
@@ -732,7 +769,13 @@ let private compactionTests =
 
               Expect.equal first.messages[2] cleared "the result keeps the original message and call identity"
               Expect.equal first.messages[4] recent "recent result stays verbatim"
-              let stored = f.store.Messages s.id
+
+              let stored =
+                  (f.store.Log s.id
+                   |> List.filter (fun stored -> not stored.queued)
+                   |> List.map (fun stored -> stored.message.id, stored.message)
+                   |> Map.ofList)
+
               Expect.equal stored[old.id] old "the original SQLite result stays available"
 
               f.model.Reply(fun _ -> turn "second answer" [])
@@ -754,7 +797,13 @@ let private compactionTests =
               Expect.equal preview.cutoff (Some old.id) "inspection uses the pinned cutoff"
               Expect.equal preview.cleared (Set.singleton old.id) "cleared result reported by identity"
               Expect.equal preview.request.messages[2] cleared "preview matches effective model content"
-              let laterStored = f.store.Messages s.id
+
+              let laterStored =
+                  (f.store.Log s.id
+                   |> List.filter (fun stored -> not stored.queued)
+                   |> List.map (fun stored -> stored.message.id, stored.message)
+                   |> Map.ofList)
+
               Expect.equal laterStored[old.id] old "later requests still preserve the SQLite result"
 
               let rawSecond =
@@ -796,42 +845,13 @@ let private compactionTests =
                       { settings PermissionMode.Ask with
                           directory = "/reader" }
 
-              let! matches =
-                  historyCalls
-                      f
-                      reader.id
-                      [ Json.write
-                            {| action = "search"
-                               workdir = s.settings.directory
-                               query = "C:\\WORK" |} ]
-
-              let foundSession, foundMessage =
-                  matches |> List.exactlyOne |> historyText |> historyHitIds |> List.exactlyOne
-
-              Expect.equal (foundSession, foundMessage) (sessionText s.id, oldId) "search sees the cleared tool result"
-
-              let! results =
-                  historyCalls
-                      f
-                      reader.id
-                      [ Json.write
-                            {| action = "read"
-                               session_id = foundSession
-                               message_id = foundMessage |} ]
-
-              let numbered = results |> List.exactlyOne |> historyText
-
-              let unnumbered =
-                  numbered.Split '\n'
-                  |> Array.map (fun line -> line.Substring(line.IndexOf '\t' + 1))
-                  |> String.concat "\n"
+              let! results = historyCalls f reader.id [ sqlCall $"SELECT body FROM messages WHERE id='%s{oldId}'" ]
+              let rows = results |> List.exactlyOne |> historyText |> historyRows
 
               Expect.equal
-                  unnumbered
-                  (Transcript.formatMessages false (Some old.id) [ old ])
-                  "the exact original SQLite result is returned"
-
-              Expect.stringEnds unnumbered oldToolOutput "literal multiline tool output"
+                  (rows[0].[0].GetString() |> nonNull |> Json.read<MessageBody>)
+                  old.body
+                  "cleared result SQL returns the original body"
 
               Expect.isFalse
                   (Directory.Exists(Path.Combine(f.store.SessionDirectory reader.id, "results")))
@@ -877,7 +897,7 @@ let private compactionTests =
                   let current, path = (f.store.ActivePath s.id).Value
 
                   let tools =
-                      f.config.tools
+                      (f.config.toolSnapshot ()).tools
                       |> List.map _.spec
                       |> List.filter (fun spec -> current.settings.tools.Contains spec.name)
 
@@ -1083,7 +1103,12 @@ let private compactionTests =
                     MessageBody.Input(Source.User, [ Part.Text "pending question" ]) ]
                   "the summary preserves file recency and keeps the pending question"
 
-              let stored = f.store.Messages s.id
+              let stored =
+                  (f.store.Log s.id
+                   |> List.filter (fun stored -> not stored.queued)
+                   |> List.map (fun stored -> stored.message.id, stored.message)
+                   |> Map.ofList)
+
               Expect.equal stored[old.id] old "full compaction keeps original tool results in history"
               let current = (f.store.Session s.id).Value
 
@@ -1893,28 +1918,14 @@ let private compactionFallbackTests =
                       { settings PermissionMode.Ask with
                           directory = "/reader" }
 
-              let! results =
-                  historyCalls
-                      f
-                      reader.id
-                      [ Json.write
-                            {| action = "read"
-                               session_id = sessionText s.id
-                               query = "C:\\WORK" |}
-                        Json.write
-                            {| action = "search"
-                               workdir = s.settings.directory
-                               query = "C:\\WORK" |} ]
+              let sql =
+                  "SELECT m.id, m.body FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid WHERE messages_fts MATCH 'work' AND m.kind = 'result'"
 
-              let text = historyText results[0]
-              Expect.stringStarts text "Showing 1 matching messages of " "read filters pre-compaction history"
-              Expect.stringContains text (messageText old.id) "the result absent from the retry is found"
-              Expect.stringContains text (String('a', 6_000)) "full original output survives compaction"
-
-              Expect.equal
-                  (historyText results[1] |> historyHitIds)
-                  [ sessionText s.id, messageText old.id ]
-                  "cross-Session search finds the result before the stored summary"
+              let! results = historyCalls f reader.id [ sqlCall sql ]
+              let rows = results |> List.exactlyOne |> historyText |> historyRows
+              Expect.equal (rows.GetArrayLength()) 1 "FTS finds the pre-summary result across Sessions"
+              Expect.equal (rows[0].[0].GetString()) (messageText old.id) "stored message ID"
+              Expect.equal (rows[0].[1].GetString() |> nonNull |> Json.read<MessageBody>) old.body "original content"
           }
 
       testCaseTask "summary retries stop after two attempts to reduce context and never retry a started request"
@@ -1948,792 +1959,36 @@ let private compactionFallbackTests =
           } ]
 
 let private historyTests =
-    [ testCaseTask "session history lists Sessions by activity and filters by directory, text, and closed state"
+    [ testCaseTask "history returns one bounded inline SQL result through the host"
       <| fun () ->
           task {
-              let at = DateTimeOffset.UnixEpoch.AddSeconds 10.
-              use f = fixture (fun c -> { c with clock = fun () -> at })
-              let rootSettings = settings PermissionMode.Ask
-
-              let create id parent directory title seconds =
-                  f.store.CreateSession(
-                      { rootSettings with
-                          directory = directory },
-                      parent,
-                      Some title,
-                      at.AddSeconds seconds,
-                      id = SessionId id
-                  )
-                  |> Result.defaultWith failtest
-
-              let caller = create "caller" None "/work" "Main" -1.
-              let child = create "nested" (Some caller.id) "/work/src" "Refactor" 1.
-              let closed = create "closed" None "/work" "Closed conversation" 2.
-              create "outside" None "/workbench" "Outside" 5. |> ignore
-
-              f.store.Append(
-                  child.id,
-                  MessageBody.Input(Source.User, [ Part.Text("Needle\nsecond\t" + String('x', 200)) ]),
-                  at.AddSeconds 3.
-              )
-              |> ignore
-
-              let question = call "waiting" "ask_user" "{}"
-
-              let issued =
-                  f.store.Append(child.id, MessageBody.Assistant(turn "waiting" [ question ]), at.AddSeconds 3.)
-
-              f.store.CreateTask(child.id, question, TaskState.WaitingForAnswer, issued.message.id)
-              |> ignore
-
-              f.host.Close closed.id
-
-              let! results =
-                  historyCalls
-                      f
-                      caller.id
-                      [ """{"action":"list"}"""
-                        """{"action":"list","workdir":".","include_closed":false,"limit":2}"""
-                        """{"action":"list","limit":1}"""
-                        """{"action":"list","query":"NEEDLE"}"""
-                        """{"action":"list","query":"REFACTOR"}"""
-                        """{"action":"list","query":"NESTED"}"""
-                        """{"action":"list","query":"/WORK/SRC"}"""
-                        """{"action":"list","roots_only":true,"since":"1970-01-01T00:00:12Z","until":"1970-01-01T00:00:15Z"}""" ]
-
-              let texts = List.map historyText results
-              let all = texts[0]
-              Expect.stringStarts all "session_id=outside " "creation time sorts an empty Session"
-              Expect.stringContains all "session_id=closed state=Closed" "closed Sessions are included by default"
-              Expect.stringContains all "session_id=caller (current) state=Running" "the caller is marked and running"
-              Expect.stringContains all "workdir=/work/src model=fake mode=Ask" "child settings"
-              Expect.stringContains all "spent=0 unfinished=1" "child task count and spend"
-              Expect.stringContains all "last_activity=1970-01-01T00:00:15" "empty Session uses creation time"
-              Expect.stringContains all ("preview=Needle second " + String('x', 125) + "…") "single-line capped preview"
-
-              let filtered = texts[1]
-
-              Expect.stringStarts
-                  filtered
-                  "session_id=nested parent=caller state=WaitingForUser"
-                  "the child with more recent activity comes first"
-
-              Expect.stringContains filtered "session_id=caller (current)" "the directory itself matches"
-
-              Expect.isFalse
-                  (filtered.Contains("session_id=outside", StringComparison.Ordinal))
-                  "sibling prefix is excluded"
-
-              Expect.isFalse (filtered.Contains("session_id=closed", StringComparison.Ordinal)) "closed filter"
-              Expect.stringStarts texts[2] "session_id=outside " "limit keeps the newest Session"
-              Expect.isFalse (texts[2].Contains("session_id=nested", StringComparison.Ordinal)) "limit is applied"
-
-              Expect.stringContains texts[7] "session_id=outside" "inclusive upper activity bound"
-              Expect.stringContains texts[7] "session_id=closed" "inclusive lower activity bound"
-              Expect.isFalse (texts[7].Contains("session_id=nested", StringComparison.Ordinal)) "roots only"
-              Expect.isFalse (texts[7].Contains("session_id=caller", StringComparison.Ordinal)) "activity interval"
-
-              for matched in texts[3..6] do
-                  Expect.stringStarts matched "session_id=nested " "case-insensitive ID, title, directory, and preview"
-
-                  Expect.isFalse
-                      (matched.Contains("session_id=caller", StringComparison.Ordinal))
-                      "other Sessions are filtered"
-          }
-
-      testCaseTask "session history inspects the current or named Session with state, usage, children, and tasks"
-      <| fun () ->
-          task {
-              let at = DateTimeOffset.UnixEpoch.AddSeconds 10.
-              use f = fixture id
+              use f = fixture (fun c -> { c with inlineChars = 80 })
               let caller = createdIn f (settings PermissionMode.Ask)
-
-              let target =
-                  createdIn
-                      f
-                      { caller.settings with
-                          effort = Some "high" }
-
-              let child = childOf f target
-              let grandchild = childOf f child
-              f.host.Close child.id
-
-              let usage =
-                  { input = 126L
-                    output = 31L
-                    cacheRead = 96L
-                    cacheWrite = 20L }
-
-              f.store.UpdateSession(
-                  target.id,
-                  fun session ->
-                      { session with
-                          title = Some "Research"
-                          spent = usage
-                          budget = Some 500L }
-              )
-              |> ignore
-
-              f.store.UpdateSession(
-                  child.id,
-                  fun session ->
-                      { session with
-                          spent = { Usage.zero with input = 7L } }
-              )
-              |> ignore
-
-              f.store.Append(target.id, MessageBody.Notice "Before the summary", at) |> ignore
-              f.store.Append(target.id, MessageBody.Summary "Continuation", at) |> ignore
-
-              let priorCall = call "prior" "prior" ""
-              let failedCall = call "failed" "failed" ("first\n" + String('z', 200))
-              let runningCall = call "running" "running" "working"
-              let waitingCall = call "waiting" "waiting" "prompt"
-              let lostCall = call "lost" "lost" ""
-              let deniedCall = call "denied" "denied" ""
-
-              let calls =
-                  [ priorCall; failedCall; runningCall; waitingCall; lostCall; deniedCall ]
-
-              let issued =
-                  f.store.Append(target.id, MessageBody.Assistant(turn "working" calls), at)
-
-              let make toolCall state =
-                  f.store.CreateTask(target.id, toolCall, state, issued.message.id)
-
-              let prior = make priorCall TaskState.Pending
-              let failed = make failedCall TaskState.Pending
-              let running = make runningCall TaskState.Pending
-              let waiting = make waitingCall TaskState.WaitingForAnswer
-              let unknown = make lostCall (TaskState.Done(Outcome.Unknown "interrupted"))
-              let denied = make deniedCall (TaskState.Done(Outcome.Denied "blocked"))
-              f.store.SetTaskState(prior.id, TaskState.Done Outcome.Cancelled, at) |> ignore
-              f.store.SetTaskState(running.id, TaskState.Running, at) |> ignore
-              f.store.SetTaskState(failed.id, TaskState.Running, at) |> ignore
-
-              f.store.SetTaskState(failed.id, TaskState.Done(Outcome.Failed "bad\nexit"), at.AddSeconds 2.)
-              |> ignore
-
-              let (FileRef relative) = failed.output
-              let path = Path.Combine(f.store.SessionDirectory target.id, relative)
-              Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
-              File.WriteAllText(path, "tool output")
-
-              let! results =
-                  historyCalls
-                      f
-                      caller.id
-                      [ """{"action":"inspect"}"""
-                        Json.write
-                            {| action = "inspect"
-                               session_id = sessionText target.id |} ]
-
-              let current, inspected =
-                  match List.map historyText results with
-                  | [ current; inspected ] -> current, inspected
-                  | _ -> failtest "Expected two snapshots."
-
-              Expect.stringStarts current ("session_id=" + sessionText caller.id) "the current Session is the default"
-              Expect.stringContains current "state=Running" "the inspection is running in the current Session"
-              Expect.stringStarts inspected ("session_id=" + sessionText target.id) "the requested Session"
-              Expect.stringContains inspected ("root=" + sessionText target.id) "the root ID"
-              Expect.stringContains inspected "title=Research state=WaitingForUser" "derived state and title"
-              Expect.stringContains inspected "model=fake effort=high mode=Ask directory=/work" "binding"
-
-              Expect.stringContains
-                  inspected
-                  "spent=157 budget=500 input=126 output=31 cacheRead=96 cacheWrite=20"
-                  "spend"
-
-              let estimate =
-                  f.host.EstimateContext((f.store.Session target.id).Value, f.store.Path target.id)
-
-              Expect.stringContains
-                  inspected
-                  $"estimated_context=%d{estimate}/200000 stored_messages=3 compaction_summaries=1"
-                  "active context estimate and complete log counts"
-
-              Expect.stringContains
-                  inspected
-                  ("session_id=" + sessionText child.id + " state=Closed spent=7")
-                  "direct child"
-
-              Expect.stringContains inspected ("\n  session_id=" + sessionText child.id) "child depth"
-              Expect.stringContains inspected ("\n    session_id=" + sessionText grandchild.id) "grandchild depth"
-
-              let (TaskId runningId) = running.id
-              let (TaskId waitingId) = waiting.id
-              let (TaskId failedId) = failed.id
-              let (TaskId priorId) = prior.id
-              let (TaskId unknownId) = unknown.id
-              let (TaskId deniedId) = denied.id
-
-              let position (id: string) =
-                  inspected.IndexOf(id, StringComparison.Ordinal)
-
-              let (FileRef waitingOutput) = waiting.output
-
-              Expect.stringContains
-                  inspected
-                  $"task_id=%s{runningId} name=running state=Running started=1970"
-                  "running task"
-
-              Expect.stringContains
-                  inspected
-                  $"task_id=%s{waitingId} name=waiting state=WaitingForAnswer"
-                  "waiting task"
-
-              Expect.stringContains inspected ("output=" + waitingOutput) "missing output uses relative path"
-
-              Expect.stringContains
-                  inspected
-                  $"task_id=%s{failedId} name=failed state=Failed (bad exit) started=1970"
-                  "failure"
-
-              Expect.stringContains inspected "finished=1970-01-01T00:00:12" "finish time"
-
-              Expect.stringContains
-                  inspected
-                  ("arguments=first " + String('z', 153) + "… output=" + path)
-                  "capped args and full path"
-
-              Expect.stringContains
-                  inspected
-                  $"task_id=%s{unknownId} name=lost state=Unknown (interrupted)"
-                  "unknown reason"
-
-              Expect.stringContains inspected $"task_id=%s{deniedId} name=denied state=Denied (blocked)" "denied reason"
-              Expect.isLessThan (position waitingId) (position failedId) "unfinished tasks come first"
-              Expect.isLessThan (position failedId) (position priorId) "newer finished tasks come first"
-          }
-
-      testCaseTask "session history reads a different un-compacted Session by query, exact ID, and page"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Ask)
-              let target = createdIn f caller.settings
-              let at = DateTimeOffset.UnixEpoch
-
-              let append body =
-                  f.store.Append(target.id, body, at).message
-
-              let first =
-                  append (MessageBody.Input(Source.User, [ Part.Text "First line\nsecond line" ]))
-
-              let second =
-                  append (MessageBody.Assistant(turn "Target needle\nunfinished business" []))
-
-              let queued =
-                  f.store.Queue(target.id, MessageBody.Input(Source.User, [ Part.Text "queued NEEDLE" ]), at)
-                  |> Result.defaultWith failtest
-
-              let targetId = sessionText target.id
-              let before = f.store.Observe target.id
-
-              let! results =
-                  historyCalls
-                      f
-                      caller.id
-                      [ Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               limit = 2 |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               offset = 3
-                               limit = 2 |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               query = "NEEDLE" |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               message_id = messageText first.id |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               offset = 100 |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               message_id = messageText queued.message.id |} ]
-
-              let page = historyText results[0]
-              Expect.stringStarts page "1\t### [1] user " "one-based line numbering"
-              Expect.stringEnds page "2\tFirst line\n(More lines follow. Continue with offset 3.)" "continuation offset"
+              let! replies = historyCalls f caller.id [ sqlCall "SELECT printf('%0500000d', 1) AS value" ]
 
               Expect.equal
-                  (historyText results[1])
-                  "3\tsecond line\n4\t\n(More lines follow. Continue with offset 5.)"
-                  "offset counts lines across message boundaries"
-
-              let matching = historyText results[2]
-
-              Expect.stringStarts
-                  matching
-                  "Showing 1 matching messages of 2:\n1\t### [1] assistant "
-                  "queued input excluded"
-
-              Expect.stringContains matching (messageText second.id) "the formatted message keeps its ID"
-              Expect.stringEnds matching "2\tTarget needle\n3\tunfinished business" "a match keeps the whole message"
-
-              let exact = historyText results[3]
-              Expect.stringContains exact (messageText first.id) "exact message selection takes priority"
-              Expect.stringEnds exact "3\tsecond line" "the exact read contains only the requested message"
-              Expect.equal (historyText results[4]) "No lines at that offset." "offset beyond transcript"
-
-              Expect.equal
-                  results[5]
-                  (Outcome.Failed "No message with that ID exists in this Session.")
-                  "queued ID is unavailable"
-
-              Expect.equal (f.store.Observe target.id) before "reading leaves the target Session unchanged"
-          }
-
-      testCaseTask "session history searches attached messages across Sessions by newest arrival"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Ask)
-              let at = DateTimeOffset.UnixEpoch
-
-              let create directory =
-                  createdIn
-                      f
-                      { caller.settings with
-                          directory = directory }
-
-              let target = create "/work/projects/alpha"
-              let peer = create "/work/projects/beta"
-              let closed = create "/work/projects/closed"
-              let outside = create "/work/projects-old"
-
-              let append (session: Session) body time =
-                  f.store.Append(session.id, body, time).message
-
-              append target (MessageBody.Input(Source.User, [ Part.Text "Investigate the connection" ])) at
-              |> ignore
-
-              for index in 1..30 do
-                  append target (MessageBody.Notice $"Observation %d{index}") at |> ignore
-
-              let keyword = "SocketException (13)"
-              let text = "Recovered details\nSocketException (13)\nPending reconnect"
-              let deep = append target (MessageBody.Assistant(turn text [])) (at.AddSeconds 50.)
-
-              let peerMatch =
-                  append peer (MessageBody.Notice(keyword + " from peer")) (at.AddSeconds 40.)
-
-              let newest =
-                  append target (MessageBody.Notice(keyword + " again")) (at.AddSeconds 30.)
-
-              let closedMatch =
-                  append closed (MessageBody.Notice(keyword + " from closed")) (at.AddSeconds 20.)
-
-              let outsideMatch =
-                  append outside (MessageBody.Notice(keyword + " from outside")) (at.AddSeconds 10.)
-
-              f.host.Close closed.id
-
-              f.store.Queue(target.id, MessageBody.Input(Source.User, [ Part.Text(keyword + " queued") ]), at)
-              |> Result.defaultWith failtest
-              |> ignore
-
-              let before = f.store.Observe target.id
-
-              let! results =
-                  historyCalls
-                      f
-                      caller.id
-                      [ """{"action":"search","query":"socketexception (13)"}"""
-                        """{"action":"search","query":"socketexception (13)","workdir":"projects","include_closed":false,"limit":2}"""
-                        """{"action":"search","query":"socketexception (13)","workdir":"projects"}"""
-                        """{"action":"search","query":"socketexception (13)","workdir":"missing"}""" ]
-
-              let pair (message: Message) =
-                  sessionText message.session, messageText message.id
-
-              let globalSearch = historyText results[0]
-              let globalHits = historyHitIds globalSearch
-              Expect.stringStarts globalSearch ($"session_id=%s{sessionText caller.id} (current) ") "current tool call"
-
-              Expect.equal
-                  (List.tail globalHits)
-                  (List.map pair [ outsideMatch; closedMatch; newest; peerMatch; deep ])
-                  "global search uses arrival sequence regardless of timestamps, including closed Sessions"
-
-              let filtered = historyText results[1]
-
-              Expect.equal
-                  (historyHitIds filtered)
-                  (List.map pair [ newest; peerMatch ])
-                  "directory descendants and open Sessions only, up to the requested limit"
-
-              Expect.stringContains filtered "(More matches exist." "the remaining open match is reported"
-
-              let scoped = historyText results[2]
-              let scopedHits = historyHitIds scoped
-
-              Expect.equal
-                  (scopedHits)
-                  (List.map pair [ closedMatch; newest; peerMatch; deep ])
-                  "relative workdir and no queued messages"
-
-              Expect.stringContains scoped "match=" "results include rendered excerpts"
-              Expect.equal (historyText results[3]) "No matching messages found." "empty workdir filter"
-              Expect.equal (f.store.Observe target.id) before "search leaves its target unchanged"
-
-              let foundSession, foundMessage = List.last scopedHits
-
-              let! exact =
-                  historyCalls
-                      f
-                      caller.id
-                      [ Json.write
-                            {| action = "read"
-                               session_id = foundSession
-                               message_id = foundMessage |} ]
-
-              let numbered = exact |> List.exactlyOne |> historyText
-
-              let expected =
-                  (Transcript.formatMessages false (Some deep.id) [ deep ]).Split '\n'
-                  |> Array.mapi (fun index line -> $"%d{index + 1}\t%s{line}")
-                  |> String.concat "\n"
-
-              Expect.equal numbered expected "exact read using search IDs recovers the original multiline message"
-          }
-
-      testCaseTask "session history keeps a huge read inline within the character limit"
-      <| fun () ->
-          task {
-              let huge = String('x', 500_000)
-
-              use f = fixture id
-
-              let caller = createdIn f (settings PermissionMode.Ask)
-              let target = createdIn f caller.settings
-
-              let source =
-                  f.store.Append(
-                      target.id,
-                      MessageBody.Input(Source.User, [ Part.Text(huge + "\nlast line") ]),
-                      DateTimeOffset.UnixEpoch
-                  )
-
-              let! results =
-                  historyCalls
-                      f
-                      caller.id
-                      [ for offset in [ 1; 2; 3 ] ->
-                            Json.write
-                                {| action = "read"
-                                   session_id = sessionText target.id
-                                   message_id = messageText source.message.id
-                                   offset = offset |} ]
-
-              for outcome in results do
-                  match outcome with
-                  | Outcome.Returned [ Part.Text page ] ->
-                      Expect.isLessThanOrEqual page.Length f.config.inlineChars "the page stays bounded"
-                  | other -> failtestf "Expected an inline history page, got %A." other
-
-              match results with
-              | [ Outcome.Returned [ Part.Text first ]
-                  Outcome.Returned [ Part.Text large ]
-                  Outcome.Returned [ Part.Text last ] ] ->
-                  Expect.stringEnds first "(More lines follow. Continue with offset 2.)" "stop at the oversized line"
-                  Expect.equal large.Length f.config.inlineChars "the large page uses the available inline budget"
-                  Expect.stringContains large "… [line truncated to character limit]" "truncate a single line"
-
-                  Expect.stringEnds large "(More lines follow. Continue with offset 3.)" "keep the continuation"
-
-                  Expect.equal last "3\tlast line" "resume after the oversized line"
-
-              | _ -> failtest "Expected three inline pages."
+                  (historyText replies.Head)
+                  """{"columns":["value"],"rows":[],"truncated":true}"""
+                  "oversized first cell"
 
               Expect.isFalse
                   (Directory.Exists(Path.Combine(f.store.SessionDirectory caller.id, "results")))
-                  "the history tool creates no saved result files"
+                  "no saved file"
           }
 
-      testCaseTask "session history uses the configured inline limit for every action"
-      <| fun () ->
-          task {
-              use f = fixture (fun config -> { config with inlineChars = 1_500 })
-              let caller = createdIn f (settings PermissionMode.Ask)
-              let target = createdIn f caller.settings
-              let at = DateTimeOffset.UnixEpoch
-              let huge = "history-needle " + String('x', 50_000)
-
-              let source =
-                  f.store.Append(target.id, MessageBody.Input(Source.User, [ Part.Text(huge + "\nlast line") ]), at)
-
-              for _ in 1..10 do
-                  let child =
-                      f.store.CreateSession(target.settings, Some target.id, Some(String('t', 140)), at)
-                      |> Result.defaultWith failtest
-
-                  f.store.Append(child.id, MessageBody.Notice("history-needle " + String('x', 240)), at)
-                  |> ignore
-
-              let read offset =
-                  Json.write
-                      {| action = "read"
-                         session_id = sessionText target.id
-                         message_id = messageText source.message.id
-                         offset = offset |}
-
-              let! results =
-                  historyCalls
-                      f
-                      caller.id
-                      [ read 1
-                        read 2
-                        read 3
-                        """{"action":"search","query":"history-needle"}"""
-                        """{"action":"list"}"""
-                        Json.write
-                            {| action = "inspect"
-                               session_id = sessionText target.id |} ]
-
-              let pages = List.map historyText results
-
-              for page in pages do
-                  Expect.isLessThanOrEqual page.Length f.config.inlineChars "history text stays within the override"
-
-              Expect.stringEnds pages[0] "(More lines follow. Continue with offset 2.)" "stop before the long line"
-              Expect.stringContains pages[1] "… [line truncated to character limit]" "clip the long line"
-              Expect.stringEnds pages[1] "(More lines follow. Continue with offset 3.)" "continue after the long line"
-              Expect.equal pages[2] "3\tlast line" "resume at the given offset"
-              Expect.stringContains pages[3] "(More matches exist." "search preserves its footer"
-              Expect.stringEnds pages[4] "(Session list truncated to character limit.)" "list preserves its footer"
-
-              Expect.stringEnds
-                  pages[5]
-                  "(Session inspection truncated to character limit.)"
-                  "inspect preserves its footer"
-
-              Expect.isFalse
-                  (Directory.Exists(Path.Combine(f.store.SessionDirectory caller.id, "results")))
-                  "the history tool creates no saved result files"
-          }
-
-      testCaseTask "history reads anchored windows, compact results and the active branch with structured filters"
+      testCaseTask "three history calls in one turn return their own rows"
       <| fun () ->
           task {
               use f = fixture id
               let caller = createdIn f (settings PermissionMode.Ask)
-              let target = childOf f caller
-              let targetId = sessionText target.id
-              let at = DateTimeOffset.UnixEpoch
-              let long = String('a', 320) + "tail"
+              let! replies = historyCalls f caller.id [ for n in 1..3 -> sqlCall $"SELECT %d{n}" ]
 
-              let append second body =
-                  f.store.Append(target.id, body, at.AddSeconds second).message
+              let values =
+                  replies
+                  |> List.map (historyText >> historyRows >> (fun rows -> rows.[0].[0].GetInt32()))
 
-              let first = append 1. (MessageBody.Input(Source.User, [ Part.Text "before" ]))
-
-              let assistant =
-                  append 2. (MessageBody.Assistant(turn "calling" [ call "read" "read" long ]))
-
-              let anchor =
-                  append 3. (MessageBody.Result("read", TaskReply.Finished(Outcome.Failed long)))
-
-              let after = append 4. (MessageBody.Summary "summary")
-              let last = append 5. (MessageBody.Notice "final")
-              let abandoned = append 6. (MessageBody.Notice "abandoned")
-              f.store.MoveHead(target.id, Some last.id)
-              let entries = [ first; assistant; anchor; after; last; abandoned ]
-
-              let window (m: Message) =
-                  Json.write
-                      {| action = "read"
-                         session_id = targetId
-                         message_id = messageText m.id
-                         around = 2 |}
-
-              let! outcomes =
-                  historyCalls
-                      f
-                      caller.id
-                      [ window first
-                        window anchor
-                        window abandoned
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               compact = true |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               compact = false
-                               message_id = messageText anchor.id |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               active_branch_only = true |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               active_branch_only = false |}
-                        Json.write
-                            {| action = "read"
-                               session_id = targetId
-                               kinds = [ "result" ]
-                               errors_only = true
-                               since = "1970-01-01T00:00:03Z"
-                               until = "1970-01-01T00:00:03Z" |}
-                        Json.write
-                            {| action = "search"
-                               query = "tail"
-                               kinds = [ "result" ]
-                               errors_only = true
-                               since = "1970-01-01T01:00:03+01:00"
-                               until = "1970-01-01T00:00:03Z" |}
-                        Json.write
-                            {| action = "search"
-                               query = "tail"
-                               roots_only = true
-                               kinds = [ "result" ]
-                               errors_only = true |} ]
-
-              let texts = List.map historyText outcomes
-
-              let idsIn (text: string) =
-                  entries
-                  |> List.filter (fun entry -> text.Contains(messageText entry.id, StringComparison.Ordinal))
-
-              for index, hit, expected in
-                  [ 0, first, entries[..2]; 1, anchor, entries[..4]; 2, abandoned, entries[3..] ] do
-                  Expect.equal (idsIn texts[index]) expected "exact clamped context"
-
-                  let headers =
-                      texts[index].Split('\n')
-                      |> Array.filter (fun line -> line.Contains("### [", StringComparison.Ordinal))
-
-                  Expect.equal
-                      (headers
-                       |> Array.map (fun header -> header.EndsWith(" (anchor)", StringComparison.Ordinal)))
-                      (expected |> List.map (fun m -> m.id = hit.id) |> Array.ofList)
-                      "only the requested header is marked"
-
-              for m in [ assistant; anchor ] do
-                  Expect.stringContains
-                      texts[3]
-                      ("84 chars omitted; read message_id=" + messageText m.id + " for full content]")
-                      "bounded arguments and outcomes"
-
-              Expect.isFalse (texts[3].Contains(long, StringComparison.Ordinal)) "compact bodies omit the tail"
-              Expect.stringEnds texts[4] long "drill-down returns verbatim output"
-              Expect.equal (idsIn texts[5]) entries[..4] "the branch includes inputs before compaction"
-              Expect.equal (idsIn texts[6]) entries "attached log retains the abandoned message"
-              Expect.equal (idsIn texts[7]) [ anchor ] "read applies message filters"
-              Expect.equal (idsIn texts[8]) [ anchor ] "search applies message filters"
-              Expect.equal texts[9] "No matching messages found." "root filter excludes child results"
-          }
-
-      testCaseTask "session history refuses malformed inputs and missing IDs as tool failures"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Ask)
-
-              let cases =
-                  [ "[]", "JSON object"
-                    "{", "JSON object"
-                    "{}", "'action'"
-                    """{"action":""}""", "'action'"
-                    """{"action":"search"}""", "'query'"
-                    """{"action":"search","query":"needle","session_id":"other"}""", "'session_id'"
-                    """{"action":"read","offset":0}""", "'offset'"
-                    """{"action":"read","offset":9223372036854775808}""", "'offset'"
-                    """{"action":"read","limit":1.5}""", "'limit'"
-                    """{"action":"list","limit":-1}""", "'limit'"
-                    """{"action":"list","include_closed":"true"}""", "'include_closed'"
-                    """{"action":"list","workdir":"\u0000"}""", "'workdir'"
-                    """{"action":"list","query":true}""", "'query'"
-                    """{"action":"list","extra":true}""", "'extra'"
-                    """{"action":"inspect","limit":1}""", "'limit'"
-                    """{"action":"list","limit":1,"limit":2}""", "more than once"
-                    """{"action":"read","message_id":" "}""", "'message_id'"
-                    """{"action":"inspect","session_id":" "}""", "'session_id'"
-                    """{"action":"inspect","session_id":"missing"}""", "No Session with that ID exists."
-                    """{"action":"read","session_id":"missing"}""", "No Session with that ID exists."
-                    """{"action":"read","message_id":"missing"}""", "No message with that ID exists in this Session." ]
-
-              let! results = historyCalls f caller.id (List.map fst cases)
-
-              for (arguments, expected), outcome in List.zip cases results do
-                  match outcome with
-                  | Outcome.Failed reason -> Expect.stringContains reason expected arguments
-                  | other -> failtestf "%s should fail cleanly, got %A." arguments other
+              Expect.equal values [ 1; 2; 3 ] "one result per call in turn order"
           } ]
-
-let private searchStoreTests =
-    [ testCase "message search visits only eligible rows through one extra hit"
-      <| fun () ->
-          use f = fixture id
-          let target = createdIn f (settings PermissionMode.Ask)
-          let other = createdIn f target.settings
-          let at = DateTimeOffset.UnixEpoch
-
-          let append (session: Session) text =
-              f.store.Append(session.id, MessageBody.Notice text, at).message
-
-          append target "hit before limit" |> ignore
-          let extra = append target "hit extra"
-          append target "miss" |> ignore
-          let latest = append target "hit latest"
-          append other "hit outside filter" |> ignore
-
-          f.store.Queue(target.id, MessageBody.Input(Source.User, [ Part.Text "hit queued" ]), at)
-          |> Result.defaultWith failtest
-          |> ignore
-
-          let visited = ResizeArray<MessageId>()
-
-          let tryMatch (message: Message) =
-              visited.Add message.id
-              SessionHistory.tryMatchMessage "hit" message
-
-          let filter =
-              { sessionFilter = fun session -> session.id = target.id
-                query = "hit"
-                kinds = None
-                errorsOnly = false
-                since = None
-                until = None
-                rootsOnly = false
-                includeClosed = true }
-
-          let hits, hasMore = f.store.SearchMessages(filter, tryMatch, 1)
-
-          Expect.sequenceEqual visited [ latest.id; extra.id ] "stop matching immediately after the extra hit"
-          Expect.isTrue hasMore "the extra hit is signaled"
-
-          Expect.equal
-              (hits |> List.map (fun (session, message, _) -> session.id, message.id))
-              [ target.id, latest.id ]
-              "return only the requested number of hits"
-
-          visited.Clear()
-
-          Expect.equal
-              (f.store.SearchMessages(
-                  { filter with
-                      sessionFilter = fun _ -> false },
-                  tryMatch,
-                  1
-              ))
-              ([], false)
-              "no eligible Session"
-
-          Expect.equal (f.store.SearchMessages(filter, tryMatch, 0)) ([], false) "nonpositive limit"
-          Expect.isEmpty visited "neither empty search visits messages" ]
 
 let private hookTests =
     [ testCaseTask "Stop hooks pause completion up to three times and a tool turn resets the count"
@@ -2766,6 +2021,61 @@ let private hookTests =
                   "each block feeds another request until the cap"
 
               Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the fourth natural turn ends"
+          }
+
+      testCaseTask "incomplete call-free root turns retain partial text without invoking Stop hooks"
+      <| fun () ->
+          task {
+              for stop, reason in
+                  [ StopReason.OutputLimit, "output limit"
+                    StopReason.ContextLimit, "context limit"
+                    StopReason.Other "content_filter", "content_filter" ] do
+                  let mutable hooks = 0
+
+                  use f =
+                      fixture (fun config ->
+                          { config with
+                              stop =
+                                  fun _ _ _ ->
+                                      hooks <- hooks + 1
+                                      Task.FromResult(Ok()) })
+
+                  let session = createdIn f (settings PermissionMode.Ask)
+
+                  f.model.Reply(fun _ ->
+                      { turn "partial answer" [] with
+                          stop = stop })
+
+                  send f session.id "work"
+                  do! settle f
+                  Expect.equal hooks 0 "incomplete turns do not run Stop hooks"
+                  Expect.equal (f.host.State session.id) (Some SessionState.Idle) "the step ends cleanly"
+                  let bodies = f.Bodies session.id
+
+                  Expect.isTrue
+                      (bodies
+                       |> List.exists (function
+                           | MessageBody.Assistant turn -> Loop.textOf turn.parts = "partial answer"
+                           | _ -> false))
+                      "partial assistant turn stays stored"
+
+                  match List.last bodies with
+                  | MessageBody.Notice text -> Expect.stringContains text reason "visible incomplete-stop reason"
+                  | other -> failtestf "Expected incomplete notice, got %A" other
+
+                  match
+                      Loop.childOutcome (
+                          Some(
+                              MessageBody.Assistant
+                                  { turn "partial answer" [] with
+                                      stop = stop }
+                          )
+                      )
+                  with
+                  | Outcome.Failed text ->
+                      Expect.stringContains text reason "child fails with the stop reason"
+                      Expect.stringContains text "partial answer" "child keeps useful partial text"
+                  | outcome -> failtestf "Expected failed child outcome, got %A" outcome
           }
 
       testCaseTask "a user message queued during a Stop hook resets the block count for its turn"
@@ -3076,7 +2386,7 @@ let private lifecycleRegressions =
               send f s.id "ask"
               do! settle f
 
-              f.host.SendContext(s.id, [ Part.Text "queued context" ])
+              f.host.SendContext(s.id, Source.Harness "user-shell", [ Part.Text "queued context" ])
               |> Result.defaultWith failtest
               |> ignore
 
@@ -3115,7 +2425,11 @@ let private lifecycleRegressions =
                                   return Outcome.Cancelled
                               })
 
-                      { c with tools = [ adapter ] })
+                      { c with
+                          toolSnapshot =
+                              fun () ->
+                                  { c.toolSnapshot () with
+                                      tools = [ adapter ] } })
 
               let s = createdIn f (settings PermissionMode.Ask)
 
@@ -3153,20 +2467,23 @@ let private lifecycleRegressions =
                                   returned "unexpected")
 
                           { c with
-                              tools =
-                                  [ { probe with
-                                        target =
-                                            fun scope args ->
-                                                if boundary = "target" then
-                                                    fail boundary
+                              toolSnapshot =
+                                  fun () ->
+                                      { c.toolSnapshot () with
+                                          tools =
+                                              [ { probe with
+                                                    target =
+                                                        fun scope args ->
+                                                            if boundary = "target" then
+                                                                fail boundary
 
-                                                probe.target scope args
-                                        inlineWait =
-                                            fun args ->
-                                                if boundary = "inlineWait" then
-                                                    fail boundary
+                                                            probe.target scope args
+                                                    inlineWait =
+                                                        fun args ->
+                                                            if boundary = "inlineWait" then
+                                                                fail boundary
 
-                                                probe.inlineWait args } ]
+                                                            probe.inlineWait args } ] }
                               permissionScope =
                                   fun scope ->
                                       if boundary = "scope" && Interlocked.Increment(&scopes) = 2 then
@@ -3245,7 +2562,14 @@ let private lifecycleRegressions =
 
                               Ok(Target.Path "/work/file") }
 
-              use f = fixture (fun c -> { c with tools = [ adapter ] })
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot =
+                              fun () ->
+                                  { c.toolSnapshot () with
+                                      tools = [ adapter ] } })
+
               let s = createdIn f (settings PermissionMode.Ask)
 
               f.model.Reply(fun _ ->
@@ -3286,7 +2610,10 @@ let private lifecycleRegressions =
                           tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "worked")
 
                       { c with
-                          tools = [ adapter ]
+                          toolSnapshot =
+                              fun () ->
+                                  { c.toolSnapshot () with
+                                      tools = [ adapter ] }
                           publish =
                               fun event ->
                                   match event with
@@ -3418,7 +2745,14 @@ let private lifecycleRegressions =
                                       )
                               } }
 
-              use f = fixture (fun c -> { c with tools = [ adapter ] })
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot =
+                              fun () ->
+                                  { c.toolSnapshot () with
+                                      tools = [ adapter ] } })
+
               let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "" [ call "images" "probe" "{}" ])
               f.model.Reply(fun _ -> turn "done" [])
@@ -3459,7 +2793,14 @@ let private lifecycleRegressions =
                           return Outcome.Cancelled
                       })
 
-              use f = fixture (fun c -> { c with tools = [ adapter ] })
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot =
+                              fun () ->
+                                  { c.toolSnapshot () with
+                                      tools = [ adapter ] } })
+
               let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "" [ call "closing" "probe" "{}" ])
               send f s.id "go"
@@ -3486,7 +2827,7 @@ let private lifecycleRegressions =
                   "the paired result is published"
 
               Expect.isError
-                  (f.host.SendContext(s.id, [ Part.Text "late" ]))
+                  (f.host.SendContext(s.id, Source.Harness "user-shell", [ Part.Text "late" ]))
                   "a closed Session rejects context-only input"
           }
 
@@ -3516,7 +2857,8 @@ let private lifecycleRegressions =
 
               try
                   let accepted =
-                      Task.Run(fun () -> f.host.SendContext(other.id, [ Part.Text "other context" ]))
+                      Task.Run(fun () ->
+                          f.host.SendContext(other.id, Source.Harness "user-shell", [ Part.Text "other context" ]))
 
                   let! result = accepted.WaitAsync(TimeSpan.FromSeconds 2.)
                   Expect.isOk result "admission is independent of instruction I/O"
@@ -3544,7 +2886,14 @@ let private yieldTests =
         [ testCaseTask "successful tools commit a paired result and release isolated input before the next turn"
           <| fun () ->
               task {
-                  use f = fixture (fun c -> { c with tools = [ park ] })
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              toolSnapshot =
+                                  fun () ->
+                                      { c.toolSnapshot () with
+                                          tools = [ park ] } })
+
                   let s = createdIn f (settings PermissionMode.Ask)
 
                   f.model.Reply(fun _ ->
@@ -3595,7 +2944,14 @@ let private yieldTests =
           testCaseTask "inputs queued before the first step do not rerun a yielded turn"
           <| fun () ->
               task {
-                  use f = fixture (fun c -> { c with tools = [ park ] })
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              toolSnapshot =
+                                  fun () ->
+                                      { c.toolSnapshot () with
+                                          tools = [ park ] } })
+
                   let s = createdIn f (settings PermissionMode.Ask)
                   f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
 
@@ -3626,7 +2982,15 @@ let private yieldTests =
           <| fun () ->
               task {
                   let read = tool "slow" ToolKind.Read within (fun _ _ -> returned "read")
-                  use f = fixture (fun c -> { c with tools = [ read; park ] })
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              toolSnapshot =
+                                  fun () ->
+                                      { c.toolSnapshot () with
+                                          tools = [ read; park ] } })
+
                   let s = createdIn f (settings PermissionMode.Ask)
 
                   f.model.ReplyAsync(fun _ token ->
@@ -3674,7 +3038,14 @@ let private yieldTests =
                                       return Outcome.Returned [ Part.Text "posted" ]
                                   } }
 
-                  use f = fixture (fun c -> { c with tools = [ park ] })
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              toolSnapshot =
+                                  fun () ->
+                                      { c.toolSnapshot () with
+                                          tools = [ park ] } })
+
                   let s = createdIn f (settings PermissionMode.Ask)
                   f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
                   f.model.Reply(fun _ -> turn "finished" [])
@@ -3705,7 +3076,10 @@ let private yieldTests =
                               let deny = if denied then [ { tool = "slow"; pattern = None } ] else []
 
                               { c with
-                                  tools = [ park; failed ]
+                                  toolSnapshot =
+                                      fun () ->
+                                          { c.toolSnapshot () with
+                                              tools = [ park; failed ] }
                                   rules = fun () -> { Permissions.empty with deny = deny } })
 
                       let s = createdIn f (settings PermissionMode.Ask)
@@ -3730,7 +3104,14 @@ let private yieldTests =
           testCaseTask "a permission suspension resumes with both results despite a sibling's yield"
           <| fun () ->
               task {
-                  use f = fixture (fun c -> { c with tools = [ park; run ] })
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              toolSnapshot =
+                                  fun () ->
+                                      { c.toolSnapshot () with
+                                          tools = [ park; run ] } })
+
                   let s = createdIn f (settings PermissionMode.Ask)
                   f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; call "approval" "run" "external" ])
                   f.model.Reply(fun _ -> turn "resumed" [])
@@ -3771,7 +3152,7 @@ let private retirementTests =
                               do! release.Task.WaitAsync cancellation
                               return Outcome.Returned [ Part.Text "retired adapter finished" ]
                           }) with
-                        source = ToolAdapter.mcpSource "fixture" }
+                        source = ToolSource.External("fixture", "MCP (fixture)") }
 
                 let mutable catalog =
                     { tools = [ adapter ]
@@ -3782,7 +3163,7 @@ let private retirementTests =
                 use f =
                     fixture (fun config ->
                         { config with
-                            toolSnapshot = Some(fun () -> catalog) })
+                            toolSnapshot = fun () -> catalog })
 
                 let mode =
                     if waiting then
@@ -3842,11 +3223,177 @@ let tests =
           testList "tool retirement/integration" [ retirementTests ]
           testList "compaction/e2e" compactionFallbackTests
           testList "session history/e2e" historyTests
-          testList "session history/integration" searchStoreTests
           yieldTests
           testList
               "unit"
-              [ testCaseTask "a background shell returns a handle before later batches and notifies on completion"
+              [ testCase "host disposal is idempotent"
+                <| fun () ->
+                    use f = fixture id
+                    (f.host :> IDisposable).Dispose()
+                    (f.host :> IDisposable).Dispose()
+
+                testCaseTask "permission persistence leaves other Sessions responsive and fences closure"
+                <| fun () ->
+                    task {
+                        for interrupt in [ false; true ] do
+                            use f = fixture id
+                            let session = createdIn f (settings PermissionMode.Ask)
+                            f.model.Reply(fun _ -> turn "permission" [ call "permission" "run" "make" ])
+                            send f session.id "run"
+                            do! settle f
+                            let prompt = f.store.Tasks session.id |> List.exactlyOne
+
+                            let entered =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            use release = new ManualResetEventSlim()
+
+                            let answering =
+                                Task.Run(fun () ->
+                                    f.host.Answer(
+                                        prompt.id,
+                                        true,
+                                        beforeApprove =
+                                            (fun () ->
+                                                entered.SetResult()
+
+                                                if not (release.Wait within) then
+                                                    failtest "persistence was not released"
+
+                                                Error "save failed")
+                                    ))
+
+                            let mutable closing: Task option = None
+
+                            try
+                                do! entered.Task.WaitAsync within
+                                let other = Task.Run(fun () -> f.host.CreateSession(settings PermissionMode.Ask))
+                                let! created = other.WaitAsync(TimeSpan.FromSeconds 2.)
+                                Expect.isOk created "another Session does not wait for disk I/O"
+
+                                let started =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                let close =
+                                    Task.Run(fun () ->
+                                        started.SetResult()
+
+                                        if interrupt then
+                                            f.host.Interrupt session.id
+                                        else
+                                            f.host.Close session.id)
+
+                                closing <- Some close
+                                do! started.Task.WaitAsync within
+                                do! Task.Delay 50
+                                Expect.isFalse close.IsCompleted "closure cannot invalidate the permission during save"
+
+                                Expect.equal
+                                    (f.store.Task prompt.id).Value.state
+                                    prompt.state
+                                    "failed persistence has not approved the task"
+                            finally
+                                release.Set()
+
+                            let! answered = answering.WaitAsync within
+                            Expect.equal answered (Error "save failed") "the failure stays an expected refusal"
+
+                            for close in Option.toList closing do
+                                do! close.WaitAsync within
+                    }
+
+                testCaseTask "admission failure cannot invalidate a permission while its rules are saving"
+                <| fun () ->
+                    task {
+                        let targetEntered =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let saving =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use failTarget = new ManualResetEventSlim()
+                        use finishSave = new ManualResetEventSlim()
+
+                        let broken =
+                            { tool "broken" ToolKind.Read TimeSpan.Zero (fun _ _ -> failtest "broken tool cannot run") with
+                                target =
+                                    fun _ _ ->
+                                        targetEntered.SetResult()
+
+                                        if not (failTarget.Wait within) then
+                                            failtest "target was not released"
+
+                                        invalidOp "broken target" }
+
+                        use f =
+                            fixture (fun config ->
+                                { config with
+                                    toolSnapshot =
+                                        fun () ->
+                                            { config.toolSnapshot () with
+                                                tools = (config.toolSnapshot ()).tools @ [ broken ] } })
+
+                        let selected = settings PermissionMode.Ask
+
+                        let session =
+                            createdIn
+                                f
+                                { selected with
+                                    tools = selected.tools.Add "broken" }
+
+                        f.model.Reply(fun _ ->
+                            turn "admit" [ call "permission" "run" "make"; call "broken" "broken" "{}" ])
+
+                        send f session.id "start"
+                        do! targetEntered.Task.WaitAsync within
+                        let prompt = f.store.Tasks session.id |> List.exactlyOne
+
+                        let answering =
+                            Task.Run(fun () ->
+                                f.host.Answer(
+                                    prompt.id,
+                                    true,
+                                    beforeApprove =
+                                        (fun () ->
+                                            saving.SetResult()
+
+                                            if not (finishSave.Wait within) then
+                                                failtest "save was not released"
+
+                                            Error "save failed")
+                                ))
+
+                        try
+                            do! saving.Task.WaitAsync within
+                            failTarget.Set()
+                            do! Task.Delay 50
+
+                            let! other =
+                                Task.Run(fun () -> f.host.CreateSession selected).WaitAsync(TimeSpan.FromSeconds 2.)
+
+                            Expect.isOk
+                                other
+                                "admission cleanup does not hold the scheduling gate while waiting for persistence"
+
+                            Expect.equal
+                                (f.store.Task prompt.id).Value.state
+                                prompt.state
+                                "the permission stays valid through persistence"
+                        finally
+                            failTarget.Set()
+                            finishSave.Set()
+
+                        let! answered = answering.WaitAsync within
+                        Expect.equal answered (Error "save failed") "persistence failure is returned"
+                        do! settle f
+
+                        Expect.equal
+                            (f.store.Task prompt.id).Value.state
+                            (TaskState.Done Outcome.Cancelled)
+                            "cleanup cancels the uncommitted prompt after persistence finishes"
+                    }
+
+                testCaseTask "a background shell returns a handle before later batches and notifies on completion"
                 <| fun () ->
                     task {
                         let entered =
@@ -3876,7 +3423,10 @@ let tests =
                         use f =
                             fixture (fun config ->
                                 { config with
-                                    tools = [ shell; follow ] })
+                                    toolSnapshot =
+                                        fun () ->
+                                            { config.toolSnapshot () with
+                                                tools = [ shell; follow ] } })
 
                         let session =
                             createdIn
@@ -3953,7 +3503,10 @@ let tests =
                         use f =
                             fixture (fun config ->
                                 { config with
-                                    tools = edit :: config.tools })
+                                    toolSnapshot =
+                                        fun () ->
+                                            { config.toolSnapshot () with
+                                                tools = edit :: (config.toolSnapshot ()).tools } })
 
                         let s =
                             createdIn
@@ -4433,6 +3986,53 @@ let tests =
                         Expect.isNone (f.host.State(SessionId "missing")) "unknown Session"
                     }
 
+                testCaseTask "compaction keeps summaries and usage scoped to each Session"
+                <| fun () ->
+                    task {
+                        use f = fixture id
+                        let first = createdIn f (settings PermissionMode.Ask)
+                        let second = createdIn f (settings PermissionMode.Ask)
+
+                        for session, text in [ first, "first"; second, "second" ] do
+                            f.model.Reply(fun _ -> turn (text + " answer") [])
+                            send f session.id (text + " question")
+                            do! settle f
+
+                        let initialSpend = (f.store.Session second.id).Value.spent
+                        f.model.Reply(fun _ -> turn "first summary" [])
+                        Expect.isOk (f.host.Compact first.id) "first compaction starts"
+                        do! settle f
+
+                        Expect.equal
+                            (f.store.Session second.id).Value.spent
+                            initialSpend
+                            "another Session is not charged"
+
+                        Expect.equal (f.Bodies second.id).Length 2 "another Session keeps its full path"
+                        let firstPath = f.Bodies first.id
+                        let firstSpend = (f.store.Session first.id).Value.spent
+                        f.model.Reply(fun _ -> turn "second summary" [])
+                        Expect.isOk (f.host.Compact second.id) "second compaction starts"
+                        do! settle f
+                        Expect.equal (f.Bodies first.id) firstPath "the first summary remains untouched"
+
+                        Expect.equal
+                            (f.store.Session first.id).Value.spent
+                            firstSpend
+                            "the first Session is not charged twice"
+
+                        Expect.equal
+                            (f.store.Session second.id).Value.spent
+                            (Usage.add initialSpend (turn "" []).usage)
+                            "summary usage charges its owner"
+
+                        Expect.equal
+                            (f.Bodies second.id)
+                            [ summaryWithHistory
+                                  "second summary\n\nNewest completed exchange:\nUser: second question\nAssistant: second answer" ]
+                            "the summary retains only its own exchange"
+                    }
+
                 testCaseTask "explicit compaction summarizes the path and refuses while busy"
                 <| fun () ->
                     task {
@@ -4481,7 +4081,14 @@ let tests =
                                   "the summary\n\nNewest completed exchange:\nUser: question\nAssistant: answer" ]
                             "the active path starts at the summary"
 
-                        Expect.equal (f.store.Messages s.id).Count 4 "earlier messages are kept"
+                        Expect.equal
+                            ((f.store.Log s.id
+                              |> List.filter (fun stored -> not stored.queued)
+                              |> List.map (fun stored -> stored.message.id, stored.message)
+                              |> Map.ofList))
+                                .Count
+                            4
+                            "earlier messages are kept"
 
                         f.model.Reply(fun _ -> turn "new summary" [])
                         Expect.isOk (f.host.Compact s.id) "the summary can be compacted again"
@@ -4796,7 +4403,11 @@ let tests =
                             [ summary; MessageBody.Input(Source.User, [ Part.Text "next question" ]) ]
                             "context restarts at the summary with the pending request"
 
-                        let records = f.store.Messages s.id
+                        let records =
+                            (f.store.Log s.id
+                             |> List.filter (fun stored -> not stored.queued)
+                             |> List.map (fun stored -> stored.message.id, stored.message)
+                             |> Map.ofList)
 
                         let history =
                             (f.store.Session s.id).Value.head
@@ -4850,8 +4461,11 @@ let tests =
                         use f =
                             fixture (fun config ->
                                 { config with
-                                    tools = [ adapter ]
-                                    childTools = [ adapter ]
+                                    toolSnapshot =
+                                        fun () ->
+                                            { config.toolSnapshot () with
+                                                tools = [ adapter ]
+                                                childTools = [ adapter ] }
                                     onSessionCleared = cleared.Enqueue })
 
                         let root = createdIn f (settings PermissionMode.Ask)
@@ -4898,16 +4512,22 @@ let tests =
                     use f = fixture id
 
                     let expected =
-                        f.config.tools
+                        (f.config.toolSnapshot ()).tools
                         |> List.filter (fun tool -> tool.kind = ToolKind.Read)
                         |> List.map _.spec.name
 
-                    Expect.equal (f.config.planTools |> List.map _.spec.name) expected "defaults select only Read tools"
+                    Expect.equal
+                        ((f.config.toolSnapshot ()).planTools |> List.map _.spec.name)
+                        expected
+                        "defaults select only Read tools"
 
                     let catalog =
                         ToolCatalog(
                             { f.config with
-                                planTools = f.config.tools }
+                                toolSnapshot =
+                                    fun () ->
+                                        { f.config.toolSnapshot () with
+                                            planTools = (f.config.toolSnapshot ()).tools } }
                         )
 
                     let root = createdIn f (settings PermissionMode.Plan)
@@ -5086,8 +4706,11 @@ let tests =
                                 { config with
                                     model = fun _ -> model
                                     maxTasks = 2
-                                    tools = [ leaf ]
-                                    childTools = [ leaf ] })
+                                    toolSnapshot =
+                                        fun () ->
+                                            { config.toolSnapshot () with
+                                                tools = [ leaf ]
+                                                childTools = [ leaf ] } })
 
                         let root = createdIn f (settings PermissionMode.Ask)
                         let startedAt, _, _, capacity = f.host.RuntimeMetrics()
@@ -5476,7 +5099,10 @@ let tests =
                             fixture (fun c ->
                                 { c with
                                     maxTasks = 1
-                                    tools = [ observed ] })
+                                    toolSnapshot =
+                                        fun () ->
+                                            { c.toolSnapshot () with
+                                                tools = [ observed ] } })
 
                         let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "running" [ call "first" "probe" "hold slot" ])
@@ -5495,11 +5121,43 @@ let tests =
                         let pending = f.store.Tasks s.id |> List.find (fun task -> task.callId = "second")
                         Expect.equal pending.state TaskState.Pending "the only slot is occupied"
 
+                        let abandoned = childOf f s
+
+                        f.store.QueueFromAgent(
+                            abandoned.id,
+                            pending.turn,
+                            s.id,
+                            "abandoned child",
+                            DateTimeOffset.UtcNow
+                        )
+                        |> ignore
+
+                        f.store.AttachQueued abandoned.id |> ignore
+                        let mutable deletion: Task<Result<SessionId list, DeleteSessionError>> option = None
+
                         let rewinding = Task.Run(fun () -> f.host.Rewind(s.id, None))
 
                         try
                             do! cancelling.Task.WaitAsync within
                             Expect.isNone (f.store.Session s.id).Value.head "rewind already moved the head"
+
+                            let deleting =
+                                Task.Run<Result<SessionId list, DeleteSessionError>>(
+                                    Func<Task<Result<SessionId list, DeleteSessionError>>>(fun () ->
+                                        f.host.Delete(abandoned.id, false))
+                                )
+
+                            deletion <- Some deleting
+                            do! Task.Delay 100
+
+                            Expect.isFalse
+                                deleting.IsCompleted
+                                "Delete waits until rewind finishes stopping closed children"
+
+                            Expect.isSome
+                                (f.store.Session abandoned.id)
+                                "closed child rows remain available to stopClosed"
+
                             releaseSlot.SetResult()
 
                             do!
@@ -5524,8 +5182,130 @@ let tests =
 
                         let! rewound = rewinding.WaitAsync within
                         Expect.isOk rewound "rewind succeeds"
+
+                        for deleting in Option.toList deletion do
+                            let! deleted = deleting.WaitAsync within
+                            Expect.isOk deleted "deletion resumes after stopClosed"
+
                         do! settle f
                         Expect.isFalse committedObservation "the abandoned running tool cannot restore an observation"
+                    }
+
+                testCaseTask "disabling host commands while an approval waits prevents adapter dispatch"
+                <| fun () ->
+                    task {
+                        let mutable enabled = true
+
+                        let shell =
+                            { tool "run" ToolKind.Shell TimeSpan.Zero (fun _ _ -> failtest "disabled adapter ran") with
+                                target = fun _ args -> Ok(Target.Command(CommandScope.Unsandboxed, args)) }
+
+                        use f =
+                            fixture (fun config ->
+                                { config with
+                                    toolSnapshot =
+                                        fun () ->
+                                            { config.toolSnapshot () with
+                                                tools = [ shell ] }
+                                    allowUnsandboxed = fun () -> enabled })
+
+                        let root = createdIn f (settings PermissionMode.Ask)
+                        f.model.Reply(fun _ -> turn "review" [ call "pending" "run" "pwd" ])
+                        f.model.Reply(fun _ -> turn "done" [])
+                        send f root.id "inspect the working directory"
+                        do! settle f
+                        let prompt = f.store.Tasks root.id |> List.exactlyOne
+
+                        Expect.equal
+                            prompt.state
+                            (TaskState.WaitingForPermission root.settings.directory)
+                            "waiting for an answer"
+
+                        enabled <- false
+                        Expect.isOk (f.host.Answer(prompt.id, true)) "approval wakes waiting work"
+                        do! settle f
+
+                        Expect.equal
+                            (f.store.Task prompt.id).Value.state
+                            (TaskState.Done(Outcome.Denied HostTools.hostScopeDisabledReason))
+                            "current policy applies before dispatch"
+
+                        let classifier: Classifier =
+                            fun _ _ -> failtest "disabled commands must not be classified"
+
+                        for mode in
+                            [ PermissionMode.Ask
+                              PermissionMode.Auto
+                              PermissionMode.Plan
+                              PermissionMode.Bypass ] do
+                            let current =
+                                { root with
+                                    settings = { root.settings with mode = mode } }
+
+                            let! decision, usage, _ =
+                                HostTools.decide
+                                    f.store
+                                    f.config
+                                    (Some classifier)
+                                    (fun () -> 0)
+                                    current
+                                    (call "new" "run" "pwd")
+                                    (Some(ToolKind.Shell, Some shell))
+                                    CancellationToken.None
+
+                            Expect.equal
+                                decision
+                                (Decision.Deny HostTools.hostScopeDisabledReason)
+                                "disabled even before admission"
+
+                            Expect.isNone usage "no classifier call"
+                    }
+
+                testCaseTask "a child refuses privileged command targets before classification in every mode"
+                <| fun () ->
+                    task {
+                        use f = fixture id
+                        let parent = createdIn f (settings PermissionMode.Ask)
+                        let child = childOf f parent
+
+                        let classifier: Classifier =
+                            fun _ _ -> failtest "child targets must be refused immediately"
+
+                        let call = call "a" "run" "pwd"
+
+                        for mode in
+                            [ PermissionMode.Plan
+                              PermissionMode.Ask
+                              PermissionMode.Auto
+                              PermissionMode.Bypass ] do
+                            for writable in [ false; true ] do
+                                let child =
+                                    { child with
+                                        lineage = SessionLineage.Child(parent.id, parent.id, writable)
+                                        settings = { child.settings with mode = mode } }
+
+                                for scope in [ CommandScope.NetworkSandbox; CommandScope.Unsandboxed ] do
+                                    let shell =
+                                        { tool "run" ToolKind.Shell TimeSpan.Zero (fun _ _ ->
+                                              failtest "child cannot run") with
+                                            target = fun _ arguments -> Ok(Target.Command(scope, arguments)) }
+
+                                    let! decision, usage, _ =
+                                        HostTools.decide
+                                            f.store
+                                            f.config
+                                            (Some classifier)
+                                            (fun () -> 1)
+                                            child
+                                            call
+                                            (Some(ToolKind.Shell, Some shell))
+                                            CancellationToken.None
+
+                                    match decision with
+                                    | Decision.Deny _ -> ()
+                                    | other -> failtestf "unexpected %A for %A in %A" other scope mode
+
+                                    Expect.isNone usage "no classifier usage"
                     }
 
                 testCaseTask "Auto mode asks for oversized arguments or commands without invoking the classifier"
@@ -5540,13 +5320,22 @@ let tests =
                             { tool "run" ToolKind.External TimeSpan.Zero (fun _ _ ->
                                   failtest "oversized actions require approval") with
                                 target =
-                                    fun _ arguments -> Ok(Target.Command(if arguments = "short" then long else "short")) }
+                                    fun _ arguments ->
+                                        Ok(
+                                            Target.Command(
+                                                CommandScope.OfflineSandbox,
+                                                if arguments = "short" then long else "short"
+                                            )
+                                        ) }
 
                         use f =
                             fixture (fun c ->
                                 { c with
                                     classifier = Some classifier
-                                    tools = [ run ] })
+                                    toolSnapshot =
+                                        fun () ->
+                                            { c.toolSnapshot () with
+                                                tools = [ run ] } })
 
                         let s = createdIn f (settings PermissionMode.Auto)
                         f.model.Reply(fun _ -> turn "oversized" [ call "a" "run" long; call "b" "run" "short" ])
@@ -5568,7 +5357,7 @@ let tests =
                                   subject =
                                     { kind = ToolKind.External
                                       tool = "run"
-                                      target = Target.Command "short" } }
+                                      target = Target.Command(CommandScope.OfflineSandbox, "short") } }
                                 CancellationToken.None
 
                         Expect.equal rejected (Error "The action is too large for automatic classification.") "refusal"
@@ -5623,10 +5412,95 @@ let tests =
                                   subject =
                                     { kind = ToolKind.External
                                       tool = "shell"
-                                      target = Target.NetworkCommand requestCommand } }
+                                      target = Target.Command(CommandScope.NetworkSandbox, requestCommand) } }
                                 CancellationToken.None
 
                         Expect.equal answer (Ok(Verdict.Allow, (turn "ALLOW" []).usage)) "classifier verdict and usage"
+                    }
+
+                testCaseTask
+                    "host-scope classification requires a complete exact verdict and warns in trusted instructions"
+                <| fun () ->
+                    task {
+                        let request =
+                            { settings = settings PermissionMode.Auto
+                              userMessages = [ "Inspect the project" ]
+                              call =
+                                call "a" "shell" """{"command":"pwd","description":"model-authored justification"}"""
+                              subject =
+                                { kind = ToolKind.Shell
+                                  tool = "shell"
+                                  target = Target.Command(CommandScope.Unsandboxed, "pwd") } }
+
+                        let allow = turn "ALLOW" []
+
+                        for reply, expected in
+                            [ allow, Verdict.Allow
+                              turn " ALLOW" [], Verdict.Block
+                              turn "ALLOW\n" [], Verdict.Block
+                              turn "BLOCK: inspect manually" [], Verdict.Block
+                              turn "ALLOW" [ call "extra" "shell" "{}" ], Verdict.Block
+                              { allow with
+                                  stop = StopReason.OutputLimit },
+                              Verdict.Block
+                              { allow with
+                                  parts = [ Part.Text "ALLOW"; Part.Saved(FileRef "extra", "another part") ] },
+                              Verdict.Block ] do
+                            let model _ =
+                                { stream =
+                                    fun review _ _ ->
+                                        Expect.isTrue
+                                            (review.instructions.StartsWith(
+                                                "This command runs as the backend OS user outside the sandbox. It can use the host network, modify files outside the workspace, and access Galatea credentials and host.sock.",
+                                                StringComparison.Ordinal
+                                            ))
+                                            "trusted warning precedes all action text"
+
+                                        Expect.stringContains
+                                            review.instructions
+                                            "both the action and running it outside the sandbox"
+                                            "host scope needs user justification"
+
+                                        Expect.isFalse
+                                            (review.instructions.Contains "model-authored justification")
+                                            "tool arguments stay outside instructions"
+
+                                        Task.FromResult(Ok reply) }
+
+                            let! verdict = AutoClassifier.ofModel model request CancellationToken.None
+                            Expect.equal verdict (Ok(expected, reply.usage)) "verdict"
+                    }
+
+                testCaseTask "all classifier scopes block truncated and tool-bearing ALLOW replies"
+                <| fun () ->
+                    task {
+                        for target in
+                            [ Target.Command(CommandScope.NetworkSandbox, "curl example.test")
+                              Target.Path "/outside/file"
+                              Target.Url "https://example.test" ] do
+                            for reply in
+                                [ { turn "ALLOW" [] with
+                                      stop = StopReason.OutputLimit }
+                                  { turn "ALLOW" [ call "extra" "probe" "{}" ] with
+                                      stop = StopReason.Natural } ] do
+                                let request =
+                                    { settings = settings PermissionMode.Auto
+                                      userMessages = [ "inspect" ]
+                                      call = call "review" "probe" "{}"
+                                      subject =
+                                        { kind = ToolKind.Read
+                                          tool = "probe"
+                                          target = target } }
+
+                                let model _ =
+                                    { stream = fun _ _ _ -> Task.FromResult(Ok reply) }
+
+                                let! verdict = AutoClassifier.ofModel model request CancellationToken.None
+
+                                Expect.equal
+                                    verdict
+                                    (Ok(Verdict.Block, reply.usage))
+                                    "malformed ALLOW falls back to user approval"
                     }
 
                 testCaseTask "a denied ask_user never opens a question"

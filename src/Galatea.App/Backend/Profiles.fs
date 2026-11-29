@@ -139,16 +139,13 @@ module internal Profiles =
         |> String.concat "\n"
 
     let private guard io =
-        try
-            io ()
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> Error "Profile is unavailable."
-        | :? IOException as failure -> Error failure.Message
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
-        | :? InvalidDataException as failure -> Error failure.Message
-        | :? DecoderFallbackException as failure -> Error failure.Message
-        | :? NotSupportedException as failure -> Error failure.Message
+        BoundedIO.tryFile io
+        |> Result.mapError (fun failure ->
+            if BoundedIO.isMissing failure then
+                "Profile is unavailable."
+            else
+                failure.Message)
+        |> Result.bind id
 
     let private attributes (path: string) =
         try

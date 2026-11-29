@@ -39,7 +39,7 @@ module internal SocketInput =
             new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
         let shutdown = new CancellationTokenSource()
-        let clients = Dictionary<ClientOutput, string option * string option>()
+        let clients = Dictionary<ClientOutput, string option * ChannelSubscription>()
 
         let finished =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -64,9 +64,12 @@ module internal SocketInput =
                 for KeyValue(writer, (selectedSession, selectedChannel)) in clients do
                     if
                         (session.IsNone || selectedSession = session)
-                        && (channel.IsNone || selectedChannel = channel)
+                        && (channel.IsNone || selectedChannel.Target = channel)
                     then
-                        writer.Send line.Value)
+                        if channel.IsSome then
+                            selectedChannel.Publish notification
+                        else
+                            writer.Send line.Value)
 
         let serve (handlers: ClientHandlers) (socket: Socket) cancellation =
             task {
@@ -86,6 +89,7 @@ module internal SocketInput =
                 let token = connection.Token
 
                 let send = NotificationLine.encode >> writer.Send
+                let subscription = ChannelSubscription(send, writer.Disconnect)
 
                 let problem code id text =
                     send (
@@ -105,23 +109,22 @@ module internal SocketInput =
                 let respond request (token: CancellationToken) =
                     task {
                         try
+                            match request with
+                            | Request.Channel(_, ChannelRequest.Subscribe target) ->
+                                lock publicationGate (fun () -> subscription.Start target)
+                            | _ -> ()
+
                             let! response = handlers.request request token
 
-                            match response with
-                            | Notification.Subscribed(_, target) ->
+                            match request, response with
+                            | Request.Channel(_, ChannelRequest.Subscribe _), _ ->
+                                lock publicationGate (fun () -> subscription.Complete response)
+                            | _, Notification.Subscribed(_, target) ->
                                 lock publicationGate (fun () ->
                                     let _, channel = clients[writer]
                                     clients[writer] <- target, channel
                                     send response)
-                            | Notification.Channel(_, ChannelReply.Subscribed target) ->
-                                lock publicationGate (fun () ->
-                                    let session, _ = clients[writer]
-
-                                    clients[writer] <-
-                                        session, (target |> Option.map (fun snapshot -> snapshot.channel_id))
-
-                                    send response)
-                            | Notification.Quitting _ ->
+                            | _, Notification.Quitting _ ->
                                 publish response
                                 handlers.stop ()
                             | _ -> send response
@@ -173,8 +176,7 @@ module internal SocketInput =
 
                 let receive () =
                     task {
-                        let reader =
-                            BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes, drainOversizedLine = false)
+                        let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
 
                         try
                             let mutable reading = true
@@ -207,7 +209,7 @@ module internal SocketInput =
                     try
                         lock publicationGate (fun () ->
                             handlers.snapshots () |> List.iter send
-                            clients.Add(writer, (None, None)))
+                            clients.Add(writer, (None, subscription)))
 
                         let processing = dispatch ()
                         do! receive ()
@@ -350,7 +352,10 @@ module internal SocketInput =
             member _.Instance = instance
             member _.Mode = HostMode.Shared
             member _.Clients = lock publicationGate (fun () -> clients.Count)
-            member _.PublicationGate = publicationGate
+            member _.ReadPublication read = lock publicationGate read
+
+            member _.PublishPrepared prepare =
+                lock publicationGate (fun () -> prepare () |> List.iter publish)
 
             member _.Publish notification = publish notification
 

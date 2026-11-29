@@ -31,12 +31,56 @@ module GpuCompletion =
 
 /// Offscreen graphics and adaptive character matching through wgpu-native.
 module GpuRaster =
+    let internal multiplyMorphRgb (weight: float32) (diffuse: Vector4) (texture: Vector4) =
+        let rgb (value: Vector4) = Vector3(value.X, value.Y, value.Z)
+
+        Vector3.Lerp(Vector3.One, rgb diffuse, weight)
+        * Vector3.Lerp(Vector3.One, rgb texture, weight)
+
     /// Owned diagnostic arrays from one submission. Samples contain RGB24/material and height word pairs.
     type Capture =
         { Columns: int
           Rows: int
           Samples: uint32 array
           Cells: uint32 array }
+
+    module private NativeLifetime =
+        [<DllImport("galatea-avatar-gpu")>]
+        extern void avatar_gpu_destroy(nativeint renderer)
+
+    type private Handle(value: nativeint) =
+        inherit SafeHandle(0n, true)
+        do base.SetHandle(value)
+        override this.IsInvalid = this.handle = 0n
+
+        override this.ReleaseHandle() =
+            NativeLifetime.avatar_gpu_destroy this.handle
+            true
+
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type private AvatarMaterialDesc =
+        { First: int
+          Count: int
+          Texture: int
+          Sphere: int
+          SphereMode: int
+          ToonTexture: int
+          Profiled: int
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)>]
+          Diffuse: float32 array
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 7)>]
+          Pmx: float32 array
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+          Surface: float32 array
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+          Pbr: float32 array
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+          Layers: float32 array
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+          Shade: float32 array
+          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)>]
+          Anime: float32 array }
 
     module private Native =
         [<Literal>]
@@ -53,32 +97,26 @@ module GpuRaster =
         )
 
         [<DllImport(Library)>]
-        extern void avatar_gpu_destroy(nativeint renderer)
+        extern nativeint avatar_gpu_description(Handle renderer)
 
         [<DllImport(Library)>]
-        extern nativeint avatar_gpu_description(nativeint renderer)
+        extern nativeint avatar_gpu_error(Handle renderer)
 
         [<DllImport(Library)>]
-        extern nativeint avatar_gpu_error(nativeint renderer)
+        extern float32 avatar_gpu_anisotropy(Handle renderer)
 
         [<DllImport(Library)>]
-        extern float32 avatar_gpu_anisotropy(nativeint renderer)
+        extern int avatar_gpu_visuals(Handle renderer, int mode, uint32 colorMode, uint32 backdrop, uint32 foreground)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_glyphs(nativeint renderer, byte[] bytes, int length)
+        extern int avatar_gpu_is_software(Handle renderer)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_visuals(nativeint renderer, int mode, uint32 colorMode, uint32 backdrop, uint32 foreground)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_is_software(nativeint renderer)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_mesh(nativeint renderer, int vertices, int[] indices, int count)
+        extern int avatar_gpu_mesh(Handle renderer, int vertices, int[] indices, int count)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_skinning(
-            nativeint renderer,
+            Handle renderer,
             uint32[] rest,
             int vertices,
             uint32[] morphs,
@@ -88,63 +126,38 @@ module GpuRaster =
         )
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_pose(nativeint renderer, float32[] pose, int count)
+        extern int avatar_gpu_pose(Handle renderer, float32[] pose, int count)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_texture(nativeint renderer, int index, int width, int height, [<In>] Rgba32[] rgba)
+        extern int avatar_gpu_texture(Handle renderer, int index, int width, int height, [<In>] Rgba32[] rgba)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_material(
-            nativeint renderer,
-            int index,
-            int first,
-            int count,
-            int texture,
-            float32[] diffuse
-        )
+        extern int avatar_gpu_material(Handle renderer, int index, AvatarMaterialDesc& descriptor)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_surface(nativeint renderer, int index, float32[] surface)
+        extern int avatar_gpu_lighting(Handle renderer, float32[] settings)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_pmx(nativeint renderer, int index, int sphere, int mode, int toon, float32[] values)
+        extern int avatar_gpu_post(Handle renderer, float32[] settings)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_lighting(nativeint renderer, float32[] settings)
+        extern int avatar_gpu_material_morph(Handle renderer, int index, float32[] factors)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_post(nativeint renderer, float32[] settings)
+        extern int avatar_gpu_roughness(Handle renderer, int index, int width, int height, byte[] values)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_pbr(nativeint renderer, int index, float32[] settings)
+        extern int avatar_gpu_sdf_map(Handle renderer, int index, int width, int height, byte[] values)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_layers(nativeint renderer, int index, float32[] settings)
+        extern int avatar_gpu_normal_map(Handle renderer, int index, int width, int height, [<In>] Rgba32[] rgba)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_toon(nativeint renderer, int index, float32[] settings)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_anime(nativeint renderer, int index, float32[] settings)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_material_morph(nativeint renderer, int index, float32[] factors)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_roughness(nativeint renderer, int index, int width, int height, byte[] values)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_sdf_map(nativeint renderer, int index, int width, int height, byte[] values)
-
-        [<DllImport(Library)>]
-        extern int avatar_gpu_normal_map(nativeint renderer, int index, int width, int height, [<In>] Rgba32[] rgba)
-
-        [<DllImport(Library)>]
-        extern void avatar_gpu_reset(nativeint renderer)
+        extern void avatar_gpu_reset(Handle renderer)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_submit_cells(
-            nativeint renderer,
+            Handle renderer,
             nativeint vertices,
             int columns,
             int rows,
@@ -152,17 +165,17 @@ module GpuRaster =
         )
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_wait_cells(nativeint renderer)
+        extern int avatar_gpu_wait_cells(Handle renderer)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_collect_cells(nativeint renderer, [<Out>] uint32[] cells, unativeint bytes)
+        extern int avatar_gpu_collect_cells(Handle renderer, [<Out>] uint32[] cells, unativeint bytes)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_submit_capture(nativeint renderer, int columns, int rows, float32[] parameters)
+        extern int avatar_gpu_submit_capture(Handle renderer, int columns, int rows, float32[] parameters)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_submit_graphics(
-            nativeint renderer,
+            Handle renderer,
             int columns,
             int rows,
             int width,
@@ -171,14 +184,14 @@ module GpuRaster =
         )
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_submit_pixels(nativeint renderer, int width, int height, float32[] parameters)
+        extern int avatar_gpu_submit_pixels(Handle renderer, int width, int height, float32[] parameters)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_collect_pixels(nativeint renderer, [<Out>] uint32[] samples, unativeint bytes)
+        extern int avatar_gpu_collect_pixels(Handle renderer, [<Out>] uint32[] samples, unativeint bytes)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_collect_capture(
-            nativeint renderer,
+            Handle renderer,
             [<Out>] uint32[] cells,
             unativeint bytes,
             [<Out>] uint32[] samples,
@@ -186,7 +199,7 @@ module GpuRaster =
         )
 
         [<DllImport(Library)>]
-        extern void avatar_gpu_cancel_cells(nativeint renderer)
+        extern void avatar_gpu_cancel_cells(Handle renderer)
 
     /// Graphics pixels cover each cell at its reported pixel size, scaled down uniformly to fit
     /// 8,388,608 pixels and 8192 pixels per side.
@@ -206,21 +219,14 @@ module GpuRaster =
         else
             max 1 (int (float width * scale)), max 1 (int (float height * scale))
 
-    type private Handle(value: nativeint) =
-        inherit SafeHandle(0n, true)
-        do base.SetHandle(value)
-        override this.IsInvalid = this.handle = 0n
+    let private nativeText (handle: Handle) read =
+        let text =
+            Marshal.PtrToStringUTF8(read handle)
+            |> Option.ofObj
+            |> Option.defaultValue "Unknown GPU error."
 
-        override this.ReleaseHandle() =
-            Native.avatar_gpu_destroy this.handle
-            true
-
-        member this.Pointer = this.DangerousGetHandle()
-
-    let private nativeText pointer =
-        Marshal.PtrToStringUTF8 pointer
-        |> Option.ofObj
-        |> Option.defaultValue "Unknown GPU error."
+        GC.KeepAlive handle
+        text
 
     let private create (model: Model) selection =
         GlyphCatalog.validate ()
@@ -249,21 +255,13 @@ module GpuRaster =
         new Handle(pointer)
 
     /// One worker owns this renderer; calls may move between threads.
-    type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?fontPath: string, ?bounds: Vector3 array) =
+    type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?bounds: Vector3 array) =
         do
             if model.Materials.Length < 1 || model.Materials.Length > Model.maximumMaterials then
                 invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
 
         let gate = obj ()
         let profile = MaterialProfile.load model materialProfile
-
-        let customAtlasBytes =
-            fontPath
-            |> Option.map (fun custom ->
-                FontAtlas.loadBytes
-                    (Path.Combine(NativeLibraries.AssetDirectory, "shaders", "glyphs.bin"))
-                    (Some custom))
-
         let handle = create model (Option.defaultValue "" gpu)
 
         let poseData =
@@ -289,7 +287,7 @@ module GpuRaster =
             |> Option.defaultValue -1
 
         let hasMaterialMorphs =
-            model.Morphs |> Array.exists (fun m -> m.MaterialOffsets.Length > 0)
+            model.Morphs |> Array.exists (fun m -> (Morph.materials m).Length > 0)
 
         let materialFactors =
             Array.init model.Materials.Length (fun i ->
@@ -319,61 +317,31 @@ module GpuRaster =
             | _, _, Some c -> Vector3(c.Position.X, c.Position.Y, face.Z)
             | _ -> face + Vector3(0.f, model.Height * 0.052f, 0.f)
 
-        let isSoftware = Native.avatar_gpu_is_software handle.Pointer <> 0
+        let isSoftware = Native.avatar_gpu_is_software handle <> 0
         let mutable disposed = false
 
 
         let check result =
             if result = 0 then
-                invalidOp ("GPU renderer: " + nativeText (Native.avatar_gpu_error handle.Pointer))
+                invalidOp ("GPU renderer: " + nativeText handle Native.avatar_gpu_error)
 
         do
             try
-                match customAtlasBytes with
-                | Some bytes -> Native.avatar_gpu_glyphs (handle.Pointer, bytes, bytes.Length) |> check
-                | None -> ()
-
-                Native.avatar_gpu_mesh (handle.Pointer, model.Vertices.Length, model.Indices, model.Indices.Length)
+                Native.avatar_gpu_mesh (handle, model.Vertices.Length, model.Indices, model.Indices.Length)
                 |> check
 
                 // Zero-copy struct upload directly from Rgba32[]; no temporary byte[] allocation.
                 for i in 0 .. model.Textures.Length - 1 do
                     let texture = model.Textures[i]
 
-                    Native.avatar_gpu_texture (handle.Pointer, i, texture.Width, texture.Height, texture.Pixels)
+                    Native.avatar_gpu_texture (handle, i, texture.Width, texture.Height, texture.Pixels)
                     |> check
 
                 for i in 0 .. model.Materials.Length - 1 do
                     let material = model.Materials[i]
                     let c = material.Diffuse
 
-                    Native.avatar_gpu_material (
-                        handle.Pointer,
-                        i,
-                        material.First,
-                        material.Count,
-                        material.Texture,
-                        [| c.X; c.Y; c.Z; c.W |]
-                    )
-                    |> check
-
                     let specular, ambient = material.Specular, material.Ambient
-
-                    Native.avatar_gpu_pmx (
-                        handle.Pointer,
-                        i,
-                        material.SphereTexture,
-                        material.SphereMode,
-                        material.ToonTexture,
-                        [| specular.X
-                           specular.Y
-                           specular.Z
-                           material.Shininess
-                           ambient.X
-                           ambient.Y
-                           ambient.Z |]
-                    )
-                    |> check
 
                     let edge =
                         if material.EdgeEnabled then
@@ -393,25 +361,52 @@ module GpuRaster =
                         else
                             0.f
 
-                    let seeThrough =
-                        profile.Materials
-                        |> Array.tryFind (fun m -> m.Index = i)
-                        |> Option.map _.SeeThrough
-                        |> Option.defaultValue 0.f
+                    let settings = profile.Materials |> Array.tryFind (fun m -> m.Index = i)
 
-                    Native.avatar_gpu_surface (
-                        handle.Pointer,
-                        i,
-                        [| if material.DoubleSided then 1.f else 0.f
-                           seeThrough
-                           rawEdgeSize
-                           edgeAlpha
-                           edge
-                           material.EdgeColor.X
-                           material.EdgeColor.Y
-                           material.EdgeColor.Z |]
-                    )
-                    |> check
+                    let mutable descriptor =
+                        { First = material.First
+                          Count = material.Count
+                          Texture = material.Texture
+                          Sphere = material.SphereTexture
+                          SphereMode = material.SphereMode
+                          ToonTexture = material.ToonTexture
+                          Profiled = if settings.IsSome then 1 else 0
+                          Diffuse = [| c.X; c.Y; c.Z; c.W |]
+                          Pmx =
+                            [| specular.X
+                               specular.Y
+                               specular.Z
+                               material.Shininess
+                               ambient.X
+                               ambient.Y
+                               ambient.Z |]
+                          Surface =
+                            [| if material.DoubleSided then 1.f else 0.f
+                               settings |> Option.map _.SeeThrough |> Option.defaultValue 0.f
+                               rawEdgeSize
+                               edgeAlpha
+                               edge
+                               material.EdgeColor.X
+                               material.EdgeColor.Y
+                               material.EdgeColor.Z |]
+                          Pbr =
+                            settings
+                            |> Option.map _.Surface
+                            |> Option.defaultWith (fun () -> Array.zeroCreate 8)
+                          Layers =
+                            settings
+                            |> Option.map _.Layers
+                            |> Option.defaultWith (fun () -> Array.zeroCreate 8)
+                          Shade =
+                            settings
+                            |> Option.map _.Toon
+                            |> Option.defaultWith (fun () -> Array.zeroCreate 8)
+                          Anime =
+                            settings
+                            |> Option.map _.Anime
+                            |> Option.defaultWith (fun () -> Array.zeroCreate 16) }
+
+                    Native.avatar_gpu_material (handle, i, &descriptor) |> check
 
                 let vCount = model.Vertices.Length
 
@@ -430,12 +425,12 @@ module GpuRaster =
                 for m = 0 to model.Morphs.Length - 1 do
                     let morph = model.Morphs[m]
 
-                    for k = 0 to morph.Offsets.Length - 1 do
-                        let vertex, _ = morph.Offsets[k]
+                    for k = 0 to (Morph.vertices morph).Length - 1 do
+                        let vertex, _ = (Morph.vertices morph)[k]
                         morphCounts[vertex] <- morphCounts[vertex] + 1
 
-                    for k = 0 to morph.UvOffsets.Length - 1 do
-                        let vertex, _ = morph.UvOffsets[k]
+                    for k = 0 to (Morph.uvs morph).Length - 1 do
+                        let vertex, _ = (Morph.uvs morph)[k]
                         morphCounts[vertex] <- morphCounts[vertex] + 1
 
                 let morphStarts = Array.zeroCreate<int> vCount
@@ -456,7 +451,7 @@ module GpuRaster =
                 let bits = BitConverter.SingleToUInt32Bits
 
                 for m = 0 to model.Morphs.Length - 1 do
-                    let offsets = model.Morphs[m].Offsets
+                    let offsets = (Morph.vertices model.Morphs[m])
 
                     for k = 0 to offsets.Length - 1 do
                         let vertex, delta = offsets[k]
@@ -468,7 +463,7 @@ module GpuRaster =
                         morphs[dst + 3] <- uint32 m
 
                 for m = 0 to model.Morphs.Length - 1 do
-                    let uvOffsets = model.Morphs[m].UvOffsets
+                    let uvOffsets = (Morph.uvs model.Morphs[m])
 
                     for k = 0 to uvOffsets.Length - 1 do
                         let vertex, uvDelta = uvOffsets[k]
@@ -604,7 +599,7 @@ module GpuRaster =
                     |> ignore
 
                 Native.avatar_gpu_skinning (
-                    handle.Pointer,
+                    handle,
                     rest,
                     model.Vertices.Length,
                     morphs,
@@ -616,51 +611,40 @@ module GpuRaster =
 
                 poseData[0] <- float32 model.Bones.Length
 
-                Native.avatar_gpu_lighting (handle.Pointer, profile.Lighting) |> check
-                Native.avatar_gpu_post (handle.Pointer, profile.Post) |> check
+                Native.avatar_gpu_lighting (handle, profile.Lighting) |> check
+                Native.avatar_gpu_post (handle, profile.Post) |> check
 
                 for material in profile.Materials do
-                    Native.avatar_gpu_pbr (handle.Pointer, material.Index, material.Surface)
-                    |> check
-
-                    Native.avatar_gpu_layers (handle.Pointer, material.Index, material.Layers)
-                    |> check
-
-                    Native.avatar_gpu_toon (handle.Pointer, material.Index, material.Toon) |> check
-
-                    Native.avatar_gpu_anime (handle.Pointer, material.Index, material.Anime)
-                    |> check
-
                     match material.Roughness with
                     | None -> ()
                     | Some map ->
-                        Native.avatar_gpu_roughness (handle.Pointer, material.Index, map.Width, map.Height, map.Samples)
+                        Native.avatar_gpu_roughness (handle, material.Index, map.Width, map.Height, map.Samples)
                         |> check
 
                     match material.Normal with
                     | None -> ()
                     | Some map ->
-                        Native.avatar_gpu_normal_map (handle.Pointer, material.Index, map.Width, map.Height, map.Pixels)
+                        Native.avatar_gpu_normal_map (handle, material.Index, map.Width, map.Height, map.Pixels)
                         |> check
 
                     match material.Sdf with
                     | None -> ()
                     | Some map ->
-                        Native.avatar_gpu_sdf_map (handle.Pointer, material.Index, map.Width, map.Height, map.Samples)
+                        Native.avatar_gpu_sdf_map (handle, material.Index, map.Width, map.Height, map.Samples)
                         |> check
             with _ ->
                 handle.Dispose()
                 reraise ()
 
-        let description = nativeText (Native.avatar_gpu_description handle.Pointer)
-        let anisotropy = Native.avatar_gpu_anisotropy handle.Pointer
+        let description = nativeText handle Native.avatar_gpu_description
+        let anisotropy = Native.avatar_gpu_anisotropy handle
 
         let updateMaterialMorphs (weights: float32 array) =
             if hasMaterialMorphs then
                 let mutable anyActive = false
 
                 for m in 0 .. weights.Length - 1 do
-                    if weights[m] > 0.f && model.Morphs[m].MaterialOffsets.Length > 0 then
+                    if weights[m] > 0.f && (Morph.materials model.Morphs[m]).Length > 0 then
                         anyActive <- true
 
                 if anyActive || materialMorphDirty then
@@ -684,7 +668,7 @@ module GpuRaster =
                             let w = weights[m]
 
                             if w > 0.f then
-                                for mo in model.Morphs[m].MaterialOffsets do
+                                for mo in (Morph.materials model.Morphs[m]) do
                                     let lo = if mo.Material < 0 then 0 else mo.Material
 
                                     let hi =
@@ -695,9 +679,6 @@ module GpuRaster =
 
                                     for idx in lo..hi do
                                         let f = materialFactors[idx]
-                                        let r = mo.Diffuse.X * mo.TextureTint.X
-                                        let g = mo.Diffuse.Y * mo.TextureTint.Y
-                                        let b = mo.Diffuse.Z * mo.TextureTint.Z
 
                                         if mo.IsAdditive then
                                             f[4] <- f[4] + (mo.Diffuse.X + mo.TextureTint.X) * w
@@ -706,9 +687,10 @@ module GpuRaster =
                                             morphDiffAddA[idx] <- morphDiffAddA[idx] + mo.Diffuse.W * w
                                             morphTexAddA[idx] <- morphTexAddA[idx] + mo.TextureTint.W * w
                                         else
-                                            f[0] <- f[0] * (1.f + (r - 1.f) * w)
-                                            f[1] <- f[1] * (1.f + (g - 1.f) * w)
-                                            f[2] <- f[2] * (1.f + (b - 1.f) * w)
+                                            let rgb = multiplyMorphRgb w mo.Diffuse mo.TextureTint
+                                            f[0] <- f[0] * rgb.X
+                                            f[1] <- f[1] * rgb.Y
+                                            f[2] <- f[2] * rgb.Z
                                             morphDiffMulA[idx] <- morphDiffMulA[idx] * (1.f + (mo.Diffuse.W - 1.f) * w)
 
                                             morphTexMulA[idx] <-
@@ -723,8 +705,7 @@ module GpuRaster =
                             f[7] <- effDiffA * morphTexAddA[i]
 
                     for i in 0 .. materialFactors.Length - 1 do
-                        Native.avatar_gpu_material_morph (handle.Pointer, i, materialFactors[i])
-                        |> check
+                        Native.avatar_gpu_material_morph (handle, i, materialFactors[i]) |> check
 
                     materialMorphDirty <- anyActive
 
@@ -737,7 +718,7 @@ module GpuRaster =
 
             let colorMode = if state.Color = StageColor.Mono then 1u else 0u
 
-            Native.avatar_gpu_visuals (handle.Pointer, mode, colorMode, state.BackdropColor, state.ForegroundColor)
+            Native.avatar_gpu_visuals (handle, mode, colorMode, state.BackdropColor, state.ForegroundColor)
             |> check
 
             let matrices, weights = pose.Matrices, pose.MorphWeights
@@ -756,7 +737,7 @@ module GpuRaster =
                 poseData[offset + 3] <- q.W
 
             weights.AsSpan().CopyTo(poseData.AsSpan(4 + matrices.Length * 20))
-            Native.avatar_gpu_pose (handle.Pointer, poseData, poseData.Length) |> check
+            Native.avatar_gpu_pose (handle, poseData, poseData.Length) |> check
             updateMaterialMorphs weights
 
             let target, distance =
@@ -813,12 +794,20 @@ module GpuRaster =
         member _.IsSoftware = isSoftware
         member _.Anisotropy = anisotropy
 
+        member internal _.ResetAnimation(reset) =
+            lock gate (fun () ->
+                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+                reset ()
+                Native.avatar_gpu_reset handle)
+
         member _.Reset() =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
-                Native.avatar_gpu_reset handle.Pointer)
+                Native.avatar_gpu_reset handle)
 
-        member private _.Render(state: SceneState, pose: Pose, columns, rows, capture, token: CancellationToken) =
+        member private _.Render
+            (state: SceneState, pose: unit -> Pose, columns, rows, capture, token: CancellationToken)
+            =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
 
@@ -832,16 +821,14 @@ module GpuRaster =
                     invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
 
                 token.ThrowIfCancellationRequested()
-                let parameters = prepare state pose (columns * 8) (rows * 16) 1.f
+                let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
                 let frame = new CellFrame(columns, rows)
 
                 try
                     if capture then
-                        Native.avatar_gpu_submit_capture (handle.Pointer, columns, rows, parameters)
-                        |> check
+                        Native.avatar_gpu_submit_capture (handle, columns, rows, parameters) |> check
                     else
-                        Native.avatar_gpu_submit_cells (handle.Pointer, 0n, columns, rows, parameters)
-                        |> check
+                        Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, parameters) |> check
 
                     let samples =
                         if capture then
@@ -851,7 +838,7 @@ module GpuRaster =
 
                     GpuCompletion.wait
                         (fun () ->
-                            let status = Native.avatar_gpu_wait_cells handle.Pointer
+                            let status = Native.avatar_gpu_wait_cells handle
 
                             if status < 0 then
                                 check 0
@@ -864,7 +851,7 @@ module GpuRaster =
 
                     if capture then
                         Native.avatar_gpu_collect_capture (
-                            handle.Pointer,
+                            handle,
                             frame.Buffer,
                             bytes,
                             samples,
@@ -872,12 +859,12 @@ module GpuRaster =
                         )
                         |> check
                     else
-                        Native.avatar_gpu_collect_cells (handle.Pointer, frame.Buffer, bytes) |> check
+                        Native.avatar_gpu_collect_cells (handle, frame.Buffer, bytes) |> check
 
                     GC.KeepAlive(handle)
                     frame, samples
                 with _ ->
-                    Native.avatar_gpu_cancel_cells handle.Pointer
+                    Native.avatar_gpu_cancel_cells handle
                     (frame :> IDisposable).Dispose()
                     reraise ())
 
@@ -890,7 +877,7 @@ module GpuRaster =
         member internal _.RenderGraphicsFrame
             (
                 state: SceneState,
-                pose: Pose,
+                pose: unit -> Pose,
                 columns: int,
                 rows: int,
                 cellPixelWidth: int,
@@ -899,55 +886,59 @@ module GpuRaster =
                 token: CancellationToken,
                 ?graphicsFormat: GraphicsFormat
             ) =
-            lock gate (fun () ->
-                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+            let width, height = graphicsOutputSize columns rows cellPixelWidth cellPixelHeight
+            let sampleLen = width * height * 2
+            let rented = ArrayPool<uint32>.Shared.Rent sampleLen
 
-                token.ThrowIfCancellationRequested()
-                let parameters = prepare state pose (columns * 8) (rows * 16) 1.f
-                let width, height = graphicsOutputSize columns rows cellPixelWidth cellPixelHeight
-                let sampleLen = width * height * 2
-                let rented = ArrayPool<uint32>.Shared.Rent sampleLen
+            try
+                let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
 
                 try
-                    let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
+                    lock gate (fun () ->
+                        ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+                        token.ThrowIfCancellationRequested()
+                        let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
 
-                    try
-                        Native.avatar_gpu_submit_graphics (handle.Pointer, columns, rows, width, height, parameters)
-                        |> check
+                        try
+                            Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, parameters)
+                            |> check
 
-                        GpuCompletion.wait
-                            (fun () ->
-                                let status = Native.avatar_gpu_wait_cells handle.Pointer
+                            GpuCompletion.wait
+                                (fun () ->
+                                    let status = Native.avatar_gpu_wait_cells handle
 
-                                if status < 0 then
-                                    check 0
+                                    if status < 0 then
+                                        check 0
 
-                                status = 1)
-                            token
-                            (TimeSpan.FromSeconds 10.)
+                                    status = 1)
+                                token
+                                (TimeSpan.FromSeconds 10.)
 
-                        Native.avatar_gpu_collect_capture (
-                            handle.Pointer,
-                            frame.Buffer,
-                            unativeint (columns * rows * 20),
-                            rented,
-                            unativeint (sampleLen * 4)
-                        )
-                        |> check
+                            Native.avatar_gpu_collect_capture (
+                                handle,
+                                frame.Buffer,
+                                unativeint (columns * rows * 20),
+                                rented,
+                                unativeint (sampleLen * 4)
+                            )
+                            |> check
 
-                        GC.KeepAlive(handle)
-                        let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
-                        frame.SetGraphicsUtf8(utf8Buf, utf8Len)
-                        frame
-                    with _ ->
-                        Native.avatar_gpu_cancel_cells handle.Pointer
-                        (frame :> IDisposable).Dispose()
-                        reraise ()
-                finally
-                    ArrayPool<uint32>.Shared.Return rented)
+                            GC.KeepAlive(handle)
+                        with _ ->
+                            Native.avatar_gpu_cancel_cells handle
+                            reraise ())
+
+                    let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
+                    frame.SetGraphicsUtf8(utf8Buf, utf8Len)
+                    frame
+                with _ ->
+                    (frame :> IDisposable).Dispose()
+                    reraise ()
+            finally
+                ArrayPool<uint32>.Shared.Return rented
 
         /// Pixel output skips glyph matching. The caller must dispose the returned frame.
-        member _.RenderPixels(state, pose, width, height, ?cancellationToken: CancellationToken) =
+        member _.RenderPixels(state, pose: unit -> Pose, width, height, ?cancellationToken: CancellationToken) =
             let token = defaultArg cancellationToken CancellationToken.None
 
             lock gate (fun () ->
@@ -964,19 +955,18 @@ module GpuRaster =
                     invalidArg "width" "Pixel viewports require multiples of 8 by 16, up to 8192 per dimension."
 
                 token.ThrowIfCancellationRequested()
-                let parameters = prepare state pose width height 1.f
+                let parameters = prepare state (pose ()) width height 1.f
                 let mutable frame: PixelFrame option = None
 
                 try
-                    Native.avatar_gpu_submit_pixels (handle.Pointer, width, height, parameters)
-                    |> check
+                    Native.avatar_gpu_submit_pixels (handle, width, height, parameters) |> check
 
                     let owned = new PixelFrame(width, height)
                     frame <- Some owned
 
                     GpuCompletion.wait
                         (fun () ->
-                            let status = Native.avatar_gpu_wait_cells handle.Pointer
+                            let status = Native.avatar_gpu_wait_cells handle
 
                             if status < 0 then
                                 check 0
@@ -985,13 +975,13 @@ module GpuRaster =
                         token
                         (TimeSpan.FromSeconds 10.)
 
-                    Native.avatar_gpu_collect_pixels (handle.Pointer, owned.Buffer, unativeint (width * height * 8))
+                    Native.avatar_gpu_collect_pixels (handle, owned.Buffer, unativeint (width * height * 8))
                     |> check
 
                     GC.KeepAlive(handle)
                     owned
                 with _ ->
-                    Native.avatar_gpu_cancel_cells handle.Pointer
+                    Native.avatar_gpu_cancel_cells handle
                     frame |> Option.iter (fun value -> (value :> IDisposable).Dispose())
                     reraise ())
 

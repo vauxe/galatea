@@ -14,12 +14,12 @@ module internal SummaryRetention =
         |> String.concat ""
 
     let private collect
-        loadedSkill
+        retainedResult
         (readPage: MessageId -> Message list)
         (head: MessageId option)
         (cancellation: CancellationToken)
         =
-        let skills = ResizeArray<_>()
+        let retained = ResizeArray<_>()
         let seen = HashSet<string>()
         let mutable results = []
         let mutable exchange = []
@@ -40,12 +40,12 @@ module internal SummaryRetention =
                     if not results.IsEmpty then
                         let named =
                             turn.calls
-                            |> List.choose (fun call -> loadedSkill call |> Option.map (fun name -> call.id, name))
+                            |> List.choose (fun call -> retainedResult call |> Option.map (fun name -> call.id, name))
                             |> Map.ofList
 
                         for call, parts in List.rev results do
                             match Map.tryFind call named with
-                            | Some name when seen.Add name -> skills.Add(name, call, parts)
+                            | Some name when seen.Add name -> retained.Add(name, call, parts)
                             | _ -> ()
 
                         results <- []
@@ -66,13 +66,13 @@ module internal SummaryRetention =
 
             next <- page |> List.tryLast |> Option.bind _.parent
 
-        (if hasUser then exchange else []), List.ofSeq skills
+        (if hasUser then exchange else []), List.ofSeq retained
 
-    let compose loadedSkill readPage head summary capacity cancellation =
-        let exchange, skills = collect loadedSkill readPage head cancellation
+    let compose retainedResult heading readPage head summary capacity cancellation =
+        let exchange, retained = collect retainedResult readPage head cancellation
 
         let history =
-            "\n\nUse session_history to search or read earlier messages from before this summary."
+            "\n\nQuery earlier messages with session_history SQL, including rows before this summary."
 
         let entries =
             [ match exchange with
@@ -81,12 +81,12 @@ module internal SummaryRetention =
                   yield "\n\nNewest completed exchange:", "", ""
 
                   for role, text in passages do
-                      yield "\n" + role, text, "[Passage omitted. Read the exchange with session_history.]"
+                      yield "\n" + role, text, "[Passage omitted. Query messages with session_history.]"
 
-              if not skills.IsEmpty then
-                  yield "\n\nLatest loaded Skills:", "", ""
+              if not retained.IsEmpty then
+                  yield "\n\n" + heading, "", ""
 
-              for name, call, parts in skills do
+              for name, call, parts in retained do
                   let saved =
                       parts
                       |> List.tryPick (function
@@ -97,7 +97,8 @@ module internal SummaryRetention =
                       match saved with
                       | Some path -> $"Saved at %s{path}"
                       | None ->
-                          $"Use session_history read with query \"[tool_result %s{call}]\", kinds=[\"result\"], and active_branch_only=true. Match the result to the %s{name} Skill call."
+                          let literal = call.Replace("'", "''")
+                          $"Use session_history on the active branch from sessions.head_id through messages.parent_id. Filter result rows by json_extract(m.body, '%s{StorePath.resultCallId}') = '%s{literal}'."
 
                   let content =
                       parts

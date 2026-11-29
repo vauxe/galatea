@@ -8,6 +8,7 @@ open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
+[<WireContract("")>]
 type SessionSetup =
     { workdir: string option
       provider: string option
@@ -48,17 +49,21 @@ module SessionSetup =
         }
 
 /// Where a message goes. A selector names a root Session; a new Session needs a working directory.
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; WireContract("")>]
 type MessageTarget =
-    | Selector of selector: string * setup: SessionSetup
-    | Session of id: string
+    | [<WireCase("", "session", "")>] Selector of selector: string * setup: SessionSetup
+    | [<WireCase("", "session_id")>] Session of id: string
 
+[<WireContract("")>]
 type Message =
     { id: string
-      target: MessageTarget
       text: string
+      [<WireField("attachments=[]")>]
       attachments: string list
-      context_only: bool }
+      [<WireField("context_only=false")>]
+      context_only: bool
+      [<WireField("")>]
+      target: MessageTarget }
 
 module Message =
     let selector message =
@@ -81,24 +86,32 @@ module Message =
     let model = setting _.model
     let reasoningEffort = setting _.reasoning_effort
 
+[<WireContract("")>]
 type RenameRequest = { session_id: string; title: string }
 
-[<RequireQualifiedAccess>]
+[<RequireQualifiedAccess; WireContract("kind")>]
 type Request =
-    | Message of Message
-    | Answer of id: string * session: string * question: string * text: string
-    | Sessions of id: string * query: SessionsQuery
-    | Rename of id: string * request: RenameRequest
-    | Control of id: string * request: ControlRequest
-    | ReadHistory of id: string * request: HistoryRead
-    | Settings of id: string * request: SettingsRequest
-    | Profile of id: string * request: ProfileRequest
-    | Channel of id: string * request: ChannelRequest
-    | Subscribe of id: string * session: string option
-    | Btw of id: string * session: string * question: string
-    | HostStatus of id: string
-    | DeleteSession of id: string * session: string * force: bool
-    | QuitAgent of id: string
+    | [<WireCase("answer", "id", "session_id", "question_id", "text")>] Answer of
+        id: string *
+        session: string *
+        question: string *
+        text: string
+    | [<WireCase("quit_agent", "id")>] QuitAgent of id: string
+    | [<WireCase("message", "")>] Message of Message
+    | [<WireCase("sessions", "id", "")>] Sessions of id: string * query: SessionsQuery
+    | [<WireCase("control", "id", "")>] Control of id: string * request: ControlRequest
+    | [<WireCase("settings", "id", "")>] Settings of id: string * request: SettingsRequest
+    | [<WireCase("history", "id", "")>] ReadHistory of id: string * request: HistoryRead
+    | [<WireCase("rename", "id", "")>] Rename of id: string * request: RenameRequest
+    | [<WireCase("profile", "id", "")>] Profile of id: string * request: ProfileRequest
+    | [<WireCase("channel", "id", "")>] Channel of id: string * request: ChannelRequest
+    | [<WireCase("subscribe", "id", "session_id?")>] Subscribe of id: string * session: string option
+    | [<WireCase("host_status", "id")>] HostStatus of id: string
+    | [<WireCase("delete_session", "id", "session_id", "force=false")>] DeleteSession of
+        id: string *
+        session: string *
+        force: bool
+    | [<WireCase("btw", "id", "session_id", "question")>] Btw of id: string * session: string * question: string
 
 module Request =
     let id =
@@ -136,29 +149,14 @@ type ProblemCode =
     /// An unexpected host fault; the host keeps serving other requests.
     | Internal
 
-    member this.key =
-        match this with
-        | ProblemCode.InvalidRequest -> "invalid_request"
-        | ProblemCode.Refused -> "refused"
-        | ProblemCode.NotFound -> "not_found"
-        | ProblemCode.ActiveSubtree -> "active_subtree"
-        | ProblemCode.TooLarge -> "too_large"
-        | ProblemCode.Unavailable -> "unavailable"
-        | ProblemCode.Internal -> "internal"
+    member this.key = WireValues.key this
 
     interface IWireValue<ProblemCode> with
         member this.key = this.key
 
         static member parse value =
-            match value with
-            | "invalid_request" -> Ok ProblemCode.InvalidRequest
-            | "refused" -> Ok ProblemCode.Refused
-            | "not_found" -> Ok ProblemCode.NotFound
-            | "active_subtree" -> Ok ProblemCode.ActiveSubtree
-            | "too_large" -> Ok ProblemCode.TooLarge
-            | "unavailable" -> Ok ProblemCode.Unavailable
-            | "internal" -> Ok ProblemCode.Internal
-            | _ -> Error "is not a known problem code."
+            WireValues.tryParse<ProblemCode> value
+            |> ResultWorkflow.ofOption "is not a known problem code."
 
 type ProtocolProblem =
     { id: string option
@@ -245,200 +243,75 @@ type IClientConnection =
     abstract Reconnect: CancellationToken -> Task<Result<IClientConnection, string>>
     abstract Close: unit -> Task
 
-/// Shapes of the single-object client requests. Field names are the JSON member names.
-module RequestWire =
-    type Answer =
-        { kind: string
-          id: string
-          session_id: string
-          question_id: string
-          text: string }
-
-    type Btw =
-        { kind: string
-          id: string
-          session_id: string
-          question: string }
-
-    type Quit = { kind: string; id: string }
-
-    type HostStatus = { kind: string; id: string }
-
-    type Subscribe =
-        { kind: string
-          id: string
-          [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)>]
-          session_id: JsonElement }
-
-    type DeleteSession =
-        { kind: string
-          id: string
-          session_id: string
-          force: bool option }
-
-    type Submit =
-        { kind: string
-          id: string
-          session: string option
-          session_id: string option
-          text: string
-          workdir: string option
-          attachments: string list option
-          provider: string option
-          model: string option
-          reasoning_effort: string option
-          instructions: string option
-          context_only: bool option
-          profile: string option
-          raw_prompt: bool option
-          tools: string list option
-          permission_mode: SessionPermissionMode option
-          max_budget: int64 option }
-
-    type Rename =
-        { kind: string
-          id: string
-          session_id: string
-          title: string }
-
 module Protocol =
-    let private identity = RequestChecks.identity
-
-    let private answer id root =
+    let private validate (root: JsonElement) request =
         result {
-            let! wire = StrictJson.decodeElement<RequestWire.Answer> root
-            let! session = identity "$.session_id" wire.session_id
-            let! question = identity "$.question_id" wire.question_id
+            match request with
+            | Request.Message message ->
+                match message.target with
+                | MessageTarget.Selector(selector, setup) ->
+                    let! _ = RequestChecks.identity "$.session" selector
+                    do! SessionSetup.validate setup
+                | MessageTarget.Session session ->
+                    let! _ = RequestChecks.identity "$.session_id" session
+                    ()
 
-            let fits =
-                RequestChecks.utf8Length wire.text
-                |> Option.exists (fun length -> int64 length <= ClientLimits.maxMessageUtf8Bytes)
+                return request
+            | Request.Answer(_, session, question, text) ->
+                let! _ = RequestChecks.identity "$.session_id" session
+                let! _ = RequestChecks.identity "$.question_id" question
 
-            do!
-                check
-                    (not (RequestChecks.isBlank wire.text) && fits)
-                    "$.text must be nonempty and fit the message limit."
+                let fits =
+                    RequestChecks.utf8Length text
+                    |> Option.exists (fun length -> int64 length <= ClientLimits.maxMessageUtf8Bytes)
 
-            return Request.Answer(id, session, question, wire.text)
+                do!
+                    check
+                        (not (RequestChecks.isBlank text) && fits)
+                        "$.text must be nonempty and fit the message limit."
+
+                return request
+            | Request.Rename(id, rename) ->
+                let! session = RequestChecks.identity "$.session_id" rename.session_id
+                return Request.Rename(id, { rename with session_id = session })
+            | Request.Subscribe(_, session) ->
+                let! _ = traverseOption (RequestChecks.identity "$.session_id") session
+                return request
+            | Request.DeleteSession(_, session, _) ->
+                let! _ = RequestChecks.identity "$.session_id" session
+                return request
+            | Request.Btw(_, session, question) ->
+                let! _ = RequestChecks.identity "$.session_id" session
+                let! _ = RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
+                return request
+            | Request.Sessions(id, query) ->
+                let! query = SessionsQuery.validate query
+                return Request.Sessions(id, query)
+            | Request.Control(id, control) ->
+                let! control = ControlRequest.validate control
+                return Request.Control(id, control)
+            | Request.ReadHistory(id, history) ->
+                let! history = HistoryRead.validate history
+                return Request.ReadHistory(id, history)
+            | Request.Settings(id, settings) ->
+                let! settings = SettingsRequest.validate settings
+                return Request.Settings(id, settings)
+            | Request.Profile(id, profile) ->
+                let! profile = ProfileRequest.validate profile
+                return Request.Profile(id, profile)
+            | Request.Channel(id, channel) ->
+                let! channel = ChannelRequest.normalize root channel
+                return Request.Channel(id, channel)
+            | Request.HostStatus _
+            | Request.QuitAgent _ -> return request
         }
-
-    let private rename id root =
-        result {
-            let! wire = StrictJson.decodeElement<RequestWire.Rename> root
-            let! session = identity "$.session_id" wire.session_id
-
-            return
-                Request.Rename(
-                    id,
-                    { session_id = session
-                      title = wire.title }
-                )
-        }
-
-    let private messageTarget (wire: RequestWire.Submit) =
-        result {
-            let! selector = wire.session |> traverseOption (identity "$.session")
-            let! sessionId = wire.session_id |> traverseOption (identity "$.session_id")
-
-            let setup =
-                { workdir = wire.workdir
-                  provider = wire.provider
-                  model = wire.model
-                  reasoning_effort = wire.reasoning_effort
-                  instructions = wire.instructions
-                  profile = wire.profile
-                  raw_prompt = wire.raw_prompt
-                  tools = wire.tools
-                  permission_mode = wire.permission_mode
-                  max_budget = wire.max_budget }
-
-            match selector, sessionId with
-            | Some selector, None ->
-                do! SessionSetup.validate setup
-                return MessageTarget.Selector(selector, setup)
-            | None, Some id ->
-                do! check (setup = SessionSetup.empty) "$.session_id cannot be combined with Session creation options."
-                return MessageTarget.Session id
-            | _ -> return! Error "$ requires exactly one of session and session_id."
-        }
-
-    let private message id root =
-        result {
-            let! wire = StrictJson.decodeElement<RequestWire.Submit> root
-            let! target = messageTarget wire
-
-            return
-                Request.Message
-                    { id = id
-                      target = target
-                      text = wire.text
-                      attachments = defaultArg wire.attachments []
-                      context_only = defaultArg wire.context_only false }
-        }
-
-    let private subscribe id root =
-        result {
-            let! wire = StrictJson.decodeElement<RequestWire.Subscribe> root
-            let! session = RequestChecks.optionalText "$.session_id" wire.session_id
-            let! session = session |> traverseOption (identity "$.session_id")
-            return Request.Subscribe(id, session)
-        }
-
-    let private deleteSession id root =
-        result {
-            let! wire = StrictJson.decodeElement<RequestWire.DeleteSession> root
-            let! session = identity "$.session_id" wire.session_id
-            return Request.DeleteSession(id, session, defaultArg wire.force false)
-        }
-
-    let private requestCases id =
-        [ "answer", answer id
-          "quit_agent",
-          (fun root ->
-              StrictJson.decodeElement<RequestWire.Quit> root
-              |> Result.map (fun _ -> Request.QuitAgent id))
-          "message", message id
-          "sessions", SessionsQuery.decode >> Result.map (fun query -> Request.Sessions(id, query))
-          "control",
-          ControlRequest.decode
-          >> Result.map (fun request -> Request.Control(id, request))
-          "settings",
-          SettingsRequest.decode
-          >> Result.map (fun request -> Request.Settings(id, request))
-          "history",
-          HistoryRead.decode
-          >> Result.map (fun request -> Request.ReadHistory(id, request))
-          "rename", rename id
-          "profile",
-          ProfileRequest.decode
-          >> Result.map (fun request -> Request.Profile(id, request))
-          "channel",
-          ChannelRequest.decode
-          >> Result.map (fun request -> Request.Channel(id, request))
-          "subscribe", subscribe id
-          "host_status",
-          (fun root ->
-              StrictJson.decodeElement<RequestWire.HostStatus> root
-              |> Result.map (fun _ -> Request.HostStatus id))
-          "delete_session", deleteSession id
-          "btw",
-          (fun root ->
-              result {
-                  let! wire = StrictJson.decodeElement<RequestWire.Btw> root
-                  let! session = identity "$.session_id" wire.session_id
-
-                  let! question =
-                      RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes wire.question
-
-                  return Request.Btw(id, session, question)
-              }) ]
 
     let private readId (root: JsonElement) =
         match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with
         | [ property ] when property.Value.ValueKind = JsonValueKind.String ->
             StrictJson.text property.Value
             |> ofOption "$.id must be valid text."
-            |> Result.bind (identity "$.id")
+            |> Result.bind (RequestChecks.identity "$.id")
         | [ _ ] -> Error "$.id has the wrong value type"
         | [] -> Error "$.id is required"
         | _ -> Error "$.id is repeated"
@@ -458,7 +331,7 @@ module Protocol =
             match readId root with
             | Error text -> problem None text
             | Ok id ->
-                match StrictJson.decodeTaggedElement "kind" (requestCases id) root with
+                match HostJson.decode<Request> root |> Result.bind (validate root) with
                 | Ok request -> Ok request
                 | Error text -> problem (Some id) text
 

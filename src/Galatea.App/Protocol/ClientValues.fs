@@ -6,6 +6,49 @@ open System.Text.Json.Serialization
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
+[<RequireQualifiedAccess>]
+type ToolIdentity =
+    | Unspecified
+    | ReadFile
+    | LoadSkill
+    | FetchWeb
+    | Mcp of string
+    | Other of string
+
+    member this.name =
+        match this with
+        | ToolIdentity.Unspecified -> ""
+        | ToolIdentity.ReadFile -> "read"
+        | ToolIdentity.LoadSkill -> "skill"
+        | ToolIdentity.FetchWeb -> "web_fetch"
+        | ToolIdentity.Mcp name
+        | ToolIdentity.Other name -> name
+
+module ToolIdentity =
+    let ofName name =
+        match name with
+        | "read" -> ToolIdentity.ReadFile
+        | "skill" -> ToolIdentity.LoadSkill
+        | "web_fetch" -> ToolIdentity.FetchWeb
+        | name when
+            name.StartsWith("mcp_", StringComparison.Ordinal)
+            || name.StartsWith("mcp/", StringComparison.Ordinal)
+            ->
+            ToolIdentity.Mcp name
+        | name -> ToolIdentity.Other name
+
+[<RequireQualifiedAccess>]
+type NoticeDisposition =
+    | Failure
+    | Interrupted
+
+module NoticeDisposition =
+    let ofText =
+        function
+        | "Interrupted."
+        | "Compaction interrupted." -> NoticeDisposition.Interrupted
+        | _ -> NoticeDisposition.Failure
+
 module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
     let maxMessageUtf8Bytes = 65_536L
@@ -36,6 +79,7 @@ module HostJson =
         let value = JsonSerializerOptions(JsonSerializerOptions.Strict)
         value.RespectRequiredConstructorParameters <- false
         value.Converters.Add(WireValueConverter())
+        value.Converters.Add(WireContract.ConverterFactory())
 
         JsonFSharpOptions
             .Default()
@@ -54,7 +98,11 @@ module HostJson =
 
     let private decoder = StrictJson.Decoder(options, (tag, caseName))
 
-    let decode<'T> (root: JsonElement) = decoder.Decode<'T> root
+    let decode<'T> (root: JsonElement) =
+        if WireContract.applies typeof<'T> then
+            WireContract.decode options typeof<'T> root |> Result.map unbox<'T>
+        else
+            decoder.Decode<'T> root
 
     let serialize (value: 'T) =
         JsonSerializer.Serialize(value, options)
@@ -100,20 +148,10 @@ type SessionRunState =
     | Waiting
     | Closed
 
-    member this.key =
-        match this with
-        | SessionRunState.Idle -> "idle"
-        | SessionRunState.Running -> "running"
-        | SessionRunState.Waiting -> "waiting"
-        | SessionRunState.Closed -> "closed"
+    member this.key = WireValues.key this
 
     static member internal tryOfKey value =
-        match value with
-        | "idle" -> Some SessionRunState.Idle
-        | "running" -> Some SessionRunState.Running
-        | "waiting" -> Some SessionRunState.Waiting
-        | "closed" -> Some SessionRunState.Closed
-        | _ -> None
+        WireValues.tryParse<SessionRunState> value
 
     interface IWireValue<SessionRunState> with
         member this.key = this.key
@@ -129,20 +167,10 @@ type SessionPermissionMode =
     | Plan
     | Bypass
 
-    member this.key =
-        match this with
-        | SessionPermissionMode.Ask -> "ask"
-        | SessionPermissionMode.Plan -> "plan"
-        | SessionPermissionMode.Auto -> "auto"
-        | SessionPermissionMode.Bypass -> "bypass"
+    member this.key = WireValues.key this
 
     static member tryOfKey value =
-        match value with
-        | "ask" -> Some SessionPermissionMode.Ask
-        | "plan" -> Some SessionPermissionMode.Plan
-        | "auto" -> Some SessionPermissionMode.Auto
-        | "bypass" -> Some SessionPermissionMode.Bypass
-        | _ -> None
+        WireValues.tryParse<SessionPermissionMode> value
 
     interface IWireValue<SessionPermissionMode> with
         member this.key = this.key

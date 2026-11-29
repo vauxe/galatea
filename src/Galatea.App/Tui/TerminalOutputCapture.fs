@@ -1,8 +1,19 @@
-namespace Galatea.Terminal
+namespace Galatea.Tui
 
 open System
 open System.Collections.Generic
 open System.Text
+
+[<RequireQualifiedAccess>]
+type private CaptureState =
+    | Normal
+    | Escape
+    | Csi
+    | Osc
+    | OscEscape
+    | ControlString
+    | ControlStringEscape
+    | EscapeParameter
 
 /// Bounded readable text from process output. Control sequences and screen
 /// rewrites never become executable terminal output or a fabricated transcript.
@@ -22,7 +33,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
     let mutable cursor = 0
     let mutable plainLine = true
     let mutable expectedUtf8 = 0
-    let mutable state = 0 // normal, ESC, CSI, OSC, OSC-ESC, string, string-ESC, ESC-parameter
+    let mutable state = CaptureState.Normal
     let mutable alternateScreen = false
     let mutable omitMain = false
     let mutable truncated = false
@@ -211,7 +222,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
                 if expectedUtf8 = 0 then replacement () else utf8.Add value
         else
             match value with
-            | 0x1buy -> state <- 1
+            | 0x1buy -> state <- CaptureState.Escape
             | 0x0auy ->
                 if not alternateScreen then
                     flushLine true
@@ -239,44 +250,44 @@ type TerminalOutputCapture(?maximumBytes: int) =
 
     let feedByte (value: byte) =
         match state with
-        | 0 -> feedNormal value
-        | 1 ->
-            state <- 0
+        | CaptureState.Normal -> feedNormal value
+        | CaptureState.Escape ->
+            state <- CaptureState.Normal
 
             match value with
             | 0x5buy ->
                 escape.Clear() |> ignore
-                state <- 2
-            | 0x5duy -> state <- 3
+                state <- CaptureState.Csi
+            | 0x5duy -> state <- CaptureState.Osc
             | 0x50uy ->
                 screenOmitted <- true
                 partial <- true
-                state <- 5
+                state <- CaptureState.ControlString
             | 0x58uy
             | 0x5euy
             | 0x5fuy ->
                 partial <- true
-                state <- 5
+                state <- CaptureState.ControlString
             | 0x28uy
             | 0x29uy
             | 0x23uy ->
                 if not alternateScreen then
                     omitAmbiguousScreen ()
 
-                state <- 7
+                state <- CaptureState.EscapeParameter
             | 0x3duy
             | 0x3euy
             | 0x5cuy -> ()
             | _ ->
                 if not alternateScreen then
                     omitAmbiguousScreen ()
-        | 2 ->
+        | CaptureState.Csi ->
             if value >= 0x40uy && value <= 0x7euy then
-                state <- 0
+                state <- CaptureState.Normal
                 csi (escape.ToString()) (char value)
             elif value = 0x1buy then
                 partial <- true
-                state <- 1
+                state <- CaptureState.Escape
             elif escape.Length < 64 && value >= 0x20uy && value <= 0x3fuy then
                 escape.Append(char value) |> ignore
             else
@@ -285,27 +296,27 @@ type TerminalOutputCapture(?maximumBytes: int) =
                 if not alternateScreen then
                     omitAmbiguousScreen ()
         // Keep discarding until the CSI's final byte.
-        | 3 ->
+        | CaptureState.Osc ->
             if value = 0x07uy then
-                state <- 0
+                state <- CaptureState.Normal
             elif value = 0x1buy then
-                state <- 4
-        | 4 ->
+                state <- CaptureState.OscEscape
+        | CaptureState.OscEscape ->
             if value = 0x5cuy then
-                state <- 0
+                state <- CaptureState.Normal
             elif value = 0x07uy then
-                state <- 0
+                state <- CaptureState.Normal
             elif value <> 0x1buy then
-                state <- 3
-        | 5 ->
+                state <- CaptureState.Osc
+        | CaptureState.ControlString ->
             if value = 0x1buy then
-                state <- 6
-        | 6 ->
+                state <- CaptureState.ControlStringEscape
+        | CaptureState.ControlStringEscape ->
             if value = 0x5cuy then
-                state <- 0
+                state <- CaptureState.Normal
             elif value <> 0x1buy then
-                state <- 5
-        | _ -> state <- 0
+                state <- CaptureState.ControlString
+        | CaptureState.EscapeParameter -> state <- CaptureState.Normal
 
     member _.Feed(bytes: ReadOnlyMemory<byte>) =
         if completed.IsSome then
@@ -334,7 +345,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
                 utf8.Clear()
                 expectedUtf8 <- 0
 
-            if state <> 0 then
+            if state <> CaptureState.Normal then
                 partial <- true
 
             flushLine false

@@ -356,7 +356,7 @@ module internal WebFetchTool =
               description = "Read an HTTP or HTTPS page or textual response. HTML is converted to Markdown."
               schema =
                 """{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":100000}},"required":["url"],"additionalProperties":false}""" }
-          source = "Galatea"
+          source = ToolSource.Local "Galatea"
           kind = ToolKind.Read
           inlineWait = fun _ -> timeout
           target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)

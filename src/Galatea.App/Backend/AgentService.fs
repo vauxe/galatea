@@ -34,15 +34,15 @@ type internal AgentService
 
     let model = services.model
     let gate = obj ()
-    let publicationGate = transport.PublicationGate
     let profileGate = obj ()
     let sessionChanges = new ReaderWriterLockSlim()
-    let settingsChanges = AsyncResourceGate(CancellationToken.None)
+    let stopping = new CancellationTokenSource()
+    let settingsChanges = AsyncResourceGate(stopping.Token)
     let mutable presentation = Presentation.empty
 
     let catalog adapters =
         [ for tool in adapters do
-              tool.spec.name, (tool.spec, tool.source)
+              tool.spec.name, (tool.spec, tool.source.Label)
           for spec in Host.BuiltInTools do
               spec.name, (spec, "Galatea") ]
         |> Map.ofList
@@ -61,12 +61,7 @@ type internal AgentService
         (root, catalog snapshot.planTools, catalog snapshot.childTools, catalog snapshot.writableChildTools),
         toolNames root
 
-    let mutable available =
-        catalogWithChannels
-            { tools = services.tools
-              planTools = services.planTools
-              childTools = services.childTools
-              writableChildTools = services.writableChildTools }
+    let mutable available = catalogWithChannels services.toolSnapshot
 
     let currentTools () =
         let snapshot, _, _ = Volatile.Read(&available)
@@ -114,11 +109,11 @@ type internal AgentService
         fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
 
     let publishPresentation (notifications, next) =
-        lock publicationGate (fun () ->
-            presentation <- next
-            notifications |> List.iter transport.Publish)
+        transport.PublishPrepared(fun () ->
+            Volatile.Write(&presentation, next)
+            notifications)
 
-    let modelProfile = Config.sessionModel
+    let modelProfile = Config.sessionModel >> Result.toOption >> Option.flatten
 
     let contextWindow settings =
         modelProfile settings
@@ -166,14 +161,12 @@ type internal AgentService
         let snapshot = currentTools ()
 
         { HostConfig.defaults model snapshot.tools with
-            loadedSkill = SkillTool.loadedName
+            retainedResult = SkillTool.loadedName
+            retentionHeading = "Latest loaded Skills:"
             instructions =
                 fun session offered ->
                     instructions session.settings offered (channels.Profile(BackendProjection.sessionText session.root))
-            planTools = snapshot.planTools
-            childTools = snapshot.childTools
-            writableChildTools = snapshot.writableChildTools
-            toolSnapshot = services.liveTools |> Option.map (fun _ -> currentTools)
+            toolSnapshot = currentTools
             childDirectory = HostFilePath.childDirectory directory
             stop = services.stop
             onSessionCleared = services.fileTracker.ClearSession
@@ -197,6 +190,7 @@ type internal AgentService
                               home = home
                               protectedPaths = protectedPaths }
                     }
+            allowUnsandboxed = fun () -> configuration.Current.permissions.allowUnsandboxed
             rules = fun () -> configuration.Current.permissions.rules
             classifier = Some classify
             contextWindow = contextWindow
@@ -232,7 +226,7 @@ type internal AgentService
             let question =
                 match state with
                 | SessionState.WaitingForUser tasks ->
-                    presentation.presented.TryFind id
+                    (Volatile.Read(&presentation)).presented.TryFind id
                     |> Option.bind (fst >> _.question)
                     |> Option.filter (fun question ->
                         tasks
@@ -284,7 +278,6 @@ type internal AgentService
     let router =
         new ChannelRouter(
             channels,
-            gate,
             driver,
             transport.Publish,
             (fun id ->
@@ -336,15 +329,24 @@ type internal AgentService
             Task.Factory.StartNew(
                 Action(fun () ->
                     try
-                        settingsChanges.Close().GetAwaiter().GetResult()
-                        router.Stop()
-                        (agent :> IDisposable).Dispose()
+                        try
+                            stopping.Cancel()
+                            settingsChanges.Close().GetAwaiter().GetResult()
+                        finally
+                            router.Stop().GetAwaiter().GetResult()
+
+                            try
+                                (agent :> IDisposable).Dispose()
+                            finally
+                                while not (agent.WhenIdle(ResourceCleanup.timeout).GetAwaiter().GetResult()) do
+                                    ()
                     finally
                         try
                             (router :> IDisposable).Dispose()
                         finally
                             (channels :> IDisposable).Dispose()
-                            sessionChanges.Dispose()),
+                            sessionChanges.Dispose()
+                            stopping.Dispose()),
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default
@@ -476,51 +478,76 @@ type internal AgentService
             else
                 sessionChanges.ExitReadLock()
 
+    member private this.PublishTools mounts retired snapshot replace =
+        let next = catalogWithChannels snapshot
+        let _, _, names = next
+
+        this.ChangeSession(
+            (fun () ->
+                let sessions = store.OpenRootSessions()
+                let prior = rootNames ()
+
+                let drained =
+                    agent.ReplaceToolSnapshot(
+                        retired,
+                        fun () ->
+                            replace ()
+                            Volatile.Write(&available, next)
+
+                            let removed = Set.difference prior names
+                            let added = Set.difference names prior
+
+                            let change selected =
+                                let kept = Set.difference selected removed
+
+                                if Set.isSubset prior selected then
+                                    Set.union kept added
+                                else
+                                    kept
+
+                            for session in sessions do
+                                agent.SyncTools(session.id, change) |> ignore
+                    )
+
+                mounts |> Option.iter configuration.MarkMcpLoaded
+
+                for session in sessions do
+                    publishSession session.id
+
+                drained),
+            exclusive = true
+        )
+
+    member private this.RefreshShell(tools: ToolSet, cancellation) =
+        tools.refreshShell (this.PublishTools None) cancellation
+
     member private this.ReloadTools(tools: ToolSet, mounts, cancellation) =
-        let publish retired snapshot replace =
-            let next = catalogWithChannels snapshot
-            let _, _, names = next
+        task {
+            let! outcome =
+                task {
+                    try
+                        return! tools.reload mounts (this.PublishTools(Some mounts)) cancellation
+                    with :? OperationCanceledException as failure ->
+                        do! this.RefreshShell(tools, CancellationToken.None)
+                        return raise failure
+                }
 
-            this.ChangeSession(
-                (fun () ->
-                    let sessions = store.OpenRootSessions()
-                    let prior = rootNames ()
+            if Result.isError outcome then
+                do! this.RefreshShell(tools, CancellationToken.None)
 
-                    let drained =
-                        agent.ReplaceToolSnapshot(
-                            retired,
-                            fun () ->
-                                replace ()
-                                Volatile.Write(&available, next)
+            return outcome
+        }
 
-                                let removed = Set.difference prior names
-                                let added = Set.difference names prior
-
-                                let change selected =
-                                    let kept = Set.difference selected removed
-
-                                    if Set.isSubset prior selected then
-                                        Set.union kept added
-                                    else
-                                        kept
-
-                                for session in sessions do
-                                    agent.SyncTools(session.id, change) |> ignore
-                        )
-
-                    configuration.MarkMcpLoaded mounts
-
-                    for session in sessions do
-                        publishSession session.id
-
-                    drained),
-                exclusive = true
-            )
-
-        tools.reload mounts publish cancellation
+    member private _.ChangeSettings(cancellation, action) =
+        task {
+            try
+                return! settingsChanges.Run(cancellation, action)
+            with :? OperationCanceledException when stopping.IsCancellationRequested ->
+                return Error "The host is stopping."
+        }
 
     member this.UpdateSettings(expected, edits, cancellation) =
-        settingsChanges.Run(
+        this.ChangeSettings(
             cancellation,
             fun token ->
                 task {
@@ -541,12 +568,15 @@ type internal AgentService
                         return
                             configuration.Get None
                             |> Result.bind (fun latest -> configuration.WithReloadNotices(latest, notices))
+                    | Ok view, Some tools ->
+                        do! this.RefreshShell(tools, CancellationToken.None)
+                        return Ok view
                     | outcome, _ -> return outcome
                 }
         )
 
     member this.ReloadSettings(cancellation) =
-        settingsChanges.Run(
+        this.ChangeSettings(
             cancellation,
             fun token ->
                 task {
@@ -626,7 +656,7 @@ type internal AgentService
     member _.SendInput(id, parts, client, contextOnly) =
         lock gate (fun () ->
             if contextOnly then
-                agent.SendContext(id, parts, client)
+                agent.SendContext(id, Source.Harness "user-shell", parts, client)
             else
                 agent.Send(id, parts, client))
 
@@ -638,7 +668,7 @@ type internal AgentService
 
     /// Connect-time snapshots share the lock that orders live transport publications.
     member _.OpenSessionSnapshots() =
-        lock publicationGate (fun () -> Presentation.openSnapshots presentation)
+        transport.ReadPublication(fun () -> Presentation.openSnapshots presentation)
 
     /// Current listing rows share one store transaction.
     member _.Snapshots(?includeClosed: bool) =

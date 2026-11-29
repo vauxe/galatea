@@ -104,31 +104,62 @@ module internal WorkerProtocol =
         action writer
         stream.ToArray()
 
-    let private decode (body: byte array) action =
-        use stream = new MemoryStream(body, false)
-        use reader = new BinaryReader(stream)
-        let value = action reader
+    [<Struct; System.Runtime.CompilerServices.IsByRefLike>]
+    type private Cursor =
+        val mutable private remaining: ReadOnlySpan<byte>
+        new(bytes) = { remaining = bytes }
 
-        if stream.Position <> stream.Length then
-            raise (InvalidDataException "Trailing avatar worker data.")
+        member this.Take count =
+            if count < 0 || count > this.remaining.Length then
+                raise (EndOfStreamException())
 
-        value
+            let value = this.remaining.Slice(0, count)
+            this.remaining <- this.remaining.Slice count
+            value
+
+        member this.Byte() = this.Take(1)[0]
+
+        member this.Int32() =
+            BinaryPrimitives.ReadInt32LittleEndian(this.Take 4)
+
+        member this.UInt32() =
+            BinaryPrimitives.ReadUInt32LittleEndian(this.Take 4)
+
+        member this.Single() =
+            let value = BinaryPrimitives.ReadSingleLittleEndian(this.Take 4)
+
+            if not (Single.IsFinite value) then
+                raise (InvalidDataException "Nonfinite avatar value.")
+
+            value
+
+        member this.Double() =
+            let value = BinaryPrimitives.ReadDoubleLittleEndian(this.Take 8)
+
+            if not (Double.IsFinite value) then
+                raise (InvalidDataException "Nonfinite avatar value.")
+
+            value
+
+        member this.Vector3() =
+            Vector3(this.Single(), this.Single(), this.Single())
+
+        member this.Choice(values: 'T array) =
+            let index = this.Int32()
+
+            if uint index >= uint values.Length then
+                raise (InvalidDataException "Invalid avatar scene choice.")
+
+            values[index]
+
+        member this.Finish() =
+            if not this.remaining.IsEmpty then
+                raise (InvalidDataException "Trailing avatar worker data.")
 
     let private writeVector (writer: BinaryWriter) (value: Vector3) =
         writer.Write value.X
         writer.Write value.Y
         writer.Write value.Z
-
-    let private single (reader: BinaryReader) =
-        let value = reader.ReadSingle()
-
-        if not (Single.IsFinite value) then
-            raise (InvalidDataException "Nonfinite avatar value.")
-
-        value
-
-    let private vector reader =
-        Vector3(single reader, single reader, single reader)
 
     let private compositions =
         [| Composition.Full; Composition.UpperBody; Composition.Close |]
@@ -282,30 +313,6 @@ module internal WorkerProtocol =
 
         buf
 
-    let private readFiniteSingle (span: ReadOnlySpan<byte>) offset =
-        let v = BinaryPrimitives.ReadSingleLittleEndian(span.Slice(offset, 4))
-
-        if not (Single.IsFinite v) then
-            raise (InvalidDataException "Nonfinite avatar value.")
-
-        v
-
-    let private readFiniteDouble (span: ReadOnlySpan<byte>) offset =
-        let v = BinaryPrimitives.ReadDoubleLittleEndian(span.Slice(offset, 8))
-
-        if not (Double.IsFinite v) then
-            raise (InvalidDataException "Nonfinite avatar value.")
-
-        v
-
-    let private readChoice (span: ReadOnlySpan<byte>) offset (values: 'T array) =
-        let index = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset, 4))
-
-        if uint index >= uint values.Length then
-            raise (InvalidDataException "Invalid avatar scene choice.")
-
-        values[index]
-
     let decodeRequest (body: byte array) =
         if body.Length < requestHeaderSize then
             raise (EndOfStreamException())
@@ -313,39 +320,55 @@ module internal WorkerProtocol =
         if body.Length > requestLimit || (body.Length - requestHeaderSize) % scrimSize <> 0 then
             raise (InvalidDataException "Trailing avatar worker data.")
 
-        let span = ReadOnlySpan<byte> body
+        let mutable cursor = Cursor(ReadOnlySpan<byte> body)
+        let time = cursor.Double()
+        let yaw = cursor.Single()
+        let pitch = cursor.Single()
+        let zoom = cursor.Single()
+        let pan = cursor.Vector3()
+        let composition = cursor.Choice compositions
+        let action = cursor.Choice actions
+        let actionStart = cursor.Double()
+        let expression = cursor.Choice expressions
+        let speakingUntil = cursor.Double()
+        let gaze = Vector2(cursor.Single(), cursor.Single())
+        let mode = cursor.Choice renderModes
+        let columns = cursor.Int32()
+        let rows = cursor.Int32()
+        let cellPixelWidth = int (cursor.Byte())
+        let cellPixelHeight = int (cursor.Byte())
+        let presence = cursor.Choice presences
+        let presenceStart = cursor.Double()
+        let presenceFrom = cursor.Single()
+        let fatigue = cursor.Single()
 
         let color =
-            match BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(102, 4)) with
+            match cursor.UInt32() with
             | 0u -> StageColor.Color
             | 1u -> StageColor.Mono
             | _ -> raise (InvalidDataException "Invalid avatar stage color mode.")
 
         let state =
-            { Time = readFiniteDouble span 0
-              Yaw = readFiniteSingle span 8
-              Pitch = readFiniteSingle span 12
-              Zoom = readFiniteSingle span 16
-              Pan = Vector3(readFiniteSingle span 20, readFiniteSingle span 24, readFiniteSingle span 28)
-              Composition = readChoice span 32 compositions
-              Action = readChoice span 36 actions
-              ActionStart = readFiniteDouble span 40
-              Presence = readChoice span 82 presences
-              PresenceStart = readFiniteDouble span 86
-              PresenceFrom = readFiniteSingle span 94
-              Expression = readChoice span 48 expressions
-              SpeakingUntil = readFiniteDouble span 52
-              Fatigue = readFiniteSingle span 98
-              Gaze = Vector2(readFiniteSingle span 60, readFiniteSingle span 64)
-              Mode = readChoice span 68 renderModes
+            { Time = time
+              Yaw = yaw
+              Pitch = pitch
+              Zoom = zoom
+              Pan = pan
+              Composition = composition
+              Action = action
+              ActionStart = actionStart
+              Presence = presence
+              PresenceStart = presenceStart
+              PresenceFrom = presenceFrom
+              Expression = expression
+              SpeakingUntil = speakingUntil
+              Fatigue = fatigue
+              Gaze = gaze
+              Mode = mode
               Color = color
-              BackdropColor = rgb (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(106, 4)))
-              ForegroundColor = rgb (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(110, 4))) }
+              BackdropColor = rgb (cursor.UInt32())
+              ForegroundColor = rgb (cursor.UInt32()) }
 
-        let columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(72, 4))
-        let rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(76, 4))
-        let cellPixelWidth = int span[80]
-        let cellPixelHeight = int span[81]
         dimensions columns rows |> ignore
 
         if
@@ -362,18 +385,19 @@ module internal WorkerProtocol =
 
         let mutable scrims = []
 
-        for offset in requestHeaderSize..scrimSize .. body.Length - scrimSize do
+        for _ in 1 .. (body.Length - requestHeaderSize) / scrimSize do
             let scrim =
-                { Column = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset, 4))
-                  Row = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 4, 4))
-                  Columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 8, 4))
-                  Rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 12, 4))
-                  Tint = struct (span[offset + 16], span[offset + 17], span[offset + 18])
-                  Amount = readFiniteDouble span (offset + 19) }
+                { Column = cursor.Int32()
+                  Row = cursor.Int32()
+                  Columns = cursor.Int32()
+                  Rows = cursor.Int32()
+                  Tint = struct (cursor.Byte(), cursor.Byte(), cursor.Byte())
+                  Amount = cursor.Double() }
 
             checkScrim columns rows scrim
             scrims <- scrim :: scrims
 
+        cursor.Finish()
         state, columns, rows, cellPixelWidth, cellPixelHeight, List.rev scrims
 
     let encodeCamera (value: WorkerCamera) =
@@ -390,35 +414,38 @@ module internal WorkerProtocol =
             writer.Write value.Height
             value.Bounds |> Array.iter (writeVector writer))
 
-    let decodeCamera body =
-        decode body (fun reader ->
-            let count = reader.ReadInt32()
+    let decodeCamera (body: byte array) =
+        let mutable cursor = Cursor(ReadOnlySpan<byte> body)
+        let count = cursor.Int32()
 
-            if count < 0 || count > 4096 then
-                raise (InvalidDataException "Invalid avatar description length.")
+        if count < 0 || count > 4096 then
+            raise (InvalidDataException "Invalid avatar description length.")
 
-            let bytes = reader.ReadBytes count
+        let description = Encoding.UTF8.GetString(cursor.Take count)
 
-            if bytes.Length <> count then
-                raise (EndOfStreamException())
+        let isSoftware =
+            match cursor.Byte() with
+            | 0uy -> false
+            | 1uy -> true
+            | _ -> raise (InvalidDataException "Invalid avatar adapter type.")
 
-            let isSoftware =
-                match reader.ReadByte() with
-                | 0uy -> false
-                | 1uy -> true
-                | _ -> raise (InvalidDataException "Invalid avatar adapter type.")
+        let face = cursor.Vector3()
+        let height = cursor.Single()
+        let bounds = Array.zeroCreate<Vector3> 8
 
-            let value =
-                { Description = Encoding.UTF8.GetString bytes
-                  IsSoftware = isSoftware
-                  Face = vector reader
-                  Height = single reader
-                  Bounds = Array.init 8 (fun _ -> vector reader) }
+        for index in 0 .. bounds.Length - 1 do
+            bounds[index] <- cursor.Vector3()
 
-            if value.Height <= 0.f then
-                raise (InvalidDataException "Invalid avatar height.")
+        cursor.Finish()
 
-            value)
+        if height <= 0.f then
+            raise (InvalidDataException "Invalid avatar height.")
+
+        { Description = description
+          IsSoftware = isSoftware
+          Face = face
+          Height = height
+          Bounds = bounds }
 
     let private copyCellsLittleEndian (value: CellFrame) (cellBytes: int) (dest: Span<byte>) =
         if BitConverter.IsLittleEndian then

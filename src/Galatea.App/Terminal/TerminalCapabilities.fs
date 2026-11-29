@@ -36,7 +36,7 @@ type TerminalCapabilities =
         /// Enhanced keyboard flags the terminal supports, when it answered.
         KeyboardFlags: int option
         /// DECRQM setting for color palette update notifications (mode 2031).
-        ColorUpdateMode: int option
+        ColorUpdateMode: ModeSetting option
         SynchronizedOutput: bool
         RemoteSession: bool
         Multiplexed: bool
@@ -142,7 +142,7 @@ module TerminalCapabilities =
         else
             NotificationProtocol.Bell
 
-    let formatNotification protocol (message: string) =
+    let formatNotification (applicationId: string) protocol (message: string) =
         if protocol = NotificationProtocol.Bell then
             "\u0007"
         else
@@ -186,7 +186,7 @@ module TerminalCapabilities =
             | _, ""
             | NotificationProtocol.Bell, _ -> "\u0007"
             | NotificationProtocol.Osc9, _ -> $"\u001b]9;%s{text}\u0007"
-            | NotificationProtocol.Osc99, _ -> $"\u001b]99;i=galatea:d=1;%s{text}\u001b\\"
+            | NotificationProtocol.Osc99, _ -> $"\u001b]99;i=%s{applicationId}:d=1;%s{text}\u001b\\"
 
     /// Output features from the environment and the terminal's answers.
     let output (environment: string -> string option) (synchronized: bool) (name: string) =
@@ -297,26 +297,26 @@ module TerminalCapabilities =
         |> List.map (fun mode -> sprintf "\u001b[?%ds" mode)
         |> String.concat ""
 
-    let internal enterModes (originalModes: Dictionary<int, int>) =
+    let internal enterModes (originalModes: Dictionary<int, ModeSetting>) =
         ownedModes
         |> List.filter (fun mode -> mode <> 2026)
         |> List.choose (fun mode ->
             let enabled = mode <> 25
 
             match originalModes.TryGetValue mode with
-            | true, 3
-            | true, 4 -> None
-            | true, setting when (setting = 1) = enabled -> None
+            | true, ModeSetting.PermanentlyEnabled
+            | true, ModeSetting.PermanentlyDisabled -> None
+            | true, setting when (setting = ModeSetting.Enabled) = enabled -> None
             | _ -> Some(setMode mode enabled))
         |> String.concat ""
 
-    let internal leaveModes (originalModes: Dictionary<int, int>) colorUpdates keyboard =
+    let internal leaveModes (originalModes: Dictionary<int, ModeSetting>) colorUpdates keyboard =
         let restore mode =
             match originalModes.TryGetValue mode with
-            | true, 1 -> setMode mode true
-            | true, 2 -> setMode mode false
-            | true, 3
-            | true, 4 -> ""
+            | true, ModeSetting.Enabled -> setMode mode true
+            | true, ModeSetting.Disabled -> setMode mode false
+            | true, ModeSetting.PermanentlyEnabled
+            | true, ModeSetting.PermanentlyDisabled -> ""
             | _ -> setMode mode (mode = 25) + sprintf "\u001b[?%dr" mode
 
         "\u0018\u001b\\\u001b[?2026l"
@@ -353,10 +353,10 @@ module TerminalCapabilities =
                 { current with Sixel = true }
             else
                 current
-        | ColorReport(-2, r, g, b) ->
+        | ColorReport(TerminalColor.Background, r, g, b) ->
             { current with
                 Background = Some(r, g, b) }
-        | ColorReport(-1, r, g, b) ->
+        | ColorReport(TerminalColor.Foreground, r, g, b) ->
             { current with
                 Foreground = Some(r, g, b) }
         | KeyboardFlags flags ->
@@ -367,7 +367,7 @@ module TerminalCapabilities =
                 ColorUpdateMode = Some setting }
         | ModeReport(2026, setting) ->
             { current with
-                SynchronizedOutput = setting = 1 || setting = 2 }
+                SynchronizedOutput = setting = ModeSetting.Enabled || setting = ModeSetting.Disabled }
         | TerminalName name -> { current with Name = name }
         | CellPixelSize(width, height) ->
             { current with
@@ -379,7 +379,7 @@ module TerminalCapabilities =
         (inbox: UiMailbox)
         (buffered: Queue<UiDelivery>)
         (writer: TerminalWriter)
-        (originalModes: Dictionary<int, int>)
+        (originalModes: Dictionary<int, ModeSetting>)
         (cancellation: CancellationToken)
         =
         task {

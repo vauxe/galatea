@@ -1,5 +1,8 @@
 namespace Galatea.Tui
 
+[<Struct>]
+type PanelId = PanelId of int64
+
 [<RequireQualifiedAccess>]
 type ActiveSurface =
     | Session of key: string
@@ -323,6 +326,7 @@ type DetailFieldId =
     | Channel of ChannelField
     | ChannelMember of ChannelMemberField
     | Rules
+    | AllowUnsandboxed
     | ShellPassEnv
     | Instructions
     | TokenBudget
@@ -381,6 +385,7 @@ type DetailFieldId =
             | ToolSelectionField.Mode -> form + "tools-mode"
             | ToolSelectionField.Names -> form + "tools"
         | DetailFieldId.Rules -> "rules"
+        | DetailFieldId.AllowUnsandboxed -> "allow-unsandboxed"
         | DetailFieldId.ShellPassEnv -> "shell-pass-env"
         | DetailFieldId.TokenBudget -> "token-budget"
         | DetailFieldId.Instructions -> "instructions"
@@ -462,15 +467,6 @@ type PanelField =
         | PanelField.PathFilter -> "path-filter"
         | PanelField.ProfileFilter -> "profile-filter"
         | PanelField.ChannelFilter -> "channel-filter"
-
-    member this.isClosedChoice =
-        match this with
-        | PanelField.Session SettingField.Provider
-        | PanelField.Default SettingField.Provider
-        | PanelField.Avatar(AvatarSettingField.Display | AvatarSettingField.Color)
-        | PanelField.Companion _
-        | PanelField.Notifications -> true
-        | _ -> false
 
     member this.searchLike =
         match this with

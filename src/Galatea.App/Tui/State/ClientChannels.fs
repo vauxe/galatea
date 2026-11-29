@@ -97,6 +97,9 @@ module internal ClientChannels =
     let private show cid state =
         { state with
             active = ActiveSurface.Channel cid
+            interaction =
+                { state.interaction with
+                    focusIntent = FocusIntent.Composer }
             channelOpenVersion = state.channelOpenVersion + 1L
             channelReturn = None
             channelQuestion = None
@@ -728,9 +731,16 @@ module internal ClientChannels =
             let current = currentQuestion state
 
             match state.panel, current with
-            | Some { state = PanelState.Question _ }, Some(sid, _, question) ->
+            | Some { state = PanelState.Question prior }, Some(sid, _, question) ->
                 { state with
-                    channelQuestion = Some sid }
+                    channelQuestion = Some sid
+                    interaction =
+                        { state.interaction with
+                            focusIntent =
+                                if prior <> Some question then
+                                    FocusIntent.PanelOpened PanelKind.Question
+                                else
+                                    state.interaction.focusIntent } }
                 |> ClientPanels.update (fun panel ->
                     { panel with
                         state = PanelState.Question(Some question) })

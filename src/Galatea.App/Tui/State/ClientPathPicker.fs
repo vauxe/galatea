@@ -27,10 +27,9 @@ module internal ClientPathPicker =
     let openSetting field (state: ClientSnapshot) =
         let workdir = (ClientState.conversation state).workdir
 
-        let openPicker target current version state =
+        let openPicker target current state =
             let picker =
                 { target = target
-                  settingsVersion = version
                   root = None
                   back = []
                   forward = []
@@ -45,32 +44,21 @@ module internal ClientPathPicker =
 
         match state.panel, PathPickerTarget.tryCreate field, field with
         | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) }, Some target, PanelField.ProfileDirectory _ ->
-            openPicker target workdir "" state
+            openPicker target workdir state
         | Some { state = PanelState.Profiles names }, Some target, PanelField.ProfileDirectory name when
             List.contains name names
             ->
-            openPicker target workdir "" state
+            openPicker target workdir state
         | Some({ state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add(_,
                                                                                                   ChannelAddSource.Profile _))
                  request = None } as origin),
           Some target,
-          PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") "" state
-        | None, Some target, PanelField.Session SettingField.Workdir -> openPicker target workdir "" state
-        | Some { state = PanelState.Settings settings }, Some _, PanelField.Default _ when
-            settings |> Option.forall (fun settings -> settings.version = "")
-            ->
-            ClientPanels.update
-                (fun panel ->
-                    { panel with
-                        notice = Some "Load configuration before choosing a default path." })
-                state,
-            []
+          PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") state
+        | None, Some target, PanelField.Session SettingField.Workdir -> openPicker target workdir state
         | Some({ state = PanelState.Settings _ } as origin), Some target, _ ->
             let setting =
                 match field with
                 | PanelField.Session SettingField.Workdir -> Some workdir
-                | PanelField.Default setting when not (ClientRequests.savingDefaults state) ->
-                    Some(SettingFields.savedField setting origin.settings)
                 | PanelField.Avatar AvatarSettingField.Model when state.preferencesPending.IsNone ->
                     Some(AvatarSettingFields.rawValue AvatarSettingField.Model state.preferences.avatar)
                 | _ -> None
@@ -81,11 +69,9 @@ module internal ClientPathPicker =
                     { panel = origin.name
                       slot = PanelListSlot.SettingsFields }
 
-                let version = origin.settings |> Option.map _.version |> Option.defaultValue ""
-
                 state
                 |> ClientPanelUpdate.update PanelOwner.Active (PanelAction.SelectList(originKey, field.key))
-                |> openPicker target current version
+                |> openPicker target current
             | None -> state, []
         | _ -> state, []
 
@@ -101,8 +87,7 @@ module internal ClientPathPicker =
             ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(picker.target.field, value)) next,
             effects
         | field, _ ->
-            let next, save =
-                ClientSettingsActions.applyPickedPath field picker.settingsVersion value next
+            let next, save = ClientSettingsActions.applyPickedPath field value next
 
             next, effects @ save
 

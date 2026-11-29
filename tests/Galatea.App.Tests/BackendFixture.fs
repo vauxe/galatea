@@ -92,7 +92,7 @@ module internal BackendFixture =
             let notifications = ResizeArray<string>()
 
             let! result =
-                AgentBackend.standalone
+                TestAgentBackend.standalone
                     Fixtures.services
                     directory
                     (fun _ -> InProcessTransport.create (relay requests notifications))

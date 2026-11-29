@@ -955,6 +955,7 @@ let private forcedRetirementTest =
 
                 let options =
                     { shell = sandbox
+                      allowUnsandboxed = fun () -> true
                       shellEnvironment = fun _ -> Set.empty, Set.empty
                       hooks = fun () -> HooksConfiguration.empty
                       mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
@@ -962,7 +963,11 @@ let private forcedRetirementTest =
                       webRedirectDecision = fun _ _ -> Decision.Ask
                       prepareImage = fun _ -> failtest "The fixture has no images."
                       mcp = [ mount ]
-                      providerName = Config.sessionModel >> Option.map _.provider
+                      providerName =
+                        Config.sessionModel
+                        >> Result.toOption
+                        >> Option.flatten
+                        >> Option.map _.provider
                       profileNames = fun () -> Ok []
                       skillDirectories = [] }
 
@@ -2484,6 +2489,70 @@ let tests =
 
                                             let! _ = output
                                             return ()
+                                        })
+                                    (fun () -> stopHost host)
+                        })
+                testCaseTask "a disabled host shell call cannot start hooks or write its sentinel"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName
+                            let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
+
+                            use provider =
+                                new MockProviderServer(
+                                    toolCall =
+                                        { id = "stale-host-call"
+                                          name = "shell"
+                                          arguments =
+                                            """{"command":"touch command-ran","unsandboxed":true,"description":"exercise the disposable fixture"}""" }
+                                )
+
+                            provider.Configure data
+                            let path = Config.configurationPath data
+                            let document = Json.Nodes.JsonNode.Parse(File.ReadAllText path) |> nonNull
+
+                            document["permissions"] <-
+                                JsonSerializer.SerializeToNode
+                                    {| mode = "bypass"
+                                       allow_unsandboxed = false |}
+
+                            document["hooks"] <-
+                                JsonSerializer.SerializeToNode
+                                    {| pre_tool_use =
+                                        [ {| matcher = "shell"
+                                             command = "touch pre-ran" |} ]
+                                       post_tool_use =
+                                        [ {| matcher = "shell"
+                                             command = "touch post-ran" |} ] |}
+
+                            File.WriteAllText(path, document.ToJsonString())
+                            use host = start data work [ "host" ]
+
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! waitForHost host
+                                            use client = new Client(data, work)
+                                            let! receipt = client.Message "launch" "main" "exercise shell policy"
+
+                                            do!
+                                                waitUntil "the provider receives the denied tool result" (fun () ->
+                                                    provider.RequestCount >= 2)
+
+                                            use store = agentStore data
+
+                                            let state =
+                                                store.Tasks(SessionId(nonNull (text "session" receipt)))
+                                                |> List.exactlyOne
+
+                                            match state.state with
+                                            | TaskState.Done(Outcome.Denied _) -> ()
+                                            | other -> failtestf "expected refusal before launch, got %A" other
+
+                                            for name in [ "pre-ran"; "command-ran"; "post-ran" ] do
+                                                Expect.isFalse (File.Exists(Path.Combine(work, name))) name
                                         })
                                     (fun () -> stopHost host)
                         })

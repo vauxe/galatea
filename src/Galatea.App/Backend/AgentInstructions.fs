@@ -79,26 +79,22 @@ module internal AgentInstructions =
 
     /// A regular instruction file as text, or a note explaining why it was left out.
     let private readFile label (path: string) read =
-        try
-            let attributes = File.GetAttributes path
+        match
+            BoundedIO.tryFile (fun () ->
+                let attributes = File.GetAttributes path
 
-            if
-                attributes.HasFlag FileAttributes.Directory
-                || attributes.HasFlag FileAttributes.ReparsePoint
-                || attributes.HasFlag FileAttributes.Device
-            then
-                Some(Error(label + " (" + path + ") was skipped: it must be a regular file without links."))
-            else
-                Some(Ok(label + " (" + path + "):\n" + read path))
+                if
+                    attributes.HasFlag FileAttributes.Directory
+                    || attributes.HasFlag FileAttributes.ReparsePoint
+                    || attributes.HasFlag FileAttributes.Device
+                then
+                    Error(label + " (" + path + ") was skipped: it must be a regular file without links.")
+                else
+                    Ok(label + " (" + path + "):\n" + read path))
         with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> None
-        | :? IOException
-        | :? InvalidDataException
-        | :? UnauthorizedAccessException
-        | :? NotSupportedException
-        | :? DecoderFallbackException as failure ->
-            Some(Error(label + " (" + path + ") could not be read: " + failure.Message))
+        | Ok value -> Some value
+        | Error failure when BoundedIO.isMissing failure -> None
+        | Error failure -> Some(Error(label + " (" + path + ") could not be read: " + failure.Message))
 
     let private readInstruction label path =
         readFile label path (fun file ->

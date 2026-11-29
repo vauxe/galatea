@@ -6,7 +6,7 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update) (ClientEvent.Act action) state
+    (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private fill (state: ClientSnapshot) =
     [ 1 .. ClientState.messageAdmissionLimit ]
@@ -99,7 +99,7 @@ let tests =
                             initial
 
                     let queued, effects =
-                        ClientTransition.update (ClientEvent.ShellFinished("main", "local", true, result)) creating
+                        ClientTransition.update 0L (ClientEvent.ShellFinished("main", "local", true, result)) creating
 
                     Expect.isEmpty effects "shell output waits for Session creation"
 
@@ -110,6 +110,7 @@ let tests =
 
                     let admitted, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Accepted("shell-looking-id", "session", "input:raw", 1L)))
                             queued
 
@@ -125,6 +126,7 @@ let tests =
 
                     let rejected, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "shell-looking-id"
@@ -147,7 +149,7 @@ let tests =
                     Expect.isEmpty rejected.recoveredDrafts "the empty composer receives the restored text directly"
 
                     let disconnected, _ =
-                        ClientTransition.update (ClientEvent.Disconnected "offline") queued
+                        ClientTransition.update 0L (ClientEvent.Disconnected "offline") queued
 
                     Expect.equal
                         disconnected.conversations["main"].items["shell:local"].state
@@ -211,7 +213,7 @@ let tests =
                             | _ -> None)
 
                     let result = ClientEvent.PathsFound(id, [ "old.txt" ])
-                    let unchanged, staleEffects = ClientTransition.update result repeated
+                    let unchanged, staleEffects = ClientTransition.update 0L result repeated
                     Expect.isEmpty staleEffects "a late result starts no work"
 
                     Expect.isEmpty
@@ -219,7 +221,7 @@ let tests =
                         "the newer search still owns the query"
 
                     let dismissed, _ = edit "plain text" repeated
-                    let dismissed, _ = ClientTransition.update result dismissed
+                    let dismissed, _ = ClientTransition.update 0L result dismissed
 
                     Expect.isNone dismissed.panel "removing the reference token closes its picker"
                     Expect.isNone dismissed.interaction.referenceOrigin "the reference origin ends with the token"
@@ -331,8 +333,7 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "main",
-                                    { initial.conversations["main"] with
-                                        session = Some "session" }
+                                    ((initial.conversations["main"]) |> ConversationState.bind ("session"))
                                 ) }
 
                     let full = fill existing
@@ -360,7 +361,7 @@ let tests =
                         "sent but unacknowledged messages count"
 
                     let confirmed, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted("1", "session", "input", 1L)))
                             refused
 
@@ -386,7 +387,7 @@ let tests =
                     let full = ClientState.create "/project" "main" |> fill
 
                     let rejected, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "1"
@@ -444,15 +445,15 @@ let tests =
                     let refused, _ =
                         submitted
                         |> ClientEditors.set key newer
-                        |> ClientTransition.update (
-                            ClientEvent.Received(
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
                                       session = None
                                       code = ProblemCode.Refused
                                       text = "refused" }
-                            )
-                        )
+                            ))
 
                     let kept, _ = apply (ClientAction.RestoreRecovered "request") refused
                     Expect.equal (kept.interaction.editor key) newer "restoring does not replace newer typing"
@@ -493,6 +494,7 @@ let tests =
 
                     let refused, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -524,7 +526,7 @@ let tests =
                     let disconnected, _ =
                         submitted
                         |> ClientEditors.set key newer
-                        |> ClientTransition.update (ClientEvent.Disconnected "lost")
+                        |> ClientTransition.update 0L (ClientEvent.Disconnected "lost")
 
                     Expect.isTrue
                         (ClientState.admissionUnknown "request" disconnected)
@@ -534,6 +536,7 @@ let tests =
 
                     let accepted, _ =
                         ClientTransition.update
+                            0L
                             (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
                             disconnected
 
@@ -552,8 +555,7 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "main",
-                                    { initial.conversations["main"] with
-                                        session = Some "session" }
+                                    ((initial.conversations["main"]) |> ConversationState.bind ("session"))
                                 )
                             interaction =
                                 { initial.interaction with
@@ -568,12 +570,13 @@ let tests =
                             editor.Version
                             initial
 
-                    let first, _ = (ClientTransition.update) (ClientEvent.Disconnected "lost") submitted
+                    let first, _ =
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") submitted
 
-                    let online, _ = (ClientTransition.update) ClientEvent.Reconnected first
+                    let online, _ = (ClientTransition.update 0L) ClientEvent.Reconnected first
 
                     let again, _ =
-                        (ClientTransition.update) (ClientEvent.Disconnected "lost again") online
+                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost again") online
 
                     Expect.equal
                         again.interaction.editors[(EditorKey.Message "main")].Text
@@ -588,7 +591,7 @@ let tests =
                     Expect.isTrue (ClientState.admissionUnknown "request" again) "uncertain request remains retryable"
 
                     let accepted, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
                             again
 
@@ -600,7 +603,7 @@ let tests =
                     Expect.isFalse (ClientState.admissionUnknown "request" accepted) "receipt ends retry state"
 
                     let refused, _ =
-                        (ClientTransition.update)
+                        (ClientTransition.update 0L)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -631,7 +634,7 @@ let tests =
                           problem = None }
 
                     let refused, effects =
-                        (ClientTransition.update) (ClientEvent.ShellFinished("main", "local", true, result)) full
+                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "local", true, result)) full
 
                     Expect.isEmpty effects "a completed shell does not bypass capacity"
                     Expect.equal (unconfirmed refused) ClientState.messageAdmissionLimit "no new pending message"
