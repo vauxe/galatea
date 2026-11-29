@@ -312,7 +312,7 @@ module internal HistoryQuery =
             else
                 Error "Only $session_id and $workdir parameters are supported."
 
-    let run path current sql maxChars (cancellation: CancellationToken) interrupted =
+    let run path current sql maxChars (cancellation: CancellationToken) interrupted (activeQueries: byref<int>) =
         try
             use connection =
                 new SqliteConnection(
@@ -342,7 +342,12 @@ module internal HistoryQuery =
 
             raw.sqlite3_set_authorizer (handle, authorize, null) |> check handle
             // Closing this private, non-pooled connection rolls back the read transaction on every exit.
-            execute handle current sql maxChars interrupted
+            Interlocked.Increment(&activeQueries) |> ignore
+
+            try
+                execute handle current sql maxChars interrupted
+            finally
+                Interlocked.Decrement(&activeQueries) |> ignore
         with :? SqliteException as failure ->
             Error(
                 if interrupted () then

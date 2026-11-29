@@ -665,12 +665,13 @@ module internal AgentBackend =
                 ()
         }
 
-    let private run
+    let internal run
         directory
         (factory: ServiceFactory)
         (idleExit: (TimeProvider * TimeSpan) option)
         beforeStart
         create
+        (onReady: AgentService -> ClientTransport -> unit)
         (cancellation: CancellationToken)
         =
         task {
@@ -711,6 +712,8 @@ module internal AgentBackend =
                                         routingFailure.TrySetResult failure |> ignore
                                         shutdown.Cancel())
                                 )
+
+                            onReady service transport
 
                             let handlers =
                                 { request = ClientHandlers.respond (AgentRequests.handle service)
@@ -764,6 +767,7 @@ module internal AgentBackend =
             (idleExit |> Option.map (fun timeout -> clock, timeout))
             beforeStart
             (fun config -> SocketInput.create directory config.maxClients ready)
+            (fun _ _ -> ())
             cancellation
 
     let start factory =

@@ -6,9 +6,10 @@ open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
 
-// Parse production F# sources with the pinned SDK parser and enforce two structural invariants:
+// Parse production F# sources with the pinned SDK parser and enforce structural invariants:
 // 1. Catch-all handlers either rethrow unconditionally or carry a colocated `// boundary: <reason>` comment.
 // 2. Subsystem directories declare their assigned namespace and only reference allowed layers (`ARCHITECTURE.md`).
+// 3. InvalidOperationException handlers guard process termination races.
 
 let rec private catchesEverything =
     function
@@ -151,13 +152,15 @@ let private checkDeclarations relative expected tree (failures: ResizeArray<stri
             | SynModuleOrNamespaceKind.GlobalNamespace -> report $"declared namespace global must match {expectedName}."
     | ParsedInput.SigFile _ -> ()
 
+let private withoutGlobalQualifier (ids: Ident list) =
+    match ids with
+    | root :: rest when root.idText = "`global`" -> rest
+    | _ -> ids
+
 // This syntax check uses explicit namespace paths. Resolving relative references such as
 // Agent.X after open Galatea requires scope and name resolution.
-let private checkNamespaceIds allowed (ids: Ident list) =
-    let rootedIds =
-        match ids with
-        | root :: rest when root.idText = "`global`" -> rest
-        | _ -> ids
+let private checkNamespaceIds allowed ids =
+    let rootedIds = withoutGlobalQualifier ids
 
     namespaces
     |> List.tryPick (fun (name, segments) -> namespaceLine segments rootedIds |> Option.map (fun line -> name, line))
@@ -179,6 +182,51 @@ let rec private qualifiedIds expression =
     | SynExpr.DotGet(expr = receiver; longDotId = members) ->
         qualifiedIds receiver |> Option.map (fun ids -> ids @ members.LongIdent)
     | _ -> None
+
+let rec private catchesInvalidOperation =
+    function
+    | SynPat.IsInst(pat = SynType.LongIdent name) ->
+        match withoutGlobalQualifier name.LongIdent |> List.map _.idText with
+        | [ "InvalidOperationException" ]
+        | [ "System"; "InvalidOperationException" ] -> true
+        | _ -> false
+    | SynPat.Paren(pat = inner)
+    | SynPat.As(lhsPat = inner) -> catchesInvalidOperation inner
+    | SynPat.Or(lhsPat = left; rhsPat = right) -> catchesInvalidOperation left || catchesInvalidOperation right
+    | _ -> false
+
+let rec private withoutParens =
+    function
+    | SynExpr.Paren(expr = inner) -> withoutParens inner
+    | expression -> expression
+
+let private memberReceiver name expression =
+    qualifiedIds (withoutParens expression)
+    |> Option.bind (fun ids ->
+        match List.rev ids with
+        | memberId :: (_ :: _ as receiver) when memberId.idText = name -> Some(List.rev receiver |> List.map _.idText)
+        | _ -> None)
+
+let private killsProcess receiver expression =
+    match withoutParens expression with
+    | SynExpr.App(funcExpr = target; argExpr = argument) ->
+        match withoutParens argument with
+        | SynExpr.Const((SynConst.Bool true | SynConst.Unit), _) -> memberReceiver "Kill" target = Some receiver
+        | _ -> false
+    | _ -> false
+
+let private guardedProcessExit tryBody guard =
+    guard
+    |> Option.bind (memberReceiver "HasExited")
+    |> Option.exists (fun receiver ->
+        match withoutParens tryBody with
+        | SynExpr.IfThenElse(ifExpr = condition; thenExpr = branch; elseExpr = None) ->
+            match withoutParens condition with
+            | SynExpr.App(funcExpr = SynExpr.Ident negate; argExpr = argument) when negate.idText = "not" ->
+                memberReceiver "HasExited" argument = Some receiver
+                && killsProcess receiver branch
+            | _ -> false
+        | body -> killsProcess receiver body)
 
 let rec private checkAttributes checkIds (attributes: SynAttributes) =
     for group in attributes do
@@ -444,7 +492,7 @@ let checkSource (relative: string) (source: string) =
                 match node with
                 | SyntaxNode.SynExpr expression ->
                     match expression with
-                    | SynExpr.TryWith(withCases = clauses) ->
+                    | SynExpr.TryWith(tryExpr = tryBody; withCases = clauses) ->
                         for SynMatchClause(pat = pattern; whenExpr = guard; resultExpr = body; range = clauseRange) in
                             clauses do
                             if catchesEverything pattern then
@@ -458,6 +506,10 @@ let checkSource (relative: string) (source: string) =
                                     failures.Add(
                                         $"{relative}:{clauseRange.StartLine}: catch-all handler must rethrow or have a colocated '// boundary: <reason>' comment."
                                     )
+                            elif catchesInvalidOperation pattern && not (guardedProcessExit tryBody guard) then
+                                failures.Add(
+                                    $"{relative}:{clauseRange.StartLine}: InvalidOperationException may only guard a process Kill with HasExited on the same process."
+                                )
                     | SynExpr.TypeApp(typeArgs = args) -> List.iter (checkType checkIds) args
                     | SynExpr.New(targetType = name) -> checkType checkIds name
                     | SynExpr.ObjExpr(objType = name; extraImpls = interfaces) ->

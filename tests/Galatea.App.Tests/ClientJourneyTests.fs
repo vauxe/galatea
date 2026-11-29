@@ -190,13 +190,7 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
                         task {
                             cancellation.Cancel()
                             peer.Disconnect()
-
-                            try
-                                return! waitUnit running
-                            with
-                            | :? OperationCanceledException
-                            | :? IOException
-                            | :? AggregateException -> return ()
+                            return! waitUnit running
                         }))
         finally
             cancellation.Cancel()

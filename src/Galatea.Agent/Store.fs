@@ -22,6 +22,8 @@ type Store
     let historyShutdown = new CancellationTokenSource()
     let historyAdmissions = new CountdownEvent(1)
     let historySlots = new SemaphoreSlim(2, 2)
+    let mutable activeHistoryQueries = 0
+    let mutable queuedHistoryReaders = 0
     let deleting = HashSet<SessionId>()
 
     static let connect directory mode =
@@ -48,6 +50,10 @@ type Store
     let write body =
         transact writeGate writeConnection false body
 
+    member internal _.ActiveHistoryQueries = Volatile.Read(&activeHistoryQueries)
+
+    member internal _.QueuedHistoryReaders = Volatile.Read(&queuedHistoryReaders)
+
     member internal _.QueryHistory(current: Session, sql, maxChars, cancellation: CancellationToken) =
         let clock = Diagnostics.Stopwatch.StartNew()
 
@@ -73,9 +79,12 @@ type Store
 
             try
                 let acquired =
+                    Interlocked.Increment(&queuedHistoryReaders) |> ignore
+
                     try
                         historySlots.Wait(max TimeSpan.Zero (HistoryQuery.deadline - clock.Elapsed), timeout.Token)
                     finally
+                        Interlocked.Decrement(&queuedHistoryReaders) |> ignore
                         historyAdmissions.Signal() |> ignore
 
                 if acquired then
@@ -90,6 +99,7 @@ type Store
                                 maxChars
                                 timeout.Token
                                 interrupted
+                                &activeHistoryQueries
                     finally
                         historySlots.Release() |> ignore
                 else

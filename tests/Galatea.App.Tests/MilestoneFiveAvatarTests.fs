@@ -2271,21 +2271,37 @@ let private rendererTests =
           <| fun () ->
               use fixture = new PackFixture()
               use renderer = new CompanionRenderer()
+              fixture.Manifest(manifest.Replace("\"cheerful\":\"green.png\"", "\"cheerful\":\"blue.png\""))
               let req = renderRequest (fixture.Load())
               let natural = renderer.Render req
               let fallback = renderer.Render { req with Pose = PoseSlot.Duty }
               Expect.isTrue (obj.ReferenceEquals(natural, fallback)) "resolved pose cache key"
 
-              renderer.Render
-                  { req with
-                      FaceKey = "cheerful_lip_small" }
-              |> ignore
+              let cheerful = renderer.Render { req with FaceKey = "cheerful" } |> cellStyles
 
-              renderer.Render { req with FaceKey = "unknown_open" } |> ignore
+              let noFace =
+                  renderer.Render
+                      { req with
+                          Pack = { req.Pack with Faces = Map.empty } }
+                  |> cellStyles
+
+              let missingSuffix =
+                  renderer.Render
+                      { req with
+                          FaceKey = "cheerful_lip_small" }
+                  |> cellStyles
+
+              let unknownFace =
+                  renderer.Render { req with FaceKey = "unknown_open" } |> cellStyles
+
+              Expect.notEqual cheerful (cellStyles natural) "cheerful and calm faces are distinguishable"
+              Expect.notEqual cheerful noFace "the cheerful face contributes to the rendered cells"
+              Expect.equal missingSuffix cheerful "an unavailable suffix uses the base emotion face"
+              Expect.equal unknownFace noFace "an unknown emotion leaves the natural pose art visible"
           testCase "LRU quantizes dissolve retains hot frames and disposes cleanly"
           <| fun () ->
               use fixture = new PackFixture()
-              let renderer = new CompanionRenderer(maxCachedFrames = 2)
+              use renderer = new CompanionRenderer(maxCachedFrames = 2)
               let req = renderRequest (fixture.Load())
               let a = renderer.Render req
 

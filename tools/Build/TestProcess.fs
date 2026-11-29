@@ -5,6 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Threading.Tasks
 open System.Runtime.InteropServices
+open Galatea.App.Common
 
 type Running =
     { child: Process
@@ -15,27 +16,24 @@ type Running =
 [<DllImport("libc", SetLastError = true)>]
 extern int private kill(int pid, int signal)
 
-let private setsid () =
-    if OperatingSystem.IsLinux() then
-        let paths =
+let findSetsidOnPath workingDirectory (path: string) =
+    path.Split Path.PathSeparator
+    |> Seq.filter (String.IsNullOrWhiteSpace >> not)
+    |> Seq.map (fun directory -> Path.GetFullPath(Path.Combine(directory, "setsid"), workingDirectory))
+    |> Seq.tryFind HostFilePath.linuxExecutable
+
+let setsid () =
+    if not (OperatingSystem.IsLinux()) then
+        None
+    elif HostFilePath.linuxExecutable "/usr/bin/setsid" then
+        Some "/usr/bin/setsid"
+    else
+        let path =
             Environment.GetEnvironmentVariable "PATH"
             |> Option.ofObj
             |> Option.defaultValue ""
 
-        "/usr/bin/setsid"
-        :: (paths.Split Path.PathSeparator
-            |> Array.map (fun path -> Path.Combine(path, "setsid"))
-            |> Array.toList)
-        |> List.tryFind (fun path ->
-            File.Exists path
-            && not (Directory.Exists path)
-            && (File.GetUnixFileMode path
-                &&& (UnixFileMode.UserExecute
-                     ||| UnixFileMode.GroupExecute
-                     ||| UnixFileMode.OtherExecute))
-               <> enum<UnixFileMode> 0)
-    else
-        None
+        findSetsidOnPath (Directory.GetCurrentDirectory()) path
 
 let start (info: ProcessStartInfo) =
     info.UseShellExecute <- false

@@ -168,6 +168,8 @@ let tests =
                                 "stderr stays separate"
 
                             Expect.stringContains stderr "ONLY_STDERR" "stderr is captured in its own channel"
+                        else
+                            skiptest "Linux process/shell required"
                     }
 
                 testCaseTask "exit status and output remain available after exit"
@@ -208,6 +210,8 @@ let tests =
                             let! code = child.WaitForExitAsync(timeout.Token)
                             Expect.equal code 137 "stopping a command reports SIGKILL"
                             child.Dispose()
+                        else
+                            skiptest "Linux process/shell required"
                     }
 
                 testCaseTask "Stop kills descendants that hold the output pipe"
@@ -226,4 +230,6 @@ let tests =
                             let! remaining = (readAll child.StandardOutput timeout.Token)
                             Expect.equal code 137 "the shell is killed"
                             Expect.equal remaining "" "the descendant releases the output pipe"
+                        else
+                            skiptest "Linux process/shell required"
                     } ] ]

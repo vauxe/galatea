@@ -2051,35 +2051,31 @@ let private propertyTests =
           Check.One(
               config,
               Prop.forAll replaceCase (fun (source, oldText, newText) ->
-                  let count = FileText.occurrences source oldText
-
-                  let grown (edited: string) n =
-                      edited.Length = source.Length + n * (newText.Length - oldText.Length)
+                  let parts = source.Split(oldText, StringSplitOptions.None)
+                  let count = parts.Length - 1
+                  let edited = String.Join(newText, parts)
 
                   let all =
-                      match FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.All with
-                      | Error EditRefusal.NotFound -> count = 0
-                      | Ok(edited, n) -> n = count && n > 0 && grown edited n
-                      | Error(EditRefusal.Ambiguous _)
-                      | Error EditRefusal.TooLarge -> false
+                      if count = 0 then
+                          Error EditRefusal.NotFound
+                      else
+                          Ok(edited, count)
 
                   let unique =
-                      match
-                          FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.Unique
-                      with
-                      | Error EditRefusal.NotFound -> count = 0
-                      | Error(EditRefusal.Ambiguous n) -> n = count && count > 1
-                      | Error EditRefusal.TooLarge -> false
-                      | Ok(edited, n) ->
-                          let index = source.IndexOf(oldText, StringComparison.Ordinal)
+                      match count with
+                      | 0 -> Error EditRefusal.NotFound
+                      | 1 -> Ok(edited, 1)
+                      | _ -> Error(EditRefusal.Ambiguous count)
 
-                          count = 1
-                          && n = 1
-                          && grown edited 1
-                          && edited.StartsWith(source.Substring(0, index), StringComparison.Ordinal)
-                          && edited.EndsWith(source.Substring(index + oldText.Length), StringComparison.Ordinal)
+                  Expect.equal
+                      (FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.All)
+                      all
+                      "replace_all returns the reference output and count, or refuses a missing needle"
 
-                  all && unique)
+                  Expect.equal
+                      (FileText.replace FileTracker.maximumTextBytes source oldText newText Occurrences.Unique)
+                      unique
+                      "unique replace returns the reference output and count, or refuses a missing or ambiguous needle")
           )
 
       testCase "a read window selects lines offset through offset plus limit minus one"
@@ -2864,51 +2860,36 @@ let private webTests =
           Expect.equal (convert "<p>&amp;lt;b&amp;gt;</p>") "\\&lt;b\\&gt;" "entities are decoded once"
           Expect.equal (convert "<head><title><b>hidden</b></title><p>shown</p>") "shown" "native omitted head closure"
 
-      testSequenced (
-          testCase "HTML content-root discovery bounds deeply nested wrappers and short articles"
-          <| fun () ->
-              let html =
-                  "<body>"
-                  + String.replicate 2_000 "<div>"
-                  + String.replicate 20_000 "<article>brief</article>"
-                  + String.replicate 2_000 "</div>"
-                  + "</body>"
+      testCase "HTML content-root discovery bounds deeply nested wrappers and short articles"
+      <| fun () ->
+          let html =
+              "<body>"
+              + String.replicate 2_000 "<div>"
+              + String.replicate 20_000 "<article>brief</article>"
+              + String.replicate 2_000 "</div>"
+              + "</body>"
 
-              let timer = System.Diagnostics.Stopwatch.StartNew()
-              let markdown = HtmlToMarkdown.convert (Uri "https://example.com/") html
-              timer.Stop()
-              Expect.stringEnds markdown "[Content truncated.]" "depth exhaustion is reported"
+          let markdown, visits =
+              HtmlToMarkdown.convertWithVisits (Uri "https://example.com/") html
 
-              Expect.isLessThan
-                  timer.Elapsed
-                  (TimeSpan.FromSeconds 1.)
-                  "discovery never walks unbounded ancestor chains"
-
-              printfn "Adversarial HTML (nested wrappers): %.1f ms" timer.Elapsed.TotalMilliseconds
-      )
+          Expect.stringEnds markdown "[Content truncated.]" "depth exhaustion is reported"
+          Expect.isLessThanOrEqual visits 100_000 "total DOM visits stay within the visit budget"
+          Expect.isLessThanOrEqual visits 600 "discovery and fallback stop at the depth limit"
 
       for count, fragment, label in
           [ 25_000, "<article>brief</article>", "short articles"
             50_000, "<span>x</span>", "spans" ] do
-          testSequenced (
-              testCase $"HTML fallback preserves opening prose after discovery exhausts its budget ({label})"
-              <| fun () ->
-                  let html =
-                      "<body><p>Useful opening text</p>" + String.replicate count fragment + "</body>"
+          testCase $"HTML fallback preserves opening prose after discovery exhausts its budget ({label})"
+          <| fun () ->
+              let html =
+                  "<body><p>Useful opening text</p>" + String.replicate count fragment + "</body>"
 
-                  let timer = System.Diagnostics.Stopwatch.StartNew()
-                  let markdown = HtmlToMarkdown.convert (Uri "https://example.com/") html
-                  timer.Stop()
-                  Expect.stringContains markdown "Useful opening text" "fallback retains opening prose"
-                  Expect.stringEnds markdown "[Content truncated.]" "visit exhaustion is reported"
+              let markdown, visits =
+                  HtmlToMarkdown.convertWithVisits (Uri "https://example.com/") html
 
-                  Expect.isLessThan
-                      timer.Elapsed
-                      (TimeSpan.FromSeconds 1.)
-                      "discovery and fallback rendering stay bounded"
-
-                  printfn "Adversarial HTML (%s): %.1f ms" label timer.Elapsed.TotalMilliseconds
-          )
+              Expect.stringContains markdown "Useful opening text" "fallback retains opening prose"
+              Expect.stringEnds markdown "[Content truncated.]" "visit exhaustion is reported"
+              Expect.isLessThanOrEqual visits 100_000 "total DOM visits stay within the visit budget"
 
       testCase "HTML DOM traversal and code output truncate within the character budget"
       <| fun () ->

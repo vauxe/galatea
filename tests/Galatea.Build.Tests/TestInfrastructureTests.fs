@@ -193,6 +193,37 @@ let tests =
                             (runTests [| "--filter-test-list"; "unit" |] tree)
                             2
                             "filtering cannot hide focused tests")
+                testCase "setsid PATH lookup skips blank entries and unusable files" (fun () ->
+                    if OperatingSystem.IsLinux() then
+                        temporary (fun root ->
+                            let writeExecutable directory =
+                                Directory.CreateDirectory directory |> ignore
+                                let path = Path.Combine(directory, "setsid")
+                                File.WriteAllText(path, "#!/bin/sh\n")
+                                File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+                                path
+
+                            writeExecutable root |> ignore
+                            writeExecutable (Path.Combine(root, " ")) |> ignore
+                            let blocked = writeExecutable (Path.Combine(root, "blocked"))
+                            File.SetUnixFileMode(blocked, UnixFileMode.UserRead)
+                            Directory.CreateDirectory(Path.Combine(root, "directory", "setsid")) |> ignore
+                            let expected = writeExecutable (Path.Combine(root, "executable"))
+                            let unusable = [ ""; " "; "blocked"; "directory"; "" ]
+
+                            let search entries =
+                                TestProcess.findSetsidOnPath root (String.concat ":" entries)
+
+                            Expect.isNone
+                                (search unusable)
+                                "blank entries, non-executable files and directories are skipped"
+
+                            Expect.equal
+                                (search (unusable @ [ "./executable" ]))
+                                (Some expected)
+                                "the executable resolves to an absolute path")
+                    else
+                        skiptest "setsid PATH lookup requires Linux.")
                 testCaseTask
                     "polling stops at its deadline even when an asynchronous sample ignores cancellation"
                     (fun () ->
@@ -287,7 +318,7 @@ let tests =
               [ testCaseTask "closing a test process kills background descendants after the leader exits"
                 <| fun () ->
                     task {
-                        if OperatingSystem.IsLinux() && File.Exists "/usr/bin/setsid" then
+                        if (TestProcess.setsid ()).IsSome then
                             let info = ProcessStartInfo("/bin/sh")
 
                             for argument in [ "-c"; "sleep 20 & echo $!" ] do
@@ -332,6 +363,8 @@ let tests =
 
                             let! stopped = TestWait.Until(stopped, TimeSpan.FromSeconds 5.)
                             Expect.isTrue stopped "background descendant cannot survive close"
+                        else
+                            skiptest "Process group cleanup requires Linux with an executable setsid."
                     }
 
                 testCase "suite runner retains every report and summarizes the failed suites" (fun () ->

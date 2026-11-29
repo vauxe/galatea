@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Galatea.App/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
+    <Compile Include="../../src/Galatea.App/Common/HostFilePath.fs" Link="HostFilePath.fs" />
     <Compile Include="../../src/Galatea.App/Terminal/TextWidth.fs" Link="TextWidth.fs" />
     <Compile Include="TestProcess.fs" />
     <Compile Include="AvatarGlyphs.fs" />

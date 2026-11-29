@@ -44,7 +44,7 @@ let private previewData path (text: string) =
            file_byte_length = length
            complete = true |}
 
-let private withSession sessionState _runningCalls _blockedCalls =
+let private withSession sessionState runningCalls blockedCalls =
     let initial = ClientState.create (absolutePath "/project") "first"
 
     let session =
@@ -74,9 +74,28 @@ let private withSession sessionState _runningCalls _blockedCalls =
             { estimated_tokens = None
               window_tokens = 1000L } }
 
+    let taskWithState taskState callId =
+        { session = session.session
+          id = callId
+          call_id = callId
+          name = "file.read"
+          arguments = "{}"
+          state = taskState
+          started_at_ms = None
+          summary =
+            { action = "Read"
+              subject = None
+              outcome = None } }
+
+    let records =
+        List.map (taskWithState TaskRunState.Running) runningCalls
+        @ List.map (taskWithState TaskRunState.Waiting) blockedCalls
+        |> fun tasks -> SessionRecords.addTasks tasks SessionRecords.empty
+
     { initial with
         connected = true
         sessions = Map.ofList [ session.session, session ]
+        records = Map.ofList [ session.session, records ]
         conversations =
             initial.conversations.Add(
                 "first",
@@ -523,17 +542,22 @@ let tests =
 
                         Expect.equal (selected |> Option.map _.name) (Some canonical) legacy
 
-                testCase "pause and stop stay available for future or outstanding work"
+                testCase "stop stays available for idle, running, and waiting sessions"
                 <| fun _ ->
                     for sessionState, runningCalls, blockedCalls in
-                        [ "idle", 0, []; "running", 1, []; "waiting", 0, [ "call-1" ] ] do
-                        let state =
-                            withSession
-                                ((SessionRunState.tryOfKey sessionState |> Option.get))
-                                runningCalls
-                                blockedCalls
+                        [ SessionRunState.Idle, [], []
+                          SessionRunState.Running, [ "call-1" ], []
+                          SessionRunState.Waiting, [], [ "call-2" ] ] do
+                        let state = withSession sessionState runningCalls blockedCalls
+                        let session = state.sessions["session-1"]
 
-                        for action in [ ClientAction.StopAgent ] do
-                            Expect.isNone
-                                (CommandAvailability.reason state action)
-                                ("control remains meaningful for " + sessionState) ] ]
+                        Expect.equal (ClientState.runningCalls session state) runningCalls.Length "running task count"
+
+                        Expect.equal
+                            (ClientState.blockedCalls session.session state).Length
+                            blockedCalls.Length
+                            "blocked task count"
+
+                        Expect.isNone
+                            (CommandAvailability.reason state ClientAction.StopAgent)
+                            $"Stop remains available for %A{sessionState}" ] ]

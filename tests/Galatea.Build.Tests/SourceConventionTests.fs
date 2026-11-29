@@ -7,8 +7,6 @@ open Galatea.Build.SourceChecks
 
 let private repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
-let private pattern = ":? InvalidOperationException"
-
 let private sources () =
     Directory.EnumerateFiles(Path.Combine(repo, "src"), "*.fs", SearchOption.AllDirectories)
     |> Seq.filter (fun path ->
@@ -94,32 +92,37 @@ let tests =
                   Expect.equal result.CatchAlls 1 "handler is visited once"
                   Expect.equal result.RethrowingCatchAlls 1 "terminal rethrow survives computation expressions"
                   Expect.isEmpty result.Failures "rethrowing cleanup passes")
-          testCase "only guarded process-exit races can catch InvalidOperationException"
-          <| fun _ ->
-              let offenders =
-                  sources ()
-                  |> Seq.collect (fun path ->
-                      File.ReadAllLines path
-                      |> Array.pairwise
-                      |> Array.choose (fun (previous, line) ->
-                          if line.Contains pattern then
-                              let killed = previous.Trim()
+          testCase "production sources follow the AST conventions" (fun () -> checkRepository repo)
+          testCase "guarded process termination accepts direct calls and matching exit checks"
+          <| fun () ->
+              for call, exceptionType in
+                  [ "child.Kill true", "System.InvalidOperationException"
+                    "child.Kill(true)", "global.System.InvalidOperationException"
+                    "child.Kill()", "InvalidOperationException" ] do
+                  let body =
+                      $"let stop child =\n    try\n        {call}\n    with :? {exceptionType} when child.HasExited -> ()"
 
-                              let guarded =
-                                  killed.EndsWith(".Kill true", StringComparison.Ordinal)
-                                  && line.Trim() = $"with :? InvalidOperationException when {killed[.. killed.Length - 11]}.HasExited ->"
+                  for guardedBody in [ body; body.Replace(call, $"if not child.HasExited then {call}") ] do
+                      let result = checkFixture (appFixture "Common") "App.Common" guardedBody
+                      Expect.isEmpty result.Failures $"the guard allows {call} on the same process"
+          testCase "InvalidOperationException catches require Kill and a guard on the same process"
+          <| fun () ->
+              let path = appFixture "Common"
 
-                              if guarded then
-                                  None
-                              else
-                                  Some(Path.GetRelativePath(repo, path))
-                          else
-                              None))
-                  |> List.ofSeq
+              for operation, handler in
+                  [ "()", ":? System.InvalidOperationException when child.HasExited"
+                    "child.Kill(true)", ":? InvalidOperationException"
+                    "child.Kill(true)", ":? global.System.InvalidOperationException"
+                    "invalidOp \"boom\"; child.Kill(true)", ":? InvalidOperationException when child.HasExited"
+                    "if other.Check() then child.Kill(true)", ":? InvalidOperationException when child.HasExited"
+                    "child.Kill true", ":? InvalidOperationException when other.HasExited" ] do
+                  let body = $"let stop child other =\n    try {operation}\n    with {handler} -> ()"
+                  let result = checkFixture path "App.Common" body
 
-              Expect.isEmpty
-                  offenders
-                  "Return Result for expected failures. Process termination may handle a concurrent exit only after checking HasExited."
+                  Expect.equal
+                      result.Failures
+                      [| $"{path}:4: InvalidOperationException may only guard a process Kill with HasExited on the same process." |]
+                      "report the invalid catch at its source line"
           testCase "SQL names stored JSON members through StorePath"
           <| fun _ ->
               let offenders =

@@ -14,6 +14,12 @@ type private TaskEvent =
     | Finish
     | WaitEnds
 
+[<RequireQualifiedAccess>]
+type private LoopOperation =
+    | Wake
+    | Finish
+    | Interrupt
+
 let private outcome = Outcome.Returned [ Part.Text "done" ]
 
 let private reports (background: bool) (events: TaskEvent list) =
@@ -151,33 +157,46 @@ let tests =
                 testCase "a Session never runs two loops and a wake during a loop reruns once"
                 <| fun () ->
                     let operations =
-                        Gen.listOf (Gen.elements [ "wake"; "end"; "interrupt" ]) |> Arb.fromGen
+                        Gen.listOf (Gen.elements [ LoopOperation.Wake; LoopOperation.Finish; LoopOperation.Interrupt ])
+                        |> Arb.fromGen
 
                     Check.One(
                         config,
                         Prop.forAll operations (fun ops ->
                             let id = SessionId "s"
 
-                            // Model: `running` follows the transitions; ending only happens while running.
-                            let folded =
-                                ops
-                                |> List.fold
-                                    (fun (state: HostState, running, ok) op ->
-                                        match op with
-                                        | "wake" ->
-                                            let next, start = HostState.wake id state
-                                            next, running || start, ok && not (running && start)
-                                        | "end" when running ->
-                                            let next, again = HostState.loopEnded id state
-                                            // A rerun restarts through wake, as the host does.
-                                            let next, start = if again then HostState.wake id next else next, false
-                                            next, start, ok && (not again || start)
-                                        | "interrupt" -> HostState.interrupt id state, running, ok
-                                        | _ -> state, running, ok)
-                                    (HostState.empty, false, true)
+                            ((HostState.empty, false, false), ops)
+                            ||> List.fold (fun (state, expectedRunning, expectedPending) op ->
+                                let next, running, pending =
+                                    match op with
+                                    | LoopOperation.Wake ->
+                                        let next, start = HostState.wake id state
+                                        Expect.equal start (not expectedRunning) "a wake starts only an idle loop"
+                                        next, true, expectedRunning || expectedPending
+                                    | LoopOperation.Finish ->
+                                        let next, again = HostState.loopEnded id state
+                                        let rerun = expectedRunning && expectedPending
+                                        Expect.equal again rerun "a finished loop reruns only after a pending wake"
 
-                            let state, running, ok = folded
-                            ok && (state.stepping.Contains id = running))
+                                        if not expectedRunning then
+                                            Expect.equal next state "finishing an idle loop leaves state unchanged"
+
+                                        if rerun then
+                                            let next, start = HostState.wake id next
+                                            Expect.isTrue start "the host can start the rerun"
+                                            next, true, false
+                                        else
+                                            next, false, false
+                                    | LoopOperation.Interrupt -> HostState.interrupt id state, expectedRunning, false
+
+                                Expect.equal
+                                    (next.stepping.Contains id)
+                                    running
+                                    "the stepping set tracks running loops"
+
+                                Expect.equal (next.rerun.Contains id) pending "the rerun set tracks pending wakes"
+                                next, running, pending)
+                            |> ignore)
                     )
 
                 testCase "recovery settles every unfinished task and answers each unpaired call once"

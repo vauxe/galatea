@@ -429,15 +429,31 @@ let tests =
                         | Error error -> Expect.equal error.id (Some "invalid") "failure retains request identity"
                         | Ok _ -> failtestf "Malformed request accepted: %s" wire
 
-                testCase "goal controls reject obsolete completion requirements and deadlines"
+                testCase "the obsolete goal control is unsupported"
                 <| fun () ->
-                    for field in [ "\"requirements\":[]"; "\"deadline\":\"2026-12-01T00:00:00Z\"" ] do
-                        let wire =
-                            """{"kind":"control","id":"goal","control":"goal","session":"main","expected_revision":0,"objective":"task","""
-                            + field
-                            + "}"
+                    let wire = """{"kind":"control","id":"goal","control":"goal","session":"main"}"""
 
-                        Expect.isError (Protocol.decode 4096 wire) "unsupported Goal fields are refused before mutation"
+                    match Protocol.decode 4096 wire with
+                    | Error problem ->
+                        Expect.equal problem.id (Some "goal") "the rejection identifies the request"
+
+                        Expect.equal
+                            problem.code
+                            ProblemCode.InvalidRequest
+                            "unsupported control operations are invalid"
+
+                        Expect.stringStarts problem.text "$.control must be one of: " "the control tag is unsupported"
+                    | Ok _ -> failtest "The obsolete goal control was accepted"
+
+                testCase "active controls reject unknown fields"
+                <| fun () ->
+                    let wire =
+                        """{"kind":"control","id":"cancel","control":"cancel","session":"main","extra":0}"""
+
+                    match Protocol.decode 4096 wire with
+                    | Error problem ->
+                        Expect.equal problem.text "$.extra is not a known field" "the control rejects the extra field"
+                    | Ok _ -> failtest "The active control accepted an unknown field"
 
                 testCase "wire requests reject duplicate headers and unsupported fields"
                 <| fun () ->

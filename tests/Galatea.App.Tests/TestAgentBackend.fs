@@ -3,9 +3,7 @@ namespace Galatea.App.Backend
 open System
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Protocol
 open Galatea.Agent
-open Galatea.App
 open Galatea.App.Common
 open Galatea.App.Transport
 
@@ -52,73 +50,16 @@ module internal TestAgentBackend =
                 |> Completion.check roots
         }
 
-    let standalone (factory: ServiceFactory) directory create (cancellation: CancellationToken) =
-        task {
-            try
-                match BackendDiscovery.claimSupervisor directory with
-                | Error detail -> return Error detail
-                | Ok claim ->
-                    use _claim = claim
-                    AgentDirectory.initialize directory
-
-                    match Config.load directory with
-                    | Error detail -> return Error detail
-                    | Ok config ->
-                        let configuration = ClientSettings.State(directory, config)
-
-                        match! factory directory configuration cancellation with
-                        | Error detail -> return Error detail
-                        | Ok services ->
-                            use _services =
-                                { new System.IAsyncDisposable with
-                                    member _.DisposeAsync() = ValueTask(services.close ()) }
-
-                            use store = Store.Open(Config.storeDirectory directory)
-                            use transport: ClientTransport = create config
-                            use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
-
-                            let routingFailure = TaskCompletionSource<exn>()
-
-                            use service =
-                                new AgentService(
-                                    directory,
-                                    configuration,
-                                    store,
-                                    transport,
-                                    services,
-                                    (fun failure ->
-                                        routingFailure.TrySetResult failure |> ignore
-                                        shutdown.Cancel())
-                                )
-
-                            let handlers =
-                                { request = ClientHandlers.respond (AgentRequests.handle service)
-                                  failed = fun _ -> shutdown.Cancel()
-                                  stop = shutdown.Cancel
-                                  snapshots = AgentRequests.snapshots service transport.Mode }
-
-                            match transport with
-                            | :? InProcessTransport.TestTransport as direct ->
-                                direct.WaitForCompletion <- waitForCompletion service
-                            | _ -> ()
-
-                            let! outcome =
-                                task {
-                                    try
-                                        return! transport.Run(handlers, shutdown.Token)
-                                    with :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                                        return Ok()
-                                }
-
-                            do! transport.Complete()
-
-                            if routingFailure.Task.IsCompletedSuccessfully then
-                                return Error routingFailure.Task.Result.Message
-                            else
-                                return outcome
-            with
-            // A stop signal during startup (for example while MCP servers start) is an ordinary shutdown.
-            | :? OperationCanceledException when cancellation.IsCancellationRequested -> return Ok()
-            // boundary: Entry point of the backend; every fault becomes the text that Program reports.
-            | failure -> return Error failure.Message
-        }
+    let standalone factory directory create cancellation =
+        AgentBackend.run
+            directory
+            factory
+            None
+            ignore
+            create
+            (fun service transport ->
+                match transport with
+                | :? InProcessTransport.TestTransport as direct ->
+                    direct.WaitForCompletion <- waitForCompletion service
+                | _ -> ())
+            cancellation

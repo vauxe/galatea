@@ -68,7 +68,8 @@ let tests =
                                           (File.Exists(Path.Combine(root, "created.txt")))
                                           "command had no side effects"
                               })
-
+                  else
+                      skiptest "Linux process/shell required"
               }
           testCaseTask "commands have EOF input, no terminal, and separate bounded output"
           <| fun () ->
@@ -97,7 +98,8 @@ let tests =
 
                                   return Expect.isTrue result.truncated "capture limit visible"
                               })
-
+                  else
+                      skiptest "Linux process/shell required"
               }
           testCaseTask "readable progress arrives before completion and CtrlC cancellation stops the owned command"
           <| fun () ->
@@ -138,7 +140,8 @@ let tests =
                                   let! awaited3 = awaitResult second
                                   return Expect.isTrue (awaited3).interrupted "client cancellation recorded"
                               })
-
+                  else
+                      skiptest "Linux process/shell required"
               }
           testCaseTask "exit cleans descendants and capture consumer failure stops the command"
           <| fun () ->
@@ -171,7 +174,8 @@ let tests =
                                           "preview failed"
                                           "consumer error retained"
                               })
-
+                  else
+                      skiptest "Linux process/shell required"
               }
           testCaseTask "control sequences split across stderr and stdout cannot pollute the captured result"
           <| fun () ->
@@ -193,7 +197,8 @@ let tests =
                                   Expect.isTrue result.partial "incomplete capture explicit"
                                   return Expect.isFalse (result.output.Contains '\u001b') "no raw controls"
                               })
-
+                  else
+                      skiptest "Linux process/shell required"
               }
           testCase "late shell admission removes an input row already loaded from history"
           <| fun () ->

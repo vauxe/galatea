@@ -467,7 +467,19 @@ let tests =
                                         .terminalKey
 
                                 do! presentation.TabToMetric(key, token)
-                                presentation.Push "\r"
+                                presentation.Push "\r\t"
+
+                                do!
+                                    waitUntil
+                                        (TimeSpan.FromSeconds 5.)
+                                        (fun _ ->
+                                            token.ThrowIfCancellationRequested()
+
+                                            presentation.FocusedNode
+                                            |> Option.exists (fun node -> node.MetricName <> key)
+                                            |> Task.FromResult)
+                                        "Tab moves focus after Enter on the read-only row"
+
                                 let current, effects = snapshot ()
 
                                 Expect.isNone

@@ -3,6 +3,7 @@ module Galatea.App.SessionListPanelTests
 open System
 open System.Text.Json
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -244,13 +245,47 @@ let tests =
                 testCase "rendering panels keeps the client snapshot and emits no interaction actions"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
+
+                    let reader =
+                        TranscriptState()
+                            .SetEntries(
+                                [ { id = "reply"
+                                    kind = TranscriptKind.AssistantMessage
+                                    summary = TranscriptSummary.plain ""
+                                    text = "First line\nSecond line\nThird line"
+                                    state = ItemState.Complete
+                                    complete = true
+                                    expanded = true } ]
+                            )
+                            .Layout(20, 2)
+                            .Scroll(-1)
+                            .BeginSelection({ entryId = "reply"; offset = 0 })
+                            .ExtendSelection({ entryId = "reply"; offset = 5 })
+
+                    let initial =
+                        { initial with
+                            interaction =
+                                { initial.interaction with
+                                    editors =
+                                        Map.ofList [ EditorKey.Message "draft", (TextEditor "draft text").SelectAll() ]
+                                    readers = Map.ofList [ ReaderKey.Conversation "draft", reader ] } }
+
+                    let interactionValues (interaction: TerminalInteractionState) =
+                        {| editors =
+                            interaction.editors
+                            |> Map.map (fun _ editor -> editor.Text, editor.Cursor, editor.Anchor)
+                           readers =
+                            interaction.readers
+                            |> Map.map (fun _ reader ->
+                                reader.Top, reader.HorizontalOffset, reader.Follow, reader.Cursor, reader.Selection)
+                           terminal = interaction.terminal |}
+
+                    let before = interactionValues initial.interaction
                     let mutable dispatched = []
 
-                    let actions =
+                    let panels =
                         { dispatch = (fun action -> dispatched <- action :: dispatched)
                           palette = TerminalTheme.createForBackground None }
-
-                    let panels = actions
 
                     for name in
                         [ PanelKind.Sessions
@@ -268,13 +303,34 @@ let tests =
                                             ((PanelState.tryCreate name |> Option.get))
                                     ) }
 
-                        ClientPresentationFixture.renderPanels panels snapshot 80 20 |> ignore
-                        ClientPresentationFixture.renderPanels panels snapshot 30 8 |> ignore
+                        for width, height in [ 80, 20; 30, 8 ] do
+                            let element = ClientPresentationFixture.renderPanels panels snapshot width height
 
-                        Expect.equal
-                            snapshot.interaction
-                            initial.interaction
-                            "layout does not create or mutate editor and reader state"
+                            let bounds =
+                                { Rect.Empty with
+                                    Width = width
+                                    Height = height }
+
+                            let terminal = snapshot.interaction.terminal
+                            let tree = UiLayout.arrange terminal.View terminal.FocusedKey element bounds bounds
+                            let cells = CellBuffer(width, height)
+                            let theme = TerminalTheme.theme panels.palette
+
+                            UiDraw.draw
+                                theme
+                                (UiPrepare.update terminal.View tree)
+                                terminal.FocusedKey
+                                (HashSet<Arranged>(HashIdentity.Reference))
+                                ValueNone
+                                theme.Text
+                                cells
+                                tree
+                            |> ignore
+
+                            Expect.equal
+                                (interactionValues snapshot.interaction)
+                                before
+                                $"Rendering %A{name} at %d{width}x%d{height} preserves interaction state"
 
                     Expect.isEmpty dispatched "rendering never performs an interaction transition"
                 testCase "editor and reader snapshots remain owned by their original session"

@@ -9,6 +9,7 @@ open System.Text.Json
 open Expecto
 open Microsoft.Data.Sqlite
 open Galatea.Agent
+open Galatea.TestSupport
 
 let private now = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
@@ -94,20 +95,20 @@ let private historyScan =
     "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) SELECT max(x) FROM r"
 
 let private startHistory (store: Store) session sql cancellation =
-    use started = new ManualResetEventSlim()
+    Task.Factory.StartNew(
+        (fun () -> store.QueryHistory(session, sql, 30000, cancellation)),
+        CancellationToken.None,
+        TaskCreationOptions.LongRunning,
+        TaskScheduler.Default
+    )
 
-    let work =
-        Task.Factory.StartNew(
-            (fun () ->
-                started.Set()
-                store.QueryHistory(session, sql, 30000, cancellation)),
-            CancellationToken.None,
-            TaskCreationOptions.LongRunning,
-            TaskScheduler.Default
-        )
+let private waitForHistoryReaders (store: Store) queued =
+    task {
+        let! ready =
+            TestWait.Until((fun () -> store.ActiveHistoryQueries = 2 && store.QueuedHistoryReaders = queued), 1000)
 
-    started.Wait()
-    work
+        Expect.isTrue ready $"two SQLite history scans are active with %d{queued} readers queued"
+    }
 
 let private storageRegressions =
     [ testCaseTask "backup includes a committed hot WAL after the writer exits"
@@ -722,15 +723,18 @@ let tests =
 
                             let cancelled = startHistory store session historyScan first.Token
                             let timed = startHistory store session historyScan CancellationToken.None
+                            do! waitForHistoryReaders store 0
+
                             let count = "SELECT count(*) FROM messages"
                             let queued = startHistory store session count CancellationToken.None
-                            do! Task.Delay 100
+                            do! waitForHistoryReaders store 1
                             Expect.isFalse queued.IsCompleted "a third reader waits for a permit"
                             store.Append(session.id, user "concurrent", now) |> ignore
                             Expect.isFalse timed.IsCompleted "WAL writer committed during the scan"
 
                             use waiting = new CancellationTokenSource()
                             let cancelledWait = startHistory store session count waiting.Token
+                            do! waitForHistoryReaders store 2
                             waiting.Cancel()
                             let! result = cancelledWait.WaitAsync(TimeSpan.FromSeconds 1.)
                             Expect.equal result interrupted "caller cancellation while both permits are held"
@@ -761,8 +765,14 @@ let tests =
                             let session = created store (settings, None, None, now, None)
 
                             let scans =
-                                [| for _ in 1..3 -> startHistory store session historyScan CancellationToken.None |]
+                                [| for _ in 1..2 -> startHistory store session historyScan CancellationToken.None |]
 
+                            do! waitForHistoryReaders store 0
+
+                            let scans =
+                                Array.append scans [| startHistory store session historyScan CancellationToken.None |]
+
+                            do! waitForHistoryReaders store 1
                             let! results = Task.WhenAll(scans).WaitAsync(TimeSpan.FromSeconds 3.5)
 
                             Expect.all
@@ -782,10 +792,16 @@ let tests =
                             use store = Store.Open directory
                             let session = created store (settings, None, None, now, None)
 
-                            let readers =
-                                [| for _ in 1..4 -> startHistory store session historyScan CancellationToken.None |]
+                            let active =
+                                [| for _ in 1..2 -> startHistory store session historyScan CancellationToken.None |]
 
-                            do! Task.Delay 100
+                            do! waitForHistoryReaders store 0
+
+                            let queued =
+                                [| for _ in 1..2 -> startHistory store session historyScan CancellationToken.None |]
+
+                            do! waitForHistoryReaders store 2
+                            let readers = Array.append active queued
 
                             Expect.isTrue
                                 (readers |> Array.forall (fun reader -> not reader.IsCompleted))

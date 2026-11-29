@@ -307,13 +307,13 @@ module internal HtmlToMarkdown =
     let private discarded =
         set [ "script"; "style"; "svg"; "noscript"; "template"; "nav"; "footer"; "head" ]
 
-    let convert (baseUri: Uri) (html: string) =
+    let convertWithVisits (baseUri: Uri) (html: string) : string * int =
         use parsed = (HtmlParser()).ParseDocument(html)
 
         let maxVisits = 100_000
         let maxDepth = 256
-        let discoveryVisits = maxVisits / 2
-        let mutable remaining = discoveryVisits
+        let mutable visitLimit = maxVisits / 2
+        let mutable visits = 0
         let mutable truncated = false
 
         let render (root: INode) rootDepth =
@@ -321,9 +321,9 @@ module internal HtmlToMarkdown =
             let pending = Stack<INode * bool * int>()
             pending.Push(root, false, rootDepth)
 
-            while pending.Count > 0 && not markdown.IsFull && remaining > 0 do
+            while pending.Count > 0 && not markdown.IsFull && visits < visitLimit do
                 let node, closing, depth = pending.Pop()
-                remaining <- remaining - 1
+                visits <- visits + 1
 
                 if not closing && depth > rootDepth then
                     match node.NextSibling with
@@ -371,9 +371,9 @@ module internal HtmlToMarkdown =
         pending.Push(root, 0)
         let mutable preferred = None
 
-        while pending.Count > 0 && remaining > 0 && preferred.IsNone do
+        while pending.Count > 0 && visits < visitLimit && preferred.IsNone do
             let node, depth = pending.Pop()
-            remaining <- remaining - 1
+            visits <- visits + 1
 
             if depth > 0 then
                 match node.NextSibling with
@@ -395,10 +395,15 @@ module internal HtmlToMarkdown =
                     | null -> ()
                     | child -> pending.Push(child, depth + 1)
 
-        if remaining = 0 && pending.Count > 0 then
+        if visits = visitLimit && pending.Count > 0 then
             truncated <- true
 
-        preferred
-        |> Option.defaultWith (fun () ->
-            remaining <- remaining + maxVisits - discoveryVisits
-            render root 0 |> snd)
+        let markdown =
+            preferred
+            |> Option.defaultWith (fun () ->
+                visitLimit <- maxVisits
+                render root 0 |> snd)
+
+        markdown, visits
+
+    let convert baseUri html = convertWithVisits baseUri html |> fst

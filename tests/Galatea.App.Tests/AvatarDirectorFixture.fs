@@ -92,10 +92,12 @@ let private prepareScenario owner snapshot =
     next
 
 type CompanionView with
-    member this.RenderBackdropReady(width, height, avatar, dispatch, palette) =
-        this.RenderBackdrop(width, height, avatar, dispatch, palette) |> ignore
-        this.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
-        this.RenderBackdrop(width, height, avatar, dispatch, palette)
+    member this.RenderBackdropReadyAsync(width, height, avatar, dispatch, palette) =
+        task {
+            this.RenderBackdrop(width, height, avatar, dispatch, palette) |> ignore
+            do! this.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 10.)
+            return this.RenderBackdrop(width, height, avatar, dispatch, palette)
+        }
 
     member this.PublishScenario(width, height, avatar, snapshot) =
         this.Publish(width, height, avatar, prepareScenario this snapshot)
