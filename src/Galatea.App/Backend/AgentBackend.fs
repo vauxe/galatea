@@ -554,11 +554,21 @@ module internal AgentRequests =
                     history service request
                     |> Result.map (fun reply -> Notification.History(id, reply))
             | Request.Settings(id, SettingsRequest.Capabilities query) ->
-                let! session = service.Resolve query.session_id
+                let! page =
+                    match query.session_id with
+                    | Some target ->
+                        service.Resolve target
+                        |> Result.bind (fun session ->
+                            Capabilities.page
+                                (service.ToolCatalog session)
+                                session.settings.tools
+                                { query with
+                                    session_id = Some(text session.id) })
+                    | None ->
+                        service.DraftToolCatalog query.profile
+                        |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)
 
-                return!
-                    Capabilities.page (service.ToolCatalog session) session query
-                    |> Result.map (fun page -> Notification.Capabilities(id, page))
+                return Notification.Capabilities(id, page)
             | Request.Settings(id, SettingsRequest.Get workdir) ->
                 return!
                     service.Configuration.Get workdir
@@ -638,37 +648,62 @@ module internal AgentRequests =
 
 /// Entry points with the shape of `AgentHost`; the caller supplies the model and the tools.
 module internal AgentBackend =
-    /// Stops the host after `timeout` with no attached client and no running or waiting Session.
     let private exitWhenIdle
         (clock: TimeProvider)
         (service: AgentService)
-        (transport: ClientTransport)
-        (timeout: TimeSpan)
+        (admissions: SocketInput.Admissions)
+        (listening: Task<int64>)
+        (grace: TimeSpan)
         stop
         (cancellation: CancellationToken)
         =
         task {
-            let mutable quietSince = clock.GetTimestamp()
-
-            let period =
-                TimeSpan.FromMilliseconds(min 1000.0 (max 50.0 (timeout.TotalMilliseconds / 4.0)))
-
             try
-                while not cancellation.IsCancellationRequested do
-                    do! Task.Delay(period, cancellation)
+                let! started = listening.WaitAsync cancellation
+                let mutable stopping = false
 
-                    if transport.Clients > 0 || service.Host.Busy() || service.ChannelWorkReady then
-                        quietSince <- clock.GetTimestamp()
-                    elif clock.GetElapsedTime(quietSince) >= timeout then
-                        stop ()
-            with :? OperationCanceledException ->
-                ()
+                while not stopping do
+                    let count, admitted, changed = admissions.Snapshot()
+
+                    if count > 0 then
+                        do! changed.WaitAsync cancellation
+                    else
+                        let remaining =
+                            if admitted then
+                                TimeSpan.Zero
+                            else
+                                grace - clock.GetElapsedTime started
+
+                        if
+                            remaining <= TimeSpan.Zero
+                            && service.TrySealIfDrained(fun () -> admissions.TrySeal changed)
+                        then
+                            stopping <- true
+                            stop ()
+                        else
+                            // Connection changes wake immediately. Without clients, also sample the draining work.
+                            let wait =
+                                if remaining > TimeSpan.Zero then
+                                    remaining
+                                else
+                                    TimeSpan.FromMilliseconds 50.
+
+                            try
+                                do! changed.WaitAsync(wait, clock, cancellation)
+                            with :? TimeoutException ->
+                                ()
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
+            // boundary: An idle watcher fault must stop and join its transport.
+            | failure ->
+                stop ()
+                return raise failure
         }
 
     let internal run
         directory
         (factory: ServiceFactory)
-        (idleExit: (TimeProvider * TimeSpan) option)
+        idleExit
         beforeStart
         create
         (onReady: AgentService -> ClientTransport -> unit)
@@ -725,33 +760,29 @@ module internal AgentBackend =
 
                             let watcher =
                                 match idleExit with
-                                | Some(clock, timeout) ->
-                                    exitWhenIdle
-                                        clock
-                                        service
-                                        transport
-                                        timeout
-                                        (fun () -> shutdown.Cancel())
-                                        watching.Token
+                                | Some(clock, grace, admissions, listening) ->
+                                    exitWhenIdle clock service admissions listening grace shutdown.Cancel watching.Token
                                 | None -> Task.FromResult()
 
-                            let! outcome =
+                            let running =
                                 task {
                                     try
-                                        return! transport.Run(handlers, shutdown.Token)
-                                    with :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                                        return Ok()
+                                        try
+                                            return! transport.Run(handlers, shutdown.Token)
+                                        with :? OperationCanceledException when shutdown.IsCancellationRequested ->
+                                            return Ok()
+                                    finally
+                                        watching.Cancel()
                                 }
 
-                            watching.Cancel()
-                            do! watcher
+                            do! Task.WhenAll(running :> Task, watcher :> Task)
 
                             do! transport.Complete()
 
                             if routingFailure.Task.IsCompletedSuccessfully then
                                 return Error routingFailure.Task.Result.Message
                             else
-                                return outcome
+                                return running.Result
             with
             // A stop signal during startup (for example while MCP servers start) is an ordinary shutdown.
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> return Ok()
@@ -759,14 +790,23 @@ module internal AgentBackend =
             | failure -> return Error failure.Message
         }
 
-    /// A shared host on a Unix socket. With `idleExit`, it stops after that long without clients or active Sessions.
-    let startWithClock clock factory directory idleExit beforeStart ready cancellation =
+    /// A background host may exit after its first connection, or after the initial listening grace.
+    let startWithClock (clock: TimeProvider) factory directory idleExit beforeStart ready cancellation =
+        let admissions = SocketInput.Admissions()
+
+        let listening =
+            TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let onListen () =
+            listening.SetResult(clock.GetTimestamp())
+            ready ()
+
         run
             directory
             factory
-            (idleExit |> Option.map (fun timeout -> clock, timeout))
+            (idleExit |> Option.map (fun grace -> clock, grace, admissions, listening.Task))
             beforeStart
-            (fun config -> SocketInput.create directory config.maxClients ready)
+            (fun config -> SocketInput.createWithAdmissions directory config.maxClients onListen admissions)
             (fun _ _ -> ())
             cancellation
 

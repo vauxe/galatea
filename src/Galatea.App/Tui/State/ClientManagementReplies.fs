@@ -56,7 +56,10 @@ module internal ClientManagementReplies =
                     complete
                         (fun panel ->
                             { panel with
-                                state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
+                                state =
+                                    PanelState.ProfileDetail(
+                                        ProfileDetail.Edit(profile.name, profile.permission_mode)
+                                    ) }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
 
@@ -73,7 +76,10 @@ module internal ClientManagementReplies =
                     complete
                         (fun panel ->
                             { panel with
-                                state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
+                                state =
+                                    PanelState.ProfileDetail(
+                                        ProfileDetail.Edit(profile.name, profile.permission_mode)
+                                    ) }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
                     |> updateList (fun names -> profile.name :: names |> List.distinct |> List.sort)
@@ -82,7 +88,7 @@ module internal ClientManagementReplies =
             | ProfileReply.Deleted name ->
                 let removed (panel: ClientPanel) =
                     match panel.state with
-                    | PanelState.ProfileDetail(ProfileDetail.Edit original | ProfileDetail.ConfirmDelete original) ->
+                    | PanelState.ProfileDetail(ProfileDetail.Edit(original, _) | ProfileDetail.ConfirmDelete original) ->
                         original = name
                     | _ -> false
 
@@ -327,7 +333,7 @@ module internal ClientManagementReplies =
 
         let next =
             { next with
-                feedback = ClientFeedback.progress (sprintf "Deleted %d session(s)." count) next.feedback }
+                feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback }
 
         match next.panel with
         | Some({ state = PanelState.Sessions _

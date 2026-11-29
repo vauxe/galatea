@@ -24,6 +24,7 @@ type TerminalPalette =
         SecondaryAccent: Color
         /// Subtle structural rule foreground used for 1-cell borders and dividers.
         Hairline: Color
+        ComposerBorder: Color
         Muted: Color
         Attention: Color
         Error: Color
@@ -108,6 +109,7 @@ module TerminalTheme =
               Accent = Indexed 6uy
               SecondaryAccent = Indexed 5uy
               Hairline = Indexed 8uy
+              ComposerBorder = Indexed 6uy
               Muted = Indexed 8uy
               Attention = Indexed 3uy
               Error = Indexed 1uy
@@ -178,6 +180,7 @@ module TerminalTheme =
               Accent = accent
               SecondaryAccent = secondaryAccent
               Hairline = hairline
+              ComposerBorder = blend background foreground (if light then 0.55 else 0.58)
               Muted = muted
               Attention = hex (if light then 0x9A5B00 else 0xFFC857)
               Error = hex (if light then 0xC91C1C else 0xFF6B7A)
@@ -258,6 +261,7 @@ module TerminalTheme =
                 blend color white 0.6
 
         { palette with
+            ComposerBorder = readable palette.ComposerBorder
             Muted = readable palette.Muted
             SecondaryAccent = readable palette.SecondaryAccent
             Error = readable palette.Error

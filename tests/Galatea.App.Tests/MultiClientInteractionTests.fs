@@ -152,8 +152,8 @@ let tests =
                                         secondConnection
                                         cancellation.Token
 
-                                do! first.WaitFor("Message Galatea", cancellation.Token)
-                                do! second.WaitFor("Message Galatea", cancellation.Token)
+                                do! first.WaitFor("❯ ", cancellation.Token)
+                                do! second.WaitFor("❯ ", cancellation.Token)
                                 first.Push("alpha-private-draft")
                                 second.Push("beta-private-draft")
                                 do! first.WaitFor("alpha-private-draft", cancellation.Token)
@@ -327,7 +327,7 @@ let tests =
                                     (Galatea.TestSupport.withAsyncCleanup
                                         (fun () ->
                                             task {
-                                                do! waitFor presentation "Message Galatea" cancellation.Token
+                                                do! waitFor presentation "❯ " cancellation.Token
 
                                                 presentation.Push("uncertain-payload\r")
                                                 let! original = readMessage firstReader firstWriter cancellation.Token

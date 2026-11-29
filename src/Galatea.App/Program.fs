@@ -13,34 +13,35 @@ open Galatea.App.Common
 open Galatea.App.Providers
 open Galatea.App.Transport
 
-/// Runs `work` with an attached connection to the background host, starting the host when `start` is set.
-let private withHost start cancellation (work: IClientConnection -> Task<Result<'value, string>>) =
+let private connectHost start cancellation =
+    let directory = AgentDirectory.defaultPath ()
+
+    if start then
+        SocketClientConnection.Connect(directory, cancellation)
+    else
+        SocketClientConnection.AttachRunning(directory, cancellation)
+
+let private withConnection (connection: IClientConnection) (work: IClientConnection -> Task<Result<'value, string>>) =
     task {
-        let directory = AgentDirectory.defaultPath ()
+        let! outcome =
+            task {
+                try
+                    return! work connection
+                // boundary: Attached work captures runtime failure so connection.Close() still runs before returning.
+                with error ->
+                    return Error error.Message
+            }
 
-        let! socketPath =
-            if start then
-                Supervisor.ensure directory cancellation
-            else
-                Task.FromResult(Supervisor.running directory)
+        do! connection.Close()
+        return outcome
+    }
 
-        match socketPath with
+/// Runs `work` with an attached connection to the background host, starting the host when `start` is set.
+let private withHost start cancellation work =
+    task {
+        match! connectHost start cancellation with
         | Error detail -> return Error detail
-        | Ok path ->
-            match! SocketClientConnection.Attach(directory, path, cancellation) with
-            | Error detail -> return Error detail
-            | Ok connection ->
-                let! outcome =
-                    task {
-                        try
-                            return! work connection
-                        // boundary: Attached work captures runtime failure so connection.Close() still runs before returning.
-                        with error ->
-                            return Error error.Message
-                    }
-
-                do! connection.Close()
-                return outcome
+        | Ok connection -> return! withConnection connection work
     }
 
 let private launchAttached selector =
@@ -145,25 +146,45 @@ let private finish (execution: Task<Result<unit, string>>) =
         2
 
 let private attachSelected selection =
-    let resolved =
-        withShutdown (fun cancellation ->
-            withHost true cancellation (fun connection -> PrintClient.resolve connection cancellation selection)
-            |> fun pending -> pending.GetAwaiter().GetResult())
+    let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
 
-    match resolved with
-    | Error reason -> finish (Task.FromResult(Error reason))
-    | Ok session ->
-        let workdir =
-            match selection with
-            | SessionSelection.ContinueWorkdir path -> path
-            | _ -> Directory.GetCurrentDirectory()
+    let workdir =
+        match selection with
+        | SessionSelection.ContinueWorkdir path -> path
+        | _ -> Directory.GetCurrentDirectory()
 
-        // A fresh connection preserves the host greeting and startup notices.
-        let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
+    let attached =
+        withShutdown (fun cancellation -> (connectHost true cancellation).GetAwaiter().GetResult())
 
-        withHost true CancellationToken.None (fun connection ->
-            TerminalClient.run preferences workdir (session |> Option.map _.session) connection CancellationToken.None)
-        |> finish
+    (match attached with
+     | Error reason -> Task.FromResult(Error reason)
+     | Ok connection ->
+         withConnection connection (fun connection ->
+             task {
+                 let startup = ResizeArray<Notification>()
+
+                 let observe =
+                     function
+                     | (Notification.Host _ | Notification.StartupNotice _) as packet -> startup.Add packet
+                     | _ -> ()
+
+                 let resolved =
+                     withShutdown (fun cancellation ->
+                         (PrintClient.resolveWith observe connection cancellation selection).GetAwaiter().GetResult())
+
+                 match resolved with
+                 | Error reason -> return Error reason
+                 | Ok session ->
+                     return!
+                         TerminalClient.runWithStartup
+                             startup
+                             preferences
+                             workdir
+                             (session |> Option.map _.session)
+                             connection
+                             CancellationToken.None
+             }))
+    |> finish
 
 let private print options =
     withShutdown (fun cancellation ->
@@ -335,7 +356,12 @@ let private host background =
                 eprintfn "Host ready. Application data: %s" directory
                 eprintfn "Run galatea in another terminal to attach. Ctrl+C stops the host and its running work."
 
-        let idleExit = if background then Some Supervisor.idleExit else None
+        let idleExit =
+            if background then
+                Some Supervisor.firstConnectionGrace
+            else
+                None
+
         finish (AgentBackend.start Composition.services directory idleExit beforeStart ready shutdown))
 
 let private usage (output: TextWriter) =
@@ -344,7 +370,9 @@ let private usage (output: TextWriter) =
 
     output.WriteLine ""
     output.WriteLine "  galatea                 Start a new conversation in the background host, starting it if needed."
-    output.WriteLine "                          Leaving keeps the host running; it exits after five idle minutes."
+
+    output.WriteLine
+        "                          The background host exits once all clients leave and running work drains."
 
     output.WriteLine
         "  galatea attach [session]  Open the terminal client on an existing Session (a selector from list)."

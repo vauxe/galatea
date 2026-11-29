@@ -17,7 +17,30 @@ let tests =
         "virtual terminal"
         [ testList
               "unit"
-              [ testCase "printing wraps after the last column and scrolls at the bottom"
+              [ testCase "virtual IME text inherits the frame cursor foreground"
+                <| fun () ->
+                    let terminal = VirtualTerminal(8, 2)
+                    let cells = CellBuffer(8, 2)
+                    let foreground = Rgb(230uy, 220uy, 200uy)
+                    let style = Style.foreground foreground |> Style.withAttributes TextAttributes.Dim
+                    cells.Fill(0, 0, 8, 2, style)
+
+                    let first =
+                        { Cells = cells
+                          Cursor = ValueSome(struct (0, 0)) }
+
+                    let moved =
+                        { first with
+                            Cursor = ValueSome(struct (2, 1)) }
+
+                    terminal.Apply(FrameOutput.render full ValueNone first)
+                    terminal.Apply(FrameOutput.render full (ValueSome first) moved)
+                    terminal.Apply "拼音"
+                    Expect.equal terminal[2, 1].Text "拼" "preedit appears at the updated hardware cursor"
+                    Expect.equal terminal[2, 1].Style.Foreground foreground "preedit inherits the editor foreground"
+                    Expect.equal terminal[2, 1].Style.Attributes TextAttributes.None "preedit remains undimmed"
+
+                testCase "printing wraps after the last column and scrolls at the bottom"
                 <| fun () ->
                     let terminal = VirtualTerminal(4, 2)
                     terminal.Apply "abcdefghij"

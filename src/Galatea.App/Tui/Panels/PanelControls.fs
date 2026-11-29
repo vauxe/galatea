@@ -130,6 +130,15 @@ module internal PanelControls =
         |> Ui.key (PanelControlKey.button frame.panel.name control)
         |> Ui.bind TerminalKeys.configureControl
 
+    let saveDefaultToggle (frame: PanelRenderFrame) checkedValue activate =
+        let label =
+            (if checkedValue then "[x] " else "[ ] ") + "Also save as default for new chats"
+
+        Ui.inlineButton (TerminalTheme.foreground frame.palette.Accent) label activate
+        |> Ui.key (PanelControlKey.button frame.panel.name PanelButton.SaveAsDefault)
+        |> Ui.bind TerminalKeys.configureControl
+        |> Ui.fixedHeight 1
+
     let buttons values = Ui.flow values
 
     let renderActions (frame: PanelRenderFrame) controls =
@@ -282,7 +291,8 @@ module internal PanelControls =
             | PanelKind.Search -> max 1 (height - 6)
             | PanelKind.PathPicker -> max 1 (height - 3)
             | PanelKind.Settings -> max 1 height
-            | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 4 else 1)))
+            | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 4 else 2)))
+            | PanelKind.ChoicePicker -> max 1 (min 8 (height - 3))
             | PanelKind.Tools -> max 1 (height - 2)
             | _ -> max 1 (min 10 (height - 6))
 
@@ -352,15 +362,19 @@ module internal PanelControls =
                     | PanelListRow.Divider -> "", None, None)
                 |> List.unzip3
 
-            let first = actions |> List.findIndex Option.isSome
+            let initial =
+                if panel.name = PanelKind.Rewind then
+                    actions |> List.findIndexBack Option.isSome
+                else
+                    actions |> List.findIndex Option.isSome
 
             let selected =
                 match listSelections.TryFind key with
                 | Some saved ->
                     actions
                     |> List.tryFindIndex (Option.exists (fst >> (=) saved))
-                    |> Option.defaultValue first
-                | None -> first
+                    |> Option.defaultValue initial
+                | None -> initial
 
             let valueColumns = if List.exists Option.isSome columns then columns else []
 
@@ -390,7 +404,7 @@ module internal PanelControls =
                     TerminalKeys.configureControl bindings
 
                     if panel.name = PanelKind.Rewind then
-                        for alias, original in [ Key.Left, Key.Down; Key.Right, Key.Up ] do
+                        for alias, original in [ Key.Left, Key.Up; Key.Right, Key.Down ] do
                             bindings.TryFind(KeyPress.Of original)
                             |> Option.iter (fun action -> TerminalKeys.bindPress bindings (KeyPress.Of alias) action))
 
@@ -415,7 +429,9 @@ module internal PanelControls =
               if index > 0 then
                   yield PanelListRow.Divider
 
-              yield PanelListRow.Heading title
+              if title <> "" then
+                  yield PanelListRow.Heading title
+
               yield! List.map PanelListRow.Item items ]
 
     let renderGroupedMenuList frame slot describe rows =
@@ -441,6 +457,7 @@ module internal PanelControls =
               kind = TranscriptKind.Message
               summary = TranscriptSummary.plain (safeDisplay title)
               text = content
+              readFailed = false
               complete = true
               state = ItemState.Complete
               expanded = true }
@@ -662,20 +679,18 @@ module internal PanelControls =
                 match panel.state with
                 | PanelState.SettingsDetail(detail, _) ->
                     match detail with
-                    | SettingsDetail.Collection SettingsCollection.Providers -> "Providers"
-                    | SettingsDetail.Collection SettingsCollection.Mcp -> "MCP mounts"
-                    | SettingsDetail.Collection(SettingsCollection.Hooks group)
+                    | SettingsDetail.Collection collection -> collection.label
                     | SettingsDetail.Hook(group, _) -> group.key + " hooks"
                     | SettingsDetail.Provider name -> defaultArg name "New provider"
+                    | SettingsDetail.AddProvider preset -> "Add " + preset.label
                     | SettingsDetail.Mount _ -> "MCP mount"
                     | SettingsDetail.Model false -> "Default model"
                     | SettingsDetail.Model true -> "Classifier model"
                     | SettingsDetail.TokenBudget -> "Token budget"
-                    | SettingsDetail.Rules group -> group.key + " rules"
+                    | SettingsDetail.Rules -> "Permission rules"
                     | SettingsDetail.Shell -> "Shell pass_env"
                     | SettingsDetail.SessionProfile _ -> "Choose a profile"
                     | SettingsDetail.Instructions -> "Draft instructions"
-                    | SettingsDetail.SessionTools -> "Draft allowed tools"
                 | _ -> "Config"
             | PanelKind.Channels -> "Channels"
             | PanelKind.ChannelDetail ->
@@ -689,7 +704,7 @@ module internal PanelControls =
             | PanelKind.ProfileDetail ->
                 match panel.state with
                 | PanelState.ProfileDetail ProfileDetail.New -> "New profile"
-                | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit name | ProfileDetail.ConfirmDelete name) ->
+                | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit(name, _) | ProfileDetail.ConfirmDelete name) ->
                     name
                 | _ -> "Profile"
             | PanelKind.Sessions -> "Sessions"
@@ -702,17 +717,33 @@ module internal PanelControls =
                 | Some count -> sprintf "Allowed tools · %d selected" count
                 | None -> "Allowed tools"
             | PanelKind.ModelPicker ->
-                let view = ClientState.conversation state
-                let scope = if view.session.IsSome then "Session" else "Draft"
-                let chat = scope + " · " + defaultArg view.model "Default"
+                let provider = ClientState.modelPickerProvider panel state
+                let model, _ = ClientState.modelPickerBinding panel state
 
+                let current =
+                    match provider, model with
+                    | Some provider, Some model -> provider + " / " + model
+                    | _, value -> defaultArg value "Not set"
+
+                "Select model · " + current
+            | PanelKind.ChoicePicker ->
                 match panel.state with
-                | PanelState.ModelPicker(ModelPickerDestination.DefaultOnly, _, _, _) ->
-                    let model, _ = ClientState.modelPickerBinding panel state
-                    "Config · Default model · " + defaultArg model "Unset"
-                | PanelState.ModelPicker(ModelPickerDestination.SessionOnly, _, _, _) ->
-                    "Config · Session model · " + chat
-                | _ -> "Select model · " + chat
+                | PanelState.ChoicePicker picker ->
+                    match picker.field with
+                    | PanelField.Session SettingField.ReasoningEffort -> "Reasoning effort"
+                    | PanelField.SettingsRow SettingsRowId.SessionPermissionMode -> "Permission mode"
+                    | PanelField.SettingsRow SettingsRowId.SessionRawPrompt -> "Raw prompt"
+                    | PanelField.SettingsRow SettingsRowId.AllowUnsandboxed -> "Allow unsandboxed"
+                    | PanelField.Notifications -> "Notifications"
+                    | PanelField.Avatar AvatarSettingField.Display -> "Avatar display"
+                    | PanelField.Avatar AvatarSettingField.Color -> "Avatar color"
+                    | PanelField.Companion CompanionSettingField.Character -> "Companion"
+                    | PanelField.Companion CompanionSettingField.Display -> "Companion display"
+                    | PanelField.Companion CompanionSettingField.Color -> "Companion color"
+                    | PanelField.Companion CompanionSettingField.Emotes -> "Companion emotes"
+                    | _ -> "Choose a value"
+                | _ -> "Choose a value"
+            | PanelKind.BackdropDim -> "Backdrop dim"
             | PanelKind.PathPicker ->
                 match panel.state with
                 | PanelState.PathPicker picker -> "Choose " + picker.target.label
@@ -856,7 +887,7 @@ module internal PanelControls =
 
                       let effort =
                           match panel.state with
-                          | PanelState.ModelPicker(_, _, selected, _) -> selected |> Option.orElse current
+                          | PanelState.ModelPicker(_, selected, _, _) -> selected |> Option.orElse current
                           | _ -> current
 
                       "effort: "

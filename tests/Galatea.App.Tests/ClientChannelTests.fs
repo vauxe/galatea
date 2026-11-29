@@ -888,8 +888,8 @@ let private unitTests =
                   "private footer unchanged"
 
               Expect.equal
-                  (ClientChrome.horizonSpans palette 100 0 false returned)
-                  (ClientChrome.horizonSpans palette 100 0 false initial)
+                  (ClientChrome.horizonSpans palette 100 0 returned)
+                  (ClientChrome.horizonSpans palette 100 0 initial)
                   "private Horizon unchanged"
 
               let ordinary = returned |> composer "" |> apply (ClientAction.TypeComposerText "@")
@@ -1868,7 +1868,7 @@ let private exitJourney =
                                                   token
                                               )
 
-                                          do! terminal.WaitFor("Message Galatea", token)
+                                          do! terminal.WaitFor("❯ ", token)
                                           terminal.Push "/channels\r"
 
                                           let! listId =
@@ -2040,7 +2040,7 @@ let private interactions =
                                           "Expected startup settings after the private subscription, got %A"
                                           request
 
-                                  do! view.WaitFor("Message Galatea", token)
+                                  do! view.WaitFor("❯ ", token)
                                   view.Push "/channels\r"
                                   let! id = readUntil first token listRequest
 
@@ -2355,7 +2355,7 @@ let private managementJourney =
                           (withAsyncCleanup
                               (fun () ->
                                   task {
-                                      do! terminal.WaitFor("Message Galatea", token)
+                                      do! terminal.WaitFor("❯ ", token)
                                       terminal.Push "/channels\r"
                                       let! id = request (ChannelRequest.List(None, 16))
                                       do! respond id (ChannelReply.Listed([ snapshot ], None))

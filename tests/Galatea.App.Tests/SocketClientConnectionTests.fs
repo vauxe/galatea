@@ -106,6 +106,77 @@ let tests =
                                   })
                               (fun () -> task { do! connection.Close() })
                   }))
+          testCaseTask "pre-greeting EOF retries discovery while the supervisor lock is still held" (fun () ->
+              withDirectory "client-handoff-" (fun directory ->
+                  task {
+                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                      let path = BackendDiscovery.prepareSocket directory |> ok
+
+                      use oldListener =
+                          new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                      oldListener.Bind(UnixDomainSocketEndPoint path)
+                      File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                      oldListener.Listen 2
+                      let connecting = SocketClientConnection.Connect(directory, stop.Token)
+                      use! dropped = oldListener.AcceptAsync stop.Token
+
+                      Expect.isFalse (dropped.Poll(0, SelectMode.SelectRead)) "no request precedes the greeting"
+                      oldListener.Dispose()
+                      dropped.Dispose()
+
+                      use transport = SocketInput.create directory 2 ignore
+
+                      let handling request _ =
+                          Task.FromResult(Notification.Quitting(Request.id request))
+
+                      let server =
+                          transport.Run(
+                              { request = handling
+                                failed = ignore
+                                stop = stop.Cancel
+                                snapshots =
+                                  fun () ->
+                                      [ Notification.Host
+                                            { instance = transport.Instance
+                                              mode = HostMode.Shared } ] },
+                              stop.Token
+                          )
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! attached = connecting
+                                      let connection = attached |> ok
+
+                                      do!
+                                          withAsyncCleanup
+                                              (fun () ->
+                                                  task {
+                                                      let! greeting = connection.Read stop.Token
+
+                                                      Expect.equal
+                                                          greeting
+                                                          (Some(
+                                                              Ok(
+                                                                  Notification.Host
+                                                                      { instance = transport.Instance
+                                                                        mode = HostMode.Shared }
+                                                              )
+                                                          ))
+                                                          "attachment uses the replacement listener"
+                                                  })
+                                              (fun () -> task { do! connection.Close() })
+                                  })
+                              (fun () ->
+                                  task {
+                                      stop.Cancel()
+                                      let! outcome = server
+                                      outcome |> ok
+                                  })
+                  }))
           testCaseTask "the greeting, buffered notifications, and replies share one ordered stream" (fun () ->
               let snapshot = Notification.StartupNotice("fixture", 0, "buffered after greeting")
 

@@ -82,7 +82,7 @@ let tests =
 
               press (Key.Character "C") ctrl target
               Expect.isTrue interrupted "Ctrl+C reaches the interrupt action"
-          testCase "line deletion stops at the newline boundary"
+          testCase "Ctrl+U walks backwards through logical lines while Ctrl+K preserves their newlines"
           <| fun () ->
               let mutable editor = TextEditor "first\nsecond"
               let target = bindings ()
@@ -93,7 +93,8 @@ let tests =
               editor <- editor.SetCursor 6
               configure ()
               press (Key.Character "U") ctrl target
-              Expect.equal editor.Text "first\nsecond" "Ctrl+U at line start leaves newline intact"
+              Expect.equal editor.Text "firstsecond" "Ctrl+U at line start removes the preceding newline"
+              editor <- editor.Undo()
               editor <- editor.SetCursor 5
               configure ()
               press (Key.Character "K") ctrl target

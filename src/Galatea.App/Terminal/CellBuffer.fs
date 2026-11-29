@@ -231,14 +231,16 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                     Width = glyph.Width }
 
     /// Fill a rectangle with spaces in `style`, typically to paint a surface.
-    member _.Fill(x, y, columns, rows, style: Style) =
+    member private _.FillArea(x, y, columns, rows, style: Style, backgroundOnly) =
         let x0 = max 0 x
         let x1 = min width (x + columns) - 1
         let y0 = max 0 y
         let y1 = min height (y + rows) - 1
 
         if x0 <= x1 && y0 <= y1 then
-            let spaceCell = Cell.space style
+            let spaceCell =
+                { Cell.space style with
+                    NoSelect = backgroundOnly }
 
             for row = y0 to y1 do
                 let rowBase = row * width
@@ -259,15 +261,40 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                     && style.Background = Default
                     && not (style.Attributes.HasFlag TextAttributes.Reverse)
                 then
-                    Array.Copy(backdrop, leftIdx, cells, leftIdx, length)
+                    if backgroundOnly then
+                        for i = leftIdx to rightIdx do
+                            let background =
+                                match backdrop[i].Style.Background with
+                                | Default when coveredByGraphics (i - rowBase) row -> scrimBackground (i - rowBase) row
+                                | color -> color
 
-                    if cells[leftIdx].Width = 0 then
-                        cells[leftIdx] <- erase cells[leftIdx]
+                            cells[i] <-
+                                { spaceCell with
+                                    Style = Style.withBackground background style }
+                    else
+                        Array.Copy(backdrop, leftIdx, cells, leftIdx, length)
 
-                    if cells[rightIdx].Width = 2 then
-                        cells[rightIdx] <- erase cells[rightIdx]
+                        if cells[leftIdx].Width = 0 then
+                            cells[leftIdx] <- erase cells[leftIdx]
+
+                        if cells[rightIdx].Width = 2 then
+                            cells[rightIdx] <- erase cells[rightIdx]
                 else
                     Array.Fill(cells, spaceCell, leftIdx, length)
+
+    member this.Fill(x, y, columns, rows, style) =
+        this.FillArea(x, y, columns, rows, style, false)
+
+    member internal this.FillEditor(x, y, columns, rows, style) =
+        this.FillArea(
+            x,
+            y,
+            columns,
+            rows,
+            { style with
+                Attributes = TextAttributes.None },
+            true
+        )
 
     /// Dim a clipped rectangle without changing its graphics placement.
     member _.DimRect(x, y, columns, rows, tint: Color, amount: float) =

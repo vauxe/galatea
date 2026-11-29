@@ -807,7 +807,7 @@ let tests =
                                                 task {
                                                     do!
                                                         waitFor "conversation available" (fun () ->
-                                                            device.Contains "Message Galatea")
+                                                            device.Contains "❯ ")
 
                                                     let! _ = workerInPhase marker (Some "startup")
                                                     device.Push "retained draft"

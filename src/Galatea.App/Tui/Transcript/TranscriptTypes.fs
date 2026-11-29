@@ -4,14 +4,6 @@ open System
 open System.Globalization
 open Galatea.Protocol
 
-[<RequireQualifiedAccess>]
-type SpineRole =
-    | None
-    | Single
-    | Start
-    | Middle
-    | End
-
 type TranscriptKind =
     | Message
     | AssistantMessage
@@ -48,6 +40,7 @@ type TranscriptEntry =
       kind: TranscriptKind
       summary: TranscriptSummary
       text: string
+      readFailed: bool
       state: ItemState
       complete: bool
       expanded: bool }
@@ -99,6 +92,10 @@ module TranscriptPresentation =
             { badge = Some state.key
               active = false
               needsAttention = true }
+
+    let isSpinning (entry: TranscriptEntry) =
+        (entry.kind = Reasoning || entry.kind = Tool)
+        && (entry.state = ItemState.Streaming || entry.state = ItemState.Running)
 
     let label (label: string) (state: ItemState) =
         { parts =
@@ -198,6 +195,9 @@ type TranscriptRegion =
 type CellRole =
     | Source
     | Decoration
+    | UserBeam
+    | DetailRail
+    | DetailSuccess
     | QuoteRail
     | Disclosure
     | CompactionEmblem
@@ -244,6 +244,8 @@ type TranscriptStyle =
     | Table
     | DetailHeader
     | Omission
+    | ReadFailure
+    | UserDivider
 
 type internal TableSubRow =
     { physicalEnd: int

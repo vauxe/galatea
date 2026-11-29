@@ -32,6 +32,20 @@ module ClientTransition =
             snapshot.selected, view.session, view.workdir
 
         let changed, effects = ClientActions.finish state changed effects
+
+        let changed, effects =
+            match changed.panel with
+            | Some panel when
+                changed.connected
+                && panel.name = PanelKind.Tools
+                && panel.owner = changed.selected
+                && (conversation changed).capabilities.IsNone
+                ->
+                let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
+                let next, refresh = requestCapabilities query None changed
+                next, effects @ refresh
+            | _ -> changed, effects
+
         let navigated = ClientNavigation.afterPrepared state event changed
 
         let next, effects =
@@ -42,11 +56,24 @@ module ClientTransition =
 
                 refreshed, effects @ gitEffects
 
+        let next, reads = ClientReads.fillConversationBodies state next
+
         ClientPresentation.present next.presentationUpdates (Some state) next
         |> AvatarDirectorBridge.advance next.nowMs (Some state),
-        effects
+        effects @ reads
 
     let rec private dispatch routed event (state: ClientSnapshot) =
+        let state =
+            match event with
+            | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.InsertComposerText _ | ClientAction.InsertComposerBatch _ | ClientAction.PasteComposerText _ | ClientAction.ComposerEnter) when
+                state.interaction.omniPalette.IsNone
+                && (state.panel.IsNone || referenceOpen state)
+                && not (state.interaction.avatar |> Option.exists _.uiHidden)
+                ->
+                { state with
+                    feedback = ClientFeedback.clearConfirmation state.feedback }
+            | _ -> state
+
         let act action snapshot =
             dispatch routed (ClientEvent.Act action) snapshot
 
@@ -487,8 +514,36 @@ module ClientTransition =
                 state,
                 [ if state.interaction.avatar.IsSome then
                       ClientEffect.PanAvatar(width, height, dx, dy) ])
+        | ClientEvent.Act(ClientAction.Reader(key, ReaderAction.JumpToLatest)) when key = state.readerKey ->
+            finish actJumpToLatest
         | ClientEvent.Act(ClientAction.Reader(key, action)) ->
-            let reader, signals = ReaderInteraction.update action (state.interaction.reader key)
+            let previous = state.interaction.reader key
+
+            let reader, signals =
+                if key = state.readerKey then
+                    let layout width height reader =
+                        let viewport = ClientChrome.conversationLayout state width height reader
+                        viewport.reader, viewport.topInset
+
+                    ReaderInteraction.updateWithLayout layout action previous
+                else
+                    ReaderInteraction.update action previous
+
+            let returningToLatest =
+                match action with
+                | ReaderAction.Scroll delta
+                | ReaderAction.Page delta
+                | ReaderAction.MoveCursor(delta, false) ->
+                    delta > 0
+                    && not previous.Follow
+                    && reader.Follow
+                    && previous.Selection.IsNone
+                    && previous.DragPoint.IsNone
+                    && not previous.KeyboardSelecting
+                    && key = state.readerKey
+                    && panelFree state
+                    && (CommandSuggestions.slash state).IsNone
+                | _ -> false
 
             let changed =
                 { state with
@@ -496,7 +551,19 @@ module ClientTransition =
                         { state.interaction with
                             readers = state.interaction.readers.Add(key, reader) } }
 
-            ((changed, []), signals)
+            let changed =
+                match action, key, reader.FocusedEntryId with
+                | ReaderAction.ExpandFocused, ReaderKey.Conversation target, Some id when target = state.selected ->
+                    ClientReads.retryBody id changed
+                | _ -> changed
+
+            let initial =
+                if returningToLatest then
+                    act (ClientAction.FocusRegion FocusRegion.Composer) changed
+                else
+                    changed, []
+
+            (initial, signals)
             ||> List.fold (fun current signal ->
                 match signal, key with
                 | ReaderSignal.Copy text, _ -> current |> thenAct (ClientAction.Copy text)
@@ -546,8 +613,9 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RetryPending id) -> finish (retryPending id)
         | ClientEvent.Act(ClientAction.RestoreRecovered id) -> finish (restoreRecovered id)
         | ClientEvent.Act(ClientAction.CopyRecovered id) -> finish (copyRecovered id)
-        | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, cursor)) ->
-            finish (actRefreshCapabilities queryText cursor)
+        | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, Some cursor)) ->
+            finish (requestCapabilities queryText (Some cursor))
+        | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, None)) -> finish (refreshCapabilities queryText)
         | ClientEvent.Act(ClientAction.SearchSessions cursor) -> finish (actSearchSessions cursor)
         | ClientEvent.Act(ClientAction.SearchHistory cursor) -> finish (actSearchHistory cursor)
         | ClientEvent.Act(ClientAction.AppendQuestionAnswer(question, text)) ->
@@ -573,18 +641,20 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.CancelChannelMember sid) -> finish (ClientChannels.cancelMember sid)
         | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
         | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
-        | ClientEvent.Act(ClientAction.OpenModelPicker destination) -> finish (actOpenModelPicker destination)
         | ClientEvent.Act(ClientAction.FocusPanelFilter _)
         | ClientEvent.Act(ClientAction.FocusPanelList _) -> finish (fun state -> state, [])
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act(ClientAction.BrowseSetting field) -> finish (ClientPathPicker.openSetting field)
         | ClientEvent.Act(ClientAction.PathPicker action) -> finish (ClientPathPicker.act action)
+        | ClientEvent.Act(ClientAction.OpenSettingChoice field) -> finish (openSettingChoice field)
+        | ClientEvent.Act(ClientAction.ChoicePicker action) -> finish (actChoicePicker action)
+        | ClientEvent.Act ClientAction.SubmitBackdropDim -> finish submitBackdropDim
         | ClientEvent.Act(ClientAction.StepSetting(field, delta)) -> finish (actStepSetting field delta)
         | ClientEvent.Act ClientAction.SearchCapabilities ->
-            finish (fun state ->
-                actRefreshCapabilities ((pageText PanelField.CapabilityQuery "" state).Trim()) None state)
+            finish (fun state -> refreshCapabilities ((pageText PanelField.CapabilityQuery "" state).Trim()) state)
         | ClientEvent.Act(ClientAction.ToggleTool tool) -> finish (actToggleTool tool)
+        | ClientEvent.Act ClientAction.StartEmptyDraftTools -> finish actStartEmptyDraftTools
         | ClientEvent.Act(ClientAction.AnswerQuestion(session, question, text)) ->
             finish (actAnswerQuestion session question text)
         | ClientEvent.Act(ClientAction.LoadHistory(cursor, around)) -> finish (actLoadHistory cursor around)
@@ -629,7 +699,10 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.HandleInterrupt -> finish actHandleInterrupt
         | ClientEvent.Act ClientAction.DismissOrInterrupt -> finish actDismissOrInterrupt
         | ClientEvent.Act(ClientAction.AppendToComposer(target, text)) -> finish (actAppendToComposer target text)
-        | ClientEvent.Act ClientAction.JumpToLatest -> finish actJumpToLatest
+        | ClientEvent.Act ClientAction.JumpToLatest ->
+            finish (fun state ->
+                let next, effects = actJumpToLatest state
+                ClientPanels.showConversation next, effects)
         | ClientEvent.Act(ClientAction.FocusRegion _) -> finish (fun state -> state, [])
         | ClientEvent.Act ClientAction.Quit -> finish actQuit
         | ClientEvent.Act(ClientAction.Leave stop) -> finish (actLeave stop)
@@ -639,6 +712,11 @@ module ClientTransition =
             finish (fun state -> requestSessionMetadata false state.selected state.selected state)
         | ClientEvent.TerminalFocusChanged focused ->
             finish (fun current -> { current with windowFocused = focused }, [])
+        | ClientEvent.ConfirmationExpired id ->
+            finish (fun state ->
+                { state with
+                    feedback = ClientFeedback.expire id state.feedback },
+                [])
         | ClientEvent.Tick -> finish (fun current -> current, [])
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)

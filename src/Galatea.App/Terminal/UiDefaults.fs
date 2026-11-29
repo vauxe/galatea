@@ -289,6 +289,7 @@ module internal UiDefaults =
                             | _ -> ()
 
                         { Move = move
+                          Wheel = None
                           Finish =
                             fun released ->
                                 if last <> struct (released.Column, released.Row) then

@@ -75,7 +75,9 @@ module internal ConfigForms =
         | RuleGroup.Ask -> permissions.ask
         | RuleGroup.Deny -> permissions.deny
 
-    let setRules group value (permissions: PermissionsDto) =
+    let ruleGroups = [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ]
+
+    let private setRules group value (permissions: PermissionsDto) =
         match group with
         | RuleGroup.Allow -> { permissions with allow = value }
         | RuleGroup.Ask -> { permissions with ask = value }
@@ -96,25 +98,32 @@ module internal ConfigForms =
     let providers (config: ConfigDto) = defaultArg config.providers Map.empty
     let mounts (config: ConfigDto) = defaultArg config.mcp []
 
+    let hookGroups =
+        [ HookGroup.PreToolUse, "Pre-tool"
+          HookGroup.PostToolUse, "Post-tool"
+          HookGroup.Stop, "Stop" ]
+
     let hookList group (config: ConfigDto) =
         defaultArg (config.hooks |> Option.bind (hooks group)) []
 
     let fieldsFor =
         function
+        | SettingsDetail.AddProvider _
         | SettingsDetail.Provider _ ->
             [ text (pf ProviderField.Name) "Provider name"
               choice
                   (pf ProviderField.Kind)
                   "Dialect"
-                  (options
-                      [ for kind in
-                            [ ProviderKind.OpenAi
-                              ProviderKind.OpenAiCompat
-                              ProviderKind.Anthropic
-                              ProviderKind.ChatGpt ] -> kind.key ])
+                  (options (
+                      [ ProviderPresets.openAi
+                        ProviderPresets.compatible
+                        ProviderPresets.anthropic
+                        ProviderPresets.chatGpt ]
+                      |> List.map (fun preset -> preset.kind.key)
+                  ))
               text (pf ProviderField.KeyEnvironment) "API key environment variable"
               text (pf ProviderField.BaseUrl) "Base URL"
-              path (pf ProviderField.AuthFile) "Auth file" ]
+              text (pf ProviderField.AuthFile) "Auth file" ]
         | SettingsDetail.Model _ ->
             [ text (modelField ModelField.Provider) "Provider"
               text (modelField ModelField.Model) "Model"
@@ -122,10 +131,8 @@ module internal ConfigForms =
               text (modelField ModelField.ContextWindow) "Context window"
               text (modelField ModelField.MaxTokens) "Max output tokens" ]
         | SettingsDetail.TokenBudget -> [ text DetailFieldId.TokenBudget "Total token limit" ]
-        | SettingsDetail.Rules group ->
-            [ multiline DetailFieldId.Rules "Rules · one per line"
-              if group = RuleGroup.Allow then
-                  toggle DetailFieldId.AllowUnsandboxed "Allow unsandboxed commands" ]
+        | SettingsDetail.Rules ->
+            [ for group in ruleGroups -> multiline (DetailFieldId.Rules group) (group.key + " rules · one per line") ]
         | SettingsDetail.Shell -> [ multiline DetailFieldId.ShellPassEnv "Environment names · one per line" ]
         | SettingsDetail.Mount _ ->
             [ text (mount MountField.Prefix) "Prefix"
@@ -152,9 +159,8 @@ module internal ConfigForms =
               if group <> HookGroup.Stop then
                   text (hook HookField.Matcher) "Matcher" ]
         | SettingsDetail.Instructions -> [ multiline DetailFieldId.Instructions "Instructions" ]
-        | SettingsDetail.SessionTools -> toolsFields DetailFieldId.SessionTools
-        | SettingsDetail.Collection _
-        | SettingsDetail.SessionProfile _ -> []
+        | SettingsDetail.SessionProfile _
+        | SettingsDetail.Collection _ -> []
 
     let private providerVisible read =
         let kind = providerKind read
@@ -179,9 +185,9 @@ module internal ConfigForms =
 
     let visible detail read =
         match detail with
-        | SettingsDetail.Provider _ -> providerVisible read
+        | SettingsDetail.Provider _
+        | SettingsDetail.AddProvider _ -> providerVisible read
         | SettingsDetail.Mount _ -> mountVisible read
-        | SettingsDetail.SessionTools -> toolsVisible DetailFieldId.SessionTools read
         | _ -> fun _ -> true
 
     let private number value =
@@ -193,16 +199,46 @@ module internal ConfigForms =
         else
             arg
 
+    let providerNameField = pf ProviderField.Name
+
+    let private providerValues name kind keyEnv baseUrl authFile =
+        [ providerNameField, name
+          pf ProviderField.Kind, kind
+          pf ProviderField.KeyEnvironment, raw keyEnv
+          pf ProviderField.BaseUrl, raw baseUrl
+          pf ProviderField.AuthFile,
+          (if kind = ProviderKind.ChatGpt.key then
+               authFile |> Option.defaultWith AgentDirectory.defaultChatGptAuthPath
+           else
+               raw authFile) ]
+
     let seedValues detail (settings: SettingsSnapshot option) (setup: DraftSetup) =
         match detail, settings |> Option.map _.config with
         | SettingsDetail.Provider original, Some config ->
             let saved = original |> Option.bind (providers config).TryFind
 
-            [ pf ProviderField.Name, raw original
-              pf ProviderField.Kind, (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi.key)
-              pf ProviderField.KeyEnvironment, (saved |> Option.bind _.key_env |> raw)
-              pf ProviderField.BaseUrl, (saved |> Option.bind _.base_url |> raw)
-              pf ProviderField.AuthFile, (saved |> Option.bind _.auth_file |> raw) ]
+            providerValues
+                (raw original)
+                (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi.key)
+                (saved |> Option.bind _.key_env)
+                (saved |> Option.bind _.base_url)
+                (saved |> Option.bind _.auth_file)
+        | SettingsDetail.AddProvider preset, Some config ->
+            let configured = providers config
+
+            let rec unused index =
+                let candidate =
+                    if index = 1 then
+                        preset.name
+                    else
+                        preset.name + "-" + string<int> index
+
+                if configured.ContainsKey candidate then
+                    unused (index + 1)
+                else
+                    candidate
+
+            providerValues (unused 1) preset.kind.key preset.keyEnvironment preset.baseUrl None
         | SettingsDetail.Model classifier, Some config ->
             let value = if classifier then config.classifier_model else config.model
 
@@ -211,14 +247,9 @@ module internal ConfigForms =
               modelField ModelField.ReasoningEffort, (value |> Option.bind _.reasoning_effort |> raw)
               modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
               modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number) ]
-        | SettingsDetail.Rules group, Some config ->
-            [ DetailFieldId.Rules, (config.permissions |> Option.bind (rules group) |> listText)
-              if group = RuleGroup.Allow then
-                  DetailFieldId.AllowUnsandboxed,
-                  (config.permissions
-                   |> Option.bind _.allow_unsandboxed
-                   |> Option.defaultValue true
-                   |> boolText) ]
+        | SettingsDetail.Rules, Some config ->
+            [ for group in ruleGroups ->
+                  DetailFieldId.Rules group, (config.permissions |> Option.bind (rules group) |> listText) ]
         | SettingsDetail.Shell, Some config ->
             [ DetailFieldId.ShellPassEnv, (config.shell |> Option.bind _.pass_env |> listText) ]
         | SettingsDetail.Mount index, Some config ->
@@ -256,7 +287,6 @@ module internal ConfigForms =
               if group <> HookGroup.Stop then
                   hook HookField.Matcher, (value |> Option.bind _.matcher |> raw) ]
         | SettingsDetail.Instructions, _ -> [ DetailFieldId.Instructions, raw setup.instructions ]
-        | SettingsDetail.SessionTools, _ -> toolsValues DetailFieldId.SessionTools setup.tools
         | _ -> []
 
     let private providerDto read =
@@ -386,36 +416,31 @@ module internal ConfigForms =
     let sections detail config read =
         let single make value = Ok [ make (Some value) ]
 
-        match detail with
-        | SettingsDetail.Provider original ->
+        let provider original =
             let name = read (pf ProviderField.Name)
 
             if original <> Some name && (providers config).ContainsKey name then
                 Error "That provider name is already in use."
             else
                 Ok(providerChanges config original (Some(name, providerDto read)))
+
+        match detail with
+        | SettingsDetail.Provider original -> provider original
+        | SettingsDetail.AddProvider _ -> provider None
         | SettingsDetail.Model classifier ->
             model config read
             |> Result.map (fun dto -> [ modelSection classifier (Some dto) ])
-        | SettingsDetail.Rules group ->
+        | SettingsDetail.Rules ->
             let current = defaultArg config.permissions emptyPermissions
-            let updated = setRules group (Some(entries (read DetailFieldId.Rules))) current
 
-            let policy =
-                if group = RuleGroup.Allow then
-                    let enabled = read DetailFieldId.AllowUnsandboxed = "true"
+            let updated =
+                (current, ruleGroups)
+                ||> List.fold (fun value group ->
+                    let saved = rules group current
+                    let edited = entries (read (DetailFieldId.Rules group))
+                    setRules group (if edited = defaultArg saved [] then saved else Some edited) value)
 
-                    if enabled = defaultArg current.allow_unsandboxed true then
-                        current.allow_unsandboxed
-                    else
-                        Some enabled
-                else
-                    current.allow_unsandboxed
-
-            single
-                ConfigurationSection.Permissions
-                { updated with
-                    allow_unsandboxed = policy }
+            single ConfigurationSection.Permissions updated
         | SettingsDetail.Shell ->
             single ConfigurationSection.Shell { pass_env = Some(entries (read DetailFieldId.ShellPassEnv)) }
         | SettingsDetail.Mount index ->

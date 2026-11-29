@@ -183,13 +183,6 @@ module ConversationView =
                         row.Foreground
                 )
 
-        // Inline code reads as a chip on the code surface.
-        let background =
-            if has InlineStyle.Code then
-                palette.Surface
-            else
-                row.Background
-
         let link =
             if
                 cell.link.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
@@ -201,34 +194,81 @@ module ConversationView =
 
         { row with
             Foreground = foreground
-            Background = background
             Attributes = attributes
             Link = link }
 
-    let internal transcriptHeight hasTip height (reader: TranscriptState) =
-        if hasTip && reader.Follow && not reader.Entries.IsEmpty && height > 1 then
-            height - 1
-        else
-            height
+    type internal Viewport =
+        { reader: TranscriptState
+          active: string option
+          previousUser: TranscriptEntry option
+          height: int
+          topInset: int
+          bottomTip: bool }
+
+    let internal layout showPreviousUser hasTip width height (reader: TranscriptState) =
+        let stickyLayout =
+            if showPreviousUser && not reader.Follow && height > 1 then
+                let shown = reader.Layout(width, height - 1)
+                shown.PreviousUser |> Option.map (fun entry -> shown, entry)
+            else
+                None
+
+        match stickyLayout with
+        | Some(shown, entry) ->
+            { reader = shown
+              active = None
+              previousUser = Some entry
+              height = height - 1
+              topInset = 1
+              bottomTip = false }
+        | None ->
+            let laidOut = reader.Layout(width, height)
+
+            let active =
+                if laidOut.Follow then
+                    laidOut.VisibleRows
+                    |> Array.tryFindBack (fun row ->
+                        row.style = DetailHeader
+                        && (laidOut.Entry row.entryId |> Option.exists TranscriptPresentation.isSpinning)
+                        && (row.cells
+                            |> Array.exists (fun cell -> cell.role = CellRole.Disclosure && cell.text <> " ")))
+                    |> Option.map _.entryId
+                else
+                    None
+
+            let bottomTip = hasTip && laidOut.Follow && active.IsNone && height > 1
+            let lines = if bottomTip then height - 1 else height
+
+            { reader = laidOut.Layout(width, lines)
+              active = active
+              previousUser = None
+              height = lines
+              topInset = 0
+              bottomTip = bottomTip }
 
     let private draw
         (palette: TerminalPalette)
         (spineTip: Span list option)
+        (viewport: Viewport)
+        pulse
         (rewindScrub: (string * Set<string>) option)
-        (state: TranscriptState)
         (painter: Painter)
         =
-        let hasActiveTip =
-            spineTip |> Option.exists (fun spans -> not spans.IsEmpty && state.Follow)
-
+        let state = viewport.reader
+        let active = viewport.active
         let rows = state.VisibleRows
+
+        let hovered =
+            painter.Hover
+            |> Option.bind (fun struct (column, row) -> state.HitFoldBlock(column, row - viewport.topInset))
 
         let cursorPosition = state.Cursor
 
         let ranges = state.SelectionRegionRanges
 
-        for y = 0 to rows.Length - 1 do
-            let row = rows[y]
+        for line = 0 to rows.Length - 1 do
+            let y = line + viewport.topInset
+            let row = rows[line]
 
             let entry = state.Entry row.entryId
             let entryState = entry |> Option.map _.state |> Option.defaultValue ItemState.None
@@ -238,7 +278,7 @@ module ConversationView =
 
             let statusRange =
                 if secondary && row.style = DetailHeader then
-                    entry |> Option.bind TranscriptSummaryLayout.summaryStatusRange
+                    entry |> Option.bind TranscriptSummaryLayout.summaryStatus
                 else
                     None
 
@@ -258,16 +298,26 @@ module ConversationView =
                 | AlertHeader _
                 | TableHeader -> TextAttributes.Bold
                 | CodeHeader -> TextAttributes.Italic
+                | UserDivider -> TextAttributes.None
                 | DetailHeader when not secondary -> TextAttributes.Bold
                 | _ when row.kind = UserMessage && row.style <> DetailHeader -> TextAttributes.Bold
                 | _ when row.kind = Reasoning && row.style <> DetailHeader -> TextAttributes.Italic
                 | _ -> TextAttributes.None
 
             let attributes =
-                if isRewindGhosted then
+                if isRewindTarget then
+                    baseAttributes ||| TextAttributes.Bold
+                elif isRewindGhosted then
                     baseAttributes ||| TextAttributes.Dim
                 else
                     baseAttributes
+
+            let blockHovered = secondary && hovered = Some row.entryId
+
+            let toolPreview =
+                row.kind = TranscriptKind.Tool
+                && row.style <> DetailHeader
+                && (entry |> Option.exists (fun entry -> not entry.expanded))
 
             let rowColor =
                 if isRewindGhosted then
@@ -284,6 +334,7 @@ module ConversationView =
                     | AlertHeader kind when row.kind <> Reasoning && row.kind <> Compacted -> alertColor palette kind
                     | TableHeader -> palette.Accent
                     | Rule
+                    | UserDivider
                     | TableDivider -> palette.Hairline
                     | CodeHeader -> palette.Muted
                     | DetailHeader when row.kind = TranscriptKind.Compacted -> palette.Muted
@@ -293,27 +344,17 @@ module ConversationView =
                     | _ when row.kind = TranscriptKind.Reasoning || row.kind = TranscriptKind.Compacted -> palette.Muted
                     | Math when palette.TypeName <> Color.Default -> palette.TypeName
                     | Omission
+                    | ReadFailure
                     | Quote -> palette.Muted
                     | _ -> palette.Foreground
 
-            // Added and removed diff lines tint their whole row; user messages stay
-            // cleanly on the canvas with a left modulation accent bar unless targeted by Rewind.
-            let rowBackground =
-                if isRewindTarget && row.DisplayWidth > 0 then
-                    palette.Surface
-                else
-                    match row.style, row.FirstToken with
-                    | CodeHeader, _ -> palette.RecessedWell
-                    | Code, Some Added -> palette.AddedBackground
-                    | Code, Some Removed -> palette.RemovedBackground
-                    | Code, _ -> palette.RecessedWell
-                    | TableHeader, _ -> palette.Surface
-                    | _ -> palette.Background
-
             let rowStyle =
                 { Style.Default with
-                    Foreground = rowColor
-                    Background = rowBackground
+                    Foreground =
+                        if isRewindTarget && row.style <> UserDivider then
+                            palette.Accent
+                        else
+                            rowColor
                     Attributes = attributes }
 
             painter.Fill(
@@ -329,6 +370,7 @@ module ConversationView =
 
             let mutable index = row.FirstVisibleCell left
             let right = left + painter.Width
+            let mutable lastSelectable = -1
 
             while index < row.cells.Length && row.CellColumn(index + 1) <= right do
                 let cell = row.cells[index]
@@ -359,7 +401,11 @@ module ConversationView =
                             | _ -> true)
 
                     let drawn =
-                        let muted = isRewindGhosted || row.kind = Reasoning || row.kind = Compacted
+                        let muted =
+                            isRewindGhosted
+                            || (row.kind = Reasoning && not blockHovered)
+                            || row.kind = Compacted
+
                         let normal = cellStyle palette promoteStrong muted rowStyle cell
 
                         let normal =
@@ -368,11 +414,34 @@ module ConversationView =
                             | AlertBody kind when cell.role = CellRole.QuoteRail ->
                                 { normal with
                                     Foreground = if muted then palette.Muted else alertColor palette kind }
+                            | DetailHeader when cell.role = CellRole.DetailSuccess ->
+                                { normal with
+                                    Foreground = palette.Added }
+                            | DetailHeader when
+                                blockHovered || (active = Some row.entryId && cell.role = CellRole.Disclosure)
+                                ->
+                                { normal with
+                                    Foreground = palette.Accent }
+                            | _ when cell.role = CellRole.DetailRail ->
+                                { normal with
+                                    Foreground = if blockHovered then palette.Accent else palette.Hairline }
                             | _ when
                                 row.kind = Reasoning
                                 && cell.token = Plain
                                 && cell.link = ""
                                 && cell.sourceStart >= 0
+                                ->
+                                { normal with
+                                    Foreground = if blockHovered then palette.Foreground else palette.Muted }
+                            | _ when
+                                toolPreview
+                                && not blockHovered
+                                && row.style <> Code
+                                && cell.token = Plain
+                                && cell.sourceStart >= 0
+                                && not (cell.emphasis.HasFlag InlineStyle.Code)
+                                && not (cell.emphasis.HasFlag InlineStyle.Link)
+                                && normal.Foreground = palette.Foreground
                                 ->
                                 { normal with
                                     Foreground = palette.Muted }
@@ -386,13 +455,9 @@ module ConversationView =
                                             palette.Accent
                                         else
                                             palette.Hairline }
-                            | _ when row.kind = UserMessage && cell.sourceStart < 0 ->
+                            | _ when cell.role = CellRole.UserBeam && not isRewindGhosted ->
                                 { normal with
-                                    Foreground =
-                                        if isRewindGhosted then
-                                            palette.Muted
-                                        else
-                                            palette.SecondaryAccent }
+                                    Foreground = palette.SecondaryAccent }
                             | Quote when cell.sourceStart < 0 && x < 6 ->
                                 { normal with
                                     Foreground = palette.Accent }
@@ -406,22 +471,30 @@ module ConversationView =
                             | _ when secondary && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground = palette.Hairline }
+                            | _ when
+                                blockHovered
+                                && not toolPreview
+                                && normal.Foreground = palette.Muted
+                                && cell.link = ""
+                                ->
+                                { normal with
+                                    Foreground = palette.Foreground }
                             | _ -> normal
 
-                        if
-                            match statusRange with
-                            | Some(start, finish) -> cell.sourceStart >= start && cell.sourceEnd <= finish
-                            | None -> false
-                        then
+                        match statusRange with
+                        | Some(start, finish, status) when cell.sourceStart >= start && cell.sourceEnd <= finish ->
                             { normal with
                                 Foreground =
-                                    if failed then palette.Error
-                                    elif policy.needsAttention then palette.Attention
-                                    elif policy.active then palette.Accent
-                                    else normal.Foreground
+                                    if failed then
+                                        palette.Error
+                                    elif policy.needsAttention || status = TranscriptPresentation.awaitingApproval then
+                                        palette.Attention
+                                    elif policy.active then
+                                        palette.Accent
+                                    else
+                                        normal.Foreground
                                 Attributes = normal.Attributes ||| TextAttributes.Bold }
-                        else
-                            normal
+                        | _ -> normal
 
                     let style =
                         if isSelected then
@@ -432,26 +505,65 @@ module ConversationView =
                         else
                             drawn
 
+                    let noSelect = cell.sourceStart < 0 || row.style = Rule || row.style = TableDivider
+
+                    if not noSelect then
+                        lastSelectable <- x + cell.width - 1
+
                     painter.PlaceCell(
                         x,
                         y,
                         { Cell.space style with
-                            Text = cell.text
+                            Text =
+                                if active = Some row.entryId && cell.role = CellRole.Disclosure && cell.text <> " " then
+                                    pulse
+                                else
+                                    cell.text
                             Width = cell.width
-                            NoSelect = row.style = Rule || row.style = TableDivider }
+                            NoSelect = noSelect }
                     )
+
+            if
+                lastSelectable >= 0
+                && line + 1 < rows.Length
+                && not row.hardBreakAfter
+                && not row.horizontal
+                && row.style <> DetailHeader
+            then
+                let next = rows[line + 1]
+
+                if
+                    next.entryId = row.entryId
+                    && next.style = row.style
+                    && next.sourceStart >= row.sourceEnd
+                then
+                    match entry, next.FirstSource with
+                    | Some entry, Some first when first >= row.sourceEnd && row.sourceEnd >= 0 ->
+                        let gap = entry.text.AsSpan(row.sourceEnd, first - row.sourceEnd)
+
+                        if gap.IndexOfAny('\n', '\r') < 0 then
+                            let indent =
+                                next.cells
+                                |> Seq.takeWhile (fun cell -> cell.sourceStart < 0)
+                                |> Seq.sumBy _.width
+
+                            painter.MarkSoftWrap(lastSelectable, y, 0, indent = indent)
+                    | _ -> ()
+            elif row.sourceStart >= 0 && row.sourceStart = row.sourceEnd then
+                painter.MarkBlankLine y
 
             if
                 row.style = CodeHeader
                 && painter.Width >= 12
-                && state.CodeHeaderSource(y).IsSome
+                && state.CodeHeaderSource(line).IsSome
             then
                 painter.Write(
                     painter.Width - copyCodeLabel.Length,
                     y,
                     copyCodeLabel,
                     { rowStyle with
-                        Foreground = palette.Accent }
+                        Foreground = palette.Accent },
+                    noSelect = true
                 )
                 |> ignore
 
@@ -472,30 +584,50 @@ module ConversationView =
                     " ",
                     { Style.Default with
                         Foreground = rowColor
-                        Background = rowBackground
-                        Attributes = TextAttributes.Reverse }
+                        Attributes = TextAttributes.Reverse },
+                    noSelect = true
                 )
                 |> ignore
 
-        match spineTip with
-        | Some spans when hasActiveTip && painter.Height > 0 ->
-            let tipY = min (painter.Height - 1) rows.Length
+        for entry in Option.toList viewport.previousUser do
+            let hovered = painter.Hover |> Option.exists (fun struct (_, row) -> row = 0)
 
-            painter.Fill(
-                0,
-                tipY,
-                painter.Width,
-                1,
+            let summary =
+                entry.text.Split('\n')
+                |> Array.tryFind (System.String.IsNullOrWhiteSpace >> not)
+                |> Option.map (fun line -> DisplayText.sanitize false (Some ' ') (line.Trim()))
+                |> Option.defaultValue "User message"
+
+            let style =
                 { Style.Default with
-                    Background = palette.Background }
-            )
+                    Foreground = if hovered then palette.Accent else palette.Muted
+                    Attributes =
+                        if hovered then
+                            TextAttributes.Underline
+                        else
+                            TextAttributes.None }
 
-            let mutable tipX = 0
+            let spans =
+                [ Ui.span "↑ " style
+                  Ui.span
+                      "▐ "
+                      { style with
+                          Foreground = palette.SecondaryAccent }
+                  Ui.span summary style ]
 
-            for part in spans do
-                if tipX < painter.Width then
-                    tipX <- painter.Write(tipX, tipY, part.Text, part.Style)
-        | _ -> ()
+            let mutable x = 0
+
+            for part in UiDraw.ellipsize spans painter.Width do
+                x <- painter.Write(x, 0, part.Text, part.Style, noSelect = true)
+
+        if viewport.bottomTip then
+            for spans in Option.toList spineTip do
+                let tipY = min (painter.Height - 1) rows.Length
+                let mutable tipX = 0
+
+                for part in spans do
+                    if tipX < painter.Width then
+                        tipX <- painter.Write(tipX, tipY, part.Text, part.Style, noSelect = true)
 
     let private configureReadingKeys dispatch (bindings: Bindings) =
         let key k action =
@@ -529,55 +661,79 @@ module ConversationView =
         dispatch
         configureKeys
         (spineTip: Span list option)
+        pulse
         rewindScrub
+        showPreviousUser
         =
-        let hasTip = spineTip |> Option.exists (fun spans -> not spans.IsEmpty)
-
         let layout width height =
-            snapshot.Layout(width, transcriptHeight hasTip height snapshot)
+            layout showPreviousUser spineTip.IsSome width height snapshot
 
         let hit (bounds: Rect) column row =
-            let shown = layout bounds.Width bounds.Height
+            let viewport = layout bounds.Width bounds.Height
+            let shown = viewport.reader
+            let line = row - viewport.topInset
 
-            let code =
-                if bounds.Width >= 12 && column >= bounds.Width - copyCodeLabel.Length && row >= 0 then
-                    shown.CodeHeaderSource row
-                else
-                    None
+            match viewport.previousUser with
+            | Some entry when row = 0 -> PointerHit.Action(entry.id, "", 0)
+            | _ ->
+                let code =
+                    if bounds.Width >= 12 && column >= bounds.Width - copyCodeLabel.Length && line >= 0 then
+                        shown.CodeHeaderSource line
+                    else
+                        None
 
-            match code with
-            | Some source -> PointerHit.Action(source.entryId, (shown.Entry source.entryId).Value.text, source.offset)
-            | None ->
-                match shown.HitDisclosure(column, row) with
-                | Some id -> PointerHit.Action(id, "", 0)
+                match code with
+                | Some source ->
+                    PointerHit.Action(source.entryId, (shown.Entry source.entryId).Value.text, source.offset)
                 | None ->
-                    match shown.HitTest(column, row) with
-                    | Some(TranscriptPosition.Text source) ->
-                        PointerHit.Content(source.entryId, (shown.Entry source.entryId).Value.text, source.offset)
-                    | Some(TranscriptPosition.Summary source) ->
-                        PointerHit.Header(source.entryId, (shown.Entry source.entryId).Value.label, source.offset)
-                    | None -> PointerHit.Empty
+                    match shown.HitDisclosure(column, line), shown.LinkAt(column, line) with
+                    | Some id, None ->
+                        let entry = (shown.Entry id).Value
+                        PointerHit.Action(id, "", if entry.expanded then 1 else 0)
+                    | _ ->
+                        match shown.HitTest(column, line) with
+                        | Some(TranscriptPosition.Text source) ->
+                            PointerHit.Content(source.entryId, (shown.Entry source.entryId).Value.text, source.offset)
+                        | Some(TranscriptPosition.Summary source) ->
+                            PointerHit.Header(source.entryId, (shown.Entry source.entryId).Value.label, source.offset)
+                        | None -> PointerHit.Empty
 
         Ui.canvas
-            { Draw = fun painter -> draw palette spineTip rewindScrub (layout painter.Width painter.Height) painter
+            { Draw =
+                fun painter ->
+                    let viewport = layout painter.Width painter.Height
+                    draw palette spineTip viewport pulse rewindScrub painter
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
         |> Ui.pointerHit hit
+        |> Ui.hoverHit (fun bounds column row ->
+            let viewport = layout bounds.Width bounds.Height
+
+            (row = 0 && viewport.previousUser.IsSome)
+            || (row >= viewport.topInset
+                && viewport.reader.HitFoldBlock(column, row - viewport.topInset).IsSome))
         |> Ui.bind (fun bindings ->
-            let displayed = layout bindings.Bounds.Width bindings.Bounds.Height
+            let viewport = layout bindings.Bounds.Width bindings.Bounds.Height
+            let displayed = viewport.reader
 
             let point (args: MouseArgs) =
                 { displayed = displayed
                   column = args.LocalColumn
-                  row = args.LocalRow
+                  row = args.LocalRow - viewport.topInset
                   width = args.Bounds.Width
-                  height = transcriptHeight hasTip args.Bounds.Height snapshot
+                  height = args.Bounds.Height
+                  topInset = viewport.topInset
                   screenPoint = struct (args.Column, args.Row) }
 
+            let click action (args: MouseArgs) =
+                match viewport.previousUser with
+                | Some entry when args.LocalRow = 0 -> dispatch (ReaderAction.JumpToPreviousUser entry.id)
+                | _ -> point args |> action |> dispatch
+
             configureReadingKeys dispatch bindings
-            bindings.Click <- Some(point >> ReaderAction.Click >> dispatch)
-            bindings.DoubleClick <- Some(point >> ReaderAction.SelectWord >> dispatch)
+            bindings.Click <- Some(click ReaderAction.Click)
+            bindings.DoubleClick <- Some(click ReaderAction.SelectWord)
 
             bindings.Drag <-
                 Some(fun start ->
@@ -590,13 +746,16 @@ module ConversationView =
 
                         Some
                             { Move = fun moved -> dispatch (ReaderAction.Drag(origin, point moved))
+                              Wheel =
+                                Some(fun amount moved ->
+                                    dispatch (ReaderAction.ScrollDrag(amount, origin, point moved)))
                               Finish = fun released -> dispatch (ReaderAction.FinishDrag(origin, point released)) })
 
             configureKeys bindings)
 
-    let elementWithChrome = readingElement
+    let internal elementWithChrome = readingElement
 
     let elementFromSnapshot key palette snapshot dispatch configureKeys =
-        readingElement key palette snapshot dispatch configureKeys None None
+        readingElement key palette snapshot dispatch configureKeys None "⠋" None false
 
     let element = elementFromSnapshot

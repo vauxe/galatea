@@ -115,9 +115,9 @@ module internal BackendProjection =
                   estimated_tokens = consumer.estimatedTokens }) }
 
     let private itemTextBytes = 16_384L
-    let private partTextBytes = 4_096L
+    let private partTextBytes = ClientLimits.recordPartPreviewUtf8Bytes
     let private argumentBytes = 4_096L
-    let private maximumParts = 32
+    let private maximumParts = BackendContent.maximumAttachments + 1
 
     let private capped (maximum: int64) (text: string) =
         let prefix = UnicodeText.prefixUtf8Bytes maximum text
@@ -283,7 +283,7 @@ module internal BackendProjection =
                 let reasoning =
                     turn.reasoning
                     |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                    |> Option.map (capped itemTextBytes)
+                    |> Option.map (capped ClientLimits.recordReasoningPreviewUtf8Bytes)
 
                 let calls =
                     turn.calls
@@ -298,12 +298,7 @@ module internal BackendProjection =
                             context.subject call.name call.arguments
                             |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " "))) })
 
-                let complete =
-                    content.complete
-                    && not (Option.exists snd reasoning)
-                    && List.forall _.arguments_complete calls
-
-                MessageContent.Assistant({ content with complete = complete }, reasoning |> Option.map fst, calls)
+                MessageContent.Assistant(content, reasoning |> Option.map fst, calls)
             | MessageBody.Result(callId, reply) ->
                 let projected =
                     match reply with

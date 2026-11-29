@@ -108,7 +108,7 @@ module internal DetailPanels =
               choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next)) }
             field
 
-    let quickSetup (frame: PanelRenderFrame) settings (dialect: Galatea.App.Common.ProviderKind) =
+    let quickSetup (frame: PanelRenderFrame) settings (preset: Galatea.App.Common.ProviderPreset) =
         let save () =
             renderDispatch frame ClientAction.SaveQuickSetup
 
@@ -117,13 +117,13 @@ module internal DetailPanels =
                 frame
                 ignore
                 { key = PanelField.Default setting
-                  value = QuickSetup.value frame.panel dialect setting
+                  value = QuickSetup.value frame.panel preset setting
                   placeholder = placeholder
                   accept = save
                   choose = fun _ _ -> () }
                 (DetailForms.text id label)
 
-        let status, ready = QuickSetup.credentialStatus frame.panel dialect settings
+        let status, ready = QuickSetup.credentialStatus frame.panel preset settings
         let dialectField = DetailFieldId.Provider ProviderField.Kind
 
         [ yield
@@ -131,17 +131,18 @@ module internal DetailPanels =
                   frame
                   ignore
                   { key = PanelField.Detail dialectField
-                    value = dialect.key
+                    value = preset.name
                     placeholder = ""
                     accept = save
                     choose = fun delta _ -> renderDispatch frame (ClientAction.StepSetupDialect delta) }
                   (DetailForms.choice
                       dialectField
-                      "Dialect"
-                      (QuickSetup.dialects |> List.map (fun value -> value.key, value.key)))
+                      "Provider preset"
+                      (Galatea.App.Common.ProviderPresets.all
+                       |> List.map (fun value -> value.name, value.label)))
           yield entry SettingField.Provider (DetailFieldId.Provider ProviderField.Name) "Provider name" ""
           yield entry SettingField.Model (DetailFieldId.Model ModelField.Model) "Model ID" "Enter a model ID"
-          if dialect = Galatea.App.Common.ProviderKind.ChatGpt then
+          if preset.kind = Galatea.App.Common.ProviderKind.ChatGpt then
               yield
                   entry
                       SettingField.AuthFile
@@ -166,13 +167,13 @@ module internal DetailPanels =
                               else
                                   frame.palette.Attention
                           )) ] ]
-          if dialect <> Galatea.App.Common.ProviderKind.ChatGpt then
+          if preset.kind <> Galatea.App.Common.ProviderKind.ChatGpt then
               yield
                   entry
                       SettingField.BaseUrl
                       (DetailFieldId.Provider ProviderField.BaseUrl)
                       "Base URL"
-                      (if dialect = Galatea.App.Common.ProviderKind.OpenAiCompat then
+                      (if preset.kind = Galatea.App.Common.ProviderKind.OpenAiCompat then
                            "Required endpoint URL"
                        else
                            "Provider default")
@@ -209,6 +210,7 @@ module internal DetailPanels =
                                       match field.id with
                                       | DetailFieldId.Mount MountField.Arguments -> "Args"
                                       | DetailFieldId.Mount MountField.Environment -> "Env"
+                                      | DetailFieldId.Rules group -> group.key + " rules"
                                       | _ -> field.label
 
                                   PanelButton.EditExternalField field.id, "Edit " + label + " in $EDITOR"
@@ -235,62 +237,78 @@ module internal DetailPanels =
         { panel = frame.panel.name
           slot = PanelListSlot.Main }
 
-    let private collection frame kind config =
-        let openForm detail () = action frame (DetailAction.Open detail)
-        let key = listKey frame
+    let private collection (frame: PanelRenderFrame) collection (settings: SettingsSnapshot) =
+        let entry id label value detail =
+            id, (label, plain value), fun () -> action frame (DetailAction.Open detail)
 
-        let add, rows =
-            match kind with
+        let reloadPending = collection = SettingsCollection.Mcp && settings.restart_required
+
+        let groups =
+            match collection with
             | SettingsCollection.Providers ->
-                SettingsDetail.Provider None,
-                [ for KeyValue(name, provider) in ConfigForms.providers config do
-                      (name, name + " · " + provider.kind, openForm (SettingsDetail.Provider(Some name))),
-                      [ command frame PanelButton.Delete "Delete" (DetailAction.RemoveProvider name) ] ]
+                [ "Configured providers",
+                  [ for KeyValue(name, provider) in ConfigForms.providers settings.config do
+                        let status =
+                            match settings.provider_readiness.TryFind name with
+                            | Some info -> (if info.credential_present then "✓ " else "! ") + info.status
+                            | None -> "! Readiness unknown"
+
+                        entry
+                            ("provider:" + name)
+                            name
+                            (provider.kind + " · " + status)
+                            (SettingsDetail.Provider(Some name)) ]
+                  "+ Add provider",
+                  [ for preset in Galatea.App.Common.ProviderPresets.all ->
+                        entry ("preset:" + preset.name) preset.label "" (SettingsDetail.AddProvider preset) ] ]
             | SettingsCollection.Mcp ->
-                SettingsDetail.Mount None,
-                [ for index, mount in ConfigForms.mounts config |> List.indexed do
-                      let transport = if mount.url.IsSome then "HTTP" else "Stdio"
+                [ "",
+                  [ for index, mount in ConfigForms.mounts settings.config |> List.indexed do
+                        entry
+                            (string<int> index)
+                            mount.prefix
+                            (if mount.url.IsSome then "http" else "stdio")
+                            (SettingsDetail.Mount(Some index))
+                    entry "add" "+ Add MCP mount" "" (SettingsDetail.Mount None) ] ]
+            | SettingsCollection.Hooks ->
+                [ for group, label in ConfigForms.hookGroups ->
+                      label,
+                      [ for index, hook in ConfigForms.hookList group settings.config |> List.indexed do
+                            entry
+                                (group.key + ":" + string<int> index)
+                                hook.command
+                                label
+                                (SettingsDetail.Hook(group, Some index))
+                        entry
+                            (group.key + ":add")
+                            ("+ Add " + label.ToLowerInvariant() + " hook")
+                            ""
+                            (SettingsDetail.Hook(group, None)) ] ]
 
-                      (string<int> index, mount.prefix + " · " + transport, openForm (SettingsDetail.Mount(Some index))),
-                      [ command frame PanelButton.Delete "Delete" (DetailAction.RemoveMount index) ] ]
-            | SettingsCollection.Hooks group ->
-                let hooks = ConfigForms.hookList group config
+        PanelContent.build {
+            if reloadPending then
+                yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
 
-                SettingsDetail.Hook(group, None),
-                [ for index, hook in List.indexed hooks do
-                      (string<int> index, hook.command, openForm (SettingsDetail.Hook(group, Some index))),
-                      [ if index > 0 then
-                            command frame (PanelButton.MoveHook -1) "Move up" (DetailAction.MoveHook(group, index, -1))
-                        if index < hooks.Length - 1 then
-                            command frame (PanelButton.MoveHook 1) "Move down" (DetailAction.MoveHook(group, index, 1))
-                        command frame PanelButton.Delete "Delete" (DetailAction.RemoveHook(group, index)) ] ]
+            let listFrame =
+                { frame with
+                    height = if reloadPending then frame.height - 1 else frame.height }
 
-        let selected =
-            frame.panel.listSelections.TryFind key
-            |> Option.bind (fun id -> List.tryFind (fun ((key, _, _), _) -> key = id) rows)
-            |> Option.orElseWith (fun () -> List.tryHead rows)
+            yield
+                groups
+                |> flattenMenuGroups
+                |> renderGroupedMenuList listFrame PanelListSlot.Main id
 
-        [ yield renderList frame (List.map fst rows)
-          yield
-              buttons (
-                  command frame PanelButton.Add "Add" (DetailAction.Open add)
-                  :: (selected |> Option.map snd |> Option.defaultValue [])
-              ) ]
+            yield renderMenuHint frame "↑↓ move · Enter open · Esc back"
+        }
 
     let settings (frame: PanelRenderFrame) detail (settings: SettingsSnapshot option) =
         let view = ClientState.conversation frame.state
 
         match detail with
-        | SettingsDetail.Collection kind ->
-            PanelContent.build {
-                for snapshot in Option.toList settings do
-                    if kind = SettingsCollection.Mcp && snapshot.restart_required then
-                        yield renderBlastRadiusBanner frame "Restart the host to apply MCP changes." ""
-
-                    yield! collection frame kind snapshot.config
-
-                yield renderMenuHint frame "↑↓ select · Enter open · Esc back"
-            }
+        | SettingsDetail.Collection target ->
+            settings
+            |> Option.map (collection frame target)
+            |> Option.defaultValue PanelContent.empty
         | SettingsDetail.SessionProfile names ->
             PanelContent.build {
                 let select name =
@@ -322,6 +340,20 @@ module internal DetailPanels =
                           action frame DetailAction.Save) ]
                 | SettingsDetail.Model _ ->
                     [ command frame PanelButton.ClearModel "Clear model" DetailAction.ClearModel ]
+                | SettingsDetail.Provider(Some name) ->
+                    [ command frame PanelButton.Delete "Delete provider" (DetailAction.RemoveProvider name) ]
+                | SettingsDetail.Mount(Some index) ->
+                    [ command frame PanelButton.Delete "Delete mount" (DetailAction.RemoveMount index) ]
+                | SettingsDetail.Hook(group, Some index) ->
+                    [ if index > 0 then
+                          command frame (PanelButton.MoveHook -1) "Move up" (DetailAction.MoveHook(group, index, -1))
+                      if
+                          settings
+                          |> Option.exists (fun snapshot ->
+                              index + 1 < (ConfigForms.hookList group snapshot.config).Length)
+                      then
+                          command frame (PanelButton.MoveHook 1) "Move down" (DetailAction.MoveHook(group, index, 1))
+                      command frame PanelButton.Delete "Delete hook" (DetailAction.RemoveHook(group, index)) ]
                 | _ -> []
 
             form

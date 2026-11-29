@@ -12,11 +12,13 @@ open Galatea.Protocol
 
 type private AttachmentFailure =
     | ListenerAbsent of string
+    | GreetingInterrupted of endpoint: struct (uint64 * DateTime) * detail: string
     | AttachmentRejected of string
 
     member this.Detail =
         match this with
         | ListenerAbsent detail
+        | GreetingInterrupted(_, detail)
         | AttachmentRejected detail -> detail
 
 type internal SocketClientConnection private (directory, stream: NetworkStream, reader: BoundedLineReader, greeting) =
@@ -137,12 +139,14 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
         member _.Close() = close.Value
 
-    static member private TryAttach(directory, path, cancellation: CancellationToken) =
+    static member private TryAttach(directory, path, retired, cancellation: CancellationToken) =
         task {
             match BackendDiscovery.verifySocket directory path with
             | Error detail -> return Error(AttachmentRejected detail)
-            | Ok false -> return Error(ListenerAbsent "The host socket does not exist.")
-            | Ok true ->
+            | Ok None -> return Error(ListenerAbsent "The host socket does not exist.")
+            | Ok(Some endpoint) when retired = Some endpoint ->
+                return Error(ListenerAbsent "Waiting for the previous host socket to retire.")
+            | Ok(Some endpoint) ->
                 use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
                 timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
@@ -166,7 +170,11 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                                 let connection = new SocketClientConnection(directory, stream, reader, greeting)
                                 attached <- true
                                 return Ok(connection :> IClientConnection)
-                            | _ ->
+                            | None ->
+                                return
+                                    Error(GreetingInterrupted(endpoint, "The shared host closed before its greeting."))
+                            | Some(Ok(Notification.Problem problem)) -> return Error(AttachmentRejected problem.text)
+                            | Some _ ->
                                 return Error(AttachmentRejected "The shared host did not send a valid host greeting.")
                         finally
                             if not attached then
@@ -177,8 +185,28 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 with
                 | :? SocketException as failure when not connected && BackendDiscovery.listenerAbsent failure ->
                     return Error(ListenerAbsent("Cannot connect to the shared host. " + failure.Message))
+                | :? SocketException as failure when failure.SocketErrorCode = SocketError.ConnectionReset ->
+                    return
+                        Error(
+                            GreetingInterrupted(
+                                endpoint,
+                                "The shared host closed before its greeting. " + failure.Message
+                            )
+                        )
                 | :? SocketException as failure ->
                     return Error(AttachmentRejected("Cannot connect to the shared host. " + failure.Message))
+                | :? IOException as failure when
+                    (match failure.InnerException with
+                     | :? SocketException as socket -> socket.SocketErrorCode = SocketError.ConnectionReset
+                     | _ -> false)
+                    ->
+                    return
+                        Error(
+                            GreetingInterrupted(
+                                endpoint,
+                                "The shared host closed before its greeting. " + failure.Message
+                            )
+                        )
                 | :? IOException as failure ->
                     return Error(AttachmentRejected("Cannot connect to the shared host. " + failure.Message))
                 | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
@@ -191,7 +219,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
     static member Attach(directory, path, cancellation) =
         task {
-            let! outcome = SocketClientConnection.TryAttach(directory, path, cancellation)
+            let! outcome = SocketClientConnection.TryAttach(directory, path, None, cancellation)
             return outcome |> Result.mapError _.Detail
         }
 
@@ -200,18 +228,29 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
             match BackendDiscovery.socketPath directory with
             | Error detail -> return Error detail
             | Ok path ->
-                match! SocketClientConnection.TryAttach(directory, path, cancellation) with
-                | Ok connection -> return Ok connection
-                | Error(AttachmentRejected detail) -> return Error detail
-                | Error(ListenerAbsent _) ->
-                    match! Supervisor.ensure directory cancellation with
-                    | Error detail -> return Error detail
-                    | Ok path -> return! SocketClientConnection.Attach(directory, path, cancellation)
+                let mutable retired = None
+
+                let discover token =
+                    task {
+                        match! SocketClientConnection.TryAttach(directory, path, retired, token) with
+                        | Ok connection -> return Ok(Some connection)
+                        | Error(AttachmentRejected detail) -> return Error detail
+                        | Error(GreetingInterrupted(endpoint, _)) ->
+                            retired <- Some endpoint
+                            return Ok None
+                        | Error(ListenerAbsent _) -> return Ok None
+                    }
+
+                return! Supervisor.connect directory discover cancellation
         }
 
     static member AttachRunning(directory, cancellation) =
         task {
             match BackendDiscovery.socketPath directory with
             | Error detail -> return Error detail
-            | Ok path -> return! SocketClientConnection.Attach(directory, path, cancellation)
+            | Ok path ->
+                match! SocketClientConnection.TryAttach(directory, path, None, cancellation) with
+                | Ok connection -> return Ok connection
+                | Error(ListenerAbsent _ | GreetingInterrupted _) -> return Error "No background host is running."
+                | Error(AttachmentRejected detail) -> return Error detail
         }

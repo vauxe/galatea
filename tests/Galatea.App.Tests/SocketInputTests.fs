@@ -2,6 +2,7 @@ module Galatea.App.SocketInputTests
 
 open System
 open System.IO
+open System.Net.Sockets
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -27,6 +28,17 @@ let private ready directory (server: Task<Result<unit, string>>) =
             outcome |> ok
 
         return sharedSocketPath directory
+    }
+
+let private waitForListening (listening: Task) (server: Task<Result<unit, string>>) (cancellation: CancellationToken) =
+    task {
+        let! first = Task.WhenAny(listening, server).WaitAsync cancellation
+
+        if first = server then
+            let! outcome = server
+            outcome |> ok
+
+        do! listening.WaitAsync cancellation
     }
 
 let private withBackend maximum action =
@@ -252,7 +264,7 @@ let private subscriptionHandoff socket =
             return ()
         })
 
-let tests =
+let private integration =
     testList
         "socket input/integration"
         [ testCaseTask
@@ -261,6 +273,87 @@ let tests =
           testCaseTask
               "in-process channel posts during snapshot handoff are delivered without holding the publication lock"
               (fun () -> subscriptionHandoff false)
+          testCaseTask "socket publication atomically replaces a stale path with a private listener" (fun () ->
+              withDirectory "socket-publication-" (fun directory ->
+                  task {
+                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                      let path = leaveStaleSocket directory
+
+                      let renamed =
+                          TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      use watcher =
+                          new FileSystemWatcher(directory, "*", NotifyFilter = NotifyFilters.FileName)
+
+                      watcher.Renamed.Add(fun change ->
+                          if change.FullPath = path then
+                              renamed.TrySetResult change.OldFullPath |> ignore)
+
+                      watcher.EnableRaisingEvents <- true
+
+                      use release = new ManualResetEventSlim()
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+
+                      let ready () =
+                          if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                              failtest "the socket observer did not release the ready callback"
+
+                      use transport = SocketInput.create directory 4 ready
+                      let handler = handlers transport.Instance (fun _ _ -> failtest "unexpected request")
+
+                      let server =
+                          Task.Run<Result<unit, string>>(fun () -> transport.Run(handler, stop.Token))
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! staging = renamed.Task.WaitAsync stop.Token
+
+                                      Expect.equal
+                                          (Path.GetDirectoryName staging)
+                                          (Path.GetDirectoryName path)
+                                          "same directory"
+
+                                      Expect.isFalse (File.Exists staging) "publication moves the staging node"
+
+                                      Expect.equal
+                                          (File.GetUnixFileMode path)
+                                          (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                          "the endpoint is private immediately on publication"
+
+                                      use probe =
+                                          new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                                      do! probe.ConnectAsync(UnixDomainSocketEndPoint path, stop.Token)
+                                      release.Set()
+
+                                      let! attached = SocketClientConnection.Attach(directory, path, stop.Token)
+                                      let connection = attached |> ok
+
+                                      do!
+                                          withAsyncCleanup
+                                              (fun () ->
+                                                  task {
+                                                      let! notification = connection.Read stop.Token
+
+                                                      Expect.equal
+                                                          notification
+                                                          (Some(Ok(greeting transport.Instance)))
+                                                          "the new listener greets clients"
+                                                  })
+                                              (fun () -> task { do! connection.Close() })
+                                  })
+                              (fun () ->
+                                  task {
+                                      release.Set()
+                                      stop.Cancel()
+                                      let! outcome = server.WaitAsync(TimeSpan.FromSeconds 5.)
+                                      outcome |> ok
+                                  })
+
+                      Expect.isFalse (File.Exists path) "shutdown removes the published path"
+                  }))
           testCaseTask "bounded NDJSON reports correlated errors and accepts the next request" (fun () ->
               withBackend 2 (fun root _ path _ _ ->
                   task {
@@ -477,7 +570,14 @@ let tests =
                       let server =
                           transport.Run(
                               { handler with
-                                  snapshots = fun () -> [ greeting transport.Instance; initial ] },
+                                  snapshots =
+                                      fun () ->
+                                          Expect.equal
+                                              transport.Clients
+                                              1
+                                              "the connection is admitted before snapshots"
+
+                                          [ greeting transport.Instance; initial ] },
                               stop.Token
                           )
 
@@ -511,6 +611,18 @@ let tests =
 
                                       use! extra = connectSocket path stop.Token
                                       let extraReader = BoundedLineReader(extra, ClientLimits.maxObjectUtf8Bytes)
+                                      let! rejection = receive extraReader stop.Token
+
+                                      match
+                                          ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes rejection |> ok
+                                      with
+                                      | Notification.Problem problem ->
+                                          Expect.equal
+                                              problem.code
+                                              ProblemCode.Unavailable
+                                              "capacity is an explicit handshake refusal"
+                                      | other -> failtestf "Expected rejection, got %A" other
+
                                       let! excess = extraReader.Read stop.Token
                                       Expect.isNone excess "excess connection is closed"
 
@@ -890,82 +1002,317 @@ let tests =
 
               }
 
-          testCaseTask "a background host exits after its idle period and stays while a client is attached"
-          <| fun () ->
-              withDirectory "galatea-idle-" (fun root ->
+          testCaseTask "an admitted socket stays counted while its disconnected side question cleans up" (fun () ->
+              withDirectory "socket-cleanup-" (fun directory ->
                   task {
-                      let directory = Path.Combine(root, "data")
-                      AgentDirectory.initialize directory
-                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-                      let idle = TimeSpan.FromMilliseconds 600.
-                      let mutable advancing = false
-                      let mutable ticks = 0L
+                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                      use transport = SocketInput.create directory 2 ignore
 
-                      let sampled =
+                      let started =
                           TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let cancelling =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let finish =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let handler =
+                          handlers transport.Instance (fun request cancellation ->
+                              task {
+                                  use _registration =
+                                      cancellation.Register(fun () -> cancelling.TrySetResult() |> ignore)
+
+                                  started.SetResult()
+                                  do! finish.Task
+                                  return Notification.Quitting(Request.id request)
+                              })
+
+                      let server = transport.Run(handler, stop.Token)
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      use! stream = connectSocket (sharedSocketPath directory) stop.Token
+                                      let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+                                      let! _ = receive reader stop.Token
+
+                                      do!
+                                          send
+                                              stream
+                                              (ClientProtocol.encode (Request.Btw("side", "session", "why?")))
+                                              stop.Token
+
+                                      do! started.Task.WaitAsync stop.Token
+                                      stream.Dispose()
+                                      do! cancelling.Task.WaitAsync stop.Token
+                                      Expect.equal transport.Clients 1 "release waits for side-question cleanup"
+                                      finish.SetResult()
+                                      do! eventually 5. "last client's cleanup" (fun () -> transport.Clients = 0)
+                                  })
+                              (fun () ->
+                                  task {
+                                      finish.TrySetResult() |> ignore
+                                      stop.Cancel()
+                                      let! outcome = server
+                                      outcome |> ok
+                                  })
+                  }))
+          testCaseTask "the initial idle grace starts when the listener becomes ready" (fun () ->
+              withDirectory "socket-grace-" (fun directory ->
+                  task {
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+
+                      let listening =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let mutable ticks = 0L
+                      let grace = TimeSpan.FromMilliseconds 250.
 
                       let clock =
                           { new TimeProvider() with
                               override _.TimestampFrequency = TimeSpan.TicksPerSecond
+                              override _.GetTimestamp() = Volatile.Read(&ticks) }
 
-                              override _.GetTimestamp() =
-                                  if Volatile.Read(&advancing) then
-                                      let now = Interlocked.Add(&ticks, idle.Ticks)
-                                      sampled.TrySetResult() |> ignore
-                                      now
-                                  else
-                                      0L }
+                      let factory dir config token =
+                          task {
+                              let! result = Fixtures.services dir config token
+                              Volatile.Write(&ticks, grace.Ticks * 2L)
+                              return result
+                          }
 
                       let server =
                           AgentBackend.startWithClock
                               clock
-                              Fixtures.services
+                              factory
                               directory
-                              (Some idle)
+                              (Some grace)
                               ignore
-                              ignore
+                              listening.SetResult
                               stop.Token
 
                       do!
                           withAsyncCleanup
                               (fun () ->
                                   task {
-                                      let! _ = ready directory server
-                                      let! attached = SocketClientConnection.AttachRunning(directory, stop.Token)
-                                      let connection = attached |> Result.defaultWith failtest
+                                      do! waitForListening listening.Task server stop.Token
 
-                                      do!
-                                          withAsyncCleanup
-                                              (fun () ->
-                                                  task {
-                                                      Volatile.Write(&advancing, true)
-                                                      do! sampled.Task.WaitAsync stop.Token
-                                                      let request = Request.HostStatus "still-attached"
-                                                      let! sent = connection.Send(request, stop.Token)
-                                                      sent |> ok
-                                                      let mutable answered = false
+                                      Expect.isFalse
+                                          server.IsCompleted
+                                          "pre-listen startup time does not exhaust the grace"
 
-                                                      while not answered do
-                                                          let! received = connection.Read stop.Token
+                                      Volatile.Write(&ticks, grace.Ticks * 3L)
+                                      let! outcome = server.WaitAsync stop.Token
+                                      Expect.isOk outcome "an unattached listener retires after its grace"
 
-                                                          let packet =
-                                                              received
-                                                              |> Option.defaultWith (fun () ->
-                                                                  failtest "attached host stopped")
-                                                              |> ok
-
-                                                          answered <- Response.matches request packet
-                                                  })
-                                              (fun () -> task { do! connection.Close() })
-
-                                      let! outcome = server.WaitAsync(TimeSpan.FromSeconds 10.)
-                                      Expect.equal outcome (Ok()) "idle exit is an ordinary shutdown"
-                                      Expect.isFalse (Fixtures.hasSharedHost directory) "idle exit unlinks the socket"
+                                      Expect.isFalse
+                                          (File.Exists(sharedSocketPath directory))
+                                          "the unused listener is removed"
                                   })
                               (fun () ->
                                   task {
                                       stop.Cancel()
-                                      let! _ = server.WaitAsync(TimeSpan.FromSeconds 10.)
+                                      let! _ = server
                                       return ()
                                   })
-                  }) ]
+                  }))
+          testCaseTask "detached work commits before the background host retires" (fun () ->
+              withDirectory "socket-drain-" (fun root ->
+                  task {
+                      let directory = Path.Combine(root, "data")
+                      AgentDirectory.initialize directory
+                      let session = SessionId "drain"
+
+                      do
+                          use store = Store.Open(Config.storeDirectory directory)
+
+                          let settings =
+                              { providerProfile = None
+                                instructions = None
+                                model = "fixture"
+                                effort = None
+                                directory = root
+                                tools = Set.empty
+                                mode = PermissionMode.Ask }
+
+                          store.CreateSession(settings, None, None, DateTimeOffset.UtcNow, session)
+                          |> ok
+                          |> ignore
+
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+
+                      let listening =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let started =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let finish =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let factory dir config token =
+                          task {
+                              let! result = Fixtures.services dir config token
+
+                              return
+                                  result
+                                  |> Result.map (fun services ->
+                                      { services with
+                                          model =
+                                              fun settings ->
+                                                  let echo = services.model settings
+
+                                                  { stream =
+                                                      fun request onDelta cancellation ->
+                                                          task {
+                                                              started.SetResult()
+                                                              do! finish.Task.WaitAsync cancellation
+                                                              return! echo.stream request onDelta cancellation
+                                                          } } })
+                          }
+
+                      let server =
+                          AgentBackend.start
+                              factory
+                              directory
+                              (Some(TimeSpan.FromMinutes 5.))
+                              ignore
+                              listening.SetResult
+                              stop.Token
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      do! waitForListening listening.Task server stop.Token
+                                      use! stream = connectSocket (sharedSocketPath directory) stop.Token
+                                      let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+
+                                      let! reply =
+                                          post
+                                              stream
+                                              reader
+                                              "turn"
+                                              """{"kind":"message","id":"turn","session_id":"drain","text":"finish after disconnect"}"""
+
+                                      Expect.equal (kind reply) "accepted" "work is admitted before detaching"
+                                      do! started.Task.WaitAsync stop.Token
+                                      stream.Dispose()
+                                      Expect.isFalse server.IsCompleted "active work keeps the detached host alive"
+                                      finish.SetResult()
+
+                                      let! outcome = server.WaitAsync stop.Token
+                                      Expect.isOk outcome "the background host drains and exits"
+
+                                      use store = Store.Open(Config.storeDirectory directory)
+
+                                      match (store.Log session |> List.last).message.body with
+                                      | MessageBody.Assistant turn ->
+                                          Expect.equal
+                                              turn.parts
+                                              [ Part.Text "finish after disconnect" ]
+                                              "the step commits before host retirement"
+                                      | other -> failtestf "Expected a stored assistant response, got %A" other
+                                  })
+                              (fun () ->
+                                  task {
+                                      finish.TrySetResult() |> ignore
+                                      stop.Cancel()
+                                      let! _ = server
+                                      return ()
+                                  })
+                  }))
+          testCaseTask
+              "a background host exits after its last admitted client without waiting for startup grace"
+              (fun () ->
+                  withDirectory "galatea-idle-" (fun root ->
+                      task {
+                          let directory = Path.Combine(root, "data")
+                          use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+
+                          let listening =
+                              TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                          let server =
+                              AgentBackend.start
+                                  Fixtures.services
+                                  directory
+                                  (Some(TimeSpan.FromMinutes 5.))
+                                  ignore
+                                  listening.SetResult
+                                  stop.Token
+
+                          do!
+                              withAsyncCleanup
+                                  (fun () ->
+                                      task {
+                                          do! waitForListening listening.Task server stop.Token
+                                          let! first = SocketClientConnection.AttachRunning(directory, stop.Token)
+                                          let! last = SocketClientConnection.AttachRunning(directory, stop.Token)
+                                          let first, last = first |> ok, last |> ok
+
+                                          do!
+                                              withAsyncCleanup
+                                                  (fun () ->
+                                                      task {
+                                                          do! first.Close()
+
+                                                          let! answered =
+                                                              Galatea.App.CliRequest.send
+                                                                  last
+                                                                  stop.Token
+                                                                  (Request.HostStatus "attached")
+
+                                                          Expect.isOk
+                                                              answered
+                                                              "remaining client can still request status"
+                                                      })
+                                                  (fun () -> task { do! last.Close() })
+
+                                          do! first.Close()
+                                          let! outcome = server.WaitAsync stop.Token
+                                          Expect.isOk outcome "idle exit succeeds before startup grace expires"
+
+                                          Expect.isFalse
+                                              (File.Exists(sharedSocketPath directory))
+                                              "idle exit unlinks the socket"
+                                      })
+                                  (fun () ->
+                                      task {
+                                          stop.Cancel()
+                                          let! _ = server
+                                          return ()
+                                      })
+                      })) ]
+
+
+let tests =
+    testList
+        "socket lifecycle"
+        [ testList
+              "unit"
+              [ testCase "idle shutdown revalidates the admission generation before sealing"
+                <| fun () ->
+                    let admissions = SocketInput.Admissions()
+                    let count, everAdmitted, before = admissions.Snapshot()
+                    Expect.equal (count, everAdmitted) (0, false) "first-connection grace applies only before admission"
+                    Expect.isTrue (admissions.TryAdmit()) "an arriving connection wins before sealing"
+                    Expect.isTrue before.IsCompleted "admission wakes the watcher"
+                    Expect.isFalse (admissions.TrySeal before) "an active client rules out idle shutdown"
+
+                    let count, everAdmitted, during = admissions.Snapshot()
+                    Expect.equal (count, everAdmitted) (1, true) "the connected client is counted"
+                    admissions.Release()
+                    Expect.isTrue during.IsCompleted "the last release wakes the idle watcher"
+
+                    Expect.isFalse
+                        (admissions.TrySeal before)
+                        "even a completed connection invalidates the old observation"
+
+                    let count, everAdmitted, after = admissions.Snapshot()
+                    Expect.equal (count, everAdmitted) (0, true) "grace does not restart after release"
+                    Expect.isTrue (admissions.TrySeal after) "the current idle observation seals the listener"
+                    Expect.isFalse (admissions.TryAdmit()) "a retired transport admits no new connections" ]
+          integration ]

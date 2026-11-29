@@ -4216,9 +4216,7 @@ let private journeys =
                           let failed = AvatarDirectorBridge.observe 0L 0. 0 0. 300. owner.State
                           Expect.isTrue failed.HasError "the render failure reaches the director"
 
-                          Expect.isFalse
-                              (terminal.ScreenContains "Message Galatea")
-                              "the asset failure keeps viewing mode"
+                          Expect.isFalse (terminal.ScreenContains "❯ ") "the asset failure keeps viewing mode"
 
                           let cell = terminal.Cell(42, 12) |> Option.get
 
@@ -4584,6 +4582,7 @@ let private journeys =
                                   cancellation.Token
                               )
 
+
                           presentation.Push "/Companion"
                           do! presentation.WaitFor("Companion display", cancellation.Token)
                           do! presentation.WaitFor("Companion color", cancellation.Token)
@@ -4674,9 +4673,7 @@ let private journeys =
                           do! presentation.WaitFor("[Esc show UI]", cancellation.Token)
                           do! waitFor "narrow hidden stage" (fun () -> stageAt 19)
 
-                          Expect.isFalse
-                              (presentation.ScreenContains "Message Galatea")
-                              "narrow resize keeps the stage hidden"
+                          Expect.isFalse (presentation.ScreenContains "❯ ") "narrow resize keeps the stage hidden"
 
                           presentation.Resize(80, 24)
                           do! waitFor "stage restored to 80 columns" (fun () -> stageAt 80)
@@ -4729,6 +4726,7 @@ let private journeys =
                                           PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields,
                                           restartedLifetime.Token
                                       )
+
 
                                   restarted.Push "/Companion"
                                   do! restarted.WaitFor("‹ pixel ›", restartedLifetime.Token)

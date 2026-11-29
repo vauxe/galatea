@@ -582,17 +582,91 @@ let tests =
                             (next.panel |> Option.exists (fun panel -> panel.name = PanelKind.QuickSetup))
                             "guard preserves other surfaces"
 
+                testCase "Quick Setup cycles through all five shared Provider presets and seeds DeepSeek"
+                <| fun () ->
+                    let presets =
+                        [ "Anthropic", "anthropic", "anthropic", Some "ANTHROPIC_API_KEY", None
+                          "OpenAI", "openai", "openai", Some "OPENAI_API_KEY", None
+                          "DeepSeek",
+                          "deepseek",
+                          "openai-compat",
+                          Some "DEEPSEEK_API_KEY",
+                          Some "https://api.deepseek.com/v1"
+                          "OpenAI-Compatible", "openai-compat", "openai-compat", None, None
+                          "ChatGPT", "chatgpt", "chatgpt", None, None ]
+
+                    let selected (state: ClientSnapshot) =
+                        match state.panel.Value.state with
+                        | PanelState.QuickSetup(_, preset) -> preset
+                        | actual -> failtestf "Expected Quick Setup, got %A" actual
+
+                    let opened = openSetup ()
+
+                    let states =
+                        [ for index in 0..4 -> opened |> apply (ClientAction.StepSetupDialect index) ]
+
+                    let shown =
+                        states
+                        |> List.map (fun state ->
+                            let preset = selected state in
+                            preset.label, preset.name, preset.kind.key, preset.keyEnvironment, preset.baseUrl)
+
+                    Expect.sequenceEqual shown presets "each shared preset has its own form choice"
+                    let deepSeek = states[2]
+                    let preset = selected deepSeek
+
+                    Expect.equal
+                        (QuickSetup.value deepSeek.panel.Value preset SettingField.BaseUrl)
+                        "https://api.deepseek.com/v1"
+                        "endpoint seed"
+
+                    Expect.equal
+                        (QuickSetup.value deepSeek.panel.Value preset SettingField.KeyEnvironment)
+                        "DEEPSEEK_API_KEY"
+                        "credential seed"
+
+                    let ready =
+                        { SettingsFixtures.unconfigured with
+                            preset_env_present = [ "DEEPSEEK_API_KEY" ] }
+
+                    let status, present =
+                        QuickSetup.credentialStatus deepSeek.panel.Value preset (Some ready)
+
+                    Expect.isTrue present "host preset readiness"
+                    Expect.stringContains status "DEEPSEEK_API_KEY is set" "only the env name is needed"
+
+                    let _, effects =
+                        deepSeek
+                        |> edit SettingField.Model "deepseek-chat"
+                        |> act ClientAction.SaveQuickSetup
+
+                    match
+                        effects
+                        |> List.tryPick (function
+                            | ClientEffect.Send(Request.Settings(_,
+                                                                 SettingsRequest.Update(_,
+                                                                                        ConfigurationSection.Providers(Some providers) :: _))) ->
+                                Some providers
+                            | _ -> None)
+                    with
+                    | Some providers ->
+                        let provider = providers["deepseek"]
+                        Expect.equal provider.kind "openai-compat" "the saved binding retains the shared dialect"
+                        Expect.equal provider.base_url preset.baseUrl "preset endpoint is saved"
+                        Expect.equal provider.key_env preset.keyEnvironment "preset env reference is saved"
+                    | None -> failtest "Expected a DeepSeek settings update."
+
                 testCase "Quick Setup keeps edited names and seeds only untouched dialect fields"
                 <| fun () ->
                     let state = openSetup () |> apply (ClientAction.StepSetupDialect 1)
 
                     Expect.equal
-                        (QuickSetup.value state.panel.Value ProviderKind.OpenAi SettingField.Provider)
+                        (QuickSetup.value state.panel.Value ProviderPresets.openAi SettingField.Provider)
                         "openai"
                         "dialect seeds provider"
 
                     Expect.equal
-                        (QuickSetup.value state.panel.Value ProviderKind.OpenAi SettingField.Model)
+                        (QuickSetup.value state.panel.Value ProviderPresets.openAi SettingField.Model)
                         "gpt-5.4"
                         "public starter ID"
 
@@ -602,12 +676,12 @@ let tests =
                         |> apply (ClientAction.StepSetupDialect 1)
 
                     Expect.equal
-                        (QuickSetup.value edited.panel.Value ProviderKind.OpenAiCompat SettingField.Provider)
+                        (QuickSetup.value edited.panel.Value ProviderPresets.deepSeek SettingField.Provider)
                         "personal"
                         "edited name is retained"
 
                     Expect.equal
-                        (QuickSetup.value edited.panel.Value ProviderKind.OpenAiCompat SettingField.Model)
+                        (QuickSetup.value edited.panel.Value ProviderPresets.deepSeek SettingField.Model)
                         ""
                         "compat has no inferred catalog"
 
@@ -627,7 +701,7 @@ let tests =
                     let opened = openSetupWith settings (initial ())
 
                     Expect.equal
-                        (QuickSetup.value opened.panel.Value ProviderKind.Anthropic SettingField.Provider)
+                        (QuickSetup.value opened.panel.Value ProviderPresets.anthropic SettingField.Provider)
                         "anthropic-3"
                         "open skips all occupied names"
 
@@ -637,7 +711,7 @@ let tests =
                         |> apply (ClientAction.StepSetupDialect 1)
 
                     Expect.equal
-                        (QuickSetup.value switched.panel.Value ProviderKind.OpenAi SettingField.Provider)
+                        (QuickSetup.value switched.panel.Value ProviderPresets.openAi SettingField.Provider)
                         "openai-2"
                         "untouched suggestion follows the dialect"
 
@@ -686,7 +760,7 @@ let tests =
                     let moved = actions |> Seq.fold (fun state action -> apply action state) state
 
                     Expect.equal
-                        (QuickSetup.value moved.panel.Value ProviderKind.Anthropic SettingField.Model)
+                        (QuickSetup.value moved.panel.Value ProviderPresets.anthropic SettingField.Model)
                         "claude-sonnet-4-6"
                         "cursor movement keeps text"
 
@@ -702,7 +776,7 @@ let tests =
                           SettingField.Provider, "openai"
                           SettingField.KeyEnvironment, "OPENAI_API_KEY" ] do
                         Expect.equal
-                            (QuickSetup.value switched.panel.Value ProviderKind.OpenAi field)
+                            (QuickSetup.value switched.panel.Value ProviderPresets.openAi field)
                             expected
                             "untouched text reseeds"
 
@@ -781,7 +855,7 @@ let tests =
                     let state = openSetup ()
 
                     let status settings (state: ClientSnapshot) =
-                        QuickSetup.credentialStatus state.panel.Value ProviderKind.Anthropic (Some settings)
+                        QuickSetup.credentialStatus state.panel.Value ProviderPresets.anthropic (Some settings)
                         |> fst
 
                     Expect.stringContains
@@ -798,7 +872,7 @@ let tests =
                     Expect.equal (status ready custom) "Checked on save" "host checks custom refs after update"
 
                     let chatgpt =
-                        QuickSetup.credentialStatus state.panel.Value ProviderKind.ChatGpt (Some ready)
+                        QuickSetup.credentialStatus state.panel.Value ProviderPresets.chatGpt (Some ready)
                         |> fst
 
                     Expect.equal chatgpt "Run galatea auth login, then restart host" "auth guidance"
@@ -852,7 +926,7 @@ let tests =
                     let screen, tree = frame 84 24 actions.Add state
                     Expect.stringContains screen "Quick setup…" "entry is visible"
                     Expect.isFalse (screen.Contains "Current provider") "no dead-end provider"
-                    Expect.equal (find "compact.dock" tree).Bounds.Height 3 "one item plus heading and keybar"
+                    Expect.equal (find "compact.dock" tree).Bounds.Height 5 "two items, checkbox, heading and keybar"
                     Expect.isFalse (screen.Contains "Esc Back") "dock keybar owns dismissal hint"
                     let list = find (PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main) tree
 
@@ -1057,7 +1131,11 @@ let tests =
                         Directory.CreateDirectory root |> ignore
 
                         let names =
-                            [ "ANTHROPIC_API_KEY"; "OPENAI_API_KEY"; "GALATEA_M2_CUSTOM"; "GALATEA_HOME" ]
+                            [ "ANTHROPIC_API_KEY"
+                              "OPENAI_API_KEY"
+                              "DEEPSEEK_API_KEY"
+                              "GALATEA_M2_CUSTOM"
+                              "GALATEA_HOME" ]
 
                         let previous =
                             names |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
@@ -1072,6 +1150,7 @@ let tests =
                             File.WriteAllText(defaultAuth, "{}")
                             Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", "secret-never-in-snapshot")
                             Environment.SetEnvironmentVariable("OPENAI_API_KEY", null)
+                            Environment.SetEnvironmentVariable("DEEPSEEK_API_KEY", "deepseek-private")
                             Environment.SetEnvironmentVariable("GALATEA_M2_CUSTOM", "private-value")
                             let auth = Path.Combine(root, "auth.json")
                             File.WriteAllText(auth, "{}")
@@ -1112,24 +1191,30 @@ let tests =
                                 "file existence does not claim valid authentication"
 
                             Expect.contains snapshot.preset_env_present "ANTHROPIC_API_KEY" "starter presence"
+                            Expect.contains snapshot.preset_env_present "DEEPSEEK_API_KEY" "DeepSeek preset presence"
                             Expect.isFalse (List.contains "OPENAI_API_KEY" snapshot.preset_env_present) "absent starter"
                             let encoded = HostJson.serialize snapshot
 
-                            for secret in [ "secret-never-in-snapshot"; "private-value" ] do
+                            for secret in [ "secret-never-in-snapshot"; "deepseek-private"; "private-value" ] do
                                 Expect.isFalse (encoded.Contains secret) "never emits credential values"
 
                             Expect.contains
                                 snapshot.preset_env_present
-                                SettingsSnapshot.chatGptAuthPreset
+                                ProviderPresets.chatGptAuthPreset
                                 "default auth file presence"
 
                             File.Delete defaultAuth
                             File.Delete auth
                             Environment.SetEnvironmentVariable("GALATEA_M2_CUSTOM", null)
+                            Environment.SetEnvironmentVariable("DEEPSEEK_API_KEY", null)
                             let refreshed = service.Get None |> ok
 
                             Expect.isFalse
-                                (List.contains SettingsSnapshot.chatGptAuthPreset refreshed.preset_env_present)
+                                (List.contains "DEEPSEEK_API_KEY" refreshed.preset_env_present)
+                                "removed DeepSeek credential"
+
+                            Expect.isFalse
+                                (List.contains ProviderPresets.chatGptAuthPreset refreshed.preset_env_present)
                                 "removed default registration"
 
                             Expect.isFalse refreshed.provider_readiness["chat"].credential_present "removed file"

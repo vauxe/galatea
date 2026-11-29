@@ -155,6 +155,7 @@ let private textEntry text =
       kind = TranscriptKind.AssistantMessage
       summary = TranscriptSummary.plain ""
       text = text
+      readFailed = false
       state = ItemState.Streaming
       complete = false
       expanded = true }
@@ -439,7 +440,7 @@ let tests =
                         for x in 0..99 do
                             Expect.equal buffer[x, y].Style.Background Color.Default "native canvas stays native"
 
-                testCase "prompt color follows all four permission postures and busy pulse"
+                testCase "prompt color follows all four permission postures during idle and active work"
                 <| fun () ->
                     for mode, color in
                         [ SessionPermissionMode.Auto, palette.Accent
@@ -461,35 +462,36 @@ let tests =
                         Expect.equal buffer[0, editor.Y].Style.Foreground color "posture is encoded at the prompt"
 
                     let buffer, tree = running () |> render 100 24 false
-                    Expect.equal buffer[0, (bounds ComposerControl.Editor.key tree).Y].Text "⠋" "busy prompt pulses"
 
-                testCase "horizon has silent grace then elapsed clarity then provider stall"
+                    Expect.equal
+                        buffer[0, (bounds ComposerControl.Editor.key tree).Y].Text
+                        "❯"
+                        "the busy composer keeps its input prompt"
+
+                testCase "waiting follows the model step and ends when assistant text arrives"
                 <| fun () ->
                     let state = running ()
 
-                    let horizon state =
-                        ClientChrome.horizonSpans palette 120 0 true state |> spansText
+                    let waiting state =
+                        let reader = state.interaction.reader state.readerKey
+                        ClientChrome.transcriptTip reader state
 
-                    Expect.isFalse ((horizon (clock 2999L state)).Contains "thinking") "first two seconds stay quiet"
-                    Expect.stringContains (horizon (clock 3000L state)) "thinking · 2s" "elapsed begins after the grace"
+                    Expect.equal (waiting state) (Some "Waiting for model…") "the step starts with a waiting row"
 
-                    Expect.stringContains
-                        (horizon (clock 13000L state))
-                        "waiting on custom-provider · 12s"
-                        "upstream delay is named honestly"
+                    Expect.equal
+                        (waiting (clock 13000L state))
+                        (Some "Waiting on custom-provider…")
+                        "long upstream delay"
 
                     let emptyDelta =
                         state |> note (Notification.Delta("s", None, false, "")) |> clock 13000L
 
-                    Expect.stringContains
-                        (horizon emptyDelta)
-                        "waiting on custom-provider"
-                        "an empty delta is not a first content byte"
+                    Expect.equal (waiting emptyDelta) (Some "Waiting on custom-provider…") "an empty delta is not text"
 
                     let streamed =
                         state |> note (Notification.Delta("s", None, false, "partial")) |> clock 14000L
 
-                    Expect.isFalse ((horizon streamed).Contains "waiting on") "first byte ends upstream waiting"
+                    Expect.isNone (waiting streamed) "assistant text replaces the waiting row"
 
                 testCase "context gauge thresholds and fixed telemetry width are stable"
                 <| fun () ->
@@ -502,7 +504,7 @@ let tests =
                                         { session.context with
                                             estimated_tokens = Some ratio } }
                         )
-                        |> ClientChrome.horizonSpans palette 100 0 false
+                        |> ClientChrome.horizonSpans palette 100 0
 
                     for tokens, color in [ 84000L, palette.Accent; 85000L, palette.Attention; 95000L, palette.Error ] do
                         let spans = horizon tokens
@@ -539,10 +541,13 @@ let tests =
 
                     Expect.stringContains (datum 100 (running ())) "Enter queue · Esc interrupt" "type-ahead hints"
 
-                    Expect.stringContains
-                        (datum 100 (ready () |> act (ClientAction.Progress "Saved")))
-                        "✓ Saved"
-                        "success illuminates the existing rule"
+                    let initial = ready ()
+
+                    let saved =
+                        { initial with
+                            feedback = ClientFeedback.confirm "Saved" initial.feedback }
+
+                    Expect.stringContains (datum 100 saved) "✓ Saved" "success illuminates the existing rule"
 
                     Expect.stringContains
                         (datum 100 (ready () |> act (ClientAction.Notice "Error")))
@@ -773,9 +778,9 @@ let tests =
                                     readers = state.interaction.readers.Add(state.readerKey, grown) } }
 
                     Expect.stringContains
-                        (ClientChrome.horizonSpans palette 100 0 true state |> spansText)
-                        "↓ 3 new lines · End"
-                        "landmark replaces a separate jump row"
+                        (ClientChrome.horizonSpans palette 100 0 state |> spansText)
+                        "⠋ ↓ 3 new lines · End"
+                        "background work uses the latest landmark while scrolled up"
 
                 testCase "consecutive reads and skills fold and expand without folding mutations"
                 <| fun () ->

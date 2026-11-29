@@ -167,6 +167,11 @@ module internal ClientState =
                 && (settings.project
                     |> Option.forall (fun project -> project.workdir <> view.workdir))))
 
+    let backdropDim (state: ClientSnapshot) =
+        state.preferencesPending
+        |> Option.map _.backdropDim
+        |> Option.defaultValue state.preferences.backdropDim
+
     let permissionMode settings (state: ClientSnapshot) =
         let defaults = settings |> Option.orElse state.conversationDefaults
         let view = conversation state
@@ -176,6 +181,7 @@ module internal ClientState =
             |> Option.bind state.sessions.TryFind
             |> Option.map _.binding.permission_mode
             |> Option.orElse view.setup.permissionMode
+            |> Option.orElse view.setup.profilePermissionMode
 
         current
         |> Option.orElseWith (fun () ->
@@ -263,36 +269,22 @@ module internal ClientState =
     let modelPickerSettings (panel: ClientPanel) (state: ClientSnapshot) =
         panel.settings |> Option.orElse state.conversationDefaults
 
-    let private defaultModelPicker (panel: ClientPanel) =
-        match panel.state with
-        | PanelState.ModelPicker(ModelPickerDestination.DefaultOnly, _, _, _) -> true
-        | _ -> false
-
     let modelPickerProvider panel state =
-        let saved =
-            modelPickerSettings panel state |> Option.bind _.saved |> Option.map _.provider
-
-        if defaultModelPicker panel then
-            saved
-        else
-            (conversation state).provider |> Option.orElse saved
+        (conversation state).provider
+        |> Option.orElseWith (fun () -> modelPickerSettings panel state |> Option.bind _.saved |> Option.map _.provider)
 
     let modelPickerBinding (panel: ClientPanel) (state: ClientSnapshot) =
         let view = conversation state
         let saved = modelPickerSettings panel state |> Option.bind _.saved
+        let model = view.model |> Option.orElseWith (fun () -> saved |> Option.map _.model)
 
-        if defaultModelPicker panel then
-            saved |> Option.map _.model, saved |> Option.bind _.reasoning_effort
-        else
-            let model = view.model |> Option.orElseWith (fun () -> saved |> Option.map _.model)
+        let effort =
+            if view.session.IsSome || view.model.IsSome then
+                view.effort
+            else
+                saved |> Option.bind _.reasoning_effort
 
-            let effort =
-                if view.session.IsSome || view.model.IsSome then
-                    view.effort
-                else
-                    saved |> Option.bind _.reasoning_effort
-
-            model, effort
+        model, effort
 
     let activeCalls session (state: ClientSnapshot) =
         match state.records.TryFind session with
@@ -436,9 +428,7 @@ module internal ClientState =
     let rewindCandidates (state: ClientSnapshot) =
         let view = conversation state
 
-        view.displayOrder.Reverse()
-        |> List.ofSeq
-        |> List.choose (fun id -> view.items.TryFind id)
+        ConversationItems.ordered view
         |> List.filter (fun item ->
             item.kind = ItemKind.User
             && item.record.IsSome
@@ -454,7 +444,7 @@ module internal ClientState =
 
         items
         |> List.tryFind (fun item -> (item.record |> Option.map _.value) = selected)
-        |> Option.orElseWith (fun () -> List.tryHead items)
+        |> Option.orElseWith (fun () -> List.tryLast items)
         |> Option.bind (fun item -> item.record |> Option.map _.value)
 
     let canBacktrack (state: ClientSnapshot) =
@@ -841,7 +831,7 @@ module internal ClientState =
                     item.fullText.TryFind RecordField.Text
                     |> Option.orElseWith (fun () ->
                         if
-                            item.availability = Some ContentAvailability.Chunked
+                            ClientItem.needsTextRead item
                             || (item.parts
                                 |> List.exists (function
                                     | HistoryPart.Text _ -> false
@@ -1042,10 +1032,132 @@ module internal ClientState =
 
         sendRequest context (Request.Settings(id, request)) next
 
-    let modelDefaultWarningOwner =
-        FeedbackOwner.Global(ClientOperation.Settings SettingsOperation.Update)
+    let draftToolSelection (view: ConversationState) =
+        view.setup.tools
+        |> Option.orElseWith (fun () ->
+            match view.capabilities |> Option.map _.baseline with
+            | Some(DraftToolBaseline.Inherited tools) -> Some tools
+            | _ -> None)
 
-    let modelDefaultWarning target text (state: ClientSnapshot) =
+    let private requestCapabilityPage
+        refreshBaseline
+        (queryText: string)
+        (cursor: string option)
+        (state: ClientSnapshot)
+        =
+        match state.panel with
+        | Some panel when state.connected && panel.name = PanelKind.Tools && panel.owner = state.selected ->
+            let conversation = conversation state
+            let session = conversation.session
+
+            let previous =
+                conversation.capabilities
+                |> Option.filter (fun view -> view.sessionId = session)
+
+            let baseline =
+                if refreshBaseline && session.IsNone && conversation.setup.tools.IsNone then
+                    DraftToolBaseline.Pending
+                else
+                    previous
+                    |> Option.map _.baseline
+                    |> Option.defaultValue DraftToolBaseline.Pending
+
+            let query, followUp =
+                if session.IsNone && baseline = DraftToolBaseline.Pending && queryText <> "" then
+                    "", Some queryText
+                else
+                    queryText, None
+
+            if
+                cursor.IsSome
+                && not (
+                    previous
+                    |> Option.exists (fun view ->
+                        view.query = query
+                        && view.cursor = cursor
+                        && view.status = CapabilityStatus.Ready)
+                )
+            then
+                validationFailed
+                    (ClientOperation.Settings SettingsOperation.Capabilities)
+                    "Tool list changed. Refresh to update."
+                    state
+            else
+                let view =
+                    { query = query
+                      entries =
+                        previous
+                        |> Option.filter (fun view -> view.query = query)
+                        |> Option.map _.entries
+                        |> Option.defaultValue []
+                      cursor = cursor
+                      sessionId = session
+                      baseline = baseline
+                      status = CapabilityStatus.Loading
+                      notice = Some "Refreshing tools…" }
+
+                let next =
+                    change
+                        state.selected
+                        (fun conversation ->
+                            { conversation with
+                                capabilities = Some view })
+                        state
+
+                let request =
+                    SettingsRequest.Capabilities
+                        { session_id = session
+                          profile = conversation.setup.profile
+                          query = query
+                          page_size = 30
+                          cursor = cursor }
+
+                querySettings (RequestContext.CapabilitySearch followUp) request next
+        | _ -> state, []
+
+    let requestCapabilities query cursor state =
+        requestCapabilityPage false query cursor state
+
+    let refreshCapabilities query state =
+        requestCapabilityPage true query None state
+
+    let capabilityRequestView (pending: PendingRequest) id (query: CapabilityQuery) (state: ClientSnapshot) =
+        if
+            pending.current
+            && ClientPanels.exists (ClientPanels.matchesRequest pending id) state
+        then
+            state.conversations.TryFind pending.target
+            |> Option.bind (fun conversation ->
+                if
+                    conversation.session = query.session_id
+                    && conversation.setup.profile = query.profile
+                then
+                    conversation.capabilities
+                    |> Option.filter (fun view ->
+                        view.sessionId = query.session_id
+                        && view.query = query.query
+                        && view.cursor = query.cursor)
+                else
+                    None)
+        else
+            None
+
+    let invalidateCapabilities (state: ClientSnapshot) =
+        let retired, pending =
+            state.pending
+            |> Map.partition (fun _ request ->
+                match request.request with
+                | Request.Settings(_, SettingsRequest.Capabilities _) -> true
+                | _ -> false)
+
+        { state with
+            pending = pending
+            conversations = state.conversations |> Map.map (fun _ view -> { view with capabilities = None }) }
+        |> ClientPanels.map (fun panel ->
+            { panel with
+                request = panel.request |> Option.filter (fun id -> not (retired.ContainsKey id)) })
+
+    let chatDefaultWarning section target text (state: ClientSnapshot) =
         let text =
             if target = state.selected then
                 text
@@ -1055,21 +1167,26 @@ module internal ClientState =
         { state with
             feedback =
                 ClientFeedback.report
-                    modelDefaultWarningOwner
+                    (FeedbackOwner.ChatDefaultSave section)
                     (string<int64> (state.feedback.sequence + 1L))
                     None
                     text
                     state.feedback }
 
-    let modelDefaultFailure target reason state =
-        modelDefaultWarning target ("Applied to this chat; saving global default failed: " + reason) state
+    let chatDefaultFailure section target reason state =
+        chatDefaultWarning section target ("Applied to this chat; saving global default failed: " + reason) state
 
-    let savePickedDefault target chatApplied version model (state: ClientSnapshot) =
-        let failure reason =
+    let saveChatDefault target chatApplied version section (state: ClientSnapshot) =
+        let appliedSection =
             if chatApplied then
-                modelDefaultFailure target reason state, []
+                DefaultSaveSection.ofConfiguration section
             else
-                validationFailed (ClientOperation.Settings SettingsOperation.Update) reason state
+                None
+
+        let failure reason =
+            match appliedSection with
+            | Some section -> chatDefaultFailure section target reason state, []
+            | None -> validationFailed (ClientOperation.Settings SettingsOperation.Update) reason state
 
         if not state.connected then
             failure "Reconnect to save configuration."
@@ -1088,8 +1205,10 @@ module internal ClientState =
             sendAs
                 target
                 None
-                (RequestContext.ModelPickerDefaultSave chatApplied)
-                (Request.Settings(id, SettingsRequest.Update(version, [ ConfigurationSection.Model(Some model) ])))
+                (appliedSection
+                 |> Option.map RequestContext.ChatDefaultSave
+                 |> Option.defaultValue RequestContext.Default)
+                (Request.Settings(id, SettingsRequest.Update(version, [ section ])))
                 next
 
     let queryHistoryRequest request (state: ClientSnapshot) =
@@ -1117,6 +1236,11 @@ module internal ClientState =
     let startProfile profile workdir (state: ClientSnapshot) =
         let id, next = requestId state
 
+        let profilePermissionMode =
+            match state.panel with
+            | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit(name, mode)) } when name = profile -> mode
+            | _ -> None
+
         { next with
             active = ActiveSurface.Session id
             interaction =
@@ -1134,7 +1258,8 @@ module internal ClientState =
                     ((draft next workdir)
                      |> ConversationState.setup (
                          { DraftSetup.empty with
-                             profile = Some profile }
+                             profile = Some profile
+                             profilePermissionMode = profilePermissionMode }
                      ))
                 )
             presentationUpdates = Set.add id next.presentationUpdates }

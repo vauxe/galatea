@@ -62,6 +62,7 @@ let private roundTrips =
       Notification.Delta("s", None, false, "answer")
       Notification.Settings("settings", SettingsFixtures.defaults)
       Notification.Capabilities("tools", QueryResponseFixtures.capabilities "s")
+      Notification.ToolCatalogChanged
       Notification.Sessions(
           "list",
           { entries =
@@ -111,6 +112,51 @@ let tests =
               for notification in roundTrips do
                   let wire = Protocol.encode notification
                   Expect.equal (decode wire) (Ok notification) wire
+
+          testCase "draft capability pages omit the session ID and validate inherited tool lists"
+          <| fun () ->
+              let draft =
+                  { QueryResponseFixtures.capabilities "s" with
+                      session_id = None
+                      inherited_tools = Some [] }
+
+              let reply = Notification.Capabilities("draft-tools", draft)
+              let wire = Protocol.encode reply
+              Expect.isFalse (wire.Contains "session_id") "draft reply omits the ID"
+              use document = JsonDocument.Parse wire
+
+              let inherited =
+                  document.RootElement.GetProperty("items").GetProperty("inherited_tools")
+
+              Expect.equal (inherited.GetArrayLength()) 0 "explicit empty profile remains distinguishable"
+              Expect.equal (decode wire) (Ok reply) "draft reply round trip"
+
+              let invalid inherited =
+                  Notification.Capabilities(
+                      "draft-tools",
+                      { draft with
+                          inherited_tools = Some inherited }
+                  )
+                  |> Protocol.encode
+                  |> decode
+
+              Expect.equal
+                  (invalid [ "x"; "x" ])
+                  (problemOf "draft-tools" "$.items.inherited_tools has duplicate entries.")
+                  "duplicates are rejected"
+
+              Expect.equal
+                  (invalid [ for i in 0..4096 -> string<int> i ])
+                  (problemOf "draft-tools" "$.items.inherited_tools has too many entries.")
+                  "count limit"
+
+              let bound =
+                  Notification.Capabilities("draft-tools", { draft with session_id = Some "s" })
+
+              Expect.equal
+                  (Protocol.encode bound |> decode)
+                  (problemOf "draft-tools" "$.items.inherited_tools is only available for drafts.")
+                  "a Session reply carries only its current page"
 
           testCase "record and union fields are required and wrong case fields are refused"
           <| fun () ->

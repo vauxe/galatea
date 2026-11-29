@@ -15,6 +15,7 @@ let private entry id kind label text complete =
       kind = kind
       summary = TranscriptSummary.plain label
       text = text
+      readFailed = false
       state =
         if complete then
             Galatea.Tui.ItemState.Complete
@@ -88,8 +89,7 @@ let private withConversationActionsWithPalette palette width height entries visi
             |> Option.iter (fun ui -> ui.Post(fun () -> update ((current ()).SetEntries entries)))
 
         let setEntriesWithoutRedraw entries =
-            app
-            |> Option.iter (fun ui -> ui.Post(fun () -> lock gate (fun () -> view <- view.SetEntries entries)))
+            lock gate (fun () -> view <- view.SetEntries entries)
 
         let presentation = TestPresentation(width, height)
         let copies = ConcurrentQueue<string>()
@@ -222,7 +222,185 @@ let tests =
         "conversation interaction"
         [ testList
               "unit"
-              [ testCaseTask "a stale disclosure release leaves the next click at the same cell fresh"
+              [ testCase "pressing at the live bottom preserves stationary targets until actual drag"
+                <| fun () ->
+                    let width, height = 64, 12
+
+                    let entries =
+                        [ entry "prompt" UserMessage "" (String.replicate 280 "long question ") true
+                          { entry "tool" Tool "Run" "line one\nplain preview\nline three\nline four" true with
+                              expanded = false }
+                          entry
+                              "answer"
+                              AssistantMessage
+                              ""
+                              "[first](src/A.fs) and the rest\n\n```text\ncopy source\n```"
+                              true ]
+
+                    let layout width height reader =
+                        let viewport = ConversationView.layout true false width height reader
+                        viewport.reader, viewport.topInset
+
+                    let shown, inset = TranscriptState().SetEntries entries |> layout width height
+                    Expect.isTrue shown.Follow "starts at the live bottom"
+                    Expect.isGreaterThan shown.Top 0 "earlier prompt is scrolled above the viewport"
+                    Expect.equal inset 0 "no sticky prompt while following"
+
+                    let pointAt column row =
+                        { displayed = shown
+                          column = column
+                          row = row
+                          width = width
+                          height = height
+                          topInset = inset
+                          screenPoint = struct (column, row) }
+
+                    let target (text: string) =
+                        let row = shown.VisibleRows |> Array.findIndex (fun row -> row.text.Contains text)
+                        pointAt (shown.VisibleRows[row].text.IndexOf(text, StringComparison.Ordinal)) row
+
+                    let read = ReaderInteraction.updateWithLayout layout
+                    let preview = target "plain preview"
+                    let link = target "first"
+
+                    for point, expected in
+                        [ preview, ReaderSignal.Expand "tool"; link, ReaderSignal.OpenLink "src/A.fs" ] do
+                        let pressed, signals = read (ReaderAction.BeginDrag point) shown
+                        Expect.isEmpty signals "press does not activate the target"
+                        Expect.isTrue pressed.Follow "press keeps the live viewport"
+                        let redrawn, inset = layout width height pressed
+                        Expect.equal inset 0 "redraw keeps the target under the pointer"
+
+                        let release =
+                            { point with
+                                displayed = redrawn
+                                topInset = inset }
+
+                        let finished, signals = read (ReaderAction.FinishDrag(point, release)) redrawn
+                        Expect.isEmpty signals "stationary release does not copy a selection"
+                        let _, signals = read (ReaderAction.Click release) finished
+                        Expect.equal signals [ expected ] "release validates and activates the same target"
+
+                    let codeRow =
+                        shown.VisibleRows |> Array.findIndex (fun row -> row.style = CodeHeader)
+
+                    let copy = pointAt (width - ReaderInteraction.copyCodeLabel.Length) codeRow
+                    let pressed, _ = read (ReaderAction.BeginDrag copy) shown
+                    let redrawn, inset = layout width height pressed
+                    Expect.equal inset 0 "the Copy button also stays in place"
+                    let release = { copy with displayed = redrawn }
+                    let finished, _ = read (ReaderAction.FinishDrag(copy, release)) redrawn
+                    let _, signals = read (ReaderAction.Click release) finished
+                    Expect.equal signals [ ReaderSignal.Copy "copy source" ] "stationary Copy still copies the code"
+
+                    let pressed, _ = read (ReaderAction.BeginDrag preview) shown
+
+                    let moved =
+                        { preview with
+                            column = preview.column + 3
+                            screenPoint = struct (preview.column + 3, preview.row) }
+
+                    let dragged, _ = read (ReaderAction.Drag(preview, moved)) pressed
+                    Expect.isFalse dragged.Follow "drag movement pauses following"
+                    Expect.equal dragged.SelectedText "plai" "drag extends the source selection"
+                    let redrawn, inset = layout width height dragged
+                    Expect.equal inset 1 "the sticky prompt appears after the drag"
+
+                    let released =
+                        { moved with
+                            displayed = redrawn
+                            topInset = inset
+                            row = moved.row - inset }
+
+                    let _, signals = read (ReaderAction.FinishDrag(preview, released)) redrawn
+                    Expect.equal signals [ ReaderSignal.Copy "plai" ] "drag release copies the selected text"
+
+                testCase "wheel drag extends through a user divider in the scroll direction"
+                <| fun () ->
+                    let user = entry "prompt" UserMessage "" "question" true
+
+                    let reply =
+                        entry "answer" AssistantMessage "" "first\nsecond\nthird\nfourth\nfifth" true
+
+                    let shown =
+                        TranscriptState().SetEntries([ user; reply ]).Layout(32, 5).MoveToStart().Scroll 3
+
+                    let scrolled = shown.Scroll(-3)
+
+                    let row =
+                        scrolled.VisibleRows |> Array.findIndexBack (fun row -> row.style = UserDivider)
+
+                    let point =
+                        { displayed = shown
+                          column = 3
+                          row = row
+                          width = 32
+                          height = 5
+                          topInset = 0
+                          screenPoint = struct (3, row) }
+
+                    Expect.isNone (scrolled.HitTest(point.column, row)) "the wheel lands on the divider"
+                    Expect.isSome (shown.HitTest(point.column, row)) "the drag starts on the reply"
+                    let started, _ = ReaderInteraction.update (ReaderAction.BeginDrag point) shown
+
+                    let extended, _ =
+                        ReaderInteraction.update (ReaderAction.ScrollDrag(-3, point, point)) started
+
+                    Expect.isTrue (extended.SelectedText.Contains "uestion") "the endpoint advances to the prompt"
+
+                    let _, signals =
+                        ReaderInteraction.update (ReaderAction.FinishDrag(point, point)) extended
+
+                    Expect.equal signals [ ReaderSignal.Copy extended.SelectedText ] "release copies the extended range"
+
+                testCase "drag wheel follows screen coordinates when the sticky row disappears"
+                <| fun () ->
+                    let prompt = entry "prompt" UserMessage "" "question" true
+
+                    let answer =
+                        entry "answer" AssistantMessage "" "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh" true
+
+                    let width, height = 32, 6
+
+                    let layout width height reader =
+                        let viewport = ConversationView.layout true false width height reader
+                        viewport.reader, viewport.topInset
+
+                    let shown, inset =
+                        TranscriptState().SetEntries([ prompt; answer ]).Layout(width, height).MoveToStart().Scroll 3
+                        |> layout width height
+
+                    Expect.equal inset 1 "the earlier prompt is pinned"
+
+                    let origin =
+                        { displayed = shown
+                          column = 3
+                          row = 1
+                          width = width
+                          height = height
+                          topInset = inset
+                          screenPoint = struct (3, 2) }
+
+                    let sticky =
+                        { origin with
+                            row = -1
+                            screenPoint = struct (3, 0) }
+
+                    let read = ReaderInteraction.updateWithLayout layout
+                    let started, _ = read (ReaderAction.BeginDrag origin) shown
+                    let extended, _ = read (ReaderAction.ScrollDrag(-3, origin, sticky)) started
+                    Expect.equal extended.Top 0 "wheel reaches the first prompt"
+                    Expect.isNone extended.PreviousUser "sticky row disappears at the opening divider"
+
+                    Expect.stringStarts
+                        extended.SelectedText
+                        "uestion"
+                        "screen coordinates resolve through the opening divider"
+
+                    let _, signals = read (ReaderAction.FinishDrag(origin, sticky)) extended
+                    Expect.equal signals [ ReaderSignal.Copy extended.SelectedText ] "one source-only copy"
+
+                testCaseTask "a stale disclosure release leaves the next click at the same cell fresh"
                 <| fun () ->
                     let tool id label =
                         { entry id Tool label (label + " output") true with
@@ -396,8 +574,14 @@ let tests =
                                     task {
                                         let x, y = findText presentation "first"
 
-                                        setEntriesWithoutRedraw
-                                            [ entry "links" Message "" "[first](src/B.fs) updated" true ]
+                                        let app = presentation.App.Value
+
+                                        app.UserActivity <-
+                                            fun () ->
+                                                app.UserActivity <- ignore
+
+                                                setEntriesWithoutRedraw
+                                                    [ entry "links" Message "" "[first](src/B.fs) updated" true ]
 
                                         presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
                                         do! presentation.WaitFor("updated", cancellation)
@@ -451,87 +635,104 @@ let tests =
                                             })
 
                     }
-                testCaseTask "clicking an omission expands long tool output"
+                testCaseTask "the title and preview toggle details on release and preserve link and Copy priority"
                 <| fun () ->
-                    task {
-                        let output = [ 1..24 ] |> List.map (sprintf "line%02d") |> String.concat "\n"
+                    let links = ConcurrentQueue<string>()
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                        let item =
-                            { entry "tool" Tool "Run" output false with
-                                expanded = false }
+                    let output =
+                        "line01\nline02\nline03\n\n[link](src/A.fs)\n\n```text\ncopy source\n```"
 
-                        do!
-                            withConversation
-                                40
-                                24
-                                [ item ]
-                                "20 earlier lines"
-                                (fun view presentation _ expansions _ cancellation ->
-                                    task {
-                                        Expect.equal (view ()).Rows[1].style Omission "output is previewed initially"
+                    let item =
+                        { entry "tool" Tool "Run" output true with
+                            expanded = false }
 
-                                        Expect.equal
-                                            (view ()).Rows[1].text
-                                            "  └ … 20 earlier lines (expand)"
-                                            "count matches hidden earlier rows"
+                    withConversationActionsWithPalette
+                        palette
+                        60
+                        24
+                        [ item ]
+                        "▸ Run"
+                        false
+                        links.Enqueue
+                        (fun view presentation copies expansions _ _ _ cancellation ->
+                            task {
+                                let click x y =
+                                    presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
 
-                                        let x, y = findText presentation "20 earlier lines"
-                                        presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
+                                let x, y = findText presentation "Run"
 
-                                        do!
-                                            waitUntil presentation cancellation "omission expansion" (fun () ->
-                                                (view ()).Entries.Head.expanded)
+                                let title () =
+                                    presentation.Cell(x - 1, y - 1) |> Option.get
 
-                                        do! presentation.WaitFor("line01", cancellation)
+                                let ordinary = title ()
+                                presentation.Push(sgr 35 60 y 'M')
 
-                                        Expect.equal
-                                            (expansions.ToArray())
-                                            [| "tool" |]
-                                            "omission activates the tool detail"
+                                do!
+                                    waitUntil presentation cancellation "hovered title" (fun () ->
+                                        (title ()).Foreground <> ordinary.Foreground)
 
-                                        return
-                                            Expect.equal
-                                                (view ()).Rows[21].text
-                                                "    line21"
-                                                "expansion shows the omitted source"
-                                    })
+                                Expect.equal (title ()).Background ordinary.Background "hover changes only foreground"
+                                presentation.Push(sgr 35 60 (y + 4) 'M')
 
-                    }
-                testCaseTask "an inset header expands only from its disclosure"
-                <| fun () ->
-                    task {
-                        let output = [ 1..21 ] |> List.map (sprintf "line%02d") |> String.concat "\n"
+                                do!
+                                    waitUntil presentation cancellation "hover left title" (fun () ->
+                                        (title ()).Foreground = ordinary.Foreground)
 
-                        let item =
-                            { entry "tool" Tool "Run" output true with
-                                expanded = false }
+                                let bodyLine = y + 1
+                                presentation.Push(sgr 35 1 bodyLine 'M')
 
-                        do!
-                            withConversation
-                                40
-                                24
-                                [ item ]
-                                "▸ Run"
-                                (fun view presentation _ expansions _ cancellation ->
-                                    task {
-                                        let x, y = findText presentation "▸ Run"
-                                        Expect.equal x 4 "disclosure follows the spine inset"
-                                        presentation.Push(sgr 0 1 y 'M' + sgr 0 1 y 'm')
-                                        presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
+                                do!
+                                    waitUntil presentation cancellation "hovered body rail" (fun () ->
+                                        (title ()).Foreground <> ordinary.Foreground
+                                        && (presentation.Cell(0, bodyLine - 1) |> Option.get).Foreground = (title ())
+                                            .Foreground)
 
-                                        do!
-                                            waitUntil presentation cancellation "header expansion" (fun () ->
-                                                (view ()).Entries.Head.expanded)
+                                Expect.notEqual
+                                    (title ()).Foreground
+                                    ordinary.Foreground
+                                    "body hover brightens the title"
 
+                                Expect.equal (title ()).Background ordinary.Background "body hover keeps the backdrop"
+                                presentation.Push(sgr 35 60 (y + 4) 'M')
 
-                                        return
-                                            Expect.equal
-                                                (expansions.ToArray())
-                                                [| "tool" |]
-                                                "only the disclosure toggles the detail"
-                                    })
+                                do!
+                                    waitUntil presentation cancellation "hover removed" (fun () ->
+                                        (title ()).Foreground = ordinary.Foreground)
 
-                    }
+                                presentation.Push(sgr 0 60 y 'M')
+                                Expect.isFalse (view ()).Entries.Head.expanded "press alone leaves the preview"
+                                presentation.Push(sgr 0 60 y 'm')
+                                do! presentation.WaitFor("line01", cancellation)
+                                Expect.equal expansions.Count 1 "blank title space expands the block"
+
+                                let linkX, linkY = findText presentation "link"
+                                click linkX linkY
+                                do! waitUntil presentation cancellation "link opened" (fun () -> links.Count = 1)
+                                Expect.equal (links.ToArray()) [| "src/A.fs" |] "link retains its target"
+
+                                let copyX, copyY = findText presentation "[Copy]"
+                                click copyX copyY
+                                do! waitUntil presentation cancellation "code copied" (fun () -> copies.Count = 1)
+                                Expect.equal (copies.ToArray()) [| "copy source" |] "Copy wins over the fold"
+                                Expect.equal expansions.Count 1 "link and Copy leave the block expanded"
+
+                                let bodyX, bodyY = findText presentation "line02"
+                                click bodyX bodyY
+
+                                do!
+                                    waitUntil presentation cancellation "body collapsed" (fun () ->
+                                        not (view ()).Entries.Head.expanded)
+
+                                Expect.equal (view ()).Rows.Length 4 "collapse restores three preview rows"
+                                do! presentation.WaitForAbsent("line01", cancellation)
+
+                                let previewX, previewY = findText presentation "copy source"
+                                click previewX previewY
+                                do! presentation.WaitFor("line01", cancellation)
+                                Expect.equal expansions.Count 3 "clicking preview source expands it again"
+                            })
+
                 testCaseTask "right-click without a selection preserves the cursor and clipboard"
                 <| fun () ->
                     task {
@@ -738,7 +939,9 @@ let tests =
                                 "alpha"
                                 (fun view presentation copies _ setEntries cancellation ->
                                     task {
-                                        do! drag presentation view copies 1 1 4 2 cancellation
+                                        let alphaX, alphaY = findText presentation "alpha"
+                                        let betaX, betaY = findText presentation "beta"
+                                        do! drag presentation view copies alphaX alphaY (betaX + 3) betaY cancellation
 
                                         Expect.equal
                                             (copies.ToArray())
@@ -748,7 +951,7 @@ let tests =
                                         let selection = (view ()).Selection
                                         setEntries [ first; { second with text = "beta later" } ]
                                         do! presentation.WaitFor("beta later", cancellation)
-                                        presentation.Resize(3, 5)
+                                        presentation.Resize(3, 9)
                                         do! presentation.WaitFor("alp", cancellation)
 
                                         Expect.equal
@@ -837,19 +1040,10 @@ let tests =
                                             presentation.Cell(x - 1, y - 1) |> Option.get
 
                                         let requestX, requestY = findText presentation "request"
-                                        let gap = presentation.Cell(0, requestY) |> Option.get
-                                        let prompt = presentation.Cell(0, requestY - 1) |> Option.get
-
-                                        Expect.equal prompt.Text "▐" "user prompt uses the left accent beam"
-
-                                        Expect.equal
-                                            prompt.Foreground.Value
-                                            (rgb palette.SecondaryAccent)
-                                            "user prompt beam uses secondary accent"
-
-                                        Expect.isFalse
-                                            prompt.Background.HasValue
-                                            "user prompt beam sits directly on native terminal canvas"
+                                        let divider = presentation.Cell(0, requestY) |> Option.get
+                                        Expect.equal divider.Text "─" "a full-width rule follows the input"
+                                        Expect.equal divider.Foreground.Value (rgb palette.Hairline) "rule is subtle"
+                                        Expect.isFalse divider.Background.HasValue "the rule sits on the native canvas"
 
                                         Expect.isFalse
                                             (cellAt "request").Background.HasValue
@@ -860,8 +1054,8 @@ let tests =
                                             "user source uses bold emphasis"
 
                                         Expect.isFalse
-                                            gap.Background.HasValue
-                                            "inter-entry spacing keeps the native terminal canvas"
+                                            divider.Background.HasValue
+                                            "divider does not obscure the native terminal canvas"
 
                                         Expect.equal
                                             (cellAt "bold").Foreground.Value
@@ -903,7 +1097,7 @@ let tests =
                                             (rgb palette.Error)
                                             "strong notice headings retain their failure color"
 
-                                        Expect.isGreaterThan requestX 1 "user prompt precedes the source"
+                                        Expect.isGreaterThan requestX 1 "indent precedes the user source"
                                     })
 
                     }
@@ -944,10 +1138,10 @@ let tests =
 
                                         Expect.stringContains
                                             presentation.Screen
-                                            "╭─ ▾ Thinking"
+                                            "▾ Thinking"
                                             "reasoning heading is visible"
 
-                                        Expect.stringContains presentation.Screen "│   result" "tool branch is visible"
+                                        Expect.stringContains presentation.Screen "┆ result" "tool rail is visible"
 
                                         Expect.stringContains presentation.Screen "  Done" "assistant prose is visible"
 
@@ -965,16 +1159,13 @@ let tests =
                                         let failure = cellAt "refused · Read"
                                         let blockedStatus = cellAt "blocked · Run"
                                         let _, requestY = findText presentation "Request"
-                                        let prompt = presentation.Cell(0, requestY - 1) |> Option.get
-                                        Expect.equal prompt.Text "▐" "unknown background keeps the vertical input beam"
-
-                                        Expect.isTrue
-                                            prompt.Foreground.HasValue
-                                            "unknown background beam uses semantic secondary accent"
+                                        let divider = presentation.Cell(0, requestY) |> Option.get
+                                        Expect.equal divider.Text "─" "unknown background retains the user divider"
+                                        Expect.isTrue divider.Foreground.HasValue "the divider uses an ANSI color"
 
                                         Expect.isFalse
-                                            prompt.Background.HasValue
-                                            "unknown background beam keeps native terminal background"
+                                            divider.Background.HasValue
+                                            "the divider keeps the native background"
 
                                         Expect.isTrue
                                             reasoning.Foreground.HasValue
@@ -994,7 +1185,7 @@ let tests =
                                         Expect.isTrue (hasBold blockedStatus) "blocked state remains emphasized"
 
                                         Expect.isFalse
-                                            (hasBold (cellAt "secret.txt"))
+                                            (hasBold (cellAt "secret.t"))
                                             "failed tool target remains ordinary"
 
                                         Expect.isFalse (hasBold (cellAt "approval")) "blocked outcome remains ordinary"
@@ -1061,6 +1252,83 @@ let tests =
                                     })
 
                     }
+                testCase "snapshot transcript copy joins only source soft wraps"
+                <| fun () ->
+                    let text = "abcdefghijklmnopqrstuvwx\n\nSecond paragraph"
+                    let entries = [ entry "wrapped" UserMessage "" text true ]
+                    let bounds = { X = 0; Y = 0; Width = 18; Height = 7 }
+                    let buffer = CellBuffer(bounds.Width, bounds.Height)
+                    let transcript = TranscriptState().SetEntries(entries)
+
+                    let view =
+                        ConversationView.element
+                            "conversation"
+                            (TerminalTheme.createForBackground None)
+                            transcript
+                            ignore
+                            ignore
+
+                    let tree = UiLayout.arrange UiViewState.Empty "" view bounds bounds
+
+                    UiDraw.draw
+                        Theme.Plain
+                        UiViewState.Empty
+                        ""
+                        (System.Collections.Generic.HashSet())
+                        ValueNone
+                        Style.Default
+                        buffer
+                        tree
+                    |> ignore
+
+                    let first =
+                        seq { 0 .. bounds.Height - 1 }
+                        |> Seq.find (fun y -> (buffer.RowText y).Contains "abcd")
+
+                    let last =
+                        seq { first .. bounds.Height - 1 }
+                        |> Seq.findBack (fun y -> (buffer.RowText y).Contains "paragraph")
+
+                    Expect.equal
+                        ((CellSelection.Snapshot buffer).Extract(struct (0, first), struct (bounds.Width - 1, last)))
+                        (Some text)
+                        "copy excludes the user's accent rail and preserves the real blank line"
+
+                testCaseTask "SGR wheel while pressed extends a transcript selection across screens"
+                <| fun () ->
+                    let lines = [ for i in 1..18 -> $"line %02d{i}" ]
+                    let source = String.concat "\n" lines
+                    let message = entry "wheel" AssistantMessage "" source true
+
+                    withConversation 32 6 [ message ] "line 18" (fun view terminal copies expansions _ cancellation ->
+                        task {
+                            let x, y = findText terminal "line 17"
+                            terminal.Push(sgr 0 x y 'M')
+
+                            do!
+                                waitUntil terminal cancellation "wheel drag anchor" (fun () ->
+                                    (view ()).Selection.IsSome)
+
+                            let before = (view ()).Top
+
+                            terminal.Push(String.replicate 3 (sgr 96 x y 'M'))
+
+                            do!
+                                waitUntil terminal cancellation "wheel extends the source range" (fun () ->
+                                    (view ()).Top <= before - 9 && (view ()).SelectedText.Contains "line 09")
+
+                            Expect.isEmpty copies "wheel motion holds the selection until release"
+                            terminal.Push(sgr 0 x y 'm')
+                            do! waitUntil terminal cancellation "wheel drag copies once" (fun () -> copies.Count = 1)
+
+                            Expect.stringContains
+                                (copies |> Seq.exactlyOne)
+                                "line 09"
+                                "copy includes text outside the initial screen"
+
+                            Expect.isEmpty expansions "release does not open a disclosure"
+                        })
+
                 testCaseTask "reverse drag across a soft wrap keeps joined emoji intact without a newline"
                 <| fun () ->
                     task {

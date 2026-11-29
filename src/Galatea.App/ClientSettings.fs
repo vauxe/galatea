@@ -78,11 +78,11 @@ module internal ClientSettings =
           provider_models = providerModels
           provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
           preset_env_present =
-            [ for name in [ "ANTHROPIC_API_KEY"; "OPENAI_API_KEY" ] do
+            [ for name in ProviderPresets.keyEnvironments do
                   if envPresent name then
                       yield name
               if File.Exists(ChatGptCredentials.defaultAuthPath ()) then
-                  yield SettingsSnapshot.chatGptAuthPreset ]
+                  yield ProviderPresets.chatGptAuthPreset ]
           model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
           reasoning_choices =
             [ "low"; "medium"; "high"; yield! List.choose _.reasoningEffort configured ]

@@ -607,6 +607,39 @@ let tests =
                         Expect.equal (row.[1].GetString()) @"😀\uD83D\uDE00" "literal escapes survive"
                         Expect.isFalse (data.GetProperty("truncated").GetBoolean()) "complete row")
 
+                testCase "history SQL allows safe JSON table reads and scalar functions"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        store.Append(session.id, user "hello", now) |> ignore
+
+                        let rows sql =
+                            store.QueryHistory(session, sql, 30000, CancellationToken.None)
+                            |> Result.defaultWith failtest
+                            |> Json.read<JsonElement>
+                            |> fun value -> value.GetProperty("rows")
+
+                        Expect.equal
+                            ((rows "SELECT count(*) FROM json_each('[1,2]')").GetRawText())
+                            "[[2]]"
+                            "a table-only read"
+
+                        let expanded =
+                            rows
+                                "SELECT j.key FROM messages m CROSS JOIN json_each(m.body) j WHERE m.session_id = $session_id AND json_valid(m.body)"
+
+                        Expect.equal (expanded[0].[0].GetString()) "Input" "the JSON row joins the stored record"
+
+                        let values =
+                            rows
+                                """SELECT avg(value), date('2024-01-02'), time('03:04:05'), julianday('2000-01-01'), json_group_array(value), json_group_object(key, value), json_array(3), json_object('x', 4), glob('h*','hello'), hex(X'AB'), char(65) FROM json_each('[1,2]')"""
+
+                        Expect.equal
+                            (values.ToString())
+                            """[[1.5,"2024-01-02","03:04:05",2451544.5,"[1,2]","{\"0\":1,\"1\":2}","[3]","{\"x\":4}",1,"AB","A"]]"""
+                            "the added read-only functions run inside the same authorizer")
+
                 testCase "history SQL refuses unauthorized statements, parameters, values and functions"
                 <| fun () ->
                     withDirectory (fun directory ->
@@ -634,7 +667,7 @@ let tests =
                               "SELECT name FROM sqlite_master"
                               "SELECT count(*) FROM sqlite_schema"
                               "SELECT * FROM sqlite_sequence"
-                              "SELECT value FROM json_each('[1]')"
+                              "SELECT value FROM json_tree('[1]')"
                               "SELECT name FROM temp.sqlite_master"
                               "SELECT sqlite_version()"
                               "SELECT load_extension('unused')"

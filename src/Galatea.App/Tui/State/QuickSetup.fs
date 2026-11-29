@@ -5,13 +5,7 @@ open Galatea.App.Common
 open Galatea.Protocol
 
 module internal QuickSetup =
-    let dialects =
-        [ ProviderKind.Anthropic
-          ProviderKind.OpenAi
-          ProviderKind.OpenAiCompat
-          ProviderKind.ChatGpt ]
-
-    let seed (settings: SettingsSnapshot option) (dialect: ProviderKind) field =
+    let seed (settings: SettingsSnapshot option) (preset: ProviderPreset) field =
         match field with
         | SettingField.Provider ->
             let providers =
@@ -20,9 +14,9 @@ module internal QuickSetup =
             let rec unused index =
                 let name =
                     if index = 1 then
-                        dialect.key
+                        preset.name
                     else
-                        dialect.key + "-" + string<int> index
+                        preset.name + "-" + string<int> index
 
                 if providers.ContainsKey name then
                     unused (index + 1)
@@ -30,48 +24,40 @@ module internal QuickSetup =
                     name
 
             unused 1
-        | SettingField.Model ->
-            match dialect with
-            | ProviderKind.Anthropic -> "claude-sonnet-4-6"
-            | ProviderKind.OpenAi
-            | ProviderKind.ChatGpt -> "gpt-5.4"
-            | ProviderKind.OpenAiCompat -> ""
-        | SettingField.KeyEnvironment ->
-            if dialect = ProviderKind.Anthropic then
-                "ANTHROPIC_API_KEY"
-            else
-                "OPENAI_API_KEY"
+        | SettingField.Model -> defaultArg preset.model ""
+        | SettingField.KeyEnvironment -> defaultArg preset.keyEnvironment ""
+        | SettingField.BaseUrl -> defaultArg preset.baseUrl ""
         | _ -> ""
 
-    let value (panel: ClientPanel) dialect field =
-        ClientEditors.pageText panel (PanelField.Default field) (seed panel.settings dialect field)
+    let value (panel: ClientPanel) preset field =
+        ClientEditors.pageText panel (PanelField.Default field) (seed panel.settings preset field)
 
-    let credentialStatus (panel: ClientPanel) dialect (settings: SettingsSnapshot option) =
+    let credentialStatus (panel: ClientPanel) (preset: ProviderPreset) (settings: SettingsSnapshot option) =
         let field =
-            if dialect = ProviderKind.ChatGpt then
+            if preset.kind = ProviderKind.ChatGpt then
                 SettingField.AuthFile
             else
                 SettingField.KeyEnvironment
 
-        let reference = (value panel dialect field).Trim()
+        let reference = (value panel preset field).Trim()
 
-        let preset =
-            if dialect = ProviderKind.ChatGpt && reference = "" then
-                Some SettingsSnapshot.chatGptAuthPreset
+        let checkName =
+            if preset.kind = ProviderKind.ChatGpt && reference = "" then
+                Some ProviderPresets.chatGptAuthPreset
             elif
                 field = SettingField.KeyEnvironment
-                && List.contains reference [ "ANTHROPIC_API_KEY"; "OPENAI_API_KEY" ]
+                && List.contains reference ProviderPresets.keyEnvironments
             then
                 Some reference
             else
                 None
 
-        match settings, preset with
+        match settings, checkName with
         | None, _ -> "Checking host readiness…", false
         | Some settings, Some name ->
             let present = List.contains name settings.preset_env_present
 
-            if dialect = ProviderKind.ChatGpt then
+            if preset.kind = ProviderKind.ChatGpt then
                 (if present then
                      "✓ Default ChatGPT auth file present · authentication not checked"
                  else
@@ -90,21 +76,21 @@ module internal QuickSetup =
             ClientPanels.update
                 (fun panel ->
                     match panel.state with
-                    | PanelState.QuickSetup(settings, dialect) when panel.request.IsNone ->
-                        let index = List.findIndex ((=) dialect) dialects
+                    | PanelState.QuickSetup(settings, preset) when panel.request.IsNone ->
+                        let index = List.findIndex ((=) preset) ProviderPresets.all
 
-                        let kind =
-                            dialects[(index + delta % dialects.Length + dialects.Length) % dialects.Length]
+                        let count = ProviderPresets.all.Length
+                        let next = ProviderPresets.all[(index + delta % count + count) % count]
 
                         let editors =
                             panel.editors
                             |> Map.filter (fun field editor ->
                                 match field with
-                                | PanelField.Default field -> editor.Text.Trim() <> seed settings dialect field
+                                | PanelField.Default field -> editor.Text.Trim() <> seed settings preset field
                                 | _ -> true)
 
                         { panel with
-                            state = PanelState.QuickSetup(settings, kind)
+                            state = PanelState.QuickSetup(settings, next)
                             editors = editors }
                     | _ -> panel)
                 state
@@ -113,9 +99,9 @@ module internal QuickSetup =
 
     let save (state: ClientSnapshot) =
         match state.panel with
-        | Some({ state = PanelState.QuickSetup(Some settings, dialect)
+        | Some({ state = PanelState.QuickSetup(Some settings, preset)
                  request = None } as panel) when state.connected ->
-            let read field = (value panel dialect field).Trim()
+            let read field = (value panel preset field).Trim()
             let name = read SettingField.Provider
             let model = read SettingField.Model
 
@@ -142,19 +128,19 @@ module internal QuickSetup =
                 let optional text = if text = "" then None else Some text
 
                 let provider =
-                    { kind = dialect.key
+                    { kind = preset.kind.key
                       key_env =
-                        if dialect = ProviderKind.ChatGpt then
+                        if preset.kind = ProviderKind.ChatGpt then
                             None
                         else
                             optional (read SettingField.KeyEnvironment)
                       auth_file =
-                        if dialect = ProviderKind.ChatGpt then
+                        if preset.kind = ProviderKind.ChatGpt then
                             optional (read SettingField.AuthFile)
                         else
                             None
                       base_url =
-                        if dialect = ProviderKind.ChatGpt then
+                        if preset.kind = ProviderKind.ChatGpt then
                             None
                         else
                             optional (read SettingField.BaseUrl) }

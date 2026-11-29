@@ -1509,7 +1509,7 @@ let tests =
                         JsonDocument.Parse
                             "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}]}"
 
-                    let listed, _ =
+                    let listed, background =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(HistoryResponseFixtures.notification (historyId, page.RootElement)))
                             loading
@@ -1528,6 +1528,7 @@ let tests =
                                             view.items.Add(
                                                 "stream:turn",
                                                 { view.items["stream:turn"] with
+                                                    record = Some(RecordId.create "other-record")
                                                     availability = Some ContentAvailability.Exact
                                                     parts = [ reference ] }
                                             ) }
@@ -1554,11 +1555,12 @@ let tests =
                     Expect.isEmpty repeated "repeated copy reuses the in-flight read"
 
                     let firstId, firstBody =
-                        effects
+                        background
                         |> List.pick (function
                             | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
+                    Expect.isEmpty effects "copy reuses the transcript's in-flight read"
                     Expect.equal (ClientJson.text "record" firstBody) "m-turn" "the read names the stored message"
                     Expect.isFalse (fst (firstBody.TryGetProperty "entry")) "display identity stays client-side"
                     Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "backend chunk bound"

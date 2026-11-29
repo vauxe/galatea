@@ -18,8 +18,7 @@ module internal ChatGptCredentials =
         if not condition then
             fail message
 
-    let defaultAuthPath () =
-        Path.Combine(AgentDirectory.defaultPath (), "chatgpt", "default.json")
+    let defaultAuthPath = AgentDirectory.defaultChatGptAuthPath
 
     let private mode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 

@@ -343,7 +343,7 @@ module internal UiLayout =
             | Scroll child
             | Placed(_, _, child) -> naturalWidth child
             | Canvas _ -> 0
-            | Button spec -> TextWidth.measure (buttonText spec.Label)
+            | Button spec -> TextWidth.measure (if spec.Framed then buttonText spec.Label else spec.Label)
             | ListBox spec ->
                 2
                 + (spec.Items
@@ -728,6 +728,9 @@ module internal UiLayout =
         && (match arranged.Element.Node with
             | Button _
             | ListBox _ -> true
+            | Canvas _ ->
+                arranged.Element.HoverHit
+                |> Option.exists (fun hit -> hit arranged.Bounds (column - arranged.Bounds.X) (row - arranged.Bounds.Y))
             | _ -> List.exists (hitsHoverTarget column row) arranged.Children)
 
     /// Calculate interaction layout state explicitly before drawing. The input

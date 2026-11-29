@@ -385,7 +385,7 @@ module internal ItemPanel =
             let chunked =
                 sourceItem
                 |> Option.exists (fun item ->
-                    item.availability = Some ContentAvailability.Chunked
+                    ClientItem.needsTextRead item
                     && not (item.fullText.ContainsKey(ClientItem.textField item)))
 
             if diagnostics && chunked then

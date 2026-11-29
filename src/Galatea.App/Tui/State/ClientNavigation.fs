@@ -81,15 +81,10 @@ module ClientNavigation =
 
                 match panel.state with
                 | PanelState.SettingsDetail(SettingsDetail.Instructions, _) -> Some(entry DetailFieldId.Instructions)
-                | PanelState.SettingsDetail(SettingsDetail.Rules _, _) -> Some(entry DetailFieldId.Rules)
+                | PanelState.SettingsDetail(SettingsDetail.Rules, _) ->
+                    Some(entry (DetailFieldId.Rules RuleGroup.Allow))
                 | PanelState.SettingsDetail(SettingsDetail.Shell, _) -> Some(entry DetailFieldId.ShellPassEnv)
-                | PanelState.SettingsDetail(SettingsDetail.SessionTools, _) ->
-                    Some(
-                        PanelControlKey.button
-                            panel.name
-                            (PanelButton.CycleChoice(DetailFieldId.SessionTools ToolSelectionField.Mode))
-                    )
-                | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) ->
+                | PanelState.SettingsDetail((SettingsDetail.SessionProfile _ | SettingsDetail.Collection _), _) ->
                     Some(PanelControlKey.list panel.name PanelListSlot.Main)
                 | PanelState.SettingsDetail(detail, _) ->
                     ConfigForms.fieldsFor detail
@@ -130,7 +125,9 @@ module ClientNavigation =
             else
                 Some(PanelControlKey.scroll PanelKind.Status PanelScroll.Content)
         | PanelKind.Context -> Some(PanelControlKey.scroll PanelKind.Context PanelScroll.Content)
-        | PanelKind.ModelPicker -> Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
+        | PanelKind.ModelPicker
+        | PanelKind.ChoicePicker as kind -> Some(PanelControlKey.list kind PanelListSlot.Main)
+        | PanelKind.BackdropDim -> Some(PanelControlKey.entry PanelKind.BackdropDim PanelField.BackdropDim)
         | PanelKind.Rename -> Some(PanelControlKey.entry PanelKind.Rename PanelField.SessionTitle)
         | PanelKind.Close -> Some(PanelControlKey.button PanelKind.Close PanelButton.CloseSession)
         | PanelKind.Leave -> Some(PanelControlKey.button PanelKind.Leave PanelButton.KeepWork)
@@ -165,6 +162,12 @@ module ClientNavigation =
             match event with
             | ClientEvent.Act action -> Some action
             | _ -> None
+
+        let jumpsToLatest =
+            match rawAction with
+            | Some ClientAction.JumpToLatest -> true
+            | Some(ClientAction.Reader(key, ReaderAction.JumpToLatest)) -> key = before.readerKey
+            | _ -> false
 
         let effectiveOrigin =
             FocusReturns.omni before.interaction.focusReturns
@@ -266,17 +269,6 @@ module ClientNavigation =
                     { key = Some PathPicker.listKey.terminalKey
                       region = FocusRegion.Panel }
                     result
-            | ClientEvent.Received(Galatea.Protocol.Notification.Settings(id, _)), Some previous, Some panel when
-                previous.scope = panel.scope
-                && previous.request = Some id
-                && panel.request.IsNone
-                && (origin result).region = FocusRegion.Panel
-                ->
-                match before.pending.TryFind id with
-                | Some { current = true
-                         context = RequestContext.DetailSettingsSave(SettingsSaveDestination.Collection(Some _)) } ->
-                    setFocus true (origin result) result
-                | _ -> result
             | _ -> result
 
         let visibility =
@@ -373,7 +365,13 @@ module ClientNavigation =
                 | PanelKind.Channels
                 | PanelKind.PathPicker -> panelFocus (PanelControlKey.list newPanel.Value slot) result
                 | _ -> result
-            | Some ClientAction.JumpToLatest -> result |> clearOrigin |> region FocusRegion.Conversation
+            | _ when jumpsToLatest && ClientState.panelFree before ->
+                let reader = before.interaction.reader before.readerKey
+
+                if reader.Selection.IsNone && not reader.KeyboardSelecting then
+                    result |> clearOrigin |> region FocusRegion.Composer
+                else
+                    result
             | Some(ClientAction.AppendToComposer _) -> region FocusRegion.Composer result
             | Some ClientAction.Escape when
                 before.panel.IsNone
@@ -432,15 +430,14 @@ module ClientNavigation =
                  targets
                  |> List.tryFind (fun target -> target.Key = listKey)
                  |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = newKey))
+             | Some PanelKind.Settings ->
+                 let listKey = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                 targets |> List.tryFind (fun target -> target.Key = listKey)
              | Some PanelKind.SettingsDetail ->
                  let listKey = PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
 
-                 let addKey = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Add
-
-
                  targets
                  |> List.tryFind (fun target -> target.Key = listKey)
-                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = addKey))
                  |> Option.orElseWith (fun () ->
                      targets
                      |> List.tryFind (fun target ->

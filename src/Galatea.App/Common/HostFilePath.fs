@@ -17,6 +17,8 @@ module internal HostFilePath =
         val mutable owner: uint32
         val mutable group: uint32
         val mutable mode: uint16
+        val mutable spare: uint16
+        val mutable inode: uint64
 
     [<DllImport("libc", SetLastError = true)>]
     extern int statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)

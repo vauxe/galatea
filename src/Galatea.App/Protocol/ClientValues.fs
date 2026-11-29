@@ -57,10 +57,15 @@ module ClientLimits =
 
     let maxInstructionsUtf8Bytes = 65_536
 
+    let internal recordPartPreviewUtf8Bytes = 4_096L
+    let internal recordReasoningPreviewUtf8Bytes = 16_384L
+
     let maxObjectUtf8Bytes = 1_048_576
 
-    /// History reply budget, leaving room within `maxObjectUtf8Bytes` for the notification envelope.
+    /// Reply payload budget, leaving room within `maxObjectUtf8Bytes` for the notification envelope.
     let maxReplyUtf8Bytes = 900_000
+
+    let internal maxToolNames = 4096
 
     let requestPreviewPageSize = 64
 

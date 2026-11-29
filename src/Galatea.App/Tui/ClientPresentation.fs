@@ -173,23 +173,26 @@ module ClientPresentation =
           kind = kind
           summary = label.mapText safe
           text =
-            let body =
-                if kind = TranscriptKind.Tool then
-                    toolText item itemText
-                elif kind = TranscriptKind.Shell then
-                    shellOutput item
-                elif not item.parts.IsEmpty then
-                    ToolPresentation.readableParts (fun _ value -> value) item
-                else
-                    item.fullText.TryFind(ClientItem.textField item) |> Option.defaultValue itemText
-
             if kind = TranscriptKind.Tool then
-                body
+                toolText item itemText
+            elif kind = TranscriptKind.Shell then
+                shellOutput item
+            elif not item.parts.IsEmpty then
+                if
+                    kind = TranscriptKind.AssistantMessage
+                    && item.availability <> Some ContentAvailability.Exact
+                    && (item.parts
+                        |> List.forall (function
+                            | HistoryPart.Text _ -> true
+                            | _ -> false))
+                    && itemText.Length > (RecordProjection.textOf item.parts).Length
+                then
+                    itemText
+                else
+                    ToolPresentation.readableParts (fun _ value -> value) item
             else
-                match item.availability with
-                | Some ContentAvailability.Chunked when not (item.fullText.ContainsKey(ClientItem.textField item)) ->
-                    body + "\n\nPreview · Open to see more."
-                | _ -> body
+                item.fullText.TryFind(ClientItem.textField item) |> Option.defaultValue itemText
+          readFailed = item.availability = Some ContentAvailability.ReadFailed
           state = item.state
           complete =
             if kind = TranscriptKind.Shell then
@@ -284,6 +287,7 @@ module ClientPresentation =
                             entries
                             |> List.map (fun entry -> entry.label + "\n\n" + entry.text)
                             |> String.concat "\n\n"
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = conversation.expanded.Contains id }
@@ -304,6 +308,7 @@ module ClientPresentation =
                   kind = kind
                   summary = (projectLabel item kind).mapText safe
                   text = ""
+                  readFailed = false
                   state = item.state
                   complete = not (TranscriptPresentation.statePolicy item.state).active
                   expanded = conversation.expanded.Contains item.id })
@@ -318,7 +323,7 @@ module ClientPresentation =
          || item.kind = ItemKind.Reasoning)
         && item.parts.IsEmpty
         && item.fullText.IsEmpty
-        && item.availability <> Some ContentAvailability.Chunked
+        && not (ClientItem.needsTextRead item)
 
     let private cursorIsValid
         (lookup: string -> TranscriptEntry option)
@@ -567,7 +572,7 @@ module ClientPresentation =
 
     /// Actual arranged canvas bounds are a preparation input, never reading state.
     let internal prepareReaderLayouts
-        conversationHeight
+        layoutConversation
         targets
         (bounds: string -> Rect option)
         (state: ClientSnapshot)
@@ -591,13 +596,11 @@ module ClientPresentation =
 
                     match canvas |> Option.bind bounds with
                     | Some viewport ->
-                        let height =
+                        let prepared =
                             if key = conversationKey then
-                                conversationHeight viewport.Height reader
+                                layoutConversation viewport reader
                             else
-                                viewport.Height
-
-                        let prepared = reader.Layout(viewport.Width, height)
+                                reader.Layout(viewport.Width, viewport.Height)
 
                         if obj.ReferenceEquals(reader, prepared) then
                             readers

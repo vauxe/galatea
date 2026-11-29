@@ -216,6 +216,17 @@ type internal ChannelRouter
     let maximumMemberships = 64
     let pending = Dictionary<string, Queue<Wake>>()
     let turns = Dictionary<string, ChannelTurn>()
+
+    let hasReadyWork () =
+        (pending.Keys
+         |> Seq.exists (fun session ->
+             driver.status session
+             |> Option.exists (fun state -> state.state = SessionRunState.Idle)))
+        || (turns.Keys
+            |> Seq.exists (fun session ->
+                driver.status session
+                |> Option.exists (fun state -> state.state <> SessionRunState.Waiting)))
+
     let directRelays = Dictionary<string, Relay>()
     let provisionalSessions = HashSet<string>()
 
@@ -1078,16 +1089,11 @@ type internal ChannelRouter
         | ChannelRequest.History(channel, after, limit) ->
             requestWhileRunning (fun () -> history (channel, after, limit))
 
-    member _.HasReadyWork =
-        lock gate (fun () ->
-            (pending.Keys
-             |> Seq.exists (fun session ->
-                 driver.status session
-                 |> Option.exists (fun state -> state.state = SessionRunState.Idle)))
-            || (turns.Keys
-                |> Seq.exists (fun session ->
-                    driver.status session
-                    |> Option.exists (fun state -> state.state <> SessionRunState.Waiting))))
+    member _.HasReadyWork = lock gate hasReadyWork
+
+    member _.TrySealIfDrained(hostBusy, seal) =
+        // Waiting turns belong to Host once send has handed them over under this gate.
+        lock gate (fun () -> not (hostBusy ()) && not (hasReadyWork ()) && seal ())
 
     member _.Stop() =
         lock gate (fun () ->

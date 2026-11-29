@@ -511,7 +511,7 @@ let private turnStateTests =
                   Expect.isFalse (ChannelTurnState.streams state) "public deltas remain disabled"
                   Expect.isFalse (ChannelTurnState.needsReply state) "public fallback remains disabled" ]
 
-type private RoutingFixture(directory, sessions: string list) =
+type private RoutingFixture(directory, sessions: string list, ?admit: unit -> SessionRunState) =
     let gate = obj ()
     let store = ChannelStore.Open directory
 
@@ -549,10 +549,15 @@ type private RoutingFixture(directory, sessions: string list) =
                     else
                         let receipt = Guid.NewGuid().ToString("N")
 
+                        let state =
+                            admit
+                            |> Option.map (fun start -> start ())
+                            |> Option.defaultValue SessionRunState.Running
+
                         states[session] <-
                             { idle with
-                                state = SessionRunState.Running
-                                stepping = true
+                                state = state
+                                stepping = state = SessionRunState.Running
                                 isolatedInput = Some receipt }
 
                         starts.Enqueue(session, receipt, input)
@@ -625,6 +630,84 @@ type private RoutingFixture(directory, sessions: string list) =
         member _.Dispose() =
             (router :> IDisposable).Dispose()
             (store :> IDisposable).Dispose()
+
+let private drainTests =
+    testList
+        "channel drain/unit"
+        [ testCaseTask "idle shutdown waits for a channel dispatch to hand a Waiting turn to Host" (fun () ->
+              withDirectory "channel-handoff-" (fun root ->
+                  task {
+                      use release = new ManualResetEventSlim()
+
+                      let entered =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let checking =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let waiting =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let sampled =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let handoff () =
+                          entered.SetResult()
+
+                          if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                              failtest "channel handoff was not released"
+
+                          waiting.SetResult()
+                          SessionRunState.Waiting
+
+                      use f = new RoutingFixture(root, [ "agent" ], handoff)
+
+                      let channel =
+                          f.Store.Create(
+                              ChannelKind.Group,
+                              "Room",
+                              6,
+                              [ ChannelRouting.memberOf ChannelActorKind.Human "user" "user"
+                                ChannelRouting.memberOf ChannelActorKind.Session "agent" "agent" ],
+                              None
+                          )
+
+                      let admissions = SocketInput.Admissions()
+                      Expect.isTrue (admissions.TryAdmit()) "the first client connects"
+                      admissions.Release()
+                      let _, _, generation = admissions.Snapshot()
+
+                      f.Request(ChannelRequest.Trigger(channel.channel_id, "agent")) |> ignore
+
+                      let tryStop =
+                          task {
+                              do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+
+                              return!
+                                  Task.Run(fun () ->
+                                      checking.SetResult()
+
+                                      f.Router.TrySealIfDrained(
+                                          (fun () ->
+                                              let busy = waiting.Task.IsCompleted
+                                              sampled.SetResult()
+                                              busy),
+                                          fun () -> admissions.TrySeal generation
+                                      ))
+                          }
+
+                      try
+                          do! checking.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                          let! first = Task.WhenAny(sampled.Task, Task.Delay 100)
+                          Expect.notEqual first sampled.Task "the drain check cannot sample Host mid-dispatch"
+                      finally
+                          release.Set()
+
+                      let! stopped = tryStop.WaitAsync(TimeSpan.FromSeconds 3.)
+                      Expect.isFalse stopped "Host owns the turn waiting for input"
+                      Expect.isFalse f.Router.HasReadyWork "Waiting is owned by Host after handoff"
+                      Expect.isTrue (admissions.TryAdmit()) "a client can reconnect to answer the turn"
+                  })) ]
 
 let private routerTests =
     let session id =
@@ -3767,7 +3850,7 @@ let private terminalTests =
 
                                   (fun () ->
                                       task {
-                                          do! terminal.WaitFor("Message Galatea", token)
+                                          do! terminal.WaitFor("❯ ", token)
                                           terminal.Push "/channels\r"
                                           do! terminal.WaitFor("Review room · group", token)
                                           do! terminal.TabToMetric("channels:list", token)
@@ -3830,6 +3913,7 @@ let tests =
           wireTests
           targetTests
           turnStateTests
+          drainTests
           routerTests
           coordinatorTests
           channelStoreTests

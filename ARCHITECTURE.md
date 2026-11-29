@@ -148,7 +148,7 @@ The App owns the validated configuration snapshot. A settings write replaces one
 
 Clients submit messages and controls and render results. Both the interactive terminal client and the one-shot print client speak the same [client protocol](docs/client.md).
 
-An interactive launch attaches to the background host for the data directory over a private Unix socket, starting it if needed. That host outlives the terminal, accepts a bounded number of concurrent clients, and exits after an idle period with no clients and no active Sessions. Leaving a client while work is running asks whether to keep it running or stop it. Attached clients share Session state and live notifications while keeping their own drafts, selections, and scroll positions. A one-shot print client attaches to that same host and disconnects when its turn settles.
+An interactive launch attaches to the background host for the data directory over a private Unix socket, starting it if needed. That host accepts a bounded number of concurrent clients and exits once all admitted clients disconnect and all active Sessions, unfinished tasks, and channel work have drained (with an initial startup grace period for the first connection). Leaving a client while work is running asks whether to keep it running or stop it. Attached clients share Session state and live notifications while keeping their own drafts, selections, and scroll positions. A one-shot print client attaches to that same host and disconnects when its turn settles.
 
 ## Persistence and recovery
 

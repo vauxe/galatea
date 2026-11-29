@@ -107,11 +107,43 @@ let tests =
                     editor <- editor.DeleteToLineStart()
                     Expect.equal editor.Text "first line\n" "before the cursor on this line only"
                     editor <- editor.DeleteToLineStart()
-                    Expect.equal editor.Text "first line\n" "nothing before the line start"
+                    Expect.equal editor.Text "first line" "at the line start the preceding newline is removed"
+                    editor <- editor.Undo()
+                    Expect.equal editor.Text "first line\n" "the newline removal has its own undo step"
                     editor <- editor.SetCursor 5
                     editor <- editor.DeleteToLineEnd()
                     Expect.equal editor.Text "first\n" "after the cursor on this line only"
                     Expect.equal editor.Cursor 5 "the cursor stays"
+
+                testCase "line deletion at column zero removes CRLF and undo restores both characters"
+                <| fun () ->
+                    let original = (TextEditor "first\r\nsecond").SetCursor 7
+                    let joined = original.DeleteToLineStart()
+                    Expect.equal joined.Text "firstsecond" "the whole newline is removed"
+                    Expect.equal joined.Cursor 5 "the cursor is at the join"
+                    let restored = joined.Undo()
+                    Expect.equal restored.Text original.Text "undo restores the original line break"
+                    Expect.equal restored.Cursor original.Cursor "undo restores the start of the second line"
+
+                testCase "line deletion walks backwards through consecutive newlines"
+                <| fun () ->
+                    let original = TextEditor "第一行\n\nlast"
+                    let line = original.DeleteToLineStart()
+                    let blank = line.DeleteToLineStart()
+                    let previous = blank.DeleteToLineStart()
+                    let empty = previous.DeleteToLineStart()
+
+                    Expect.equal
+                        [ line.Text; blank.Text; previous.Text; empty.Text ]
+                        [ "第一行\n\n"; "第一行\n"; "第一行"; "" ]
+                        "one logical boundary per action"
+
+                    Expect.equal
+                        (empty.DeleteToLineStart()).Version
+                        empty.Version
+                        "the document start adds no undo entry"
+
+                    Expect.equal (previous.Undo()).Text blank.Text "undo restores one newline"
 
                 testCase "word-left selection crosses a long word in one movement"
                 <| fun () ->

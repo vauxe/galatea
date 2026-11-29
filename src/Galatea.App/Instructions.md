@@ -121,7 +121,7 @@ trusting the results.
 
 ## session_history
 
-Pass `{"sql":"SELECT ..."}` to query these tables.
+Pass `{"sql":"SELECT ..."}` to run one read-only SQLite query over these four tables.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write, first_user_id)
@@ -133,6 +133,7 @@ tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, st
 Use `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage.
 `$session_id` and `$workdir` are bound to the current Session. Use `contains_ci(text, literal)`
 for short or Unicode case-insensitive substrings, or `text REGEXP pattern` for a non-backtracking regex.
+The read-only allowlist includes `json_each` and `json_valid`. BLOB results are rejected.
 Up to two calls run at once. Each call has two seconds, including time spent waiting for a reader. Read `columns`, `rows` and `truncated` in the inline
 JSON result (200 complete rows, 30,000 UTF-16 code units by default). Select specific columns or use
 `substr` to page long bodies. For a forked Skill, filter the active branch by `json_extract(m.body, '$.Result[0]')`.
@@ -140,6 +141,9 @@ JSON result (200 complete rows, 30,000 UTF-16 code units by default). Select spe
 ```sql
 SELECT id, kind FROM messages
 WHERE session_id = $session_id AND queued = 0 ORDER BY seq DESC LIMIT 20;
+
+SELECT m.id, j.key FROM messages m CROSS JOIN json_each(m.body) j
+WHERE m.session_id = $session_id AND json_valid(m.body);
 
 SELECT m.id, m.session_id FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
 WHERE messages_fts MATCH '"timeout" OR "retry"' LIMIT 20;

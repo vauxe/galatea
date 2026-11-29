@@ -60,6 +60,8 @@ type PanelKind =
     | ChannelDetail
     | ProfileDetail
     | ModelPicker
+    | ChoicePicker
+    | BackdropDim
     | PathPicker
     | Reference
     | Sessions
@@ -90,6 +92,8 @@ type PanelKind =
         | PanelKind.ChannelDetail -> "channel-detail"
         | PanelKind.ProfileDetail -> "profile-detail"
         | PanelKind.ModelPicker -> "model-picker"
+        | PanelKind.ChoicePicker -> "choice-picker"
+        | PanelKind.BackdropDim -> "backdrop-dim"
         | PanelKind.PathPicker -> "path-picker"
         | PanelKind.Reference -> "reference"
         | PanelKind.Sessions -> "sessions"
@@ -109,6 +113,18 @@ type PanelKind =
         | PanelKind.Close -> "close"
         | PanelKind.Leave -> "leave"
         | PanelKind.Rewind -> "rewind"
+
+[<RequireQualifiedAccess>]
+type SettingsCollection =
+    | Providers
+    | Mcp
+    | Hooks
+
+    member this.label =
+        match this with
+        | SettingsCollection.Providers -> "Providers"
+        | SettingsCollection.Mcp -> "MCP mounts"
+        | SettingsCollection.Hooks -> "Lifecycle hooks"
 
 [<RequireQualifiedAccess>]
 type PanelListSlot =
@@ -322,11 +338,9 @@ type DetailFieldId =
     | Hook of HookField
     | Profile of ProfileField
     | ProfileTools of ToolSelectionField
-    | SessionTools of ToolSelectionField
     | Channel of ChannelField
     | ChannelMember of ChannelMemberField
-    | Rules
-    | AllowUnsandboxed
+    | Rules of RuleGroup
     | ShellPassEnv
     | Instructions
     | TokenBudget
@@ -374,32 +388,23 @@ type DetailFieldId =
         | DetailFieldId.ChannelMember ChannelMemberField.Provider -> "channel-member:provider"
         | DetailFieldId.ChannelMember ChannelMemberField.Model -> "channel-member:model"
         | DetailFieldId.ChannelMember ChannelMemberField.Effort -> "channel-member:effort"
-        | DetailFieldId.ProfileTools field
-        | DetailFieldId.SessionTools field ->
-            let form =
-                match this with
-                | DetailFieldId.ProfileTools _ -> "profile:"
-                | _ -> "session:"
-
-            match field with
-            | ToolSelectionField.Mode -> form + "tools-mode"
-            | ToolSelectionField.Names -> form + "tools"
-        | DetailFieldId.Rules -> "rules"
-        | DetailFieldId.AllowUnsandboxed -> "allow-unsandboxed"
+        | DetailFieldId.ProfileTools ToolSelectionField.Mode -> "profile:tools-mode"
+        | DetailFieldId.ProfileTools ToolSelectionField.Names -> "profile:tools"
+        | DetailFieldId.Rules group -> "rules:" + group.key
         | DetailFieldId.ShellPassEnv -> "shell-pass-env"
         | DetailFieldId.TokenBudget -> "token-budget"
         | DetailFieldId.Instructions -> "instructions"
 
 [<RequireQualifiedAccess>]
 type SettingsRowId =
+    | Setup
     | Providers
-    | DefaultModel
-    | ClassifierModel
-    | GlobalPermissionMode
-    | Permissions of RuleGroup
-    | ShellPassEnv
     | Mcp
-    | Hooks of HookGroup
+    | Hooks
+    | PermissionRules
+    | AllowUnsandboxed
+    | ClassifierModel
+    | ShellPassEnv
     | SessionPermissionMode
     | SessionProfile
     | SessionRawPrompt
@@ -408,14 +413,14 @@ type SettingsRowId =
 
     member this.key =
         match this with
+        | SettingsRowId.Setup -> "setup"
         | SettingsRowId.Providers -> "providers"
-        | SettingsRowId.DefaultModel -> "default-model"
-        | SettingsRowId.ClassifierModel -> "classifier-model"
-        | SettingsRowId.GlobalPermissionMode -> "global-permission-mode"
-        | SettingsRowId.Permissions group -> "permissions-" + group.key
-        | SettingsRowId.ShellPassEnv -> "shell-pass-env"
         | SettingsRowId.Mcp -> "mcp"
-        | SettingsRowId.Hooks group -> "hooks-" + group.key
+        | SettingsRowId.Hooks -> "hooks"
+        | SettingsRowId.PermissionRules -> "permission-rules"
+        | SettingsRowId.AllowUnsandboxed -> "allow-unsandboxed"
+        | SettingsRowId.ClassifierModel -> "classifier-model"
+        | SettingsRowId.ShellPassEnv -> "shell-pass-env"
         | SettingsRowId.SessionPermissionMode -> "session-permission-mode"
         | SettingsRowId.SessionProfile -> "session-profile"
         | SettingsRowId.SessionRawPrompt -> "session-raw-prompt"
@@ -428,6 +433,7 @@ type PanelField =
     | Session of SettingField
     | Avatar of AvatarSettingField
     | Notifications
+    | BackdropDim
     | Companion of CompanionSettingField
     | CapabilityQuery
     | CustomModel
@@ -452,6 +458,7 @@ type PanelField =
         | PanelField.Session field -> "session:" + field.key
         | PanelField.Avatar field -> "avatar:" + field.key
         | PanelField.Notifications -> "notifications"
+        | PanelField.BackdropDim -> "backdrop-dim"
         | PanelField.Companion field -> "companion:" + field.key
         | PanelField.CapabilityQuery -> "capability-query"
         | PanelField.CustomModel -> "custom-model"
@@ -601,6 +608,7 @@ type OmniControl =
 
 [<RequireQualifiedAccess>]
 type PanelButton =
+    | SaveAsDefault
     | StepChoice of DetailFieldId * direction: int
     | Compact
     | BrowseTools
@@ -625,7 +633,6 @@ type PanelButton =
     | ClearBudget
     | SaveMember
     | Cancel
-    | Add
     | Delete
     | ConfirmDelete
     | CancelDelete
@@ -659,6 +666,7 @@ type PanelButton =
     | Rename
     | OpenParent
     | RefreshCapabilities
+    | StartEmptyDraftTools
     | KeepWork
     | StopWork
     | PathHome
@@ -676,6 +684,7 @@ type PanelButton =
 
     member this.key =
         match this with
+        | PanelButton.SaveAsDefault -> "save-as-default"
         | PanelButton.StepChoice(field, direction) ->
             "detail:choice:" + field.key + (if direction < 0 then ":previous" else ":next")
         | PanelButton.Compact -> "compact"
@@ -701,7 +710,6 @@ type PanelButton =
         | PanelButton.ClearBudget -> "detail:clear-budget"
         | PanelButton.SaveMember -> "detail:save-member"
         | PanelButton.Cancel -> "detail:cancel"
-        | PanelButton.Add -> "detail:add"
         | PanelButton.Delete -> "detail:delete"
         | PanelButton.ConfirmDelete -> "detail:confirm-delete"
         | PanelButton.CancelDelete -> "detail:cancel-delete"
@@ -744,6 +752,7 @@ type PanelButton =
         | PanelButton.Rename -> "rename"
         | PanelButton.OpenParent -> "open-parent"
         | PanelButton.RefreshCapabilities -> "refresh-capabilities"
+        | PanelButton.StartEmptyDraftTools -> "start-empty-draft-tools"
         | PanelButton.KeepWork -> "keep-work"
         | PanelButton.StopWork -> "stop-work"
         | PanelButton.PathHome -> "path-home"
@@ -762,10 +771,12 @@ type PanelButton =
 [<RequireQualifiedAccess>]
 type PanelScroll =
     | Content
+    | ToolDetails of string
 
     member this.key =
         match this with
         | PanelScroll.Content -> "content"
+        | PanelScroll.ToolDetails name -> "tool:" + name
 
 [<RequireQualifiedAccess>]
 type PanelControlKey =

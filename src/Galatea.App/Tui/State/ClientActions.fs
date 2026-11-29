@@ -95,76 +95,6 @@ module internal ClientActions =
                 state
         | _ -> state, []
 
-    let actRefreshCapabilities queryText (cursor: string option) (state: ClientSnapshot) =
-        let state =
-            resolveLocal (ClientOperation.Settings SettingsOperation.Capabilities) state
-
-        match (conversation state).session with
-        | None ->
-            let view =
-                { query = queryText
-                  entries = []
-                  cursor = None
-                  sessionId = ""
-                  status = CapabilityStatus.Unavailable
-                  notice = Some "Send a message to start this chat and see its tools." }
-
-            change
-                state.selected
-                (fun conversation ->
-                    { conversation with
-                        capabilities = Some view })
-                state,
-            []
-        | Some session ->
-            let previous = (conversation state).capabilities
-
-            if
-                cursor.IsSome
-                && (previous
-                    |> Option.exists (fun view ->
-                        view.sessionId <> session
-                        || view.query <> queryText
-                        || view.cursor <> cursor
-                        || view.status <> CapabilityStatus.Ready))
-            then
-                { state with
-                    feedback =
-                        localFeedback
-                            (ClientOperation.Settings SettingsOperation.Capabilities)
-                            "Tool list changed. Refresh to update."
-                            state },
-                []
-            else
-                let view =
-                    { query = queryText
-                      entries =
-                        previous
-                        |> Option.filter (fun view -> view.sessionId = session && view.query = queryText)
-                        |> Option.map _.entries
-                        |> Option.defaultValue []
-                      cursor = cursor
-                      sessionId = session
-                      status = CapabilityStatus.Loading
-                      notice = Some "Refreshing tools…" }
-
-                let next =
-                    change
-                        state.selected
-                        (fun conversation ->
-                            { conversation with
-                                capabilities = Some view })
-                        state
-
-                let request =
-                    SettingsRequest.Capabilities
-                        { session_id = session
-                          query = queryText
-                          page_size = 30
-                          cursor = cursor }
-
-                querySettings RequestContext.Default request next
-
     let private clearOmniPalette (state: ClientSnapshot) =
         if
             state.interaction.omniPalette.IsNone
@@ -274,10 +204,21 @@ module internal ClientActions =
             | PanelKind.Context -> requestContext next
             | PanelKind.Channels when next.connected -> ClientChannels.list None next
             | PanelKind.Profiles -> listProfiles next
-            | PanelKind.Rewind -> history false next.selected None None next
+            | PanelKind.Rewind ->
+                let key =
+                    { panel = PanelKind.Rewind
+                      slot = PanelListSlot.Main }
+
+                let next =
+                    match rewindSelection panel next with
+                    | Some input ->
+                        ClientPanels.update (PanelInteraction.update (PanelAction.SelectList(key, input))) next
+                    | None -> next
+
+                history false next.selected None None next
             | PanelKind.Tools ->
                 let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
-                actRefreshCapabilities query None next
+                refreshCapabilities query next
             | PanelKind.Reference -> actRefreshReferencePaths next
             | _ -> next, []
 
@@ -291,58 +232,38 @@ module internal ClientActions =
                     ClientPanels.openPanel page state
                 | _ -> state
 
-            openPanel ClientPanels.openPanel page state
+            let openPage =
+                match name, state.panel, state.coveredPanels with
+                | PanelKind.QuickSetup,
+                  Some { state = PanelState.ModelPicker _ },
+                  ({ state = PanelState.Settings _ }, _) :: _ -> ClientPanels.switch
+                | _ -> ClientPanels.openPanel
 
-    let actOpenModelPicker destination state =
+            openPanel openPage page state
+
+    let actOpenModelSettings state =
         let settings =
             state.panel
             |> Option.bind _.settings
             |> Option.orElse state.conversationDefaults
 
-        let state =
-            ClientPanels.update
-                (fun panel ->
-                    match panel.state with
-                    | PanelState.ModelPicker(_, settings, effort, customProvider) ->
-                        { panel with
-                            state = PanelState.ModelPicker(destination, settings, effort, customProvider) }
-                    | _ -> panel)
-                state
-
-        openPanel ClientPanels.openPanel (PanelState.ModelPicker(destination, settings, None, None)) state
-
-    let actOpenModelSettings = actOpenModelPicker ModelPickerDestination.Interactive
+        openPanel ClientPanels.openPanel (PanelState.ModelPicker(settings, None, None, true)) state
 
     let actOpenAvatarSettings field state =
         let next, effects = actOpenPanel PanelKind.Settings state
-
-        let next =
-            next
-            |> ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(PanelField.SettingsFilter, ""))
-            |> ClientPanelUpdate.update PanelOwner.Active PanelAction.ClearSelectedField
 
         let key =
             { panel = PanelKind.Settings
               slot = PanelListSlot.SettingsFields }
 
-        ClientPanels.update (PanelInteraction.update (PanelAction.SelectList(key, (PanelField.Avatar field).key))) next,
+        next
+        |> ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(PanelField.SettingsFilter, ""))
+        |> ClientPanels.update (PanelInteraction.update (PanelAction.SelectList(key, (PanelField.Avatar field).key))),
         effects
 
     let actBrowseTools state =
         match state.panel with
-        | Some { state = PanelState.Settings _ } ->
-            let field = PanelField.Session SettingField.Tools
-
-            state
-            |> ClientPanelUpdate.update
-                PanelOwner.Active
-                (PanelAction.SelectList(
-                    { panel = PanelKind.Settings
-                      slot = PanelListSlot.SettingsFields },
-                    field.key
-                ))
-            |> actOpenPanel PanelKind.Tools
-        | Some { state = PanelState.Context _ } -> actOpenPanel PanelKind.Tools state
+        | Some { state = PanelState.Settings _ | PanelState.Context _ } -> actOpenPanel PanelKind.Tools state
         | _ -> state, []
 
     let actOpenAttention (state: ClientSnapshot) =
@@ -535,16 +456,15 @@ module internal ClientActions =
                     { state.interaction with
                         readers = state.interaction.readers.Add(rKey, reader) } }
 
-        (match state.active with
-         | ActiveSurface.Channel _ -> next
-         | ActiveSurface.Session key ->
-             next
-             |> change key (fun view ->
-                 { view with
-                     reveal = None
-                     desiredHistoryTarget = None }))
-        |> ClientPanels.showConversation,
-        []
+        match state.active with
+        | ActiveSurface.Channel _ -> next, []
+        | ActiveSurface.Session key ->
+            next
+            |> change key (fun view ->
+                { view with
+                    reveal = None
+                    desiredHistoryTarget = None }),
+            []
 
     let actAppendQuestionAnswer question text (state: ClientSnapshot) =
         let field = PanelField.QuestionAnswer question
@@ -656,6 +576,19 @@ module internal ClientActions =
         []
 
     let actToggleDetails id (state: ClientSnapshot) =
+        let reader = state.interaction.reader state.readerKey
+
+        let state =
+            match reader.Cursor, reader.Entry id with
+            | Some(TranscriptPosition.Text position), Some entry when position.entryId = id && entry.expanded ->
+                let cursor = TranscriptPosition.Summary { entryId = id; offset = 0 }
+
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = state.interaction.readers.Add(state.readerKey, reader.SetCursor cursor) } }
+            | _ -> state
+
         let next =
             change
                 state.selected
@@ -837,7 +770,9 @@ module internal ClientActions =
                                 { next.interaction with
                                     terminal = terminal } }
 
-                    notice "Form updated from external editor." next, []
+                    { next with
+                        feedback = ClientFeedback.confirm "Form updated from external editor." next.feedback },
+                    []
                 | _ ->
                     let id, next = requestId state
 
@@ -1098,7 +1033,7 @@ module internal ClientActions =
     let private panelDismissFilter (state: ClientSnapshot) (panel: ClientPanel) =
         let filter, clearOnFocus =
             match panel.name with
-            | PanelKind.Settings when panel.settingField.IsNone -> Some PanelField.SettingsFilter, true
+            | PanelKind.Settings -> Some PanelField.SettingsFilter, true
             | PanelKind.Tools -> Some PanelField.CapabilityQuery, true
             | PanelKind.Search -> Some PanelField.Query, false
             | PanelKind.PromptHistory -> Some PanelField.PromptHistoryQuery, false
@@ -1156,7 +1091,7 @@ module internal ClientActions =
                     match currentPanel.name with
                     | PanelKind.Sessions -> actSearchSessions None cleared
                     | PanelKind.Search -> actSearchHistory None cleared
-                    | PanelKind.Tools -> actRefreshCapabilities "" None cleared
+                    | PanelKind.Tools -> refreshCapabilities "" cleared
                     | PanelKind.PathPicker ->
                         ClientPanels.update
                             (fun panel ->

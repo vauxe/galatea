@@ -211,7 +211,7 @@ let private routeFocused key state =
             Some()
         | None ->
             match chord.Key, bindings.Text with
-            | Key.Character _, Some insert when insert key -> Some()
+            | Key.Character _, Some insert when chord.Modifiers = Modifiers.None && insert key -> Some()
             | _ -> None)
     |> ignore
 
@@ -325,10 +325,12 @@ let private tools () =
                       entries =
                         [ { name = "read"
                             description = "Read files"
+                            description_truncated = None
                             source = "built-in"
                             selected = true } ]
                       cursor = Some "more"
-                      sessionId = "root"
+                      sessionId = Some "root"
+                      baseline = DraftToolBaseline.Pending
                       status = CapabilityStatus.Ready
                       notice = None } })
 
@@ -560,6 +562,7 @@ let tests =
                                     kind = TranscriptKind.AssistantMessage
                                     summary = TranscriptSummary.plain ""
                                     text = String.concat "\n" (List.replicate 50 "line")
+                                    readFailed = false
                                     state = ItemState.Complete
                                     complete = true
                                     expanded = true } ]
@@ -576,8 +579,6 @@ let tests =
                     for key, action in
                         [ "horizon.model", ClientAction.OpenModelSettings
                           "horizon.context", ClientAction.OpenPanel PanelKind.Context
-                          "horizon.usage", ClientAction.OpenPanel PanelKind.Context
-                          "horizon.tokens", ClientAction.OpenPanel PanelKind.Context
                           "horizon.latest", ClientAction.JumpToLatest
                           "footer.permission", ClientAction.CyclePermissionMode
                           "footer.workdir", ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir)
@@ -726,37 +727,112 @@ let tests =
                              | _ -> false))
                         "clicking the marker does not open the Session"
 
-                testCase "Config choice arrows and value click resolve the exact visible row"
+                testCase "Alt+P and Escape return to the Config filter editor"
                 <| fun () ->
+                    let state = initial () |> openPanel PanelKind.Settings
+                    let filtered = state |> routeFocused "/" |> fst |> typeFocused "mod" |> fst
+                    let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                    Expect.equal filtered.focusOrigin.key (Some filter) "slash enters the filter"
+
+                    let covered, _ = routeFocused "Alt+P" filtered
+                    Expect.equal covered.panel.Value.name PanelKind.ModelPicker "global shortcut covers Config"
+                    let returned, _ = routeFocused "Esc" covered
+                    Expect.equal returned.panel.Value.scope state.panel.Value.scope "Escape returns to the same Config"
+                    Expect.equal returned.focusOrigin.key (Some filter) "filter regains focus"
+                    let typed, _ = typeFocused "el" returned
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.SettingsFilter "" typed)
+                        "model"
+                        "typing appends in the editor"
+
+                    let list = typed |> routeFocused "Down" |> fst
+                    let picker, _ = routeFocused "Enter" list
+
+                    Expect.equal
+                        picker.panel.Value.name
+                        PanelKind.ModelPicker
+                        "the filtered Model row opens its subpage"
+
+                    let returned, _ = routeFocused "Esc" picker
+
+                    Expect.equal
+                        returned.focusOrigin.key
+                        (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                        "the subpage returns to the current tab's list"
+
+                testCase "scrolled Config clicks resolve the exact visible row and action"
+                <| fun () ->
+                    let key =
+                        { panel = PanelKind.Settings
+                          slot = PanelListSlot.SettingsFields }
+
+                    let field = PanelField.Session SettingField.ReasoningEffort
+
+                    let select field =
+                        ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(key, field))
+
+                    let state = initial () |> openPanel PanelKind.Settings |> apply (select field.key)
+                    let terminal = state.interaction.terminal
+
                     let state =
-                        initial ()
-                        |> openPanel PanelKind.Settings
-                        |> set PanelField.SettingsFilter "reasoning effort"
+                        { state with
+                            interaction =
+                                { state.interaction with
+                                    terminal =
+                                        { terminal with
+                                            View = terminal.View.WithScroll(state.panel.Value.listViewKey key.slot, 1) } } }
 
                     let actions = ResizeArray<ClientAction>()
-                    let _, tree = frame 110 40 actions.Add state
-                    let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
-                    let list = find key tree
+                    let screen, tree = frame 110 24 actions.Add state
+                    let list = find key.terminalKey tree
 
                     match list.Element.Node with
                     | ListBox spec ->
-                        let index =
-                            spec.Items |> List.findIndex (fun row -> row.Contains "Reasoning effort")
+                        let view = UiPrepare.update state.interaction.terminal.View tree
+                        let offset = view.ListIndexAt(key.terminalKey, spec, 0)
+                        Expect.isGreaterThan offset 0 "the displayed list is scrolled"
 
+                        let indexOf label =
+                            spec.Items
+                            |> List.findIndex (fun row -> row.TrimStart().StartsWith(label, StringComparison.Ordinal))
+
+                        let index = indexOf "Reasoning effort"
                         let row = spec.Items[index]
                         let start, _ = Option.get spec.ValueColumns[index]
                         let previous = list.Bounds.X + 2 + TextWidth.measure (row.Substring(0, start))
                         let following = list.Bounds.X + 2 + TextWidth.measure row - 1
-                        let y = list.Bounds.Y + index
+                        let tools = PanelField.Session SettingField.Tools
+                        let instructions = PanelField.SettingsRow SettingsRowId.SessionInstructions
 
-                        for column, direction in [ previous, -1; previous + 2, 1; following, 1 ] do
+                        for label, index, column, expected in
+                            [ "Reasoning effort",
+                              index,
+                              previous,
+                              [ select field.key; ClientAction.StepSetting(field, -1) ]
+                              "Reasoning effort",
+                              index,
+                              previous + 2,
+                              [ select field.key; select field.key; ClientAction.OpenSettingChoice field ]
+                              "Reasoning effort",
+                              index,
+                              following,
+                              [ select field.key; ClientAction.StepSetting(field, 1) ]
+                              "Allowed tools",
+                              indexOf "Allowed tools",
+                              list.Bounds.X + 2,
+                              [ select tools.key; select tools.key; ClientAction.BrowseTools ]
+                              "Instructions", indexOf "Instructions", list.Bounds.X + 2, [ select instructions.key ] ] do
+                            let y = list.Bounds.Y + index - offset
+                            Expect.isTrue (list.Clip.Contains(column, y)) "the click falls inside the visible list"
+                            Expect.stringContains (screen.Split('\n')[y]) label "the clicked row is on screen"
                             actions.Clear()
-                            Expect.equal (clickAt column y tree state) key "the choice list owns the hit"
+                            Expect.equal (clickAt column y tree state) key.terminalKey "the Config list owns the hit"
 
-                            Expect.contains
+                            Expect.equal
                                 (actions |> Seq.collect actionsOnly |> List.ofSeq)
-                                (ClientAction.StepSetting(PanelField.Session SettingField.ReasoningEffort, direction))
-                                "the cell steps the selected choice"
+                                expected
+                                "the displayed hit zone dispatches exactly the expected actions"
                     | _ -> failtest "Settings renders the choice list"
 
                 testCase "Config detail choice arrows stay clickable at twenty columns"
@@ -1052,7 +1128,7 @@ let tests =
 
                     let edited =
                         listed
-                        |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit "reviewer"))
+                        |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
                         |> set (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
 
                     let confirmed =
@@ -1298,7 +1374,7 @@ let tests =
                     <| fun () ->
                         let edited =
                             profiles ()
-                            |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit "reviewer"))
+                            |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
                             |> set (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName)) "Unsaved"
 
                         let confirmation =
@@ -1334,7 +1410,8 @@ let tests =
 
                         Expect.isFalse
                             (ClientPanels.exists
-                                (fun panel -> panel.state = PanelState.ProfileDetail(ProfileDetail.Edit "reviewer"))
+                                (fun panel ->
+                                    panel.state = PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
                                 deleted)
                             "no active or covered editor can recreate the profile"
 
@@ -1418,9 +1495,10 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Capabilities(
                                     id,
-                                    { session_id = "root"
+                                    { session_id = Some "root"
                                       entries = (ClientState.conversation refreshing).capabilities.Value.entries
-                                      cursor = Some "more" }
+                                      cursor = Some "more"
+                                      inherited_tools = None }
                                 )
                             ))
                             filtering

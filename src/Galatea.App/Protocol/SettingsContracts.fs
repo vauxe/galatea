@@ -98,7 +98,8 @@ module SettingsOperation =
 
 [<WireContract("")>]
 type CapabilityQuery =
-    { session_id: string
+    { session_id: string option
+      profile: string option
       [<WireField("query=\"\"")>]
       query: string
       cursor: string option
@@ -131,7 +132,9 @@ module SettingsRequest =
             | SettingsRequest.Capabilities query ->
                 do! check (query.query.Length <= 256) "$.query is too long."
                 let! _ = RequestChecks.size "$.page_size" 30 100 (Some(int64 query.page_size))
-                do! check (not (RequestChecks.isBlank query.session_id)) "$.session_id must not be empty."
+                let! _ = traverseOption (RequestChecks.identity "$.session_id") query.session_id
+                let! _ = traverseOption (RequestChecks.profileName "$.profile") query.profile
+                do! check (query.session_id.IsNone || query.profile.IsNone) "$.profile is only available for drafts."
             | _ -> ()
 
             return request
@@ -175,7 +178,5 @@ type SettingsSnapshot =
       notices: string list option }
 
 module internal SettingsSnapshot =
-    let chatGptAuthPreset = "CHATGPT_AUTH_FILE"
-
     let noModelNotice =
         "No model is configured. Open /config to choose a provider and model."

@@ -24,6 +24,9 @@ module AgentDirectory =
             (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
             (Environment.GetEnvironmentVariable "GALATEA_HOME" |> Option.ofObj)
 
+    let defaultChatGptAuthPath () =
+        Path.Combine(defaultPath (), "chatgpt", "default.json")
+
     let internal installDefaults path =
         Directory.CreateDirectory(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
         |> ignore

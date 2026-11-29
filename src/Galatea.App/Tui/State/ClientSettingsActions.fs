@@ -70,7 +70,7 @@ module internal ClientSettingsActions =
                 match summary with
                 | Some msg ->
                     { next with
-                        feedback = ClientFeedback.progress msg next.feedback }
+                        feedback = ClientFeedback.confirm msg next.feedback }
                 | None -> next
 
             if directoryChanged || (effort = Some None && next.connected) then
@@ -108,7 +108,8 @@ module internal ClientSettingsActions =
             { operation = id
               target = next.active.target
               preferences = updated
-              origin = origin }
+              origin = origin
+              queuedBackdropDim = None }
 
         { next with
             preferencesPending = Some pending },
@@ -206,6 +207,16 @@ module internal ClientSettingsActions =
         | Some pending when pending.operation = operation ->
             let next = { state with preferencesPending = None }
 
+            let drainBackdropDim (next: ClientSnapshot) =
+                match pending.queuedBackdropDim with
+                | Some(value, scope) when value <> next.preferences.backdropDim ->
+                    savePreferences
+                        (PreferenceSaveOrigin.Config scope)
+                        { next.preferences with
+                            backdropDim = value }
+                        next
+                | _ -> next, []
+
             let updateOrigin transform =
                 ClientPanels.map (fun panel ->
                     if pending.origin = PreferenceSaveOrigin.Config(Some panel.scope) then
@@ -215,23 +226,26 @@ module internal ClientSettingsActions =
 
             match result with
             | Error reason ->
+                let next, queued = drainBackdropDim next
                 let next = updateOrigin (fun panel -> { panel with notice = Some reason }) next
 
                 { next with
                     feedback = localFeedbackFor pending.target ClientOperation.Preferences reason next },
-                []
+                queued
             | Ok() ->
                 let saved = pending.preferences
 
                 let notificationEdit = saved.notifications <> state.preferences.notifications
                 let companionEdit = saved.companion <> state.preferences.companion
                 let avatarEdit = saved.avatar <> state.preferences.avatar
+                let dimEdit = saved.backdropDim <> state.preferences.backdropDim
 
                 let configSave = pending.origin <> PreferenceSaveOrigin.Stage
 
                 let avatarRetry =
                     configSave
                     && not notificationEdit
+                    && not dimEdit
                     && saved.avatar.IsSome
                     && state.interaction.avatar.IsNone
 
@@ -247,10 +261,16 @@ module internal ClientSettingsActions =
                     | _ -> next.interaction.avatar
 
                 let summary =
-                    if companionEdit then "Companion settings saved."
-                    elif notificationEdit then "Notification preferences saved."
-                    elif saved.avatar.IsSome then "Avatar settings saved."
-                    else "Avatar disabled."
+                    if dimEdit then
+                        sprintf "Backdrop dim set to %d%%." saved.backdropDim
+                    elif companionEdit then
+                        "Companion settings saved."
+                    elif notificationEdit then
+                        "Notification preferences saved."
+                    elif saved.avatar.IsSome then
+                        "Avatar settings saved."
+                    else
+                        "Avatar disabled."
 
                 let next =
                     { next with
@@ -264,9 +284,25 @@ module internal ClientSettingsActions =
                         else
                             id)
 
-                { next with
-                    feedback = ClientFeedback.progress summary next.feedback },
-                [ if configSave && (avatarEdit || avatarRetry) then
+                let next =
+                    { next with
+                        feedback = ClientFeedback.confirm summary next.feedback }
+
+                let next, closed =
+                    match next.panel with
+                    | Some panel when
+                        panel.name = PanelKind.BackdropDim
+                        && pending.origin = PreferenceSaveOrigin.Config(Some panel.scope)
+                        ->
+                        closePanel next
+                    | _ -> next, []
+
+                let next, queued = drainBackdropDim next
+
+                next,
+                [ yield! closed
+                  yield! queued
+                  if configSave && (avatarEdit || avatarRetry) then
                       ClientEffect.ApplyAvatar saved.avatar
                   if not configSave && avatarEdit then
                       yield! saved.avatar |> Option.map ClientEffect.RefreshAvatarOptions |> Option.toList
@@ -281,255 +317,395 @@ module internal ClientSettingsActions =
         | true, value when value >= 0L -> sendControl (fun session -> ControlRequest.Budget(session, value)) state
         | _ -> reportValidation ClientOperation.Budget "Enter a nonnegative integer total token budget." state
 
-    let private setProvider name state =
-        let view = conversation state
-        let settings = state.panel |> Option.bind _.settings
-
-        let selection =
-            settings
-            |> Option.bind _.saved
-            |> Option.filter (fun saved -> saved.provider = name)
-            |> Option.map (fun saved -> saved.model, saved.reasoning_effort)
-            |> Option.orElseWith (fun () ->
-                SettingFields.suggestedModel settings name
-                |> Option.map (fun model -> model, None))
-            |> Option.orElseWith (fun () -> view.model |> Option.map (fun model -> model, None))
-
-        match view.session, selection with
-        | _, None -> reportValidation ClientOperation.Binding "Choose a model before switching providers." state
-        | None, Some(model, effort) ->
-            change
-                state.selected
-                (fun view ->
-                    (view
-                     |> ConversationState.providerChoice (BindingChoice.Explicit name)
-                     |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                     |> ConversationState.effortChoice (
-                         effort
-                         |> Option.map BindingChoice.Explicit
-                         |> Option.defaultValue (BindingChoice.Inherited None)
-                     )))
-                state,
-            []
-        | Some _, Some(model, effort) ->
-            let binding =
-                { BindingRequest.empty with
-                    provider = Some name
-                    model = Some model
-                    reasoning_effort = Some effort }
-
-            sendControl (fun session -> ControlRequest.Bind(session, binding)) state
-
-    let private actApplySessionField field (value: string) state =
-        match field with
-        | SettingField.Provider -> setProvider value state
-        | SettingField.Model when not (String.IsNullOrWhiteSpace value) ->
-            actSetBinding None (Some(value.Trim())) None state
-        | SettingField.Workdir -> actSetBinding (Some value) None None state
-        | SettingField.ReasoningEffort when String.IsNullOrWhiteSpace value -> actClearEffort state
-        | SettingField.ReasoningEffort -> actSetBinding None None (Some(value.Trim())) state
-        | _ -> state, []
-
     let applyPickedPath target value state =
         match target with
-        | PanelField.Session field -> actApplySessionField field value state
+        | PanelField.Session SettingField.Workdir -> actSetBinding (Some value) None None state
         | PanelField.Avatar AvatarSettingField.Model -> applyAvatarField AvatarSettingField.Model value state
         | _ -> state, []
 
-    let setSessionPermission mode state =
-        let current = permissionMode None state
+    let private settingsFor (state: ClientSnapshot) =
+        state.panel
+        |> Option.bind _.settings
+        |> Option.orElseWith (fun () -> state.coveredPanels |> List.tryHead |> Option.bind (fst >> _.settings))
+        |> Option.orElse state.conversationDefaults
 
-        let state =
-            if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
-                ClientConversations.change
-                    state.selected
-                    (fun view ->
-                        { view with
-                            previousPermissionMode =
-                                if current = SessionPermissionMode.Bypass then
-                                    None
-                                else
-                                    Some current })
-                    state
-            else
-                state
+    let private sessionPermission
+        (mode: SessionPermissionMode)
+        (saveDefault: SettingsSnapshot option)
+        (state: ClientSnapshot)
+        =
+        let current = permissionMode (settingsFor state) state
 
-        match (conversation state).session with
-        | None ->
-            let next =
-                change
-                    state.selected
-                    (fun view ->
-                        (view
-                         |> ConversationState.setup (
-                             { view.setup with
-                                 permissionMode = Some mode }
-                         )))
-                    state
-
-            { next with
-                feedback = ClientFeedback.permissionMode mode next.feedback },
-            []
-        | Some _ when
-            selectedSession state
-            |> Option.exists (fun session -> session.state = SessionRunState.Closed)
-            ->
-            state, []
-        | Some _ ->
-            sendControl
-                (fun session ->
-                    ControlRequest.Bind(
-                        session,
-                        { BindingRequest.empty with
-                            permission_mode = Some mode }
-                    ))
-                state
-
-    let actStepSetting field delta (state: ClientSnapshot) =
-        let settings = state.panel |> Option.bind _.settings
-
-        let choices =
-            match field with
-            | PanelField.Session SettingField.Model ->
-                (conversation state).provider
-                |> Option.map (SettingFields.providerModels settings)
-                |> Option.defaultWith (fun () -> SettingFields.choices settings field)
-            | _ -> SettingFields.choices settings field
-
-        match field with
-        | PanelField.Session name ->
-            let view = conversation state
-
-            let current =
-                match name with
-                | SettingField.Provider -> defaultArg view.provider ""
-                | SettingField.Model -> defaultArg view.model ""
-                | SettingField.ReasoningEffort -> defaultArg view.effort ""
-                | _ -> ""
-
-            match cycleChoice choices current delta with
-            | Some value when value <> current && (name <> SettingField.Model || value <> "") ->
-                actApplySessionField name value state
-            | _ -> state, []
-        | PanelField.SettingsRow SettingsRowId.SessionRawPrompt when (conversation state).session.IsNone ->
-            let setup = (conversation state).setup
-
-            let choices, current =
-                if setup.profile.IsSome then
-                    [ None; Some true; Some false ], setup.rawPrompt
-                else
-                    [ Some false; Some true ], Some(defaultArg setup.rawPrompt false)
-
-            match cycleChoice choices current delta with
-            | Some value ->
-                change
-                    state.selected
-                    (fun view -> (view |> ConversationState.setup ({ view.setup with rawPrompt = value })))
-                    state,
-                []
-            | None -> state, []
-        | PanelField.SettingsRow SettingsRowId.SessionPermissionMode ->
-            let current = permissionMode settings state
-
-            match cycleChoice DetailForms.modes current delta with
-            | Some mode -> setSessionPermission mode state
-            | None -> state, []
-        | PanelField.SettingsRow SettingsRowId.GlobalPermissionMode ->
-            match settings with
-            | Some snapshot when not (savingDefaults state) ->
+        let section =
+            saveDefault
+            |> Option.map (fun snapshot ->
                 let permissions =
                     defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
 
-                let current = defaultArg permissions.mode "auto"
-
-                match cycleChoice (DetailForms.modes |> List.map _.key) current delta with
-                | Some mode ->
-                    querySettings
-                        RequestContext.Default
-                        (SettingsRequest.Update(
-                            snapshot.version,
-                            [ ConfigurationSection.Permissions(Some { permissions with mode = Some mode }) ]
-                        ))
-                        state
-                | None -> state, []
-            | _ -> state, []
-        | PanelField.Notifications when state.preferencesPending.IsNone ->
-            let current = state.preferences.notifications
-
-            match cycleChoice NotificationSetting.choices current delta with
-            | Some mode when mode <> current ->
-                saveConfigPreferences
-                    { state.preferences with
-                        notifications = mode }
-                    state
-            | _ -> state, []
-        | PanelField.Companion field when
-            state.preferencesPending.IsNone
-            && state.preferences.avatar.IsNone
-            && (field = CompanionSettingField.Character
-                || state.preferences.companion.Mode <> CompanionMode.Off)
-            ->
-            let current = state.preferences.companion
-
-            let updated =
-                match field with
-                | CompanionSettingField.Character ->
-                    let choices =
-                        CompanionMode.Auto
-                        :: ((state.companionPacks |> List.sort |> List.map CompanionMode.Character)
-                            @ [ CompanionMode.Off ])
-
-                    cycleChoice choices current.Mode delta
-                    |> Option.map (fun mode -> { current with Mode = mode })
-                | CompanionSettingField.Display ->
-                    cycleChoice CellDisplay.Ordered current.Display delta
-                    |> Option.map (fun display -> { current with Display = display })
-                | CompanionSettingField.Color ->
-                    cycleChoice StageColor.Ordered current.Color delta
-                    |> Option.map (fun color -> { current with Color = color })
-                | CompanionSettingField.Emotes ->
+                snapshot.version,
+                ConfigurationSection.Permissions(
                     Some
-                        { current with
-                            Emotes = not current.Emotes }
+                        { permissions with
+                            mode = Some mode.key }
+                ))
 
-            match updated with
-            | Some companion when companion <> current ->
-                saveConfigPreferences
-                    { state.preferences with
-                        companion = companion }
+        match selectedSession state with
+        | Some session when session.state = SessionRunState.Closed -> state, []
+        | Some session when
+            mode = SessionPermissionMode.Plan
+            && current <> SessionPermissionMode.Plan
+            && (session.stepping || session.state = SessionRunState.Waiting)
+            ->
+            reportValidation ClientOperation.Binding "Stop the current turn before entering Plan mode." state
+        | _ ->
+            let remember (view: ConversationState) =
+                if mode = SessionPermissionMode.Plan && current <> SessionPermissionMode.Plan then
+                    { view with
+                        previousPermissionMode =
+                            if current = SessionPermissionMode.Bypass then
+                                None
+                            else
+                                Some current }
+                else
+                    view
+
+            match (conversation state).session with
+            | None ->
+                let next =
+                    change
+                        state.selected
+                        (fun view ->
+                            remember view
+                            |> ConversationState.setup
+                                { view.setup with
+                                    permissionMode = Some mode })
+                        state
+
+                let next =
+                    { next with
+                        feedback = ClientFeedback.permissionMode mode next.feedback }
+
+                match section with
+                | Some(version, section) -> saveChatDefault state.selected true version section next
+                | None -> next, []
+            | Some session ->
+                let binding =
+                    { BindingRequest.empty with
+                        permission_mode = Some mode }
+
+                let control = ControlRequest.Bind(session, binding)
+
+                let next, effects =
+                    match section with
+                    | Some(version, section) ->
+                        let id, next = requestId (resolveLocal ClientOperation.Binding state)
+
+                        sendRequest
+                            (RequestContext.SaveDefaultAfterBind(version, section))
+                            (Request.Control(id, control))
+                            next
+                    | None -> sendControlRequest control state
+
+                if effects.IsEmpty then
+                    next, effects
+                else
+                    change state.selected remember next, effects
+
+    let setSessionPermission mode state = sessionPermission mode None state
+
+    let settingChoices field (state: ClientSnapshot) =
+        let companion = state.preferences.companion
+        let setup = (conversation state).setup
+        let settings = settingsFor state
+
+        let options current wrap values =
+            Some(wrap current, List.map wrap values)
+
+        match field with
+        | PanelField.Session SettingField.ReasoningEffort ->
+            let current = defaultArg (conversation state).effort ""
+            let choices = "" :: SettingFields.reasoningChoices settings
+
+            let choices =
+                if List.contains current choices then
+                    choices
+                else
+                    choices @ [ current ]
+
+            options current ChoiceValue.Effort choices
+        | PanelField.SettingsRow SettingsRowId.SessionRawPrompt when (conversation state).session.IsNone ->
+            if setup.profile.IsSome then
+                options setup.rawPrompt ChoiceValue.RawPrompt [ None; Some true; Some false ]
+            else
+                options (Some(defaultArg setup.rawPrompt false)) ChoiceValue.RawPrompt [ Some false; Some true ]
+        | PanelField.SettingsRow SettingsRowId.SessionPermissionMode ->
+            options (permissionMode settings state) ChoiceValue.Permission DetailForms.modes
+        | PanelField.SettingsRow SettingsRowId.AllowUnsandboxed ->
+            settings
+            |> Option.bind (fun snapshot ->
+                let current =
+                    snapshot.config.permissions
+                    |> Option.bind _.allow_unsandboxed
+                    |> Option.defaultValue true
+
+                options current ChoiceValue.AllowUnsandboxed [ false; true ])
+        | PanelField.Notifications ->
+            options
+                state.preferences.notifications
+                ChoiceValue.Notifications
+                [ NotificationMode.Desktop; NotificationMode.Bell; NotificationMode.Off ]
+        | PanelField.Avatar field ->
+            state.preferences.avatar
+            |> Option.bind (fun avatar ->
+                match field with
+                | AvatarSettingField.Display -> options avatar.Display ChoiceValue.AvatarDisplay AvatarOptions.displays
+                | AvatarSettingField.Color -> options avatar.Color ChoiceValue.Color StageColor.Ordered
+                | AvatarSettingField.Model -> None)
+        | PanelField.Companion field when state.preferences.avatar.IsNone ->
+            match field with
+            | CompanionSettingField.Character ->
+                let installed =
+                    state.companionPacks |> List.sort |> List.map CompanionMode.Character
+
+                let installed =
+                    if List.contains companion.Mode installed then
+                        installed
+                    else
+                        match companion.Mode with
+                        | CompanionMode.Character _ -> installed @ [ companion.Mode ]
+                        | _ -> installed
+
+                options
+                    companion.Mode
+                    ChoiceValue.CompanionMode
+                    (CompanionMode.Auto :: installed @ [ CompanionMode.Off ])
+            | _ when companion.Mode = CompanionMode.Off -> None
+            | CompanionSettingField.Display ->
+                options companion.Display ChoiceValue.CompanionDisplay CellDisplay.Ordered
+            | CompanionSettingField.Color -> options companion.Color ChoiceValue.Color StageColor.Ordered
+            | CompanionSettingField.Emotes -> options companion.Emotes ChoiceValue.CompanionEmotes [ false; true ]
+        | _ -> None
+
+    let private applyChoice field value saveDefault (state: ClientSnapshot) =
+        let save updated =
+            if state.preferencesPending.IsSome || updated = state.preferences then
+                state, []
+            else
+                saveConfigPreferences updated state
+
+        let saveCompanion update =
+            save
+                { state.preferences with
+                    companion = update state.preferences.companion }
+
+        match field, value with
+        | PanelField.Session SettingField.ReasoningEffort, ChoiceValue.Effort value ->
+            if value = "" then
+                actClearEffort state
+            else
+                actSetBinding None None (Some value) state
+        | PanelField.SettingsRow SettingsRowId.SessionRawPrompt, ChoiceValue.RawPrompt value ->
+            change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
+            []
+        | PanelField.SettingsRow SettingsRowId.SessionPermissionMode, ChoiceValue.Permission mode ->
+            match saveDefault, settingsFor state with
+            | true, None -> reportValidation ClientOperation.Binding "Load configuration before saving a default." state
+            | true, Some snapshot -> sessionPermission mode (Some snapshot) state
+            | false, _ -> setSessionPermission mode state
+        | PanelField.SettingsRow SettingsRowId.AllowUnsandboxed, ChoiceValue.AllowUnsandboxed enabled ->
+            match settingsFor state with
+            | Some snapshot ->
+                let permissions =
+                    defaultArg snapshot.config.permissions ConfigForms.emptyPermissions
+
+                let section =
+                    ConfigurationSection.Permissions(
+                        Some
+                            { permissions with
+                                allow_unsandboxed = Some enabled }
+                    )
+
+                saveChatDefault state.selected false snapshot.version section state
+            | None -> state, []
+        | PanelField.Notifications, ChoiceValue.Notifications mode ->
+            save
+                { state.preferences with
+                    notifications = mode }
+        | PanelField.Avatar AvatarSettingField.Display, ChoiceValue.AvatarDisplay value ->
+            save
+                { state.preferences with
+                    avatar =
+                        state.preferences.avatar
+                        |> Option.map (fun avatar -> { avatar with Display = value }) }
+        | PanelField.Avatar AvatarSettingField.Color, ChoiceValue.Color value ->
+            save
+                { state.preferences with
+                    avatar =
+                        state.preferences.avatar
+                        |> Option.map (fun avatar -> { avatar with Color = value }) }
+        | PanelField.Companion CompanionSettingField.Character, ChoiceValue.CompanionMode mode ->
+            saveCompanion (fun companion -> { companion with Mode = mode })
+        | PanelField.Companion CompanionSettingField.Display, ChoiceValue.CompanionDisplay value ->
+            saveCompanion (fun companion -> { companion with Display = value })
+        | PanelField.Companion CompanionSettingField.Color, ChoiceValue.Color value ->
+            saveCompanion (fun companion -> { companion with Color = value })
+        | PanelField.Companion CompanionSettingField.Emotes, ChoiceValue.CompanionEmotes value ->
+            saveCompanion (fun companion -> { companion with Emotes = value })
+        | _ -> state, []
+
+    let private saveBackdropDim value (state: ClientSnapshot) =
+        let closeEditor state =
+            if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.BackdropDim) then
+                closePanel state
+            else
+                state, []
+
+        match state.preferencesPending with
+        | Some pending ->
+            let next, effects = closeEditor state
+
+            let queued =
+                if value = pending.preferences.backdropDim then
+                    None
+                else
+                    Some(value, next.panel |> Option.map _.scope)
+
+            { next with
+                preferencesPending =
+                    Some
+                        { pending with
+                            queuedBackdropDim = queued } },
+            effects
+        | None when value = state.preferences.backdropDim -> closeEditor state
+        | None ->
+            saveConfigPreferences
+                { state.preferences with
+                    backdropDim = value }
+                state
+
+    let submitBackdropDim (state: ClientSnapshot) =
+        match state.panel with
+        | Some { state = PanelState.BackdropDim } as panel ->
+            match Int32.TryParse(ClientEditors.pageText panel.Value PanelField.BackdropDim "") with
+            | true, value when ClientPreferences.validBackdropDim value -> saveBackdropDim value state
+            | _ ->
+                ClientPanels.update
+                    (fun panel ->
+                        { panel with
+                            notice = Some ClientPreferences.backdropDimError })
+                    state,
+                []
+        | _ -> state, []
+
+    let actStepSetting field delta (state: ClientSnapshot) =
+        if field = PanelField.BackdropDim then
+            let current = backdropDim state
+            let updated = Math.Clamp(current + 5 * delta, 0, 100)
+
+            if updated = current then
+                state, []
+            else
+                saveBackdropDim updated state
+        else
+            match settingChoices field state with
+            | Some(current, values) ->
+                match cycleChoice values current delta with
+                | Some value when value <> current -> applyChoice field value false state
+                | _ -> state, []
+            | None -> state, []
+
+    let openSettingChoice field (state: ClientSnapshot) =
+        match state.panel with
+        | Some { state = PanelState.Settings _ } when field = PanelField.BackdropDim ->
+            let text = string<int> (backdropDim state)
+
+            ClientPanels.openPanel PanelState.BackdropDim state
+            |> ClientPanels.update (fun panel ->
+                { panel with
+                    editors = panel.editors.Add(field, Galatea.Terminal.TextEditor text) }),
+            []
+        | Some { state = PanelState.Settings _ } ->
+            match settingChoices field state with
+            | Some(current, _) ->
+                let saveDefault =
+                    match field with
+                    | PanelField.SettingsRow SettingsRowId.SessionPermissionMode -> Some false
+                    | _ -> None
+
+                let key =
+                    { panel = PanelKind.ChoicePicker
+                      slot = PanelListSlot.Main }
+
+                ClientPanels.openPanel
+                    (PanelState.ChoicePicker
+                        { field = field
+                          saveDefault = saveDefault })
                     state
-            | _ -> state, []
-        | PanelField.Avatar name ->
-            let current = AvatarSettingFields.rawValue name state.preferences.avatar
-            let avatarChoices = AvatarSettingFields.choices name
+                |> ClientPanels.update (PanelInteraction.update (PanelAction.SelectList(key, current.key))),
+                []
+            | None -> state, []
+        | _ -> state, []
 
-            match cycleChoice avatarChoices current delta with
-            | Some value when value <> current -> applyAvatarField name value state
-            | _ -> state, []
+    let actChoicePicker action (state: ClientSnapshot) =
+        match state.panel with
+        | Some { state = PanelState.ChoicePicker picker } ->
+            match action with
+            | ChoicePickerAction.ToggleDefault ->
+                ClientPanels.update
+                    (fun panel ->
+                        { panel with
+                            state =
+                                PanelState.ChoicePicker
+                                    { picker with
+                                        saveDefault = Option.map not picker.saveDefault } })
+                    state,
+                []
+            | ChoicePickerAction.Confirm value ->
+                match settingChoices picker.field state with
+                | Some(current, values) when List.contains value values ->
+                    let saveDefault = defaultArg picker.saveDefault false
+
+                    let view = conversation state
+
+                    let pinPermission =
+                        picker.field = PanelField.SettingsRow SettingsRowId.SessionPermissionMode
+                        && view.session.IsNone
+                        && view.setup.permissionMode.IsNone
+
+                    if value = current && not saveDefault && not pinPermission then
+                        closePanel state
+                    else
+                        let next, effects = applyChoice picker.field value saveDefault state
+
+                        if
+                            effects.IsEmpty
+                            && (obj.ReferenceEquals(next, state)
+                                || next.feedback.conditions <> state.feedback.conditions)
+                        then
+                            next, effects
+                        else
+                            let closed, cleanup = closePanel next
+                            closed, effects @ cleanup
+                | _ -> state, []
         | _ -> state, []
 
     let actModelPicker action (state: ClientSnapshot) =
         match state.panel with
-        | Some({ state = PanelState.ModelPicker(destination, settings, selection, customProvider) } as panel) ->
+        | Some({ state = PanelState.ModelPicker(settings, selection, customProvider, alsoSaveDefault) } as panel) ->
             let activeModel, activeEffort = modelPickerBinding panel state
             let activeProvider = modelPickerProvider panel state
             let effort = selection |> Option.defaultValue (defaultArg activeEffort "")
             let optional value = if value = "" then None else Some value
 
-            let apply destination (provider: string option) (model: string) =
+            let apply (provider: string option) (model: string) =
                 let model = model.Trim()
                 let view = conversation state
                 let snapshot = modelPickerSettings panel state
 
-                let saveDefault = destination <> ModelPickerDestination.SessionOnly
-                let applyChat = destination <> ModelPickerDestination.DefaultOnly
-
                 if model = "" then
                     reportValidation ClientOperation.Binding "Enter a model ID." state
-                elif saveDefault && (snapshot.IsNone || provider.IsNone) then
+                elif alsoSaveDefault && (snapshot.IsNone || provider.IsNone) then
                     reportValidation ClientOperation.Binding "Load configuration and choose a provider first." state
-                elif destination = ModelPickerDestination.DefaultOnly && savingDefaults state then
-                    reportValidation ClientOperation.Binding "A default settings save is already pending." state
                 else
                     let replacement =
                         snapshot
@@ -553,48 +729,53 @@ module internal ClientSettingsActions =
                             None
 
                     let next, effects =
-                        if not applyChat then
-                            state, []
-                        else
-                            match view.session with
-                            | Some session ->
-                                let binding =
-                                    { BindingRequest.empty with
-                                        provider = if provider <> activeProvider then provider else None
-                                        model = Some model
-                                        reasoning_effort = changedEffort }
+                        match view.session with
+                        | Some session ->
+                            let binding =
+                                { BindingRequest.empty with
+                                    provider = if provider <> activeProvider then provider else None
+                                    model = Some model
+                                    reasoning_effort = changedEffort }
 
-                                let id, next = requestId state
+                            let id, next = requestId state
 
-                                let context =
-                                    if saveDefault then
-                                        RequestContext.ModelPickerBind(snapshot.Value.version, replacement)
-                                    else
-                                        RequestContext.Default
+                            let context =
+                                if alsoSaveDefault then
+                                    RequestContext.SaveDefaultAfterBind(
+                                        snapshot.Value.version,
+                                        ConfigurationSection.Model(Some replacement)
+                                    )
+                                else
+                                    RequestContext.Default
 
-                                sendRequest context (Request.Control(id, ControlRequest.Bind(session, binding))) next
-                            | None ->
-                                change
-                                    state.selected
-                                    (fun view ->
-                                        (view
-                                         |> ConversationState.providerChoice (view.providerChoice.choose provider)
-                                         |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                                         |> ConversationState.effortChoice (
-                                             match changedEffort with
-                                             | Some(Some value) -> BindingChoice.Explicit value
-                                             | Some None -> BindingChoice.Inherited None
-                                             | None -> view.effortChoice
-                                         )))
-                                    state,
-                                []
+                            sendRequest context (Request.Control(id, ControlRequest.Bind(session, binding))) next
+                        | None ->
+                            change
+                                state.selected
+                                (fun view ->
+                                    (view
+                                     |> ConversationState.providerChoice (view.providerChoice.choose provider)
+                                     |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                                     |> ConversationState.effortChoice (
+                                         match changedEffort with
+                                         | Some(Some value) -> BindingChoice.Explicit value
+                                         | Some None -> BindingChoice.Inherited None
+                                         | None -> view.effortChoice
+                                     )))
+                                state,
+                            []
 
-                    if applyChat && view.session.IsSome && effects.IsEmpty then
+                    if view.session.IsSome && effects.IsEmpty then
                         next, effects
                     else
                         let next, saves =
-                            if saveDefault && (not applyChat || view.session.IsNone) then
-                                savePickedDefault state.selected applyChat snapshot.Value.version replacement next
+                            if alsoSaveDefault && view.session.IsNone then
+                                saveChatDefault
+                                    state.selected
+                                    true
+                                    snapshot.Value.version
+                                    (ConfigurationSection.Model(Some replacement))
+                                    next
                             else
                                 next, []
 
@@ -610,7 +791,7 @@ module internal ClientSettingsActions =
                     ClientPanels.update
                         (fun panel ->
                             { panel with
-                                state = PanelState.ModelPicker(destination, settings, Some value, customProvider) })
+                                state = PanelState.ModelPicker(settings, Some value, customProvider, alsoSaveDefault) })
                         state,
                     []
                 | None -> state, []
@@ -625,7 +806,7 @@ module internal ClientSettingsActions =
                     ClientPanels.update
                         (fun panel ->
                             { panel with
-                                state = PanelState.ModelPicker(destination, settings, selection, provider) })
+                                state = PanelState.ModelPicker(settings, selection, provider, alsoSaveDefault) })
                         state
 
                 ClientPanelUpdate.update
@@ -633,29 +814,78 @@ module internal ClientSettingsActions =
                     (PanelAction.SetField(PanelField.CustomModel, Galatea.Terminal.TextEditor value))
                     next,
                 []
-            | ModelPickerAction.ApplyProvider(provider, model) -> apply destination provider model
-            | ModelPickerAction.ApplySessionOnly(provider, model) when destination = ModelPickerDestination.Interactive ->
-                apply ModelPickerDestination.SessionOnly provider model
-            | ModelPickerAction.ApplySessionOnly _ -> state, []
+            | ModelPickerAction.ApplyProvider(provider, model) -> apply provider model
+            | ModelPickerAction.ToggleDefault ->
+                ClientPanels.update
+                    (fun panel ->
+                        { panel with
+                            state = PanelState.ModelPicker(settings, selection, customProvider, not alsoSaveDefault) })
+                    state,
+                []
         | _ -> state, []
+
+    let private toggle tool current =
+        if List.contains tool current then
+            List.filter ((<>) tool) current
+        else
+            current @ [ tool ]
+
+    let private editDraftTools tools (state: ClientSnapshot) =
+        let view = conversation state
+        let setup = { view.setup with tools = Some tools }
+
+        match SessionSetup.validateDetails setup.instructions setup.profile setup.tools with
+        | Ok() -> change state.selected (ConversationState.setup setup) state, []
+        | Error reason -> validationFailed (ClientOperation.Settings SettingsOperation.Capabilities) reason state
 
     let actToggleTool tool (state: ClientSnapshot) =
-        match selectedSession state with
-        | Some session when session.state <> SessionRunState.Closed ->
-            let current = allowedTools session state
+        let view = conversation state
 
-            let tools =
-                if List.contains tool current then
-                    List.filter ((<>) tool) current
-                else
-                    current @ [ tool ]
+        if
+            not (
+                state.connected
+                && (state.panel
+                    |> Option.exists (fun panel -> panel.name = PanelKind.Tools && panel.owner = state.selected))
+                && (view.capabilities
+                    |> Option.exists (fun page ->
+                        (page.status = CapabilityStatus.Ready || page.status = CapabilityStatus.Loading)
+                        && List.exists (fun (entry: CapabilityEntry) -> entry.name = tool) page.entries))
+            )
+        then
+            state, []
+        else
+            match view.session with
+            | Some id ->
+                match state.sessions.TryFind id with
+                | Some session when session.state <> SessionRunState.Closed ->
+                    let tools = toggle tool (allowedTools session state)
 
-            sendControl
-                (fun session ->
-                    ControlRequest.Bind(
-                        session,
-                        { BindingRequest.empty with
-                            tools = Some tools }
-                    ))
-                state
-        | _ -> state, []
+                    sendControl
+                        (fun session ->
+                            ControlRequest.Bind(
+                                session,
+                                { BindingRequest.empty with
+                                    tools = Some tools }
+                            ))
+                        state
+                | _ -> state, []
+            | None ->
+                match draftToolSelection view with
+                | Some tools -> editDraftTools (toggle tool tools) state
+                | None -> state, []
+
+    let actStartEmptyDraftTools (state: ClientSnapshot) =
+        let view = conversation state
+
+        if
+            state.connected
+            && (state.panel
+                |> Option.exists (fun panel -> panel.name = PanelKind.Tools && panel.owner = state.selected))
+            && view.session.IsNone
+            && view.setup.tools.IsNone
+            && (view.capabilities
+                |> Option.exists (fun page -> page.baseline = DraftToolBaseline.TooLarge))
+        then
+            editDraftTools [] state
+        else
+            state, []

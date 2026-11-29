@@ -85,11 +85,24 @@ type RequestSource =
     | RecordText of record: RecordId * entry: string * field: RecordField
 
 [<RequireQualifiedAccess>]
+type DefaultSaveSection =
+    | Model
+    | Permissions
+
+module DefaultSaveSection =
+    let ofConfiguration =
+        function
+        | ConfigurationSection.Model _ -> Some DefaultSaveSection.Model
+        | ConfigurationSection.Permissions _ -> Some DefaultSaveSection.Permissions
+        | _ -> None
+
+[<RequireQualifiedAccess>]
 type FeedbackOwner =
     | Connection
     | Server of session: string option
     | StartupNotice of instance: string * index: int
     | Global of action: ClientOperation
+    | ChatDefaultSave of DefaultSaveSection
     | Local of target: string * action: ClientOperation
     | Message of target: string * id: string
     | Request of target: string * operation: ClientOperation * source: RequestSource
@@ -104,7 +117,8 @@ type ClientCondition =
 
 [<RequireQualifiedAccess>]
 type NoticeSeverity =
-    | Confirmation
+    | InProgress
+    | Confirmation of int64
     | Attention
 
 type ClientProgress =
@@ -174,7 +188,7 @@ module ClientFeedback =
                 Some
                     { text = text
                       details = true
-                      severity = NoticeSeverity.Confirmation } }
+                      severity = NoticeSeverity.InProgress } }
 
     let attention text feedback =
         { feedback with
@@ -184,13 +198,39 @@ module ClientFeedback =
                       details = true
                       severity = NoticeSeverity.Attention } }
 
-    let permissionMode (mode: SessionPermissionMode) feedback =
+    let private confirmation details text feedback =
+        let id = feedback.sequence + 1L
+
         { feedback with
+            sequence = id
             progress =
                 Some
-                    { text = sprintf "Permission mode: %s." mode.key
-                      details = false
-                      severity = NoticeSeverity.Confirmation } }
+                    { text = text
+                      details = details
+                      severity = NoticeSeverity.Confirmation id } }
+
+    let confirm text feedback = confirmation true text feedback
+
+    let permissionMode (mode: SessionPermissionMode) feedback =
+        confirmation false (sprintf "Permission mode: %s." mode.key) feedback
+
+    let confirmationId feedback =
+        feedback.progress
+        |> Option.bind (fun progress ->
+            match progress.severity with
+            | NoticeSeverity.Confirmation id -> Some id
+            | _ -> None)
+
+    let expire id feedback =
+        if confirmationId feedback = Some id then
+            { feedback with progress = None }
+        else
+            feedback
+
+    let clearConfirmation feedback =
+        match confirmationId feedback with
+        | Some id -> expire id feedback
+        | None -> feedback
 
     let dismiss feedback =
         match feedback.current with

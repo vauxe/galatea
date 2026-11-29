@@ -546,6 +546,24 @@ module FrameOutput =
                         column <- x + cell.Width
                         row <- y
 
+        let showCursor x y =
+            let x, y = max 0 (min (width - 1) x), max 0 (min (height - 1) y)
+
+            let foreground =
+                if width > 0 && height > 0 then
+                    rawNext[y * width + x].Style.Foreground
+                else
+                    Default
+
+            appendStyle
+                options
+                output
+                { Style.Default with
+                    Foreground = foreground }
+
+            appendMove output x y
+            output.Append(escape).Append("[?25h") |> ignore
+
         if not hasBody && hasBefore && previousCursor = next.Cursor then
             ""
         elif not hasBody then
@@ -553,10 +571,8 @@ module FrameOutput =
                 output.Append(escape).Append("[?2026h") |> ignore
 
             match next.Cursor with
-            | ValueSome(struct (x, y)) ->
-                appendMove output (max 0 (min (width - 1) x)) (max 0 (min (height - 1) y))
-                output.Append(escape).Append("[?25h") |> ignore
-            | ValueNone -> output.Append(escape).Append("[?25l") |> ignore
+            | ValueSome(struct (x, y)) -> showCursor x y
+            | ValueNone -> output.Append(escape).Append("[0m").Append(escape).Append("[?25l") |> ignore
 
             if options.SynchronizedOutput then
                 output.Append(escape).Append("[?2026l") |> ignore
@@ -566,13 +582,10 @@ module FrameOutput =
             if link <> "" then
                 appendLink output ""
 
-            if styled && style <> Style.Default then
-                output.Append(escape).Append("[0m") |> ignore
-
             match next.Cursor with
-            | ValueSome(struct (x, y)) ->
-                appendMove output (max 0 (min (width - 1) x)) (max 0 (min (height - 1) y))
-                output.Append(escape).Append("[?25h") |> ignore
+            | ValueSome(struct (x, y)) -> showCursor x y
+            | ValueNone when (styled && style <> Style.Default) || previousCursor.IsSome ->
+                output.Append(escape).Append("[0m") |> ignore
             | ValueNone -> ()
 
             if syncOpen then

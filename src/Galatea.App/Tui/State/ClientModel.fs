@@ -105,42 +105,70 @@ module ItemInspectionState =
           selectedPartIndex = None }
 
 [<RequireQualifiedAccess>]
-type ModelPickerDestination =
-    | Interactive
-    | SessionOnly
-    | DefaultOnly
-
-[<RequireQualifiedAccess>]
 type ExternalEditTarget =
     | Composer of EditorKey
     | Panel of scope: PanelId * field: PanelField
 
 [<RequireQualifiedAccess>]
 type ModelPickerAction =
-    | ApplySessionOnly of provider: string option * model: string
+    | ToggleDefault
     | StepEffort of int
     | EditCustom of provider: string option
     | ApplyProvider of provider: string option * model: string
 
 [<RequireQualifiedAccess>]
-type SettingsCollection =
-    | Providers
-    | Mcp
-    | Hooks of HookGroup
+type ChoiceValue =
+    | Effort of string
+    | Permission of SessionPermissionMode
+    | RawPrompt of bool option
+    | Notifications of NotificationMode
+    | AvatarDisplay of Galatea.Avatar.AvatarDisplay
+    | Color of Galatea.Avatar.StageColor
+    | CompanionMode of Galatea.Avatar.CompanionMode
+    | CompanionDisplay of Galatea.Avatar.CellDisplay
+    | CompanionEmotes of bool
+    | AllowUnsandboxed of bool
+
+    member this.key =
+        match this with
+        | ChoiceValue.Effort value -> value
+        | ChoiceValue.Permission value -> value.key
+        | ChoiceValue.RawPrompt None -> "profile"
+        | ChoiceValue.RawPrompt(Some value)
+        | ChoiceValue.CompanionEmotes value
+        | ChoiceValue.AllowUnsandboxed value -> if value then "on" else "off"
+        | ChoiceValue.Notifications value -> value.key
+        | ChoiceValue.AvatarDisplay value -> Galatea.Avatar.AvatarOptions.displayKey value
+        | ChoiceValue.Color value -> value.Key
+        | ChoiceValue.CompanionMode value ->
+            match value with
+            | Galatea.Avatar.CompanionMode.Auto -> "auto"
+            | Galatea.Avatar.CompanionMode.Character id -> "character:" + id
+            | Galatea.Avatar.CompanionMode.Off -> "off"
+        | ChoiceValue.CompanionDisplay value -> value.Key
+
+type ChoicePickerState =
+    { field: PanelField
+      saveDefault: bool option }
+
+[<RequireQualifiedAccess>]
+type ChoicePickerAction =
+    | ToggleDefault
+    | Confirm of ChoiceValue
 
 [<RequireQualifiedAccess>]
 type SettingsDetail =
     | Collection of SettingsCollection
     | Provider of original: string option
+    | AddProvider of ProviderPreset
     | Mount of index: int option
     | Hook of group: HookGroup * index: int option
     | Model of classifier: bool
     | TokenBudget
-    | Rules of RuleGroup
+    | Rules
     | Shell
     | SessionProfile of names: string list
     | Instructions
-    | SessionTools
 
 [<RequireQualifiedAccess>]
 type DetailAction =
@@ -169,7 +197,7 @@ type DetailAction =
 type ProfileDetail =
     | New
     | Loading of name: string
-    | Edit of name: string
+    | Edit of name: string * savedPermissionMode: SessionPermissionMode option
     | ConfirmDelete of name: string
 
 type ChannelReturn =
@@ -232,13 +260,15 @@ type ChannelAction =
 
 [<RequireQualifiedAccess>]
 type PanelState =
-    | QuickSetup of SettingsSnapshot option * dialect: Galatea.App.Common.ProviderKind
+    | QuickSetup of SettingsSnapshot option * preset: ProviderPreset
     | Settings of SettingsSnapshot option
     | ModelPicker of
-        destination: ModelPickerDestination *
         settings: SettingsSnapshot option *
         effort: string option *
-        customProvider: string option
+        customProvider: string option *
+        saveDefault: bool
+    | ChoicePicker of ChoicePickerState
+    | BackdropDim
     | SettingsDetail of SettingsDetail * SettingsSnapshot option
     | Profiles of string list
     | Channels of ChannelBrowser
@@ -274,6 +304,8 @@ type PanelState =
         | PanelState.ChannelDetail _ -> PanelKind.ChannelDetail
         | PanelState.ProfileDetail _ -> PanelKind.ProfileDetail
         | PanelState.ModelPicker _ -> PanelKind.ModelPicker
+        | PanelState.ChoicePicker _ -> PanelKind.ChoicePicker
+        | PanelState.BackdropDim -> PanelKind.BackdropDim
         | PanelState.PathPicker _ -> PanelKind.PathPicker
         | PanelState.Reference _ -> PanelKind.Reference
         | PanelState.Search _ -> PanelKind.Search
@@ -297,16 +329,18 @@ type PanelState =
 module PanelState =
     let tryCreate =
         function
-        | PanelKind.QuickSetup -> Some(PanelState.QuickSetup(None, Galatea.App.Common.ProviderKind.Anthropic))
+        | PanelKind.QuickSetup -> Some(PanelState.QuickSetup(None, Galatea.App.Common.ProviderPresets.anthropic))
         | PanelKind.Settings -> Some(PanelState.Settings None)
         | PanelKind.Profiles -> Some(PanelState.Profiles [])
         | PanelKind.Channels -> Some(PanelState.Channels { ids = []; next = None })
         | PanelKind.Btw
         | PanelKind.ChannelDetail
         | PanelKind.SettingsDetail
+        | PanelKind.ChoicePicker
+        | PanelKind.BackdropDim
         | PanelKind.ProfileDetail
         | PanelKind.PathPicker -> None
-        | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(ModelPickerDestination.Interactive, None, None, None))
+        | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(None, None, None, true))
         | PanelKind.Reference -> Some(PanelState.Reference None)
         | PanelKind.Search -> Some(PanelState.Search None)
         | PanelKind.PromptHistory -> Some(PanelState.PromptHistory)
@@ -354,7 +388,7 @@ type ClientPanel =
         match this.state with
         | PanelState.QuickSetup(settings, _)
         | PanelState.Settings settings
-        | PanelState.ModelPicker(_, settings, _, _)
+        | PanelState.ModelPicker(settings, _, _, _)
         | PanelState.SettingsDetail(_, settings) -> settings
         | _ -> None
 
@@ -404,12 +438,12 @@ module ClientPanel =
         | PanelState.Settings _ ->
             { panel with
                 state = PanelState.Settings(Some settings) }
+        | PanelState.ModelPicker(_, effort, customProvider, saveDefault) ->
+            { panel with
+                state = PanelState.ModelPicker(Some settings, effort, customProvider, saveDefault) }
         | PanelState.SettingsDetail(SettingsDetail.Collection _ as detail, _) ->
             { panel with
                 state = PanelState.SettingsDetail(detail, Some settings) }
-        | PanelState.ModelPicker(destination, _, effort, customProvider) ->
-            { panel with
-                state = PanelState.ModelPicker(destination, Some settings, effort, customProvider) }
         | _ -> panel
 
     let clearSettingEdit panel =
@@ -517,23 +551,20 @@ type QueuedMessage =
       origin: MessageOrigin }
 
 [<RequireQualifiedAccess>]
-type SettingsSaveDestination =
-    | Parent
-    | Collection of selection: string option
-
-[<RequireQualifiedAccess>]
 type RequestContext =
     | Message of MessageOrigin
     | PrepareRewind of editorVersion: int64 * text: string
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
+    | ConversationBody of displayId: string
     | ChannelAnswer of channelId: string
     | ChannelCancel
     | QuickSetupSave of provider: string * model: string
     | SettingsRead of panel: PanelKind
-    | DetailSettingsSave of SettingsSaveDestination
-    | ModelPickerBind of version: string * model: ModelDto
-    | ModelPickerDefaultSave of chatApplied: bool
+    | CapabilitySearch of followUp: string option
+    | DetailSettingsSave of selectRow: string option
+    | SaveDefaultAfterBind of version: string * section: ConfigurationSection
+    | ChatDefaultSave of DefaultSaveSection
     | Configuration
     | SessionMetadata
     | Default
@@ -564,7 +595,7 @@ type PendingRequest =
     member this.recordRead =
         match this.request, this.context with
         | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, range) }),
-          RequestContext.RecordText entry ->
+          (RequestContext.RecordText entry | RequestContext.ConversationBody entry) ->
             Some
                 { source = { record = record; entry = entry }
                   field = field
@@ -602,16 +633,24 @@ type PromptDraft =
     | Submitted of surface: ActiveSurface * SubmittedPrompt
     | Recovered of RecoveredDraft
 
+[<RequireQualifiedAccess>]
+type DraftToolBaseline =
+    | Pending
+    | Inherited of string list
+    | TooLarge
+
 type CapabilityView =
     { query: string
       entries: CapabilityEntry list
       cursor: string option
-      sessionId: string
+      sessionId: string option
+      baseline: DraftToolBaseline
       status: CapabilityStatus
       notice: string option }
 
 type DraftSetup =
     { profile: string option
+      profilePermissionMode: SessionPermissionMode option
       rawPrompt: bool option
       instructions: string option
       tools: string list option
@@ -620,6 +659,7 @@ type DraftSetup =
 module DraftSetup =
     let empty =
         { profile = None
+          profilePermissionMode = None
           rawPrompt = None
           instructions = None
           tools = None
@@ -719,6 +759,11 @@ module ConversationState =
 
     let setup value (view: ConversationState) =
         { view with
+            capabilities =
+                if view.setup.profile = value.profile then
+                    view.capabilities
+                else
+                    None
             binding =
                 match view.binding with
                 | Conversation.Draft draft -> Conversation.Draft { draft with setup = value }
@@ -729,6 +774,7 @@ module ConversationState =
 
     let unbind (view: ConversationState) =
         { view with
+            capabilities = if view.session.IsNone then view.capabilities else None
             binding =
                 Conversation.Draft
                     { setup = view.setup
@@ -736,6 +782,11 @@ module ConversationState =
 
     let bind session (view: ConversationState) =
         { view with
+            capabilities =
+                if view.session = Some session then
+                    view.capabilities
+                else
+                    None
             binding =
                 Conversation.Bound
                     { session = session
@@ -885,7 +936,13 @@ type PreferencesPending =
     { operation: string
       target: string
       preferences: ClientPreferences
-      origin: PreferenceSaveOrigin }
+      origin: PreferenceSaveOrigin
+      queuedBackdropDim: (int * PanelId option) option }
+
+    member this.backdropDim =
+        this.queuedBackdropDim
+        |> Option.map fst
+        |> Option.defaultValue this.preferences.backdropDim
 
 [<RequireQualifiedAccess>]
 type SessionDestination =
@@ -903,12 +960,14 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
-    | OpenModelPicker of ModelPickerDestination
     | FocusPanelFilter of PanelField
     | FocusPanelList of PanelListSlot
     | StepSetupDialect of int
     | SaveQuickSetup
     | ReloadSettings
+    | OpenSettingChoice of PanelField
+    | ChoicePicker of ChoicePickerAction
+    | SubmitBackdropDim
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
     | Detail of DetailAction
@@ -923,6 +982,7 @@ type ClientAction =
     | PathPicker of PathPickerAction
     | SearchCapabilities
     | ToggleTool of string
+    | StartEmptyDraftTools
     | StepSetting of PanelField * int
     | PanelGesture of scope: PanelId * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
@@ -1075,7 +1135,7 @@ module TerminalInteractionState =
 
 type TurnTiming =
     { startedMs: int64
-      firstByteReceived: bool }
+      stepStartedMs: int64 }
 
 type DirectorTurn =
     { startedMs: int64
@@ -1207,6 +1267,7 @@ type ClientEvent =
     | Received of Notification
     | TerminalFocusChanged of bool
     | Tick
+    | ConfirmationExpired of int64
     | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
@@ -1401,7 +1462,10 @@ module internal ClientPanels =
         match state.coveredPanels with
         | (panel, focus) :: rest ->
             let focus =
-                if panel.name = PanelKind.Settings then
+                if
+                    panel.name = PanelKind.Settings
+                    && (focus.region <> FocusRegion.Panel || focus.key.IsNone)
+                then
                     { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
                       region = FocusRegion.Panel }
                 else
@@ -1490,6 +1554,21 @@ module internal ClientPanels =
     let exists predicate (state: ClientSnapshot) =
         Option.exists predicate state.panel
         || List.exists (fst >> predicate) state.coveredPanels
+
+    let dismissCovered scope updateParent (state: ClientSnapshot) =
+        match state.coveredPanels |> List.tryFindIndex (fun (panel, _) -> panel.scope = scope) with
+        | Some index ->
+            let above, dismissed = List.splitAt index state.coveredPanels
+
+            let below =
+                match List.tail dismissed with
+                | (parent, focus) :: rest -> (updateParent parent, focus) :: rest
+                | [] -> []
+
+            { state with
+                coveredPanels = above @ below }
+            |> evictClosedReaders
+        | None -> state
 
     let matchesRequest (pending: PendingRequest) id (panel: ClientPanel) =
         pending.panelScope = Some panel.scope

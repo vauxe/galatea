@@ -130,9 +130,9 @@ Image paste invokes `powershell.exe` on WSL2, `osascript` on macOS, `wl-paste` o
 
 One host serves each application data directory. Background, foreground, and standalone hosts all acquire `supervisor.lock` before opening the store and run [startup recovery](agent.md#host-startup-and-recovery) on flagged Sessions.
 
-When no shared host is running, interactive launches, `-p`, `list`, and `delete` start `galatea host --background`. The host detaches from the terminal session, logs to `supervisor.log`, and keeps running after the terminal closes. It exits after 5 minutes with no attached clients and no running or waiting Sessions, or immediately on `galatea stop`.
+When no shared host is running, interactive launches, `-p`, `list`, and `delete` start `galatea host --background`. The host detaches from the terminal session and logs to `supervisor.log`. After an initial startup grace period for the first client connection, it exits as soon as no admitted clients remain and all running Sessions, unfinished tasks, and channel work have drained, or immediately on `galatea stop`. An explicit foreground `galatea host` stays alive until stopped.
 
-The background host inherits its environment at launch. Run `galatea stop` before relaunching to pick up changes to host environment variables.
+The background host inherits its environment at launch. Closing the last idle client stops the background host automatically so the next launch picks up updated environment variables; if background work is still running, run `galatea stop` or choose **Stop tasks & exit** before relaunching.
 
 When leaving an interactive client with running work, `/exit` offers **Leave running** (disconnect and keep work alive) or **Stop tasks & exit** (shut down the host and all its Sessions). Running `/stop-host` also shuts down the host.
 
@@ -165,11 +165,11 @@ With no `model` configured, the Landing Canvas offers Quick Setup. Press `Enter`
 
 ### Quick setup
 
-Quick Setup edits provider dialect, provider name, model ID, credential reference, and base URL in one form. It saves `providers` and `model` together with a versioned settings update. An empty `/model` picker and the Setup section of `/config` also open this form.
+Quick Setup edits provider preset, provider name, model ID, credential reference, and base URL in one form, sharing the five starter presets (**Anthropic**, **OpenAI**, **DeepSeek**, **OpenAI-Compatible**, and **ChatGPT**) with the **Providers** collection in `/config`. It saves `providers` and `model` together with a versioned settings update. An empty `/model` picker and the **Setup** section of `/config` also open this form when no model is configured.
 
-Host credential indicators report presence only. `provider_readiness` reports whether each configured provider's referenced environment variable is nonblank or its registration file exists. `preset_env_present` lists present standard credential references for setup. Neither field contains secret values or verifies remote authentication. Custom references show **Checked on save** before saving, then use the host's returned readiness. Export missing variables before restarting the host with `/stop-host` and relaunching.
+Host credential indicators report presence only. `provider_readiness` reports whether each configured provider's referenced environment variable is nonblank or its registration file exists. `preset_env_present` lists present standard credential references (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, and `CHATGPT_AUTH_FILE`) for setup. Neither field contains secret values or verifies remote authentication. Custom references show **Checked on save** before saving, then use the host's returned readiness. Export missing variables before restarting the host with `/stop-host` and relaunching.
 
-Config orders its sections as Setup, Session, Defaults & providers, Permissions & extensions, and Client. Setup appears only without an effective model binding. [Terminal client](terminal-client.md#panels-and-drawers) owns list navigation, covered forms, and model-picker behavior.
+Config organizes settings into one scrollable grouped list: **Setup** (shown only when no model is configured), **Session**, **Providers & extensions**, and **Client**. [Terminal client](terminal-client.md#panels-and-drawers) owns list filtering, `ChoicePicker` docks, covered collection views and forms, and unified model and permission pickers.
 
 ### Model providers
 
@@ -201,7 +201,7 @@ Each model section requires a configured `provider` name and a nonblank `model` 
 
 `model` supplies the default main binding for new Sessions. `classifier_model` supplies the review model for subsequent [Auto permission decisions](agent.md#decision-order-and-modes). Omitting it uses the Session's main model and the provider's default reasoning effort. The host stores each Session's resolved main binding and permission mode. Explicitly binding a provider resolves its current definition. Changing other Session fields keeps the stored provider definition.
 
-`/config` lets you select a named provider for the Session or for Global defaults. Its provider details edit named definitions, and its model and classifier details set context and output limits. These forms use the [settings protocol](client.md#settings).
+`/config` opens the unified model picker (including **Model limits & advanced…**) from **Session**, manages named providers and starter presets in its **Providers** collection, and edits classifier limits separately. These forms use the [settings protocol](client.md#settings).
 
 The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. Saving the MCP section in Config also reloads mounts and rescans user Skills. Use `/reload` to apply manual configuration edits to mounts or to rescan Skills. Changing `permissions.allow_unsandboxed` through a settings update or `/reload` refreshes the root `shell` schema and invalidates frozen instruction snapshots for active root Sessions, even if a required MCP mount fails to reload (leaving the previous MCP mounts active).
 
@@ -279,7 +279,7 @@ Project configuration has only these three fields. The host gets endpoint and cr
 
 ## Terminal client preferences
 
-`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display`), the optional `companion` object (automatic local pack matching by default), and the optional `notifications` mode (`desktop` by default, `bell`, or `off`). Edit these under **Client** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
+`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display` and `color`), the optional `companion` object (automatic local pack matching by default), the optional `notifications` mode (`desktop` by default, `bell`, or `off`), and the optional integer `backdrop_dim` (`0`–`100`, default `60`, omitted when `60`; `0` disables frosted scrims behind occupied UI surfaces). Edit these under **Client** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
 
 ## ChatGPT plan
 

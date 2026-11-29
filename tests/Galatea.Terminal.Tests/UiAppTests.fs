@@ -541,6 +541,7 @@ let private selectionTests =
                           Some(fun _ ->
                               Some
                                   { Move = moves.Enqueue
+                                    Wheel = None
                                     Finish = fun _ -> finishes <- finishes + 1 }))
 
               run view (fun device _ _ copies ->
@@ -928,6 +929,7 @@ let tests =
                                           Some(fun _ ->
                                               Some
                                                   { Move = (fun _ -> drags <- drags + 1)
+                                                    Wheel = None
                                                     Finish = ignore }))
                                   Ui.canvas
                                       { Measure = (fun _ -> 1)
@@ -1385,7 +1387,7 @@ let tests =
 
                         let sample = Sample()
                         let app, running, cancellation = start device sample
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
                         Expect.equal app.Capabilities.Background (Some(30uy, 37uy, 46uy)) "OSC 11 background"
                         Expect.equal app.Capabilities.KeyboardFlags (Some 0) "keyboard flags answered"
                         Expect.isTrue app.Capabilities.SynchronizedOutput "DECRPM answered"
@@ -1393,6 +1395,19 @@ let tests =
                         Expect.equal (device.Read _.KeyboardFlags) 1 "disambiguation pushed"
                         Expect.equal app.FocusedKey "editor" "first focusable element"
                         Expect.equal app.FocusedRegion (Some "composer") "region of focus"
+
+                        Expect.isFalse
+                            (device.Contains "Type here")
+                            "focused empty input has no placeholder beneath IME"
+
+                        device.Push "\t"
+                        do! waitScreen device "Type here"
+                        device.Push "\u001b[Z"
+
+                        do!
+                            waitUntil "composer focus restored" (fun () ->
+                                app.FocusedKey = "editor" && not (device.Contains "Type here"))
+
                         device.Push "中文 ok"
                         do! waitScreen device "> 中文 ok"
                         Expect.equal sample.Editor.Text "中文 ok" "typed text"
@@ -1441,7 +1456,7 @@ let tests =
                         let running = app.RunAsync cancellation.Token
 
                         do!
-                            withAsyncCleanup (fun () -> waitScreen device "Type here") (fun () ->
+                            withAsyncCleanup (fun () -> waitScreen device "> ") (fun () ->
                                 finish app running cancellation)
 
                         let target = app.FocusedTarget |> Option.get
@@ -1786,9 +1801,9 @@ let tests =
                             Ui.editor
                                 { Editor = TextEditor()
                                   OnChange = ignore
-                                  Prompt = ""
+                                  Prompt = "ready"
                                   PromptStyle = Style.Default
-                                  Placeholder = "ready"
+                                  Placeholder = ""
                                   Wrap = true
                                   Multiline = true
                                   MinimumRows = 1
@@ -2614,7 +2629,7 @@ let tests =
                         let inner = TestTerminalDevice(40, 10, modeReports = false)
                         use writing = new ManualResetEventSlim(false)
                         use release = new ManualResetEventSlim(false)
-                        let device = BlockingFrameDevice(inner, writing, release, frameMarker = "Type here")
+                        let device = BlockingFrameDevice(inner, writing, release, frameMarker = "Title")
                         let sample = Sample()
                         let app = UiApp(device, view sample)
                         let mutable prepared = false
@@ -2644,9 +2659,7 @@ let tests =
 
                                         Expect.isTrue (awaited131) "first frame write is held"
 
-                                        Expect.isFalse
-                                            (inner.Contains "Type here")
-                                            "preparation is not output completion"
+                                        Expect.isFalse (inner.Contains "Title") "preparation is not output completion"
 
                                         do! waitUntil "startup input" (fun () -> sample.Editor.Text = "x")
 
@@ -2694,7 +2707,7 @@ let tests =
                         let device = TestTerminalDevice(40, 10)
                         let sample = Sample()
                         let app, running, cancellation = start device sample
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
                         let bytes = Text.Encoding.UTF8.GetBytes "中"
                         device.PushBytes bytes[..0]
                         do! System.Threading.Tasks.Task.Delay(80)
@@ -2708,7 +2721,7 @@ let tests =
                     task {
                         let device = TestTerminalDevice(40, 10)
                         let app, running, cancellation = start device (Sample())
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
 
                         Expect.equal
                             app.Capabilities.ColorUpdateMode
@@ -2728,7 +2741,7 @@ let tests =
                             TestTerminalDevice(40, 10, background = (10uy, 20uy, 30uy), colorUpdateSetting = 1)
 
                         let app, running, cancellation = start device (Sample())
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
 
                         Expect.equal
                             app.Capabilities.ColorUpdateMode
@@ -2777,7 +2790,7 @@ let tests =
                         let app = UiApp(device, view sample, themeFor = themeFor)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let running = app.RunAsync cancellation.Token
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
 
                         Expect.isTrue
                             (device.Read(fun screen -> screen.ModeEnabled 2031))
@@ -2808,7 +2821,7 @@ let tests =
                     task {
                         let device = TestTerminalDevice(40, 10, colorUpdates = true)
                         let app, running, cancellation = start device (Sample())
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
                         Expect.isTrue (device.Read(fun screen -> screen.ModeEnabled 2031)) "first run enables reporting"
                         do! finish app running cancellation
                         Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 2031)) "handoff disables reporting"
@@ -2819,7 +2832,7 @@ let tests =
                             waitUntil "second subscription" (fun () ->
                                 device.Starts = 2 && device.Read(fun screen -> screen.ModeEnabled 2031))
 
-                        do! waitScreen device "Type here"
+                        do! waitScreen device "> "
 
                         Expect.equal
                             app.Capabilities.ColorUpdateMode
@@ -3153,6 +3166,7 @@ let tests =
 
                                             Some
                                                 { Move = fun _ -> moves <- moves + 1
+                                                  Wheel = None
                                                   Finish = fun _ -> finishes <- finishes + 1 }))
 
                             Ui.layers
@@ -3210,6 +3224,7 @@ let tests =
 
                                         Some
                                             { Move = fun args -> movedWidth <- args.Bounds.Width
+                                              Wheel = None
                                               Finish = fun args -> finishedWidth <- args.Bounds.Width }))
 
                         let app = UiApp(device, view)
@@ -3282,6 +3297,7 @@ let tests =
                                                     fun args ->
                                                         moves <- moves + 1
                                                         movedWidth <- args.Bounds.Width
+                                                  Wheel = None
                                                   Finish = fun _ -> finishes <- finishes + 1 }))
 
                         let app = UiApp(device, view)
@@ -3361,6 +3377,7 @@ let tests =
 
                                         Some
                                             { Move = ignore
+                                              Wheel = None
                                               Finish = fun args -> finishes <- args.Bounds.Width }))
 
                         let app = UiApp(device, view)
@@ -3425,6 +3442,7 @@ let tests =
 
                                             Some
                                                 { Move = ignore
+                                                  Wheel = None
                                                   Finish = fun _ -> finishes <- finishes + 1 }))
                             else
                                 Ui.text "gone"
@@ -3483,6 +3501,7 @@ let tests =
 
                                               Some
                                                   { Move = ignore
+                                                    Wheel = None
                                                     Finish = fun _ -> finishes <- finishes + 1 }))
                                   Ui.button "second" (fun () -> secondClicks <- secondClicks + 1)
                                   |> Ui.key "second" ]

@@ -129,10 +129,7 @@ module internal ClientConversations =
             else
                 // Exact reads belong to a specific record, not to a display slot
                 // that a newer tool CallObservation can reuse.
-                let sameRecord =
-                    (prior.record.IsSome && prior.record = entry.record)
-                    || prior.kind = ItemKind.Assistant
-                    || prior.kind = ItemKind.Reasoning
+                let sameRecord = prior.record.IsSome && prior.record = entry.record
 
                 let samePosition =
                     prior.recordPosition.IsSome && prior.recordPosition = entry.recordPosition
@@ -151,13 +148,43 @@ module internal ClientConversations =
                     else
                         entry
 
-                if sameRecord && prior.fullText.ContainsKey(ClientItem.textField prior) then
+                let carriesBody =
+                    sameRecord
+                    && ClientItem.hasConversationBody entry
+                    && entry.availability = Some ContentAvailability.Chunked
+                    && (prior.availability = Some ContentAvailability.ReadFailed
+                        || prior.availability = Some ContentAvailability.Exact)
+
+                let carriesStream =
+                    entry.kind = ItemKind.Assistant
+                    && entry.availability = Some ContentAvailability.Chunked
+                    && prior.turn = entry.turn
+                    && (sameRecord || prior.source = ClientItemSource.Local)
+                    && (match entry.parts with
+                        | HistoryPart.Text prefix :: _ ->
+                            ClientText.length prior.textContent > ClientText.length entry.textContent
+                            && prior.text.StartsWith(prefix, System.StringComparison.Ordinal)
+                        | _ -> false)
+
+                if carriesBody then
+                    { entry with
+                        textContent = prior.textContent
+                        availability = prior.availability }
+                elif carriesStream then
+                    { entry with
+                        textContent = prior.textContent }
+                elif
+                    sameRecord
+                    && prior.fullText.ContainsKey(ClientItem.textField prior)
+                    && not (ClientItem.hasConversationBody entry)
+                then
                     { entry with
                         textContent = prior.textContent
                         availability = Some ContentAvailability.Exact }
                 elif
                     samePosition
                     && prior.state = ItemState.Complete
+                    && not (ClientItem.hasConversationBody entry)
                     && (prior.availability = Some ContentAvailability.Exact
                         || entry.availability.IsNone
                         || entry.availability = Some ContentAvailability.Chunked)

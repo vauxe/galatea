@@ -7,6 +7,7 @@ type ReaderAction =
     | MoveCursor of delta: int * selecting: bool
     | MoveHorizontal of delta: int * selecting: bool
     | JumpToLatest
+    | JumpToPreviousUser of string
     | MoveToStart
     | MoveToEnd
     | ToggleSelection
@@ -16,6 +17,7 @@ type ReaderAction =
     | SelectWord of ReaderPointer
     | BeginDrag of ReaderPointer
     | Drag of origin: ReaderPointer * current: ReaderPointer
+    | ScrollDrag of amount: int * origin: ReaderPointer * current: ReaderPointer
     | FinishDrag of origin: ReaderPointer * current: ReaderPointer
 
 and ReaderPointer =
@@ -24,6 +26,7 @@ and ReaderPointer =
       row: int
       width: int
       height: int
+      topInset: int
       screenPoint: struct (int * int) }
 
 [<RequireQualifiedAccess>]
@@ -84,21 +87,37 @@ module ReaderInteraction =
         | "" -> reader.ClearSelection(), []
         | text -> reader, [ ReaderSignal.Copy text ]
 
-    let private drag origin pointer (reader: TranscriptState) =
+    let private drag
+        (layout: int -> int -> TranscriptState -> TranscriptState * int)
+        wheel
+        origin
+        pointer
+        (reader: TranscriptState)
+        =
         match origin.displayed.HitTest(origin.column, origin.row) with
         | Some position when
             anchorPreserved origin.displayed reader position
             && (reader.Selection |> Option.map fst) = Some position
             ->
-            let vertical =
-                if pointer.row < 0 then -1
-                elif pointer.row >= reader.VisibleRows.Length then 1
-                else 0
+            let reader, topInset = layout pointer.width pointer.height reader
+            let currentRow = pointer.row + pointer.topInset - topInset
 
-            let next = if vertical = 0 then reader else reader.Scroll vertical
+            let vertical =
+                match wheel with
+                | Some amount -> amount
+                | None when currentRow < 0 -> -1
+                | None when currentRow >= reader.VisibleRows.Length -> 1
+                | None -> 0
+
+            let next =
+                if vertical = 0 then
+                    reader
+                else
+                    (reader.Scroll vertical).PauseFollowing()
 
             let horizontal =
-                if pointer.column < 0 then -1
+                if wheel.IsSome then 0
+                elif pointer.column < 0 then -1
                 elif pointer.column >= pointer.width then 1
                 else 0
 
@@ -108,11 +127,34 @@ module ReaderInteraction =
                 else
                     next.ScrollHorizontal horizontal
 
-            let line = max 0 (min (next.VisibleRows.Length - 1) pointer.row)
+            let next, topInset = layout pointer.width pointer.height next
+            let pointerRow = pointer.row + pointer.topInset - topInset
+            let rows = next.VisibleRows
+            let line = max 0 (min (rows.Length - 1) pointerRow)
+
+            let endpoint =
+                let atPointer = next.HitTest(pointer.column, line)
+
+                match wheel with
+                | Some amount when amount <> 0 && rows.Length > 0 && (rows[line].IsEmpty || atPointer.IsNone) ->
+                    let step =
+                        if line = 0 then 1
+                        elif line = rows.Length - 1 then -1
+                        else sign amount
+
+                    let count = if step > 0 then rows.Length - line - 1 else line
+
+                    Seq.init count (fun index -> line + step * (index + 1))
+                    |> Seq.tryPick (fun line ->
+                        match next.HitTest(pointer.column, line) with
+                        | Some(TranscriptPosition.Text _ as position) when not rows[line].IsEmpty ->
+                            Some(line, position)
+                        | _ -> None)
+                | _ -> atPointer |> Option.map (fun position -> line, position)
 
             let hit =
-                next.HitTest(pointer.column, line)
-                |> Option.bind (fun endpoint ->
+                endpoint
+                |> Option.bind (fun (line, endpoint) ->
                     let forward =
                         if endpoint.EntryId = position.EntryId then
                             let key =
@@ -135,7 +177,8 @@ module ReaderInteraction =
                     else
                         Some endpoint)
 
-            let next = hit |> Option.map next.ExtendSelectionAt |> Option.defaultValue next
+            let next =
+                (hit |> Option.map next.ExtendSelectionAt |> Option.defaultValue next).PauseFollowing()
 
             let next =
                 if next.Selection.IsNone then
@@ -148,7 +191,7 @@ module ReaderInteraction =
                   ReaderSignal.LoadEarlier ]
         | _ -> (reader.ClearSelection()).WithDragPoint None, []
 
-    let update action (reader: TranscriptState) =
+    let internal updateWithLayout layout action (reader: TranscriptState) =
         let scroll amount =
             let next = reader.Scroll amount
 
@@ -156,8 +199,13 @@ module ReaderInteraction =
             [ if amount < 0 && next.AtStart then
                   ReaderSignal.LoadEarlier ]
 
-        let pointer action pointer =
-            action pointer (reader.Layout(pointer.width, pointer.height))
+        let pointer action point =
+            let laidOut, topInset = layout point.width point.height reader
+
+            if point.topInset = topInset then
+                action point laidOut
+            else
+                laidOut, []
 
         match action with
         | ReaderAction.Scroll amount -> scroll amount
@@ -165,6 +213,7 @@ module ReaderInteraction =
         | ReaderAction.MoveCursor(delta, selecting) -> reader.MoveCursor(delta, selecting), []
         | ReaderAction.MoveHorizontal(delta, selecting) -> reader.MoveHorizontal(delta, selecting), []
         | ReaderAction.JumpToLatest -> reader.JumpToLatest(), []
+        | ReaderAction.JumpToPreviousUser id -> reader.JumpToPreviousUser id, []
         | ReaderAction.MoveToStart -> reader.MoveToStart(), [ ReaderSignal.LoadEarlier ]
         | ReaderAction.MoveToEnd -> reader.MoveToEnd(), []
         | ReaderAction.ToggleSelection -> reader.ToggleKeyboardSelection(), []
@@ -189,20 +238,32 @@ module ReaderInteraction =
                          |> Option.map ReaderSignal.Copy
                          |> Option.toList)
                     | Some _ -> live, []
+                    | None when (codeHit point live).IsSome -> live, []
                     | None ->
-                        match shown.HitDisclosure(point.column, point.row) with
-                        | Some id when live.HitDisclosure(point.column, point.row) = Some id -> live, expand id live
-                        | Some _ -> live, []
-                        | None ->
+                        match shown.LinkAt(point.column, point.row) with
+                        | Some link when live.LinkAt(point.column, point.row) = Some link ->
                             match shown.HitTest(point.column, point.row) with
-                            | None when live.HitTest(point.column, point.row).IsNone ->
-                                live, [ ReaderSignal.BlankClick ]
                             | Some position when sourceStillAt point live position ->
-                                live.SetCursor position,
-                                (shown.LinkAt(point.column, point.row)
-                                 |> Option.map ReaderSignal.OpenLink
-                                 |> Option.toList)
-                            | _ -> live, [])
+                                live.SetCursor position, [ ReaderSignal.OpenLink link ]
+                            | _ -> live, []
+                        | Some _ -> live, []
+                        | None when live.LinkAt(point.column, point.row).IsSome -> live, []
+                        | None ->
+                            match shown.HitDisclosure(point.column, point.row) with
+                            | Some id when live.HitDisclosure(point.column, point.row) = Some id ->
+                                match shown.Entry id, live.Entry id with
+                                | Some before, Some after when
+                                    before.kind = after.kind && before.expanded = after.expanded
+                                    ->
+                                    live, expand id live
+                                | _ -> live, []
+                            | Some _ -> live, []
+                            | None ->
+                                match shown.HitTest(point.column, point.row) with
+                                | None when live.HitTest(point.column, point.row).IsNone ->
+                                    live, [ ReaderSignal.BlankClick ]
+                                | Some position when sourceStillAt point live position -> live.SetCursor position, []
+                                | _ -> live, [])
                 point
         | ReaderAction.SelectWord point ->
             pointer
@@ -227,34 +288,40 @@ module ReaderInteraction =
                         (live.BeginSelectionAt position).WithDragPoint(Some point.screenPoint), []
                     | _ -> live.WithDragPoint None, [])
                 point
-        | ReaderAction.Drag(origin, point) ->
-            pointer
-                (fun point live ->
-                    if live.DragPoint.IsNone then
-                        live, []
-                    else
-                        let next, signals = drag origin point live
-                        let dragPoint = next.Selection |> Option.map (fun _ -> point.screenPoint)
-                        next.WithDragPoint dragPoint, signals)
-                point
-        | ReaderAction.FinishDrag(origin, point) ->
-            pointer
-                (fun point live ->
-                    if live.DragPoint.IsNone then
-                        live, []
-                    else
-                        let next, signals =
-                            if live.DragPoint = Some point.screenPoint then
-                                match origin.displayed.HitTest(origin.column, origin.row) with
-                                | Some position when
-                                    anchorPreserved origin.displayed live position
-                                    && (live.Selection |> Option.map fst) = Some position
-                                    ->
-                                    live, []
-                                | _ -> live.ClearSelection(), []
-                            else
-                                drag origin point live
+        | ReaderAction.Drag(origin, point)
+        | ReaderAction.ScrollDrag(_, origin, point) ->
+            let wheel =
+                match action with
+                | ReaderAction.ScrollDrag(amount, _, _) -> Some amount
+                | _ -> None
 
-                        let next, copied = finish next
-                        next.WithDragPoint None, signals @ copied)
-                point
+            if
+                reader.DragPoint.IsNone
+                || (wheel.IsNone && reader.DragPoint = Some point.screenPoint)
+            then
+                reader, []
+            else
+                let next, signals = drag layout wheel origin point reader
+                let dragPoint = next.Selection |> Option.map (fun _ -> point.screenPoint)
+                next.WithDragPoint dragPoint, signals
+        | ReaderAction.FinishDrag(origin, point) ->
+            if reader.DragPoint.IsNone then
+                reader, []
+            else
+                let next, signals =
+                    if reader.DragPoint = Some point.screenPoint then
+                        match origin.displayed.HitTest(origin.column, origin.row) with
+                        | Some position when
+                            anchorPreserved origin.displayed reader position
+                            && (reader.Selection |> Option.map fst) = Some position
+                            ->
+                            reader, []
+                        | _ -> reader.ClearSelection(), []
+                    else
+                        drag layout None origin point reader
+
+                let next, copied = finish next
+                next.WithDragPoint None, signals @ copied
+
+    let update action reader =
+        updateWithLayout (fun width height (reader: TranscriptState) -> reader.Layout(width, height), 0) action reader

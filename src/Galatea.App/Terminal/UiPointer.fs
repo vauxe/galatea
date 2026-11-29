@@ -175,7 +175,7 @@ type internal UiPointer
         && (original.Key <> ""
             || (owner.Bounds.X, owner.Bounds.Y) = (candidate.Bounds.X, candidate.Bounds.Y))
         && (match original.Node, current.Node with
-            | Button before, Button after -> before.Label = after.Label
+            | Button before, Button after -> before.Label = after.Label && before.Framed = after.Framed
             | ListBox before, ListBox after -> before.StateKey original.Key = after.StateKey current.Key
             | Label(before, _), Label(after, _) -> before = after
             | Edit _, Edit _
@@ -347,6 +347,18 @@ type internal UiPointer
                               Scope = press.Scope })
             | (Drag | Move), Some(FrameDrag range) when sameButton Left ->
                 pointer <- Some(FrameDrag { range with Endpoint = point })
+            | Press, Some(OwnedDrag(press, drag, owner, _)) when
+                (event.Button = WheelUp || event.Button = WheelDown) && drag.Wheel.IsSome
+                ->
+                let current = prepare ()
+
+                match activeOwner current owner with
+                | Some next when press.Scope = scopeOf current ->
+                    pointer <- Some(OwnedDrag(press, drag, next, true))
+                    lastClick <- None
+                    let delta = if event.Button = WheelUp then -3 else 3
+                    drag.Wheel.Value delta (mouseArgs event next 1)
+                | _ -> pointer <- None
             | Release, Some(OwnedDrag(press, drag, owner, changed)) when sameButton press.Event.Button ->
                 pointer <- None
                 let current = prepare ()

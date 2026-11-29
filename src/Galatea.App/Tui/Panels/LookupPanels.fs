@@ -249,79 +249,154 @@ module internal PromptHistoryPanel =
         }
 
 module internal ToolsPanel =
+    let private rowLabel width checkedTool (item: CapabilityEntry) =
+        let marker = if checkedTool then "[✓] " else "[ ] "
+        let name = marker + ClientChrome.singleLine item.name
+        let columns = max 0 (width - 2)
+
+        let source =
+            " ["
+            + ClientChrome.singleLine (CapabilityEntry.sourceLabel item.name item.source)
+            + "]"
+
+        let full =
+            if TextWidth.measure (name + source) <= columns then
+                name + source
+            else
+                name
+
+        let description = ClientChrome.singleLine item.description
+        let remaining = columns - TextWidth.measure full
+
+        if remaining > 3 && not (String.IsNullOrWhiteSpace description) then
+            full + " · " + ClientChrome.abbreviate (remaining - 3) description
+        else
+            ClientChrome.abbreviate columns full
+
+    let private details height (frame: PanelRenderFrame) (item: CapabilityEntry) =
+        let source =
+            CapabilityEntry.sourceLabel item.name item.source |> ClientChrome.singleLine
+
+        let note =
+            if item.description_truncated = Some true then
+                " · Description truncated at 1,024 UTF-8 bytes"
+            else
+                ""
+
+        Ui.vertical [ mutedNote frame (source + note); Ui.wrapped (safeDisplay item.description) ]
+        |> Ui.scroll
+        |> Ui.focusable
+        |> Ui.key (PanelControlKey.scroll frame.panel.name (PanelScroll.ToolDetails item.name))
+        |> Ui.bind TerminalKeys.configureNavigation
+        |> Ui.fixedHeight height
+
     let view (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
         let dispatch = renderDispatch frame
-        let session = ClientState.selectedSession state
-        let capabilities = (ClientState.conversation state).capabilities
+        let conversation = ClientState.conversation state
+        let session = conversation.session |> Option.bind state.sessions.TryFind
+        let capabilities = conversation.capabilities
         let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
 
         let entries =
             capabilities
             |> Option.map (fun view ->
-                view.entries
-                |> List.filter (fun item -> item.name.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                if view.query = query then
+                    view.entries
+                else
+                    view.entries
+                    |> List.filter (fun item -> CapabilityEntry.matches query item.name item.description item.source))
             |> Option.defaultValue []
 
+        let key =
+            { panel = panel.name
+              slot = PanelListSlot.Capabilities }
+
         let selected =
-            let key =
-                { panel = panel.name
-                  slot = PanelListSlot.Capabilities }
-
-            let name = panel.listSelections.TryFind key
-
-            entries
-            |> List.tryFind (fun item -> Some item.name = name)
+            panel.listSelections.TryFind key
+            |> Option.bind (fun name -> entries |> List.tryFind (fun item -> item.name = name))
             |> Option.orElseWith (fun () -> List.tryHead entries)
 
         let allowed =
-            session
-            |> Option.map (fun session -> Set.ofList (ClientState.allowedTools session state))
-            |> Option.defaultValue Set.empty
+            (match conversation.session with
+             | Some _ -> session |> Option.map (fun session -> ClientState.allowedTools session state)
+             | None -> ClientState.draftToolSelection conversation)
+            |> Option.map Set.ofList
 
         let canToggle =
             state.connected
+            && allowed.IsSome
             && (session
-                |> Option.exists (fun session -> session.state <> SessionRunState.Closed))
+                |> Option.forall (fun session -> session.state <> SessionRunState.Closed))
             && (capabilities
                 |> Option.exists (fun view ->
                     view.status = CapabilityStatus.Ready || view.status = CapabilityStatus.Loading))
 
+        let startEmpty =
+            state.connected
+            && conversation.session.IsNone
+            && conversation.setup.tools.IsNone
+            && (capabilities
+                |> Option.exists (fun view -> view.baseline = DraftToolBaseline.TooLarge))
+
+        let more =
+            capabilities
+            |> Option.filter (fun view -> view.query = query && view.status = CapabilityStatus.Ready)
+            |> Option.bind _.cursor
+
         let refresh () =
             dispatch ClientAction.SearchCapabilities
+
+        let loadMore cursor () =
+            dispatch (ClientAction.RefreshCapabilities(query, Some cursor))
 
         let configureList (bindings: Bindings) =
             bindListFilter frame PanelField.CapabilityQuery bindings
             bindings.Bind("R", refresh)
 
-            for view in Option.toList capabilities do
-                if view.query = query && view.status = CapabilityStatus.Ready then
-                    for cursor in Option.toList view.cursor do
-                        bindings.Bind("M", fun () -> dispatch (ClientAction.RefreshCapabilities(query, Some cursor)))
+            for cursor in Option.toList more do
+                bindings.Bind("M", loadMore cursor)
 
         PanelContent.build {
-
             if entries.IsEmpty then
                 let notice =
                     match capabilities with
                     | Some { notice = Some text } -> text
                     | Some { status = CapabilityStatus.Ready } -> "No tools match this search."
+                    | _ when not state.connected -> "Reconnect to browse tools."
                     | _ -> "Loading tools…"
 
-                yield renderInlineHint frame notice
+                yield
+                    renderInlineHint frame notice
+                    |> Ui.focusable
+                    |> Ui.key key.terminalKey
+                    |> Ui.bind (fun bindings ->
+                        TerminalKeys.configureControl bindings
+                        configureList bindings)
+
+                yield renderButton frame PanelButton.RefreshCapabilities "Refresh" refresh
             else
+                let detailHeight = if frame.height <= 5 then 2 else 3
+
+                let listFrame =
+                    { frame with
+                        height = max 1 (frame.height - detailHeight) }
+
                 yield
                     entries
                     |> List.map (fun item ->
-                        let marker = if allowed.Contains item.name then "[✓] " else "[ ] "
+                        let checkedTool =
+                            allowed
+                            |> Option.map (Set.contains item.name)
+                            |> Option.defaultValue item.selected
 
                         item.name,
-                        marker + item.name,
+                        rowLabel frame.width checkedTool item,
                         fun () ->
                             if canToggle then
                                 dispatch (ClientAction.ToggleTool item.name))
-                    |> renderListNamed frame PanelListSlot.Capabilities
+                    |> renderListNamed listFrame PanelListSlot.Capabilities
                     |> Ui.bind (fun bindings ->
                         configureList bindings
 
@@ -329,16 +404,26 @@ module internal ToolsPanel =
                         |> Option.iter (TerminalKeys.bindPress bindings (KeyPress.Of Key.Space)))
 
                 for item in Option.toList selected do
-                    yield renderInlineHint frame item.description
+                    yield
+                        { PanelContent.empty with
+                            footer = [ details detailHeight frame item ] }
 
                 for view in Option.toList capabilities do
                     for notice in Option.toList view.notice do
                         yield renderInlineHint frame notice
 
-            if entries.IsEmpty then
-                yield renderListNamed frame PanelListSlot.Capabilities [] |> Ui.bind configureList
+            if startEmpty then
+                yield
+                    renderInlineHint
+                        frame
+                        "The inherited selection is too large to edit. Start with an empty selection to choose tools."
 
-                yield renderButton frame PanelButton.RefreshCapabilities "Refresh" refresh
+                yield
+                    renderButton frame PanelButton.StartEmptyDraftTools "Start with no tools" (fun () ->
+                        dispatch ClientAction.StartEmptyDraftTools)
+
+            for cursor in Option.toList more do
+                yield renderButton frame PanelButton.MoreResults "More tools" (loadMore cursor)
 
             yield renderMenuHint frame "↑↓ choose · Space/Enter toggle · / filter · r refresh · Esc close"
         }

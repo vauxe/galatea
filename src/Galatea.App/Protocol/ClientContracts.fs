@@ -2,6 +2,7 @@ namespace Galatea.Protocol
 
 open System
 open System.Text
+open System.Text.RegularExpressions
 open System.Text.Json
 open System.Text.Json.Serialization
 open Galatea.App.Common
@@ -42,6 +43,31 @@ module internal RequestChecks =
         match utf8Length value with
         | Some length when length <= 256 && not (isBlank value) -> Ok value
         | _ -> Error(path + " must be nonempty and at most 256 UTF-8 bytes.")
+
+    let profileNamePattern = @"^[a-z0-9][a-z0-9_-]{0,63}(?![\s\S])"
+
+    let private profileIdentifier =
+        Regex(profileNamePattern, RegexOptions.CultureInvariant)
+
+    let profileName path (value: string) =
+        check
+            (profileIdentifier.IsMatch value && value <> "all")
+            (path + " must be a 1–64 character lowercase ASCII identifier and cannot be all.")
+        |> Result.map (fun () -> value)
+
+    let toolNames path values =
+        values
+        |> traverseOption (fun names ->
+            result {
+                do! check (List.length names <= ClientLimits.maxToolNames) (path + " has too many entries.")
+
+                for name in names do
+                    let! _ = identity (path + " entry") name
+                    ()
+
+                do! check (Set.count (Set.ofList names) = List.length names) (path + " has duplicate entries.")
+            })
+        |> Result.map ignore
 
     let nonBlank (path: string) (value: string) =
         check (not (isBlank value)) (path + " must be nonempty.")

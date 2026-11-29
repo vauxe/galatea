@@ -1225,6 +1225,12 @@
     },
     "SettingsWire.Capabilities": {
       "type": "object",
+      "not": {
+        "required": [
+          "session_id",
+          "profile"
+        ]
+      },
       "properties": {
         "kind": {
           "type": "string"
@@ -1236,23 +1242,35 @@
           "type": "string"
         },
         "session_id": {
-          "type": "string"
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "const": "all"
+          }
         },
         "query": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 256
         },
         "cursor": {
           "type": "string"
         },
         "page_size": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
         }
       },
       "required": [
         "kind",
         "id",
-        "operation",
-        "session_id"
+        "operation"
       ],
       "additionalProperties": false
     },
@@ -1858,6 +1876,19 @@
             "kind",
             "id",
             "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "tool_catalog_changed"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "additionalProperties": false
         },
@@ -3737,9 +3768,18 @@
     },
     "CapabilityPage": {
       "type": "object",
+      "not": {
+        "required": [
+          "session_id",
+          "inherited_tools"
+        ]
+      },
       "properties": {
         "session_id": {
-          "type": "string"
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         },
         "entries": {
           "type": "array",
@@ -3749,10 +3789,20 @@
         },
         "cursor": {
           "type": "string"
+        },
+        "inherited_tools": {
+          "type": "array",
+          "maxItems": 4096,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "\\S",
+            "maxLength": 256,
+            "description": "At most 256 UTF-8 bytes."
+          }
         }
       },
       "required": [
-        "session_id",
         "entries"
       ],
       "additionalProperties": false
@@ -3765,6 +3815,9 @@
         },
         "description": {
           "type": "string"
+        },
+        "description_truncated": {
+          "type": "boolean"
         },
         "source": {
           "type": "string"

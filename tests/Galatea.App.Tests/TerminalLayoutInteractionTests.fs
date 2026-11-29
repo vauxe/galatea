@@ -2,6 +2,7 @@ module Galatea.App.TerminalLayoutInteractionTests
 
 open System
 open System.IO
+open System.Collections.Concurrent
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -9,6 +10,7 @@ open Expecto
 open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Tui
+open Galatea.Terminal
 open Galatea.App.TerminalInteractionTests
 
 let private await (work: Task<'a>) = task { return! work }
@@ -163,7 +165,123 @@ let tests =
         "terminal layout interaction"
         [ testList
               "integration"
-              [ testCaseTask "The shell sharing button changes sharing without running the draft"
+              [ testCaseTask "the context track is passive and its metrics are a keyboard and mouse button"
+                <| fun () ->
+                    task {
+                        let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+                        let actions = ConcurrentQueue<ClientAction>()
+                        let presentation = TestPresentation(100, 24)
+                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let token = deadline.Token
+                        let initial = ClientState.create (Path.GetTempPath()) "main"
+
+                        let session: SessionSnapshot =
+                            { session = "s"
+                              selector = "main"
+                              title = None
+                              preview = ""
+                              parent = None
+                              state = SessionRunState.Idle
+                              stepping = false
+                              binding =
+                                { provider = None
+                                  model = "echo"
+                                  reasoning_effort = None
+                                  workdir = initial.workdir
+                                  tools = []
+                                  permission_mode = SessionPermissionMode.Ask }
+                              question = None
+                              root = "s"
+                              profile = None
+                              workspace_write = None
+                              head = None
+                              budget_limit = None
+                              instance = "fixture"
+                              tokens_charged = 0L
+                              context =
+                                { estimated_tokens = Some 48000L
+                                  window_tokens = 200000L } }
+
+                        let state =
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(Notification.Session session))
+                                { initial with connected = true }
+                            |> fst
+
+                        let view () =
+                            TerminalClientView.render
+                                { columns = 100
+                                  lines = 24
+                                  palette = palette
+                                  terminalLink = None
+                                  pulse = 0
+                                  dispatch = actions.Enqueue
+                                  nextCompanionDisplay = id
+                                  nextCompanionCharacter = None
+                                  renderAvatar = None }
+                                state
+
+                        let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
+                        presentation.Attach app
+                        let running = app.RunAsync token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! bounds = presentation.WaitForBounds("horizon.context", token)
+                                        do! waitFor presentation "24% · 48k/200k" token
+                                        let y = bounds.Y + 1
+
+                                        let readColor () =
+                                            presentation.Cell(bounds.X, bounds.Y) |> Option.map _.Foreground
+
+                                        let ordinary = readColor ()
+
+                                        let click x =
+                                            sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y
+
+                                        presentation.Push(click 2)
+                                        presentation.Push(sprintf "\u001b[<35;%d;%dM" (bounds.X + 1) y)
+
+                                        do!
+                                            waitUntil
+                                                presentation
+                                                "context hover"
+                                                (fun () -> readColor () <> ordinary)
+                                                token
+
+                                        Expect.isEmpty actions "clicking the gauge does not open context"
+
+                                        presentation.Push(click (bounds.X + 1))
+
+                                        do!
+                                            waitUntil
+                                                presentation
+                                                "context mouse activation"
+                                                (fun () -> actions.Count = 1)
+                                                token
+
+                                        do! presentation.TabToMetric("horizon.context", token)
+                                        presentation.Push("\r ")
+
+                                        do!
+                                            waitUntil
+                                                presentation
+                                                "context keyboard activation"
+                                                (fun () -> actions.Count = 3)
+                                                token
+
+                                        Expect.all
+                                            actions
+                                            ((=) (ClientAction.OpenPanel PanelKind.Context))
+                                            "mouse, Enter and Space activate the same context button"
+                                    })
+                                (fun () -> stopView app running)
+                    }
+
+                testCaseTask "The shell sharing button changes sharing without running the draft"
                 <| fun () ->
                     task {
                         use peer = new ClientConnectionFixture()
@@ -184,7 +302,7 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! waitFor presentation "Message Galatea" cancellation.Token
+                                        do! waitFor presentation "❯ " cancellation.Token
                                         presentation.Push "!printf hello"
                                         do! waitFor presentation "Enter run" cancellation.Token
 
@@ -249,7 +367,7 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! waitFor presentation "Message Galatea" cancellation.Token
+                                        do! waitFor presentation "❯ " cancellation.Token
                                         presentation.Push(String.replicate 31 "x")
                                         do! waitFor presentation "Enter send" cancellation.Token
 

@@ -43,7 +43,72 @@ let tests =
         "client feedback"
         [ testList
               "unit"
-              [ testCase "typed feedback operations remain independent across conversation names"
+              [ testCase "confirmation expiry and composer input preserve newer feedback"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let notify event state =
+                        ClientTransition.update 0L event state |> fst
+
+                    let set feedback = { initial with feedback = feedback }
+                    let first = ClientFeedback.confirm "Copied." initial.feedback
+                    let firstId = (ClientFeedback.confirmationId first).Value
+                    let second = ClientFeedback.confirm "Saved." first
+                    let secondId = (ClientFeedback.confirmationId second).Value
+
+                    let expires id =
+                        notify (ClientEvent.ConfirmationExpired id)
+
+                    Expect.isGreaterThan secondId firstId "replacement has a new ID"
+
+                    Expect.equal
+                        (set second |> expires firstId).notice
+                        (Some "Saved.")
+                        "stale expiry leaves the new toast"
+
+                    Expect.isNone (set second |> expires secondId).notice "matching expiry clears the toast"
+
+                    Expect.isNone
+                        (set first |> act (ClientAction.TypeComposerText "x")).notice
+                        "typing clears the previous toast"
+
+                    let offline = { set first with connected = false }
+                    let draft = Galatea.Terminal.TextEditor "unsent"
+
+                    let submitting =
+                        act (ClientAction.SetEditor(ClientState.composerKey offline, draft)) offline
+
+                    let refused = act ClientAction.ComposerEnter submitting
+                    Expect.isNone (ClientFeedback.confirmationId refused.feedback) "submit clears the old confirmation"
+                    Expect.isSome refused.notice "submit preserves its new notice"
+
+                    let loading = ClientFeedback.progress "Loading text to copy…" second
+
+                    Expect.equal
+                        (set loading |> expires secondId |> act (ClientAction.TypeComposerText "x")).notice
+                        (Some "Loading text to copy…")
+                        "ongoing progress survives both"
+
+                    let warning = ClientFeedback.attention "Bad avatar pack" second
+
+                    Expect.equal
+                        (set warning |> expires secondId |> act (ClientAction.TypeComposerText "x")).notice
+                        (Some "Bad avatar pack")
+                        "attention survives both"
+
+                    let unresolved = initial |> act (ClientAction.Notice "Still unresolved")
+
+                    let announced =
+                        { unresolved with
+                            feedback = ClientFeedback.confirm "Saved." unresolved.feedback }
+
+                    let id = (ClientFeedback.confirmationId announced.feedback).Value
+
+                    Expect.equal
+                        (expires id announced).notice
+                        (Some "Still unresolved")
+                        "expiry preserves condition ownership"
+                testCase "typed feedback operations remain independent across conversation names"
                 <| fun () ->
                     let first = ClientState.create "/project" "a:b" |> act (ClientAction.Notice "first")
 

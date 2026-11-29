@@ -207,7 +207,7 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! peer.Writing.WaitAsync(lifetime.Token)
-                                        do! terminal.WaitFor("Message Galatea", lifetime.Token)
+                                        do! terminal.WaitFor("❯ ", lifetime.Token)
                                         terminal.Push "draft while blocked"
                                         do! terminal.WaitFor("draft while blocked", lifetime.Token)
 
@@ -264,7 +264,7 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! peer.Writing.WaitAsync(lifetime.Token)
-                                        do! terminal.WaitFor("Message Galatea", lifetime.Token)
+                                        do! terminal.WaitFor("❯ ", lifetime.Token)
                                         do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
                                         terminal.Push "message while blocked"
                                         do! terminal.WaitFor("message while blocked", lifetime.Token)

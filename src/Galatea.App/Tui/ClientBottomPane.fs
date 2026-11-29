@@ -14,6 +14,7 @@ type FooterAction =
 [<RequireQualifiedAccess>]
 type FooterTone =
     | Quiet
+    | Progress
     | Confirmation
     | Attention
 
@@ -82,6 +83,11 @@ module ClientBottomPane =
                          |> Option.exists (fun progress -> progress.severity = NoticeSeverity.Attention))
                  then
                      FooterTone.Attention
+                 elif
+                     state.feedback.progress
+                     |> Option.exists (fun progress -> progress.severity = NoticeSeverity.InProgress)
+                 then
+                     FooterTone.Progress
                  else
                      FooterTone.Confirmation),
                 (if state.interaction.exiting then
@@ -200,7 +206,8 @@ module ClientBottomPane =
 
         let left, color =
             match footer.noticeTone with
-            | FooterTone.Quiet -> footer.context, palette.Muted
+            | FooterTone.Quiet
+            | FooterTone.Progress -> footer.context, palette.Muted
             | FooterTone.Confirmation -> ("✓ " + footer.context), palette.Accent
             | FooterTone.Attention -> ("! " + footer.context), palette.Attention
 
@@ -227,7 +234,7 @@ module ClientBottomPane =
             [ Ui.span text (TerminalTheme.foreground color) ], action
 
         let hairline text =
-            [ Ui.decoration text (TerminalTheme.foreground palette.Hairline) ], None
+            [ Ui.decoration text (TerminalTheme.foreground palette.ComposerBorder) ], None
 
         let muted text = segment palette.Muted text None
 
@@ -317,6 +324,14 @@ module ClientBottomPane =
 
                       yield
                           match control with
+                          | Some(key, action) when key = "horizon.model" || key = "horizon.context" ->
+                              let style = spans.Head.Style
+                              let text = spans |> List.map _.Text |> String.concat ""
+
+                              Ui.inlineButton style text (fun () -> dispatch action)
+                              |> Ui.key key
+                              |> Ui.fixedWidth width
+                              |> Ui.bind TerminalKeys.configureNavigation
                           | Some(key, action) ->
                               label
                               |> Ui.key key
@@ -417,7 +432,9 @@ module ClientBottomPane =
                             []
                         else
                             let label =
-                                ClientChrome.abbreviate (max 0 (ruleColumns - 6)) (ClientChrome.newLinesLabel reader)
+                                ClientChrome.abbreviate
+                                    (max 0 (ruleColumns - 6))
+                                    (ClientChrome.latestLabel pulseFrame reader snapshot)
 
                             [ [ Ui.span (label + " ") (TerminalTheme.foreground palette.Accent) ],
                               Some("horizon.latest", ClientAction.JumpToLatest) ]
@@ -447,10 +464,10 @@ module ClientBottomPane =
                       [ Ui.span (label + " ") style
                         Ui.decoration
                             (String.replicate (max 0 (remaining - TextWidth.measure label - 1)) "─")
-                            (TerminalTheme.foreground palette.Hairline) ],
+                            (TerminalTheme.foreground palette.ComposerBorder) ],
                       None ]
                 else
-                    ClientChrome.horizonSegments palette ruleColumns pulseFrame true snapshot
+                    ClientChrome.horizonSegments palette ruleColumns pulseFrame snapshot
 
             Ui.horizontal
                 [ ruleSegments dispatch segments |> Ui.fillWidth
@@ -573,7 +590,7 @@ module ClientBottomPane =
                                   if controlsWidth > 0 then
                                       Ui.spans
                                           Clip
-                                          [ [ Ui.decoration " ──" (TerminalTheme.foreground palette.Hairline) ] ]
+                                          [ [ Ui.decoration " ──" (TerminalTheme.foreground palette.ComposerBorder) ] ]
                                       |> Ui.fixedWidth 3 ]
                             |> Ui.key "footer.supporting"
                             |> Ui.fixedHeight 1 ]

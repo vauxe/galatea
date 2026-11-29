@@ -88,7 +88,8 @@ type MouseArgs =
 /// movement and the release, even outside its bounds.
 type DragSession =
     { Move: MouseArgs -> unit
-      Finish: MouseArgs -> unit }
+      Finish: MouseArgs -> unit
+      Wheel: (int -> MouseArgs -> unit) option }
 
 /// Focus operations available to input handlers.
 type IFocusControl =
@@ -212,13 +213,18 @@ type Axis =
     | Vertical
 
 /// Draws into a buffer relative to an element's bounds, clipped to what is visible.
-type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
+type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int * int)) =
     let visible = bounds.Intersect clip
 
     member _.Width = bounds.Width
     member _.Height = bounds.Height
     member _.Bounds = bounds
     member _.Buffer = buffer
+
+    member internal _.Hover =
+        hover
+        |> Option.filter (fun struct (x, y) -> visible.Contains(x, y))
+        |> Option.map (fun struct (x, y) -> struct (x - bounds.X, y - bounds.Y))
 
     /// Write text at an element-relative position. Returns the relative column
     /// after the text, counting clipped columns.
@@ -232,11 +238,11 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
         else
             column + TextWidth.measure text
 
-    member internal _.MarkSoftWrap(column, row, spaces) =
+    member internal _.MarkSoftWrap(column, row, spaces, ?indent) =
         let x, y = bounds.X + column, bounds.Y + row
 
         if visible.Contains(x, y) && y + 1 < visible.Bottom then
-            buffer.MarkSoftWrap(x, y, visible.X, spaces)
+            buffer.MarkSoftWrap(x, y, max visible.X (bounds.X + defaultArg indent 0), spaces)
 
     member internal _.MarkBlankLine(row) =
         let y = bounds.Y + row
@@ -258,6 +264,9 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
 
         if area.Width > 0 && area.Height > 0 then
             buffer.Fill(area.X, area.Y, area.Width, area.Height, style)
+
+    member internal _.FillEditor(style: Style) =
+        buffer.FillEditor(visible.X, visible.Y, visible.Width, visible.Height, style)
 
     member this.FillAll(style: Style) =
         this.Fill(0, 0, bounds.Width, bounds.Height, style)
@@ -334,6 +343,7 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
 
 type ButtonSpec =
     { Label: string
+      Framed: bool
       Style: Style option
       Activate: unit -> unit }
 
@@ -424,6 +434,7 @@ type Element =
         NoSelect: bool
         PointerRowKeys: string option list
         PointerHit: (Rect -> int -> int -> PointerHit) option
+        HoverHit: (Rect -> int -> int -> bool) option
         /// Exclude from `FocusVertical` unless no other target exists in that direction.
         SkipVerticalNavigation: bool
         Width: Size
@@ -483,6 +494,7 @@ module Ui =
           NoSelect = false
           PointerRowKeys = []
           PointerHit = None
+          HoverHit = None
           SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
@@ -503,6 +515,7 @@ module Ui =
     let noSelect (element: Element) = { element with NoSelect = true }
 
     let internal pointerHit hit element = { element with PointerHit = Some hit }
+    let internal hoverHit hit element = { element with HoverHit = Some hit }
 
     let internal pointerRows keys element = { element with PointerRowKeys = keys }
 
@@ -572,19 +585,23 @@ module Ui =
 
     let canvas spec = element (Canvas spec)
 
-    let private buttonElement style label activate =
+    let private buttonElement framed style label activate =
         { element (
               Button
                   { Label = label
+                    Framed = framed
                     Style = style
                     Activate = activate }
           ) with
             Width = Size.Content }
 
-    let button label activate = buttonElement None label activate
+    let button label activate = buttonElement true None label activate
 
     let styledButton style label activate =
-        buttonElement (Some style) label activate
+        buttonElement true (Some style) label activate
+
+    let internal inlineButton style label activate =
+        buttonElement false (Some style) label activate
 
     let listBox spec = element (ListBox spec)
     let editor spec = element (Edit spec)

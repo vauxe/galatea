@@ -80,6 +80,39 @@ let private integration =
                   File.WriteAllText(path, """{"notifications":"invalid"}""")
                   Expect.isError (ClientPreferences.load path) "reject invalid modes")
 
+          testCase "backdrop_dim defaults to 60, omits the default and validates integer bounds"
+          <| fun () ->
+              temporary (fun root ->
+                  let path = Path.Combine(root, "tui.json")
+                  File.WriteAllText(path, "{}")
+                  Expect.equal (ClientPreferences.load path |> ok).backdropDim 60 "old files use the new default"
+
+                  for value in [ 0; 37; 60; 100 ] do
+                      let preferences =
+                          { ClientPreferences.defaults with
+                              backdropDim = value }
+
+                      ClientPreferences.save path preferences |> ok
+                      Expect.equal (ClientPreferences.load path |> ok) preferences "round trip"
+                      use json = JsonDocument.Parse(File.ReadAllText path)
+
+                      Expect.equal
+                          (fst (json.RootElement.TryGetProperty "backdrop_dim"))
+                          (value <> 60)
+                          "omit only the default"
+
+                  for invalid in [ "-1"; "101"; "60.0"; "5e1"; "\"60\""; "null"; "true" ] do
+                      File.WriteAllText(path, "{\"backdrop_dim\":" + invalid + "}")
+                      Expect.isError (ClientPreferences.load path) ("reject " + invalid)
+
+                  for invalid in [ -1; 101 ] do
+                      Expect.isError
+                          (ClientPreferences.save
+                              path
+                              { ClientPreferences.defaults with
+                                  backdropDim = invalid })
+                          "reject out-of-range writes")
+
           testCase "preferences reads enforce the byte limit and UTF-8"
           <| fun () ->
               temporary (fun root ->

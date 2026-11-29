@@ -195,6 +195,7 @@ let tests =
                         let entry: CapabilityEntry =
                             { name = "name"
                               description = "Description"
+                              description_truncated = None
                               source = "MCP: test"
                               selected = selected }
 
@@ -697,7 +698,7 @@ let tests =
                           "sessions", payload.Replace("\"window_tokens\":1000", "\"window_tokens\":null")
                           "sessions", "{\"entries\":null}"
                           "settings", "{\"entries\":[]}"
-                          "capabilities", "{\"entries\":[]}" ] do
+                          "capabilities", "{\"entries\":null}" ] do
                         let wire =
                             "{\"kind\":\"" + kind + "\",\"id\":\"request-id\",\"items\":" + body + "}"
 
@@ -1536,6 +1537,46 @@ let tests =
                                                         |> List.find (fun item ->
                                                             kind item = "history" && requestId item = Some "chunk")
                                                         |> fun item -> item.GetProperty("items").GetProperty "slice"
+
+                                                    let offset = chunk.GetProperty("range_end").GetInt64()
+
+                                                    do!
+                                                        send
+                                                            client
+                                                            (ClientProtocol.encode (
+                                                                Request.ReadHistory(
+                                                                    "next-chunk",
+                                                                    { session = session
+                                                                      view =
+                                                                        HistoryReadView.RecordText(
+                                                                            RecordId.create firstInput,
+                                                                            RecordField.Text,
+                                                                            { offset = offset
+                                                                              maximumBytes = 16_384 }
+                                                                        ) }
+                                                                )
+                                                            ))
+
+                                                    let! following =
+                                                        receive
+                                                            reader
+                                                            (List.exists (fun item ->
+                                                                requestId item = Some "next-chunk"))
+
+                                                    let continuation =
+                                                        following
+                                                        |> List.find (fun item -> requestId item = Some "next-chunk")
+                                                        |> fun item -> item.GetProperty("items").GetProperty "slice"
+
+                                                    Expect.equal
+                                                        (continuation.GetProperty("range_start").GetInt64())
+                                                        offset
+                                                        "continuation starts on the same UTF-8 boundary"
+
+                                                    Expect.equal
+                                                        (continuation.GetProperty("range_end").GetInt64())
+                                                        (offset * 2L)
+                                                        "the byte budget applies to each continuation"
 
                                                     Expect.equal
                                                         (chunk.GetProperty("range_end").GetInt32())

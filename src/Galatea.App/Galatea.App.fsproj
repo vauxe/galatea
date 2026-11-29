@@ -11,6 +11,7 @@
     <Compile Include="Common/ResultWorkflow.fs" />
     <Compile Include="Common/WireContract.fs" />
     <Compile Include="Common/ProviderKind.fs" />
+    <Compile Include="Common/ProviderPresets.fs" />
     <Compile Include="Common/Text.fs" />
     <Compile Include="Common/HelperProcess.fs" />
     <Compile Include="Common/ResourceCleanup.fs" />

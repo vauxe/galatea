@@ -56,11 +56,7 @@ let private makeState (session: SessionSnapshot) (items: ClientItem list) =
     { baseState with
         connected = true
         nowMs = 4000L
-        turnTimings =
-            Map.ofList
-                [ session.session,
-                  { startedMs = 0L
-                    firstByteReceived = true } ]
+        turnTimings = Map.ofList [ session.session, { startedMs = 0L; stepStartedMs = 0L } ]
         sessionInstance = Some session.instance
         sessions = Map.ofList [ session.session, session ]
         conversations =
@@ -76,6 +72,7 @@ let private toolEntry id action subject outcome body =
       kind = TranscriptKind.Tool
       summary = { parts = [ ActionPart, action; SubjectPart, subject; OutcomePart, outcome ] }
       text = body
+      readFailed = false
       state = ItemState.Complete
       complete = true
       expanded = false }
@@ -127,7 +124,140 @@ let tests =
         "client rendering"
         [ testList
               "unit"
-              [ testCase "expanded tool previews render highlighted unified diff lines"
+              [ testCase "conversation styles preserve avatar cells and the divider is non-selectable"
+                <| fun () ->
+                    let palette = TerminalTheme.avatarPalette
+                    let avatarColor = Color.Rgb(32uy, 44uy, 56uy)
+
+                    let bounds =
+                        { X = 0
+                          Y = 0
+                          Width = 70
+                          Height = 24 }
+
+                    let user =
+                        { toolEntry "user" "" "" "" "plain prompt" with
+                            kind = TranscriptKind.UserMessage
+                            summary = TranscriptSummary.plain "" }
+
+                    let assistant =
+                        { user with
+                            id = "answer"
+                            kind = TranscriptKind.AssistantMessage
+                            text = "inline `value`\n\n| header |\n| --- |\n| cell |\n\n```diff\n-old\n+new\n```" }
+
+                    let reader =
+                        TranscriptState().SetEntries([ user; assistant ]).Layout(bounds.Width, bounds.Height)
+
+                    let buffer = CellBuffer(bounds.Width, bounds.Height)
+                    buffer.Fill(0, 0, bounds.Width, bounds.Height, Style.withBackground avatarColor Style.Default)
+                    buffer.CaptureBackdrop()
+
+                    let canvas =
+                        ConversationView.elementWithChrome
+                            "conversation"
+                            palette
+                            reader
+                            ignore
+                            ignore
+                            None
+                            "⠋"
+                            (Some(user.id, Set.empty))
+                            false
+
+                    match canvas.Node with
+                    | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds))
+                    | _ -> failtest "Expected a canvas"
+
+                    for y, row in Array.indexed reader.VisibleRows do
+                        Expect.all
+                            [ for x in 0 .. bounds.Width - 1 -> buffer[x, y] ]
+                            (fun cell -> cell.Style.Background = avatarColor)
+                            "all styles let the stage show through"
+
+                        if row.style = UserDivider then
+                            Expect.all
+                                [ for x in 0 .. bounds.Width - 1 -> buffer[x, y] ]
+                                _.NoSelect
+                                "the entire divider is non-selectable"
+
+                    let beam = buffer[0, 1]
+                    Expect.equal beam.Text "▐" "the user prefix is restored"
+                    Expect.isTrue beam.NoSelect "the prefix is not selectable"
+
+                    let prompt = buffer[2, 1]
+                    Expect.equal prompt.Style.Foreground palette.Accent "Rewind keeps a foreground cue"
+
+                testCase "only one active block receives the spinner and settlement swaps it in place"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground None
+
+                    let bounds =
+                        { X = 0
+                          Y = 0
+                          Width = 70
+                          Height = 20 }
+
+                    let reasoning =
+                        { toolEntry "think" "Reasoning" "" "" "one\ntwo\nthree\nfour" with
+                            kind = TranscriptKind.Reasoning
+                            state = ItemState.Streaming }
+
+                    let call =
+                        { toolEntry "call" "Run" "" "" "one\ntwo\nthree\nfour" with
+                            state = ItemState.Running }
+
+                    let draw reader =
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                        let view =
+                            ConversationView.elementWithChrome
+                                "conversation"
+                                palette
+                                reader
+                                ignore
+                                ignore
+                                None
+                                "⠙"
+                                None
+                                false
+
+                        match view.Node with
+                        | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds))
+                        | _ -> failtest "Expected a canvas"
+
+                        [ for y in 0 .. bounds.Height - 1 -> buffer.RowText y ]
+
+                    let reader =
+                        TranscriptState().SetEntries([ reasoning; call ]).Layout(bounds.Width, bounds.Height)
+
+                    let live = draw reader
+
+                    Expect.equal
+                        (live |> List.sumBy (Seq.filter ((=) '⠙') >> Seq.length))
+                        1
+                        "one of two active blocks animates"
+
+                    Expect.stringContains live[5] "⠙ Run" "the latest active block owns the pulse"
+                    let noFollow = draw (reader.Scroll(-1))
+                    Expect.all noFollow (fun row -> not (row.Contains "⠙")) "scrolled activity belongs to the horizon"
+
+                    let settled =
+                        reader.SetEntries
+                            [ { reasoning with
+                                  state = ItemState.Complete }
+                              { call with state = ItemState.Complete } ]
+
+                    let complete = draw settled
+
+                    Expect.equal
+                        (complete[5].TrimEnd())
+                        (live[5].Replace("⠙", "▸").TrimEnd() + " ✓")
+                        "the completed title replaces the spinner and shows success"
+
+                    Expect.equal complete[6..8] live[6..8] "the tail stays in the same viewport rows"
+
+                testCase "expanded tool previews render highlighted unified diff lines"
                 <| fun () ->
                     let session = makeSession SessionRunState.Idle 0L None None None 100_000L
                     let call = HistoryResponseFixtures.call "call" "custom" "{}"
@@ -249,6 +379,7 @@ let tests =
                               kind = TranscriptKind.AssistantMessage
                               summary = TranscriptSummary.plain glyph
                               text = glyph
+                              readFailed = false
                               state = ItemState.Complete
                               complete = true
                               expanded = true }
@@ -306,6 +437,7 @@ let tests =
                                   kind = kind
                                   summary = TranscriptSummary.plain ""
                                   text = text
+                                  readFailed = false
                                   state = ItemState.Streaming
                                   complete = false
                                   expanded = true }
@@ -346,6 +478,7 @@ let tests =
                           kind = kind
                           summary = TranscriptSummary.plain ""
                           text = text
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = true }
@@ -391,7 +524,16 @@ let tests =
 
                     let renderBuffer palette rewind =
                         let element =
-                            ConversationView.elementWithChrome "markdown" palette reader ignore ignore None rewind
+                            ConversationView.elementWithChrome
+                                "markdown"
+                                palette
+                                reader
+                                ignore
+                                ignore
+                                None
+                                "⠋"
+                                rewind
+                                false
 
                         let buffer = CellBuffer(bounds.Width, bounds.Height)
 
@@ -461,23 +603,23 @@ let tests =
                     let buffer = renderBuffer palette None
 
                     for id, style, spine, railColor in
-                        [ "reasoning", AlertHeader AlertKind.Warning, "│ ⋮ ", palette.Muted
-                          "reasoning", AlertBody AlertKind.Warning, "│ ⋮ ", palette.Muted
-                          "tool", AlertHeader AlertKind.Tip, "  └ ", palette.Added
-                          "tool", AlertBody AlertKind.Tip, "    ", palette.Added ] do
+                        [ "reasoning", AlertHeader AlertKind.Warning, "┆ ", palette.Muted
+                          "reasoning", AlertBody AlertKind.Warning, "┆ ", palette.Muted
+                          "tool", AlertHeader AlertKind.Tip, "┆ ", palette.Added
+                          "tool", AlertBody AlertKind.Tip, "┆ ", palette.Added ] do
                         let y =
                             reader.VisibleRows
                             |> Array.findIndex (fun row -> row.entryId = id && row.style = style)
 
                         let prefix =
-                            [| for x = 0 to 5 do
+                            [| for x = 0 to 3 do
                                    buffer[x, y] |]
 
                         Expect.equal (prefix |> Array.map _.Text |> String.concat "") (spine + "▎ ") id
 
                         Expect.equal
                             (prefix |> Array.map (fun cell -> cell.Style.Foreground))
-                            (Array.append (Array.replicate 4 palette.Hairline) (Array.replicate 2 railColor))
+                            (Array.append (Array.replicate 2 palette.Hairline) (Array.replicate 2 railColor))
                             id
 
                     let emptyY =
@@ -548,11 +690,20 @@ let tests =
                                     kind = TranscriptKind.AssistantMessage
                                     summary = TranscriptSummary.plain ""
                                     text = text
+                                    readFailed = false
                                     state = ItemState.Complete
                                     complete = true
                                     expanded = true } ]
 
-                        let dirty = source "**Prepared source**"
+                        let reason =
+                            { toolEntry "reason" "Thinking" "" "" (String.replicate 18 "trace\n") with
+                                kind = Reasoning
+                                state = ItemState.Streaming
+                                complete = false
+                                expanded = true }
+
+                        let message = (source "**Prepared source**").Entries |> List.exactlyOne
+                        let dirty = TranscriptState().SetEntries [ reason; message ]
 
                         let mutable current =
                             initial |> ClientTransition.commitReaders (Map.ofList [ key, dirty ])
@@ -568,8 +719,10 @@ let tests =
                                 (current.interaction.reader key)
                                 ignore
                                 ignore
-                                (Some [ Ui.span "Activity tip" Style.Default ])
+                                (Some [ Ui.span "⠋ Activity tip" Style.Default ])
+                                "⠋"
                                 None
+                                false
                             |> Ui.fill
 
                         let app = UiApp(presentation.Device, view)
@@ -584,7 +737,9 @@ let tests =
                                     current
                                     |> ClientTransition.commitReaders readers
                                     |> ClientPresentation.prepareReaderLayouts
-                                        (ConversationView.transcriptHeight true)
+                                        (fun bounds reader ->
+                                            (ConversationView.layout false true bounds.Width bounds.Height reader)
+                                                .reader)
                                         (Set.singleton key)
                                         bounds
 
@@ -598,6 +753,12 @@ let tests =
                                         do! presentation.WaitFor("Prepared source", timeout.Token)
                                         do! presentation.WaitFor("Activity tip", timeout.Token)
                                         let reader = current.interaction.reader key
+                                        let pulses = presentation.Screen |> Seq.filter ((=) '⠋') |> Seq.length
+
+                                        Expect.equal
+                                            pulses
+                                            1
+                                            "the hidden activity title leaves the tip with the only pulse"
 
                                         Expect.isTrue
                                             (obj.ReferenceEquals(
@@ -698,7 +859,7 @@ let tests =
                     let idleZero =
                         makeState (makeSession SessionRunState.Idle 0L None (Some 500000L) (Some 850L) 1000L) []
 
-                    let horizon = ClientChrome.horizonSpans palette 96 0 false idleZero |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 96 0 idleZero |> spanText
 
                     Expect.stringContains
                         (ClientChrome.identity 80 idleZero)
@@ -735,7 +896,7 @@ let tests =
                             sessions = idleZero.sessions.Add("child-01", childSession) }
 
                     Expect.stringContains
-                        (ClientChrome.horizonSpans palette 120 0 false withSubagent |> spanText)
+                        (ClientChrome.horizonSpans palette 120 0 withSubagent |> spanText)
                         "◈ 1 subagent"
                         "horizon surfaces active child Session count"
 
@@ -752,21 +913,20 @@ let tests =
                             (makeSession SessionRunState.Running 1240L (Some 50000L) (Some 500000L) (Some 850L) 1000L)
                             []
 
-                    let meteredHorizon =
-                        ClientChrome.horizonSpans palette 96 1 false metered |> spanText
+                    let meteredHorizon = ClientChrome.horizonSpans palette 96 1 metered |> spanText
 
-                    Expect.stringContains meteredHorizon "  1.2k/   50k tok" "horizon formats token usage and budget"
+                    Expect.stringContains meteredHorizon "850/1.0k" "horizon formats estimated context and its window"
+
+                    Expect.stringContains
+                        meteredHorizon
+                        "  1.2k/   50k tok"
+                        "horizon still surfaces the configured budget"
 
                     Expect.isFalse
                         (meteredHorizon.Contains("$", StringComparison.Ordinal))
                         "metered horizon omits currency"
 
-                    let activeHorizon = ClientChrome.horizonSpans palette 96 1 true metered |> spanText
-
-                    Expect.stringContains
-                        activeHorizon
-                        "thinking"
-                        "horizon shows live pulse when main activity is hidden"
+                    Expect.isFalse (meteredHorizon.Contains "⠙") "following horizon has no spinner"
 
                     // The host's head is a message this client has not read and no read is pending.
                     let historyGap =
@@ -775,7 +935,7 @@ let tests =
                                 head = Some "unread" }
                             []
 
-                    let gapHorizon = ClientChrome.horizonSpans palette 96 0 false historyGap |> spanText
+                    let gapHorizon = ClientChrome.horizonSpans palette 96 0 historyGap |> spanText
                     Expect.stringContains gapHorizon "History gap" "horizon shows history sync gap badge"
 
                     let noEffortSession = makeSession SessionRunState.Idle 0L None None None 1000L
@@ -789,7 +949,7 @@ let tests =
                             []
 
                     Expect.isFalse
-                        ((ClientChrome.horizonSpans palette 96 0 false idleSilent |> spanText).Contains("effort"))
+                        ((ClientChrome.horizonSpans palette 96 0 idleSilent |> spanText).Contains("effort"))
                         "horizon stays free of effort label when reasoning effort is unset"
 
                     Expect.stringContains
@@ -797,46 +957,197 @@ let tests =
                         "? keys"
                         "datum advertises the inline shortcut tray"
 
-                testCase "connected tabular audit spine renders without copy pollution"
+                testCase "backdrop diagnostics and hidden-stage hints use the configured dim"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
+
+                    let bounds =
+                        { X = 0
+                          Y = 0
+                          Width = 80
+                          Height = 24 }
+
+                    let bright = Rgb(250uy, 240uy, 230uy)
+
+                    let inputs: TerminalClientView.FrameInputs =
+                        { columns = bounds.Width
+                          lines = bounds.Height
+                          palette = palette
+                          pulse = 0
+                          dispatch = ignore
+                          terminalLink = None
+                          nextCompanionDisplay = _.Next
+                          nextCompanionCharacter = None
+                          renderAvatar =
+                            Some(fun _ _ _ ->
+                                let character =
+                                    Ui.canvas
+                                        { Measure = fun _ -> bounds.Height
+                                          Focusable = false
+                                          Draw =
+                                            fun painter -> painter.FillAll(Style.withBackground bright Style.Default) }
+                                    |> Ui.fill
+
+                                Some(character, Some(Ui.text "Diagnostics" |> Ui.fixedWidth 12 |> Ui.fixedHeight 2))) }
+
+                    let render stage dim hidden =
+                        let initial = ClientState.create "/project" "main"
+
+                        let state =
+                            { initial with
+                                preferences =
+                                    { initial.preferences with
+                                        backdropDim = dim }
+                                interaction =
+                                    { initial.interaction with
+                                        avatar = Some { stage with uiHidden = hidden } } }
+
+                        let layout =
+                            UiLayout.arrange UiViewState.Empty "" (TerminalClientView.render inputs state) bounds bounds
+
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+                        let path = System.Collections.Generic.HashSet<Arranged>(HashIdentity.Reference)
+                        let theme = TerminalTheme.theme palette
+
+                        UiDraw.draw theme UiViewState.Empty "" path ValueNone theme.Text buffer layout
+                        |> ignore
+
+                        buffer
+
+                    for stage in
+                        [ AvatarInteraction.create (AvatarSettingFields.defaultsForModel (absolutePath "/test.pmx"))
+                          AvatarInteraction.createCompanion CompanionOptions.defaults ] do
+                        let visible = render stage 37 false
+
+                        Expect.exists
+                            visible.GraphicsScrims
+                            (fun scrim ->
+                                scrim.Column = 2
+                                && scrim.Row = 1
+                                && scrim.Columns = 12
+                                && scrim.Rows = 2
+                                && scrim.Amount = 0.37)
+                            "diagnostic panel uses its own bounds"
+
+                        Expect.equal visible[79, 1].Style.Background bright "the empty landing area stays bright"
+
+                        let hidden = render stage 37 true
+                        let hint = List.exactlyOne hidden.GraphicsScrims
+
+                        Expect.equal
+                            (hint.Row, hint.Rows, hint.Amount)
+                            (23, 1, 0.37)
+                            "only the bottom hint is dimmed while watching"
+
+                        Expect.equal hidden[79, 1].Style.Background bright "the stage stays bright"
+
+                        for hidden in [ false; true ] do
+                            let clear = render stage 0 hidden
+                            Expect.isEmpty clear.GraphicsScrims "0% skips every scrim"
+                            Expect.equal clear[79, 23].Style.Background bright "no dimming behind the hint or composer"
+
+                testCase "each detail has a separate non-selectable rail and blank separator"
                 <| fun () ->
                     let entries =
                         [ toolEntry "t1" "Read" "src/A.fs" "10 lines" "alpha"
-                          toolEntry "t2" "Search" "Terminal" "4 hits" "beta"
+                          { toolEntry "r" "Thinking" "" "" "trace one\ntrace two" with
+                              kind = Reasoning }
                           toolEntry "t3" "Edit" "src/B.fs" "ok" "gamma" ]
 
-                    let unicodeRows = TranscriptState().SetEntries(entries).Layout(80, 20).Rows
-                    let unicodeText = unicodeRows |> Array.map (rowText 80)
+                    let rows = TranscriptState().SetEntries(entries).Layout(80, 20).Rows
+                    Expect.equal rows.Length 9 "headers and preview rows with two blank separators"
+                    Expect.all [ rows[2]; rows[6] ] _.IsEmpty "between any pair of details"
 
-                    Expect.isTrue
-                        (unicodeText
-                         |> Array.exists (fun s -> s.StartsWith("╭─ ", StringComparison.Ordinal)))
-                        "spine group opens with ╭─"
+                    Expect.all
+                        rows
+                        (fun row -> not (row.text.Contains "╭─" || row.text.Contains "├─" || row.text.Contains "╰─"))
+                        "no connected tree"
 
-                    Expect.isTrue
-                        (unicodeText
-                         |> Array.exists (fun s -> s.StartsWith("├─ ", StringComparison.Ordinal)))
-                        "interior spine node uses ├─"
+                    let buffer = CellBuffer(80, 20)
 
-                    Expect.isTrue
-                        (unicodeText
-                         |> Array.exists (fun s -> s.StartsWith("╰─ ", StringComparison.Ordinal)))
-                        "spine group closes with ╰─"
+                    let bounds =
+                        { X = 0
+                          Y = 0
+                          Width = buffer.Width
+                          Height = buffer.Height }
 
-                    let firstRowCells = unicodeRows[0].VisibleCells(0, 3) |> Seq.toList
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                    Expect.isTrue
-                        (firstRowCells
-                         |> List.forall (fun (_, cell) -> cell.sourceStart < 0 && cell.copyText = ""))
-                        "spine glyphs stay excluded from source-based copying"
+                    let view =
+                        ConversationView.elementWithChrome
+                            "conversation"
+                            palette
+                            (TranscriptState().SetEntries entries)
+                            ignore
+                            ignore
+                            None
+                            "⠋"
+                            None
+                            false
 
-                    let singletonUnicode =
-                        TranscriptState().SetEntries([ List.head entries ]).Layout(80, 20).Rows
-                        |> Array.map (rowText 80)
+                    let draw target hover =
+                        match view.Node with
+                        | Canvas spec -> spec.Draw(Painter(target, bounds, bounds, ?hover = hover))
+                        | _ -> failtest "Expected a canvas"
 
-                    Expect.isTrue
-                        (singletonUnicode
-                         |> Array.exists (fun s -> s.StartsWith("╶─ ", StringComparison.Ordinal)))
-                        "isolated tool entry uses ╶─ single cap"
+                    draw buffer None
+
+                    for line in [ 1; 4; 5; 8 ] do
+                        let rail = buffer[0, line]
+                        Expect.equal rail.Text "┆" "each body gets its own rail"
+                        Expect.isTrue rail.NoSelect "the rail is decorative"
+                        Expect.isTrue buffer[1, line].NoSelect "rail padding is decorative"
+                        Expect.equal rail.Style.Foreground palette.Hairline "unhovered rail uses hairline"
+
+                    let hovered = CellBuffer(80, 20)
+                    draw hovered (Some(struct (5, 5)))
+                    Expect.equal hovered[0, 3].Style.Foreground palette.Accent "body hover brightens disclosure"
+                    Expect.equal hovered[2, 3].Style.Foreground palette.Accent "body hover brightens title"
+                    Expect.equal hovered[0, 4].Style.Foreground palette.Accent "other preview rail lights too"
+                    Expect.equal hovered[0, 5].Style.Foreground palette.Accent "hovered line rail lights"
+                    Expect.equal buffer[2, 4].Style.Foreground palette.Muted "ordinary reasoning is muted"
+                    Expect.equal hovered[2, 4].Style.Foreground palette.Foreground "body text brightens"
+                    Expect.equal hovered[0, 8].Style.Foreground palette.Hairline "adjacent block stays independent"
+                    Expect.equal hovered[2, 4].Style.Background buffer[2, 4].Style.Background "hover preserves backdrop"
+
+                testCase "collapsed Tool hover brightens plain output and leaves code and links styled"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+                    let tool = toolEntry "tool" "Run" "" "ok" "plain `code` [site](https://example.com)"
+                    let bounds = { X = 0; Y = 0; Width = 64; Height = 8 }
+
+                    let draw expanded hover =
+                        let reader = TranscriptState().SetEntries [ { tool with expanded = expanded } ]
+                        let view = ConversationView.element "conversation" palette reader ignore ignore
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                        match view.Node with
+                        | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds, ?hover = hover))
+                        | _ -> failtest "Expected a canvas"
+
+                        buffer
+
+                    let ordinary = draw false None
+                    let hovered = draw false (Some(struct (3, 1)))
+                    let expanded = draw true None
+
+                    let foreground (word: string) (buffer: CellBuffer) =
+                        let column = buffer.RowText(1).IndexOf(word, StringComparison.Ordinal)
+                        Expect.isGreaterThanOrEqual column 0 ("preview contains " + word)
+                        buffer[column, 1].Style.Foreground
+
+                    Expect.equal (foreground "plain" ordinary) palette.Muted "idle collapsed preview is muted"
+                    Expect.equal (foreground "plain" hovered) palette.Foreground "hover brightens the plain preview"
+
+                    Expect.equal
+                        (foreground "plain" expanded)
+                        palette.Foreground
+                        "expanded output stays at normal foreground"
+
+                    for word, color in [ "code", palette.Accent; "site", palette.Link ] do
+                        Expect.equal (foreground word ordinary) color "collapsed output keeps the explicit style"
+                        Expect.equal (foreground word hovered) color "hover keeps the explicit style"
+                        Expect.equal (foreground word expanded) color "expanded output keeps the explicit style"
 
                 testCase "fuzzy command ranking and Ctrl+P omni-palette preserve composer draft"
                 <| fun () ->
@@ -927,6 +1238,7 @@ let tests =
                           kind = TranscriptKind.AssistantMessage
                           summary = TranscriptSummary.plain ""
                           text = longProse + "\n\n" + longCode
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = false }
@@ -955,6 +1267,7 @@ let tests =
                           kind = TranscriptKind.Reasoning
                           summary = TranscriptSummary.plain "Thinking"
                           text = sixLines
+                          readFailed = false
                           state = ItemState.Streaming
                           complete = false
                           expanded = false }
@@ -963,10 +1276,10 @@ let tests =
                         TranscriptState().SetEntries([ activeReasoning ]).Layout(80, 20).Rows
                         |> Array.map (rowText 80)
 
-                    Expect.equal liveRows.Length 6 "active unexpanded Reasoning shows header + omission + 4 tail lines"
-                    Expect.stringContains liveRows[1] "2 earlier lines" "omission row reports hidden earlier lines"
-                    Expect.stringContains liveRows[2] "⋮ trace line 3" "rolling window starts at line 3 with ⋮ trace"
-                    Expect.stringContains liveRows[5] "⋮ trace line 6" "rolling window ends at latest line 6"
+                    Expect.equal liveRows.Length 4 "active reasoning has one title and three body lines"
+                    Expect.stringContains liveRows[0] "… 3" "title counts the earlier rows"
+                    Expect.stringContains liveRows[1] "┆ trace line 4" "preview follows the latest source"
+                    Expect.stringContains liveRows[3] "┆ trace line 6" "preview ends with the latest line"
 
                     let completedReasoning =
                         { activeReasoning with
@@ -977,7 +1290,7 @@ let tests =
                         TranscriptState().SetEntries([ completedReasoning ]).Layout(80, 20).Rows
                         |> Array.map (rowText 80)
 
-                    Expect.equal foldedRows.Length 1 "completed unexpanded Reasoning folds to a single summary row"
+                    Expect.equal foldedRows[1..] liveRows[1..] "completion leaves the collapsed preview in place"
                     Expect.stringContains foldedRows[0] "▸ Thinking" "folded Reasoning displays disclosure marker"
 
                     let compacted =
@@ -985,6 +1298,7 @@ let tests =
                           kind = TranscriptKind.Compacted
                           summary = TranscriptSummary.plain "Context compacted · through #12"
                           text = "Conversation summary through position 12.\nRetained architecture notes."
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = false }
@@ -994,6 +1308,7 @@ let tests =
                           kind = TranscriptKind.UserMessage
                           summary = TranscriptSummary.plain ""
                           text = "Next prompt"
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = false }

@@ -18,6 +18,12 @@ module internal TerminalClientView =
           nextCompanionCharacter: string option
           renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option }
 
+    let private frost (palette: TerminalPalette) (preferences: ClientPreferences) child =
+        if preferences.backdropDim = 0 then
+            child
+        else
+            Ui.frostedScrim palette.Scrim (float preferences.backdropDim / 100.) child
+
     let private safe = CommandSuggestions.safe
     let private bindAction = TerminalKeys.bindAction
 
@@ -93,7 +99,7 @@ module internal TerminalClientView =
         |> Ui.horizontal
         |> Ui.key "channel.members"
 
-    let private composerWidget (palette: TerminalPalette) pulse dispatch (snapshot: ClientSnapshot) =
+    let private composerWidget (palette: TerminalPalette) dispatch (snapshot: ClientSnapshot) =
         let shell = ClientState.shellMode snapshot
         let editor = ClientState.composerEditor snapshot
 
@@ -103,13 +109,7 @@ module internal TerminalClientView =
 
             dispatch (ClientAction.SetEditor(ClientState.composerKey snapshot, value))
 
-        let prompt =
-            if shell then
-                "! "
-            elif ClientState.executionActive snapshot then
-                ClientChrome.pulseGlyph pulse + " "
-            else
-                "❯ "
+        let prompt = if shell then "! " else "❯ "
 
         let promptColor =
             if shell then
@@ -144,7 +144,10 @@ module internal TerminalClientView =
 
             bindings.Bind(KeyPress.Of Key.Tab, fun () -> dispatch ClientAction.ComposerTab)
 
-            if not (snapshot.interaction.reader snapshot.readerKey).Follow then
+            if
+                ClientState.panelFree snapshot
+                && not (snapshot.interaction.reader snapshot.readerKey).Follow
+            then
                 bindings.Bind(KeyPress.Of Key.End, fun () -> dispatch ClientAction.JumpToLatest)
 
             if ClientState.panelFree snapshot && snapshot.activeChannel.IsNone && not shell then
@@ -235,16 +238,13 @@ module internal TerminalClientView =
 
         let rewindScrub = RewindPanel.rewindScrub snapshot
 
-        let spineTip =
-            match ClientChrome.activity snapshot with
-            | Some activity when reader.Follow ->
-                let glyph = ClientChrome.pulseGlyph framePulse
+        let pulse = ClientChrome.pulseGlyph framePulse
 
-                Some(
-                    [ Ui.span ("  " + glyph + " ") (TerminalTheme.foreground inputs.palette.Accent)
-                      Ui.span activity.description (TerminalTheme.foreground inputs.palette.Muted) ]
-                )
-            | _ -> None
+        let spineTip =
+            ClientChrome.transcriptTip reader snapshot
+            |> Option.map (fun description ->
+                [ Ui.span ("  " + pulse + " ") (TerminalTheme.foreground inputs.palette.Accent)
+                  Ui.span description (TerminalTheme.foreground inputs.palette.Muted) ])
 
         ConversationView.elementWithChrome
             "conversation"
@@ -273,7 +273,9 @@ module internal TerminalClientView =
                     bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
                         read ReaderAction.ClearSelection))
             spineTip
+            pulse
             rewindScrub
+            snapshot.activeChannel.IsNone
         |> Ui.inRegion FocusRegion.Conversation
         |> Ui.fill
 
@@ -542,16 +544,12 @@ module internal TerminalClientView =
                 |> Option.forall (fun panel -> TerminalLayout.panelSurface panel.name = PanelSurface.InlineShortcuts))
             && not (ClientState.hasQuestions snapshot)
 
-        let frost amount child =
+        let scrim child =
             if backdropActive then
-                Ui.frostedScrim inputs.palette.Scrim amount child
+                frost inputs.palette snapshot.preferences child
             else
                 child
 
-        let chrome child =
-            frost (if emptyLanding then 0.72 else 0.76) child
-
-        let scrim child = frost 0.76 child
         let cardSurface = if backdropActive then Some scrim else None
 
         let conversationWidget =
@@ -571,7 +569,7 @@ module internal TerminalClientView =
             else
                 conversationWidget inputs snapshot
 
-        let editorWidget = composerWidget inputs.palette inputs.pulse dispatch snapshot
+        let editorWidget = composerWidget inputs.palette dispatch snapshot
 
         let effectiveWorkRows = max 1 layout.workRows
 
@@ -658,7 +656,7 @@ module internal TerminalClientView =
                  |> Option.filter (fun panel -> panel.name = PanelKind.Help)
                  |> Option.map (fun panel ->
                      ShortcutTray.render inputs.palette layout.shortcutRows snapshot panel dispatch))
-                (if backdropActive then Some chrome else None)
+                (if backdropActive then Some scrim else None)
                 dispatch
 
         overlays inputs snapshot columns lines layout cardSurface scrim panelWidget screen,
@@ -676,7 +674,10 @@ module internal TerminalClientView =
                  | StageDisplay.Companion _ -> Galatea.Avatar.CompanionRenderer.shouldRender columns lines)
                 ->
                 render columns lines avatar
-                |> Option.map (fun (character, diagnostics) -> Ui.backdrop character, diagnostics)
+                |> Option.map (fun (character, diagnostics) ->
+                    Ui.backdrop character,
+                    diagnostics
+                    |> Option.map (frost inputs.palette snapshot.preferences >> Ui.placed 2 1))
             | _ -> None
 
         let toggleUi () =
@@ -714,7 +715,7 @@ module internal TerminalClientView =
                       yield
                           avatarHint inputs columns backdrop.IsSome stage nextCharacter snapshot
                           |> Ui.fixedWidth columns
-                          |> Ui.frostedScrim inputs.palette.Scrim 0.72
+                          |> frost inputs.palette snapshot.preferences
                           |> Ui.placed 0 (lines - 1)
                           |> Ui.layer ]
                 |> Ui.bind (fun bindings ->

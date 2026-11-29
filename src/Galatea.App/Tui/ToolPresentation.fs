@@ -148,17 +148,36 @@ module ToolPresentation =
     /// Reading order follows the recorded part order. Equal text in two parts is
     /// still two pieces of content, and loaded text replaces only its own preview.
     let readableParts (renderText: int -> string -> string) (item: ClientItem) =
-        item.parts
-        |> List.mapi (fun index part ->
-            let exactOr preview =
-                item.fullText.TryFind(RecordField.Part index) |> Option.defaultValue preview
+        let parts =
+            match item.parts with
+            | [ HistoryPart.Text _ ] when ClientItem.hasConversationBody item && item.partCount = Some 1L ->
+                [ HistoryPart.Text(
+                      item.fullText.TryFind RecordField.Text
+                      |> Option.defaultWith (fun () -> item.text)
+                  ) ]
+            | parts -> parts
 
-            match part with
-            | HistoryPart.Text text ->
-                let exact = exactOr text
-                if exact = "" then "" else renderText index exact
-            | HistoryPart.Saved(_, preview, _) -> "Text attachment · " + exactOr preview
-            | HistoryPart.Image _ -> "Image attachment")
+        let retained =
+            parts
+            |> List.mapi (fun index part ->
+                let exactOr preview =
+                    item.fullText.TryFind(RecordField.Part index) |> Option.defaultValue preview
+
+                match part with
+                | HistoryPart.Text text ->
+                    let exact = exactOr text
+                    if exact = "" then "" else renderText index exact
+                | HistoryPart.Saved(_, preview, _) -> "Text attachment · " + exactOr preview
+                | HistoryPart.Image _ -> "Image attachment")
+
+        let remaining =
+            item.fullText
+            |> Map.toList
+            |> List.choose (function
+                | RecordField.Part index, text when index >= parts.Length -> Some(renderText index text)
+                | _ -> None)
+
+        retained @ remaining
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 

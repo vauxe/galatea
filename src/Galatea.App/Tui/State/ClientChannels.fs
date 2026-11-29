@@ -252,6 +252,7 @@ module internal ClientChannels =
             | ChannelActorKind.System -> TranscriptKind.Notice
           summary = TranscriptSummary.plain ("@" + message.handle)
           text = message.content
+          readFailed = false
           state = ItemState.Complete
           complete = true
           expanded = true }
@@ -274,6 +275,7 @@ module internal ClientChannels =
           kind = TranscriptKind.AssistantMessage
           summary = TranscriptSummary.plain ("@" + stream.handle)
           text = text
+          readFailed = false
           state = ItemState.Streaming
           complete = false
           expanded = true }

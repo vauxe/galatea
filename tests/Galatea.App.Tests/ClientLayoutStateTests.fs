@@ -292,7 +292,7 @@ let tests =
                     let empty = render enabled
                     Expect.equal empty[81, 10].Style.Background bright "landing center is unfiltered"
                     Expect.equal empty[81, 0].Style.Background bright "the backdrop stays bright at the top edge"
-                    Expect.equal empty[81, 23].Style.Background (Rgb(77uy, 78uy, 80uy)) "footer is subtly frosted"
+                    Expect.equal empty[81, 23].Style.Background (Rgb(106uy, 105uy, 105uy)) "footer is subtly frosted"
 
                     let childSession = withSession SessionRunState.Idle [] []
 
@@ -318,6 +318,7 @@ let tests =
                                     kind = TranscriptKind.AssistantMessage
                                     summary = TranscriptSummary.plain ""
                                     text = "Conversation"
+                                    readFailed = false
                                     state = ItemState.Complete
                                     complete = true
                                     expanded = true } ]
@@ -327,8 +328,18 @@ let tests =
                     let occupied =
                         ClientTransition.commitReaders (Map.ofList [ ReaderKey.Conversation "first", reader ]) enabled
 
+                    let undimmed =
+                        render
+                            { occupied with
+                                preferences =
+                                    { occupied.preferences with
+                                        backdropDim = 0 } }
+
+                    Expect.equal undimmed[81, 10].Style.Background bright "0% leaves the transcript backdrop bright"
+                    Expect.isEmpty undimmed.GraphicsScrims "0% emits no scrim geometry"
+
                     let shaded = render occupied
-                    let frost = Rgb(68uy, 69uy, 71uy)
+                    let frost = Rgb(106uy, 105uy, 105uy)
 
                     Expect.equal
                         shaded[81, 10].Style.Background

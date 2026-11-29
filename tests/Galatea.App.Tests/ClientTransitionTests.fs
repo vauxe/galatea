@@ -2035,7 +2035,7 @@ let tests =
                                     ((initial.conversations["main"]) |> ConversationState.bind ("s"))
                                 ) }
 
-                    let first, effects = apply (ClientAction.RefreshCapabilities("", None)) initial
+                    let first, effects = apply (ClientAction.OpenPanel PanelKind.Tools) initial
 
                     let firstId =
                         effects
@@ -2111,6 +2111,54 @@ let tests =
                         1
                         "first page remains inspectable"
 
+                testCase "a covered Tools panel cannot replace the active panel's draft catalog"
+                <| fun () ->
+                    let requestId effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
+                            | _ -> None)
+
+                    let first, effects =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> apply (ClientAction.OpenPanel PanelKind.Tools)
+
+                    let oldId = requestId effects
+                    let covered, _ = apply (ClientAction.OpenPanel PanelKind.Settings) first
+                    let latest, effects = apply (ClientAction.OpenPanel PanelKind.Tools) covered
+                    let latestId = requestId effects
+
+                    Expect.notEqual
+                        latest.panel.Value.scope
+                        first.panel.Value.scope
+                        "a new panel requested the same draft"
+
+                    let reply id names =
+                        Notification.Capabilities(
+                            id,
+                            { session_id = None
+                              entries = []
+                              cursor = None
+                              inherited_tools = Some names }
+                        )
+                        |> ClientEvent.Received
+                        |> fun event state -> ClientTransition.update 0L event state |> fst
+
+                    let stale = reply oldId [ "stale" ] latest
+                    Expect.equal stale.panel.Value.request (Some latestId) "the active request is still pending"
+
+                    Expect.equal
+                        (ClientState.conversation stale).capabilities.Value.baseline
+                        DraftToolBaseline.Pending
+                        "the covered panel cannot replace the baseline"
+
+                    let loaded = reply latestId [ "current" ] stale
+
+                    Expect.equal
+                        (ClientState.conversation loaded).capabilities.Value.baseline
+                        (DraftToolBaseline.Inherited [ "current" ])
+                        "the matching draft and panel accept the reply"
+
                 testCase "invalid capability pages preserve accepted entries and own their failure"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
@@ -2118,6 +2166,7 @@ let tests =
                     let entry: CapabilityEntry =
                         { name = "known"
                           description = "accepted"
+                          description_truncated = None
                           source = "Galatea"
                           selected = true }
 
@@ -2126,17 +2175,21 @@ let tests =
                             conversations =
                                 initial.conversations.Add(
                                     "main",
-                                    ({ initial.conversations["main"] with
+                                    { (initial.conversations["main"] |> ConversationState.bind "s") with
                                         capabilities =
                                             Some
                                                 { query = ""
                                                   entries = [ entry ]
                                                   cursor = Some "next"
-                                                  sessionId = "s"
+                                                  sessionId = Some "s"
+                                                  baseline = DraftToolBaseline.Pending
                                                   status = CapabilityStatus.Ready
                                                   notice = None } }
-                                     |> ConversationState.bind ("s"))
                                 ) }
+
+                    let initial =
+                        { initial with
+                            panel = Some(ClientPanel.create (PanelId 1L) "main" PanelState.Tools) }
 
                     let pending, effects =
                         apply (ClientAction.RefreshCapabilities("", Some "next")) initial

@@ -22,6 +22,7 @@ module TerminalClient =
         selector
         loadInitialSession
         (initialConnection: IClientConnection)
+        startup
         (cancellation: CancellationToken)
         =
         task {
@@ -46,6 +47,10 @@ module TerminalClient =
                 )
 
             run.Start()
+
+            for packet in startup do
+                run.LoadStartup packet
+
             run.LoadPreferences()
 
             if loadInitialSession then
@@ -88,6 +93,7 @@ module TerminalClient =
             selector
             false
             connection
+            Seq.empty
             cancellation
 
     let internal runWithPreferences device attach copyText preferencesPath workdir selector connection cancellation =
@@ -123,9 +129,10 @@ module TerminalClient =
             selector
             false
             connection
+            Seq.empty
             cancellation
 
-    let run preferencesPath workdir (session: string option) connection cancellation =
+    let internal runWithStartup startup preferencesPath workdir (session: string option) connection cancellation =
         let selector =
             session
             |> Option.defaultWith (fun () -> "session-" + Guid.NewGuid().ToString("N"))
@@ -150,7 +157,12 @@ module TerminalClient =
                         selector
                         session.IsSome
                         connection
+                        startup
                         cancellation
 
                 return Ok()
             }
+
+
+    let run preferencesPath workdir session connection cancellation =
+        runWithStartup Seq.empty preferencesPath workdir session connection cancellation

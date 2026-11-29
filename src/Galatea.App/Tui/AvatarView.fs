@@ -334,8 +334,6 @@ type internal AvatarView
             Ui.spans Ellipsis ([ heading ] :: body)
             |> Ui.fixedWidth (details |> List.map TextWidth.measure |> List.max)
             |> Ui.fixedHeight (List.length details + 1)
-            |> Ui.frostedScrim palette.Scrim 0.76
-            |> Ui.placed 2 1
             |> Some
         else
             None
@@ -454,7 +452,10 @@ type internal AvatarView
 
                     prior <- next
 
-                Some { Move = move; Finish = move }
+                Some
+                    { Move = move
+                      Finish = move
+                      Wheel = None }
 
             bindings.Drag <- Some(drag false)
             bindings.RightDrag <- Some(drag true))

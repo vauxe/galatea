@@ -44,11 +44,7 @@ let private state () =
     { initial with
         connected = true
         nowMs = 4000L
-        turnTimings =
-            Map.ofList
-                [ "abcd-one",
-                  { startedMs = 0L
-                    firstByteReceived = true } ]
+        turnTimings = Map.ofList [ "abcd-one", { startedMs = 0L; stepStartedMs = 0L } ]
         sessions =
             Map.ofList
                 [ "abcd-one", session "abcd-one" "Fix login"
@@ -86,6 +82,13 @@ let tests =
                         (ClientChrome.execution running)
                         "Shell running; running"
                         "agent activity remains visible"
+
+                    let reader = (running.interaction.reader running.readerKey).Scroll(-1)
+
+                    Expect.stringStarts
+                        (ClientChrome.latestLabel 0 reader { running with connected = false })
+                        "⠋ ↓"
+                        "an offline local shell still runs behind the reader"
 
                     let missing = { running with sessions = Map.empty }
 
@@ -130,7 +133,7 @@ let tests =
 
                         for width in [ 32; 80; 120 ] do
                             let horizon =
-                                ClientChrome.horizonSpans (TerminalTheme.createForBackground None) width 0 false current
+                                ClientChrome.horizonSpans (TerminalTheme.createForBackground None) width 0 current
                                 |> List.map _.Text
                                 |> String.concat ""
 
@@ -176,26 +179,24 @@ let tests =
 
                     let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                    let horizon = ClientChrome.horizonSpans palette 100 0 true current
+                    let horizon = ClientChrome.horizonSpans palette 100 0 current
 
                     let field list (text: string) =
                         list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
 
-                    Expect.isTrue
-                        ((horizon
-                          |> List.exists (fun span ->
-                              span.Text.Contains "thinking" && span.Style.Foreground = palette.Accent)))
-                        "live activity in horizon uses accent"
+                    Expect.isFalse
+                        ((spanText horizon).Contains "⠋")
+                        "the horizon does not duplicate activity while following"
 
                     Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
 
                     let offline = { current with connected = false }
-                    let offlineHorizon = ClientChrome.horizonSpans palette 100 0 false offline
+                    let offlineHorizon = ClientChrome.horizonSpans palette 100 0 offline
                     let label = field offlineHorizon "Offline"
                     Expect.equal label.Style.Foreground palette.Attention "connection problem has attention color"
 
                     for width in [ 1; 2; 18; 38; 78 ] do
-                        let text = ClientChrome.horizonSpans palette width 0 false offline |> spanText
+                        let text = ClientChrome.horizonSpans palette width 0 offline |> spanText
                         Expect.isLessThanOrEqual (TextWidth.measure text) width "horizon respects cell budget"
                 testCase "optional horizon fields use distinct semantic colors"
                 <| fun _ ->
@@ -222,7 +223,7 @@ let tests =
 
                     let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                    let horizon = ClientChrome.horizonSpans palette 180 0 false current
+                    let horizon = ClientChrome.horizonSpans palette 180 0 current
 
                     let field list (text: string) =
                         list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
@@ -244,14 +245,14 @@ let tests =
 
                     for width in [ 18; 38; 80; 180 ] do
                         Expect.isLessThanOrEqual
-                            (ClientChrome.horizonSpans palette width 0 false current
+                            (ClientChrome.horizonSpans palette width 0 current
                              |> spanText
                              |> TextWidth.measure)
                             width
                             "colored horizon fits with no context estimate"
 
                         Expect.isLessThanOrEqual
-                            (ClientChrome.horizonSpans palette width 0 false current
+                            (ClientChrome.horizonSpans palette width 0 current
                              |> spanText
                              |> TextWidth.measure)
                             width
@@ -279,7 +280,7 @@ let tests =
                             { original with
                                 sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                        let spans = ClientChrome.horizonSpans palette 120 0 false current
+                        let spans = ClientChrome.horizonSpans palette 120 0 current
                         let context = spans |> List.find (fun span -> span.Text.Trim() = displayed)
                         Expect.equal context.Style.Foreground color (sprintf "context at %d tokens" estimated)
                 testCase "state labels keep their colors independently of context"
@@ -304,7 +305,7 @@ let tests =
                                 connected = connected
                                 sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                        let horizon = ClientChrome.horizonSpans palette 120 0 false current
+                        let horizon = ClientChrome.horizonSpans palette 120 0 current
 
                         let badge = horizon |> List.find (fun span -> span.Text = label)
                         let pct = horizon |> List.find (fun span -> span.Text.Trim() = "96%")
@@ -323,7 +324,7 @@ let tests =
                                 attention = Set.ofList [ "abcd-one"; "abcd-two" ] }
 
                         for width in [ 38; 78; 118 ] do
-                            let line = ClientChrome.horizonSpans palette width 0 false current |> spanText
+                            let line = ClientChrome.horizonSpans palette width 0 current |> spanText
                             Expect.isLessThanOrEqual (TextWidth.measure line) width "fits terminal cells"
 
                         Expect.stringContains
@@ -417,7 +418,7 @@ let tests =
                     let palette = TerminalTheme.createForBackground None
 
                     for width in [ 18; 38; 78; 118 ] do
-                        let line = ClientChrome.horizonSpans palette width 0 false disconnected |> spanText
+                        let line = ClientChrome.horizonSpans palette width 0 disconnected |> spanText
                         Expect.isLessThanOrEqual (TextWidth.measure line) width "fits the available columns"
 
                         Expect.stringContains line "Offline" "connection remains visible"
@@ -442,7 +443,7 @@ let tests =
                                 ) }
 
                     let footer = (ClientBottomPane.supporting 108 updated).context
-                    let horizon = ClientChrome.horizonSpans palette 108 0 false updated |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 108 0 updated |> spanText
                     Expect.isLessThanOrEqual (TextWidth.measure footer) 106 "workspace label fits the footer"
 
                     Expect.stringContains horizon "fixture" "horizon retains active model"
@@ -451,35 +452,123 @@ let tests =
                         (statusText updated)
                         updated.conversations["main"].workdir
                         "full path is available in Status"
-                testCase "horizon omits idle label and suppress redundant live activity"
+                testCase "waiting uses the current model step and the scrolled horizon owns background activity"
                 <| fun _ ->
-                    let current = state ()
+                    let initial = state ()
 
-                    let palette = TerminalTheme.createForBackground None
+                    let step reasoning after text state =
+                        ClientTransition.update
+                            4000L
+                            (ClientEvent.Received(Notification.Delta("abcd-one", after, reasoning, text)))
+                            state
+                        |> fst
 
-                    let shownHorizon = ClientChrome.horizonSpans palette 80 0 true current |> spanText
-                    let quietHorizon = ClientChrome.horizonSpans palette 80 0 false current |> spanText
-                    Expect.stringContains quietHorizon "fixture" "model uses horizon space"
-                    Expect.stringContains shownHorizon "thinking" "activity appears when main work is not visible"
+                    let waiting (state: ClientSnapshot) =
+                        let reader = state.interaction.reader state.readerKey
+                        let tip = ClientChrome.transcriptTip reader state
+                        let height = (ConversationView.layout false tip.IsSome 80 10 reader).height
+                        tip |> Option.filter (fun _ -> height < 10)
 
-                    Expect.isFalse
-                        (quietHorizon.Contains "Working")
-                        "visible main activity does not repeat in the horizon"
+                    Expect.equal (waiting initial) (Some "Waiting for model…") "no active block or assistant body yet"
+                    Expect.isNone (waiting (step true None "trace" initial)) "reasoning owns the pulse"
+                    Expect.isNone (waiting (step false None "reply" initial)) "assistant body hides waiting"
 
-                    let idle =
-                        { current with
-                            sessions =
-                                current.sessions.Add(
-                                    "abcd-one",
-                                    { current.sessions["abcd-one"] with
-                                        state = SessionRunState.Idle }
-                                ) }
+                    let withReply = step false None "reply" initial
 
-                    Expect.isFalse
-                        (ClientChrome.horizonSpans palette 80 0 false idle
-                         |> spanText
-                         |> fun text -> text.Contains "Idle")
-                        "idle adds no execution label"
+                    let message =
+                        HistoryResponseFixtures.assistant "abcd-one" "previous" None 1L "reply" []
+
+                    let settled =
+                        ClientTransition.update 4100L (ClientEvent.Received(Notification.Message message)) withReply
+                        |> fst
+
+                    Expect.equal
+                        (waiting settled)
+                        (Some "Waiting for model…")
+                        "previous assistant text does not hide a later wait"
+
+                    Expect.isNone
+                        (waiting (step false (Some "previous") "next reply" settled))
+                        "new body ends the new wait"
+
+                    let key = initial.readerKey
+                    let reader = (settled.interaction.reader key).Scroll(-1)
+
+                    let scrolled =
+                        ClientTransition.update 4200L (ClientEvent.Act(ClientAction.SetReader(key, reader))) settled
+                        |> fst
+
+                    Expect.isNone (waiting scrolled) "scrolled readers have no waiting row"
+
+                    Expect.stringContains
+                        (ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 80 0 scrolled
+                         |> spanText)
+                        "⠋ ↓"
+                        "the single pulse moves to the return landmark"
+
+                testCase "an offscreen activity title hands its pulse back to the transcript tip"
+                <| fun () ->
+                    let initial = state ()
+
+                    let streamed =
+                        ClientTransition.update
+                            4000L
+                            (ClientEvent.Received(
+                                Notification.Delta("abcd-one", None, true, String.replicate 16 "trace\n")
+                            ))
+                            initial
+                        |> fst
+
+                    let collapsed = streamed.interaction.reader streamed.readerKey
+                    let activity = collapsed.Entries |> List.find TranscriptPresentation.isSpinning
+                    let expanded = collapsed.SetEntries [ { activity with expanded = true } ]
+                    let tip = ClientChrome.transcriptTip expanded streamed
+                    Expect.isSome tip "activity supplies a fallback tip"
+
+                    let collapsed = ConversationView.layout false tip.IsSome 80 6 collapsed
+                    Expect.equal collapsed.active (Some activity.id) "the collapsed title owns the pulse"
+                    Expect.equal collapsed.height 6 "the visible title leaves the whole viewport for the transcript"
+
+                    let expanded = ConversationView.layout false tip.IsSome 80 6 expanded
+                    Expect.isNone expanded.active "the expanded title has scrolled above the viewport"
+                    Expect.equal expanded.height 5 "an offscreen title reserves a tip row"
+                    Expect.isNone (expanded.reader.HitTest(5, expanded.height)) "the tip row has no transcript hit"
+
+                testCase "streaming prose leaves the bottom row free when reasoning scrolls offscreen"
+                <| fun () ->
+                    let delta reasoning text =
+                        ClientTransition.update
+                            4000L
+                            (ClientEvent.Received(Notification.Delta("abcd-one", None, reasoning, text)))
+                        >> fst
+
+                    let reasoning = state () |> delta true "trace"
+                    let brief = reasoning |> delta false "First line"
+                    let reader = brief.interaction.reader brief.readerKey
+                    let visible = ClientChrome.conversationLayout brief 80 12 reader
+                    Expect.isSome visible.active "the visible active header still has an inline spinner"
+
+                    let streamed =
+                        brief |> delta false (System.String.Concat(List.replicate 20 "\n\nMore prose"))
+
+                    let reader = streamed.interaction.reader streamed.readerKey
+
+                    Expect.isTrue
+                        (reader.Entries |> List.exists TranscriptPresentation.isSpinning)
+                        "reasoning is still active"
+
+                    Expect.isNone (ClientChrome.transcriptTip reader streamed) "prose suppresses the fallback tip"
+
+                    let viewport = ClientChrome.conversationLayout streamed 80 6 reader
+                    Expect.isNone viewport.active "reasoning header is above the live viewport"
+                    Expect.isFalse viewport.bottomTip "no reserved bottom row"
+                    Expect.equal viewport.height 6 "prose keeps the full viewport"
+
+                    Expect.stringContains
+                        (Array.last viewport.reader.VisibleRows).text
+                        "More prose"
+                        "prose fills the last row"
+
                 testCase "the horizon omits default Session titles"
                 <| fun _ ->
                     let original = state ()
@@ -499,7 +588,7 @@ let tests =
                             { original with
                                 sessions = original.sessions.Add(session.session, session) }
 
-                        let line = ClientChrome.horizonSpans palette 80 0 false current |> spanText
+                        let line = ClientChrome.horizonSpans palette 80 0 current |> spanText
 
                         Expect.isFalse
                             (line.Contains "New session" || line.Contains "New conversation")
@@ -538,11 +627,11 @@ let tests =
                         { original with
                             sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                    let wide = ClientChrome.horizonSpans palette 160 0 false current |> spanText
+                    let wide = ClientChrome.horizonSpans palette 160 0 current |> spanText
                     Expect.stringContains wide "high" "the selected reasoning effort is shown"
                     Expect.stringContains wide "62%" "context is an approximate percentage"
 
-                    let narrow = ClientChrome.horizonSpans palette 80 0 false current |> spanText
+                    let narrow = ClientChrome.horizonSpans palette 80 0 current |> spanText
                     Expect.isLessThanOrEqual (TextWidth.measure narrow) 80 "fits ordinary terminal width"
                     Expect.stringContains narrow "62%" "context survives an ordinary horizon"
                     Expect.isFalse (narrow.Contains "working") "main activity stays in the conversation"
@@ -553,7 +642,7 @@ let tests =
 
                     let palette = TerminalTheme.createForBackground None
 
-                    let unknown = ClientChrome.horizonSpans palette 80 0 false original |> spanText
+                    let unknown = ClientChrome.horizonSpans palette 80 0 original |> spanText
                     Expect.isFalse (unknown.Contains "%") "unknown estimate creates no percentage"
 
                     let zeroWindow =
@@ -568,7 +657,7 @@ let tests =
                                 ) }
 
                     Expect.isFalse
-                        ((ClientChrome.horizonSpans palette 80 0 false zeroWindow |> spanText).Contains "%")
+                        ((ClientChrome.horizonSpans palette 80 0 zeroWindow |> spanText).Contains "%")
                         "a zero window never creates a percentage"
 
                     let known =
@@ -582,7 +671,7 @@ let tests =
                                               window_tokens = 1000L } }
                                 ) }
 
-                    let horizon = ClientChrome.horizonSpans palette 38 0 false known |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 38 0 known |> spanText
                     Expect.stringContains horizon "62%" "known context is visible at compact width"
                     Expect.isLessThanOrEqual (TextWidth.measure horizon) 38 "horizon fits the row"
                 testCase "model, reasoning, and context render in a fixed order in horizon"
@@ -605,7 +694,7 @@ let tests =
                                                 reasoning_effort = Some "high" } }
                                 ) }
 
-                    let line = ClientChrome.horizonSpans palette 120 0 false current |> spanText
+                    let line = ClientChrome.horizonSpans palette 120 0 current |> spanText
                     Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("high")) "model precedes reasoning"
                     Expect.isTrue (line.IndexOf("high") < line.IndexOf("62%")) "reasoning precedes context"
 
@@ -619,7 +708,7 @@ let tests =
                                 ) }
 
                     Expect.stringContains
-                        (ClientChrome.horizonSpans palette 80 0 false closed |> spanText)
+                        (ClientChrome.horizonSpans palette 80 0 closed |> spanText)
                         "Closed"
                         "closed state remains explicit in the horizon"
                 testCase "permission modes are labeled in the idle footer"
@@ -676,7 +765,7 @@ let tests =
                                             Some("/very/long/nested/project", Some "abcd-one", Some "topic") }
                                 ) }
 
-                    let horizon = ClientChrome.horizonSpans palette 80 0 false current |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 80 0 current |> spanText
 
                     Expect.stringContains
                         (statusText current)

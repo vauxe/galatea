@@ -190,10 +190,6 @@ module ClientChrome =
                else
                    "")
 
-        member this.thinking =
-            this.additional = 0
-            && (this.state = ActivityState.Working || this.state = ActivityState.WaitingForModel)
-
     /// The activity identity changes only when the observed work changes, not on each delta.
     let private sessionActivity (state: ClientSnapshot) =
         let view = ClientState.conversation state
@@ -350,13 +346,70 @@ module ClientChrome =
     let newLinesLabel (reader: TranscriptState) =
         sprintf "↓ %d new lines · End" reader.LinesBelow
 
-    let internal horizonSegments
-        (palette: TerminalPalette)
-        columns
-        (pulseFrame: int)
-        (showActivity: bool)
-        (state: ClientSnapshot)
-        =
+    let internal latestLabel pulse (reader: TranscriptState) (state: ClientSnapshot) =
+        let label = newLinesLabel reader
+
+        let running =
+            match activity state with
+            | Some { state = ActivityState.Shell _ } -> true
+            | Some _ -> state.connected
+            | None -> false
+
+        if running then pulseGlyph pulse + " " + label else label
+
+    let internal transcriptTip (reader: TranscriptState) (state: ClientSnapshot) =
+        let view = ClientState.conversation state
+
+        if
+            not state.connected
+            || not reader.Follow
+            || state.activeChannel.IsSome
+            || view.shellMode
+        then
+            None
+        else
+            let step =
+                selected state
+                |> Option.map (fun session ->
+                    session,
+                    (state.records.TryFind session.session
+                     |> Option.map _.step
+                     |> Option.defaultValue ModelStep.Inactive))
+
+            let hasProse =
+                step
+                |> Option.exists (function
+                    | session, ModelStep.Streaming after ->
+                        let id = "stream:" + RecordProjection.turnAfter session.session after
+                        reader.Entry id |> Option.exists (fun entry -> entry.text <> "")
+                    | _, ModelStep.Inactive -> false)
+
+            match step with
+            | _ when hasProse -> None
+            | _ when reader.Entries |> List.exists TranscriptPresentation.isSpinning -> Some "Working…"
+            | Some(session, step) when
+                session.state = SessionRunState.Running
+                && (session.stepping || step <> ModelStep.Inactive)
+                && not (
+                    ClientState.activeCalls session.session state
+                    |> List.exists (fun call -> not call.target.isModel && call.state = CallRunState.Running)
+                )
+                ->
+                let upstream =
+                    state.turnTimings.TryFind session.session
+                    |> Option.exists (fun timing -> state.nowMs - timing.stepStartedMs >= 12000L)
+
+                if upstream then
+                    let provider = session.binding.provider |> Option.defaultValue "upstream"
+                    Some("Waiting on " + singleLine provider + "…")
+                else
+                    Some "Waiting for model…"
+            | _ -> None
+
+    let internal conversationLayout (state: ClientSnapshot) width height reader =
+        ConversationView.layout state.activeChannel.IsNone (transcriptTip reader state).IsSome width height reader
+
+    let internal horizonSegments (palette: TerminalPalette) columns (pulseFrame: int) (state: ClientSnapshot) =
         let columns = max 0 columns
         let sep = " · "
         let conversation = ClientState.conversation state
@@ -379,9 +432,17 @@ module ClientChrome =
 
         let pctText = ratioOpt |> Option.map (fun r -> sprintf "%3.0f%%" (r * 100.0))
 
-        let tokText =
-            match session with
-            | Some value ->
+        let contextTokens =
+            session
+            |> Option.bind (fun value ->
+                match value.context.estimated_tokens with
+                | Some estimated when value.context.window_tokens > 0L ->
+                    Some(formatTokens estimated + "/" + formatTokens value.context.window_tokens)
+                | _ -> None)
+
+        let chargedTokens =
+            session
+            |> Option.bind (fun value ->
                 let budget =
                     ClientState.budgetOwner value state
                     |> Option.bind (fun root ->
@@ -390,8 +451,7 @@ module ClientChrome =
                 match budget with
                 | Some(spent, limit) -> Some(sprintf "%6s/%6s tok" (formatTokens spent) (formatTokens limit))
                 | None when value.tokens_charged > 0L -> Some(sprintf "%6s tok" (formatTokens value.tokens_charged))
-                | None -> None
-            | None -> None
+                | None -> None)
 
         let modelText =
             match session with
@@ -447,7 +507,10 @@ module ClientChrome =
                    else
                        StatusRole.Secondary),
                   label
-              | None -> () ]
+              | None -> ()
+              if contextTokens.IsSome then
+                  for text in Option.toList chargedTokens do
+                      StatusRole.Secondary, text ]
 
         let model = Some("horizon.model", ClientAction.OpenModelSettings)
         let context = Some("horizon.context", ClientAction.OpenPanel PanelKind.Context)
@@ -458,40 +521,17 @@ module ClientChrome =
               for text in Option.toList effortText do
                   1, StatusRole.Secondary, text, None
               for text in Option.toList pctText do
-                  2, gaugeRole, text, Some("horizon.usage", ClientAction.OpenPanel PanelKind.Context)
-              for text in Option.toList tokText do
-                  3, gaugeRole, text, Some("horizon.tokens", ClientAction.OpenPanel PanelKind.Context) ]
+                  2, gaugeRole, text, context
+              for text in Option.toList (contextTokens |> Option.orElse chargedTokens) do
+                  3, gaugeRole, text, context ]
 
         let reader = state.interaction.reader state.readerKey
 
         let landmark =
-            if not reader.Follow then
-                Some(newLinesLabel reader)
-            elif showActivity && state.connected then
-                let timing = conversation.session |> Option.bind state.turnTimings.TryFind
-
-                match activity state, timing with
-                | Some activity, Some timing when state.nowMs - timing.startedMs >= 2000L ->
-                    let seconds = (state.nowMs - timing.startedMs) / 1000L
-
-                    let provider =
-                        session
-                        |> Option.bind _.binding.provider
-                        |> Option.orElse conversation.provider
-                        |> Option.defaultValue "provider"
-
-                    let label =
-                        if not timing.firstByteReceived && seconds >= 12L then
-                            "waiting on " + singleLine provider
-                        elif activity.thinking then
-                            "thinking"
-                        else
-                            activity.description
-
-                    Some(sprintf "%s %s · %ds" (pulseGlyph pulseFrame) label seconds)
-                | _ -> None
-            else
+            if reader.Follow then
                 None
+            else
+                Some(latestLabel pulseFrame reader state)
 
         let suffixSegments, suffixWidth =
             let candidates =
@@ -511,7 +551,7 @@ module ClientChrome =
                   if columns >= 60 then
                       yield!
                           title
-                          |> Option.map (fun text -> 10, StatusRole.Primary, text, None)
+                          |> Option.map (fun text -> 11, StatusRole.Primary, text, None)
                           |> Option.toList ]
 
             let fitted, width =
@@ -559,7 +599,9 @@ module ClientChrome =
 
                 match ratioOpt with
                 | None ->
-                    [ Ui.decoration (String.replicate trackWidth emptyChar) (TerminalTheme.foreground palette.Hairline) ]
+                    [ Ui.decoration
+                          (String.replicate trackWidth emptyChar)
+                          (TerminalTheme.foreground palette.ComposerBorder) ]
                 | Some r ->
                     let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
                     let fillChar = "▰"
@@ -582,20 +624,33 @@ module ClientChrome =
                         if idx < filled then
                             appendCell fillColor fillChar
                         else
-                            appendCell palette.Hairline emptyChar
+                            appendCell palette.ComposerBorder emptyChar
 
                     acc
                     |> Seq.map (fun (color, sb) -> Ui.decoration (sb.ToString()) (TerminalTheme.foreground color))
                     |> Seq.toList
             elif trackWidth > 0 then
-                [ Ui.decoration (String.replicate trackWidth "─") (TerminalTheme.foreground palette.Hairline) ]
+                [ Ui.decoration (String.replicate trackWidth "─") (TerminalTheme.foreground palette.ComposerBorder) ]
             else
                 []
 
         let suffixSpans =
-            suffixSegments
-            |> List.map (fun (role, text, action) ->
-                [ Ui.span text (TerminalTheme.foreground (roleColor palette role)) ], action)
+            let rec controls =
+                function
+                | (role, pct, action) :: (sepRole, separator, None) :: (tokRole, tokens, next) :: rest when
+                    action = context && action = next
+                    ->
+                    ([ Ui.span pct (TerminalTheme.foreground (roleColor palette role))
+                       Ui.span separator (TerminalTheme.foreground (roleColor palette sepRole))
+                       Ui.span tokens (TerminalTheme.foreground (roleColor palette tokRole)) ],
+                     action)
+                    :: controls rest
+                | (role, text, action) :: rest ->
+                    ([ Ui.span text (TerminalTheme.foreground (roleColor palette role)) ], action)
+                    :: controls rest
+                | [] -> []
+
+            controls suffixSegments
 
         [ if not prefixSpans.IsEmpty then
               prefixSpans,
@@ -604,9 +659,8 @@ module ClientChrome =
                else
                    Some("horizon.latest", ClientAction.JumpToLatest))
           if not trackSpans.IsEmpty then
-              trackSpans, (if ratioOpt.IsSome && trackWidth >= 4 then context else None)
+              trackSpans, None
           yield! suffixSpans ]
 
-    let horizonSpans palette columns pulseFrame showActivity state =
-        horizonSegments palette columns pulseFrame showActivity state
-        |> List.collect fst
+    let horizonSpans palette columns pulseFrame state =
+        horizonSegments palette columns pulseFrame state |> List.collect fst

@@ -327,6 +327,35 @@ module internal TerminalClientRuntime =
                 | PanelState.PathPicker picker -> picker.reading |> Option.map (fun (id, _, _) -> id)
                 | _ -> None)
 
+        let mutable confirmationTimer: (int64 * CancellationTokenSource) option = None
+
+        let cancelConfirmationTimer () =
+            for _, timer in Option.toList confirmationTimer do
+                timer.Cancel()
+                timer.Dispose()
+
+            confirmationTimer <- None
+
+        let syncConfirmationTimer () =
+            let next = ClientFeedback.confirmationId state.feedback
+
+            if next <> (confirmationTimer |> Option.map fst) then
+                cancelConfirmationTimer ()
+
+                for id in Option.toList next do
+                    let timer = new CancellationTokenSource()
+                    let token = timer.Token
+                    confirmationTimer <- Some(id, timer)
+
+                    task {
+                        try
+                            do! Task.Delay(2500, token)
+                            do! enqueue token (fun () -> post (ClientEvent.ConfirmationExpired id))
+                        with :? OperationCanceledException when token.IsCancellationRequested ->
+                            ()
+                    }
+                    |> trackBackground
+
         let apply event =
             let next, effects = ClientTransition.update Environment.TickCount64 event state
             let nextPathRead = pathReadId next
@@ -337,6 +366,7 @@ module internal TerminalClientRuntime =
                     activePathCancellation |> Option.iter _.Cancel())
 
             state <- next
+            syncConfirmationTimer ()
             effects
 
         let openLink target =
@@ -1023,6 +1053,8 @@ module internal TerminalClientRuntime =
 
                 post (ClientEvent.PreferencesLoaded loaded))
 
+        member _.LoadStartup packet = post (ClientEvent.Received packet)
+
         member _.LoadInitialSession() = post ClientEvent.LoadInitialSession
 
         member _.LoadConfiguration() = loadConfiguration ()
@@ -1249,6 +1281,7 @@ module internal TerminalClientRuntime =
                         let feedback = ClientFeedback.attention warning state.feedback
                         companionDiscoveryProgress <- feedback.progress
                         state <- { state with feedback = feedback }
+                        syncConfirmationTimer ()
                     | Some CompanionDiscoveryWarning.Clear ->
                         match companionDiscoveryProgress, state.feedback.progress with
                         | Some previous, Some current when obj.ReferenceEquals(previous, current) ->
@@ -1268,15 +1301,13 @@ module internal TerminalClientRuntime =
                 fun bounds ->
                     let targets = Set.add state.readerKey (preparedReaders |> Map.keys |> Set.ofSeq)
 
-                    let hasTip = (ClientChrome.activity state).IsSome
+                    let layoutConversation (viewport: Rect) reader =
+                        (ClientChrome.conversationLayout state viewport.Width viewport.Height reader).reader
 
                     let prepared =
                         state
                         |> ClientTransition.commitPreparedReaders preparedReaders
-                        |> ClientPresentation.prepareReaderLayouts
-                            (ConversationView.transcriptHeight hasTip)
-                            targets
-                            bounds
+                        |> ClientPresentation.prepareReaderLayouts layoutConversation targets bounds
 
                     preparedReaders <- Map.empty
 
@@ -1344,6 +1375,7 @@ module internal TerminalClientRuntime =
                 | error -> failure <- Some error
 
                 stopped <- true
+                cancelConfirmationTimer ()
 
                 try
                     do! (companion :> IAsyncDisposable).DisposeAsync().AsTask()

@@ -2255,7 +2255,7 @@ let tests =
 
                             do! sendQuery writer "settings" (Request.id initial) projectSettings cancellation.Token
 
-                            do! presentation.WaitFor("Message Galatea", cancellation.Token)
+                            do! presentation.WaitFor("❯ ", cancellation.Token)
                             presentation.Push("\u0010settings\r")
 
                             let! settings =
@@ -2303,11 +2303,12 @@ let tests =
                                     projectSettings
                                     cancellation.Token
 
-                            do! presentation.WaitFor("Enter apply to chat", cancellation.Token)
+                            do! presentation.WaitFor("[x] Also save as default for new chats", cancellation.Token)
                             do! presentation.WaitForFocusedMetric("model-picker:list", cancellation.Token)
-                            presentation.Push("\r")
+                            presentation.Push(" \r")
                             do! presentation.WaitForFocusedMetric("model-picker:entry:custom-model", cancellation.Token)
                             presentation.Push("\u0001\u000bselected-model\r")
+
                             do! presentation.WaitForFocusedMetric("settings:list:settings-fields", cancellation.Token)
 
                             do!
@@ -2835,7 +2836,7 @@ let tests =
 
                                 do! sendQuery writer "settings" (Request.id initial) testSettings cancellation.Token
 
-                                do! presentation.WaitFor("Message Galatea", cancellation.Token)
+                                do! presentation.WaitFor("❯ ", cancellation.Token)
                                 presentation.Push("\u0010new session\r")
                                 do! Task.Delay(100, cancellation.Token)
                                 presentation.Push("\u0010model\r")
@@ -2883,7 +2884,7 @@ let tests =
                                                     presentation.Screen
                                         }
 
-                                do! presentation.WaitFor("Select model · Draft · echo", cancellation.Token)
+                                do! presentation.WaitFor("Select model · openai / echo", cancellation.Token)
                                 do! presentation.WaitFor("1. echo · ✓", cancellation.Token)
 
                                 let focusByKeyboard target key =
@@ -3032,7 +3033,13 @@ let tests =
 
                                 do! presentation.WaitFor("Assistant · review answer", cancellation.Token)
                                 presentation.Push("\u001b")
-                                do! presentation.WaitFor("Type to filter", cancellation.Token)
+                                do! presentation.WaitForEditorCursor(0, cancellation.Token)
+
+                                Expect.equal
+                                    presentation.FocusedEditor
+                                    (Some("", 0))
+                                    "first Escape clears the focused query"
+
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForAbsent("Find in conversation", cancellation.Token)
 
@@ -3073,7 +3080,7 @@ let tests =
                                         cancellation.Token
 
 
-                                do! presentation.WaitFor("Select model · Session · review-model", cancellation.Token)
+                                do! presentation.WaitFor("Select model · openai / review-model", cancellation.Token)
 
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForAbsent("Select model", cancellation.Token)
@@ -3285,7 +3292,7 @@ let tests =
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForAbsent("Expand or collapse", cancellation.Token)
 
-                                do! presentation.TabToRegion("composer", cancellation.Token)
+                                do! presentation.TabToMetric(ComposerControl.Editor.key, cancellation.Token)
                                 presentation.Push("\u0004")
 
                                 try

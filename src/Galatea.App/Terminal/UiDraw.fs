@@ -37,7 +37,7 @@ module internal UiDraw =
 
         struct (finish, used)
 
-    let private ellipsize (line: Span list) width =
+    let ellipsize (line: Span list) width =
         if UiLayout.lineWidth line <= width then
             UiLayout.graphemeSpans line
         else
@@ -174,7 +174,21 @@ module internal UiDraw =
 
             children inherited
         | Button spec ->
-            if isFocused then
+            if not spec.Framed then
+                let normal = defaultArg spec.Style theme.Text
+
+                let style =
+                    if isFocused then
+                        { theme.Selected with
+                            Background = Default }
+                    elif hovered then
+                        { theme.Hover with
+                            Background = Default }
+                    else
+                        normal
+
+                painter.Write(0, 0, spec.Label, resolve inherited style) |> ignore
+            elif isFocused then
                 let style = resolve inherited theme.Selected
 
                 let label =
@@ -318,11 +332,11 @@ module internal UiDraw =
 
             let textStyle = resolve inherited theme.Text
 
-            painter.FillAll
-                { textStyle with
-                    Attributes = TextAttributes.None }
+            painter.FillEditor textStyle
 
-            painter.Write(0, 0, spec.Prompt, resolve inherited spec.PromptStyle) |> ignore
+            painter.Write(0, 0, spec.Prompt, resolve inherited spec.PromptStyle, noSelect = true)
+            |> ignore
+
             let struct (selectionStart, selectionEnd) = editor.Selection
             let selectedStyle = resolve inherited theme.Selected
 
@@ -334,6 +348,7 @@ module internal UiDraw =
                     let struct (positionStart, cells) = EditorLayout.visibleStart geometry index left
                     let mutable x = promptWidth + cells - left
                     let mutable position = positionStart
+                    let mutable last = -1
 
                     while position < row.Finish && x < painter.Width do
                         let length =
@@ -350,17 +365,32 @@ module internal UiDraw =
                         let cluster = text.Substring(position, length)
 
                         if x >= promptWidth then
-                            x <- painter.Write(x, y, cluster, style)
+                            let finish = painter.Write(x, y, cluster, style)
+
+                            if finish <= painter.Width && finish > x then
+                                last <- finish - 1
+
+                            x <- finish
                         else
                             x <- x + max 1 (TextWidth.measure cluster)
 
                         position <- position + length
 
-            if text = "" && spec.Placeholder <> "" && columns > 1 then
+                    if
+                        last >= 0
+                        && index + 1 < rows.Length
+                        && rows[index + 1].Start = row.Finish
+                        && rows[index + 1].Finish > row.Finish
+                    then
+                        painter.MarkSoftWrap(last, y, 0, indent = promptWidth)
+                    elif row.Start = row.Finish && (index = 0 || rows[index - 1].Finish < row.Start) then
+                        painter.MarkBlankLine y
+
+            if not isFocused && text = "" && spec.Placeholder <> "" && columns > 1 then
                 let struct (finish, _) = fittingPrefix spec.Placeholder columns
                 let hint = spec.Placeholder.Substring(0, finish)
 
-                painter.Write(promptWidth, 0, hint, resolve inherited theme.Placeholder)
+                painter.Write(promptWidth, 0, hint, resolve inherited theme.Placeholder, noSelect = true)
                 |> ignore
 
             if isFocused && cursorRow >= top && cursorRow < top + height then
@@ -377,7 +407,7 @@ module internal UiDraw =
             else
                 ValueNone
         | Canvas spec ->
-            spec.Draw painter
+            spec.Draw(Painter(buffer, arranged.Bounds, arranged.Clip, ?hover = ValueOption.toOption hover))
 
             if element.NoSelect then
                 painter.MarkNoSelect()

@@ -585,8 +585,6 @@ type internal CompanionView
             |> Ui.spans Ellipsis
             |> Ui.fixedWidth 60
             |> Ui.fixedHeight 3
-            |> Ui.frostedScrim palette.Scrim 0.76
-            |> Ui.placed 2 1
             |> Some
         | _ -> None
 

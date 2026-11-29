@@ -3,6 +3,7 @@ module Galatea.App.ClientDetailTests
 open System
 open Expecto
 open Galatea.Protocol
+open Galatea.App.Common
 open Galatea.Tui
 
 let private act action state =
@@ -17,6 +18,13 @@ let private apply action = act action >> fst
 
 let private openDetail target =
     detail (DetailAction.Open target) >> fst
+
+let private collectionList =
+    { panel = PanelKind.SettingsDetail
+      slot = PanelListSlot.Main }
+
+let private selectRow row =
+    apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(collectionList, row)))
 
 let private field key value =
     apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.Detail key, value)))
@@ -111,7 +119,43 @@ let private listed snapshot =
 let tests =
     testList
         "client management/unit"
-        [ testCase "provider CRUD updates both model references in the same versioned write"
+        [ testCase "saving a provider under the Model Picker returns to the refreshed collection"
+          <| fun () ->
+              let providers =
+                  config example
+                  |> openDetail (SettingsDetail.Collection SettingsCollection.Providers)
+                  |> selectRow "provider:openai"
+
+              let editing =
+                  providers
+                  |> openDetail (SettingsDetail.Provider(Some "openai"))
+                  |> field (DetailFieldId.Provider ProviderField.Name) "primary"
+
+              let saving, (id, _, patch) = save editing
+              let renamed = snapshotWith patch example
+              let picker = apply ClientAction.OpenModelSettings saving
+              Expect.equal picker.panel.Value.name PanelKind.ModelPicker "the shortcut covers the saving form"
+              let updated, _ = receive (Notification.Settings(id, renamed)) picker
+              Expect.equal updated.panel.Value.scope picker.panel.Value.scope "the picker stays open"
+              let returned = apply ClientAction.Escape updated
+              let collection = returned.panel.Value
+              Expect.equal collection.scope providers.panel.Value.scope "Escape returns to the same collection"
+
+              Expect.equal
+                  collection.state
+                  (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Providers, Some renamed))
+                  "the collection displays the saved version"
+
+              Expect.equal
+                  (collection.listSelections.TryFind collectionList)
+                  (Some "provider:primary")
+                  "saved row selected"
+
+              Expect.equal
+                  returned.focusOrigin.key
+                  (Some collectionList.terminalKey)
+                  "focus returns to the collection list"
+          testCase "provider CRUD updates both model references in the same versioned write"
           <| fun () ->
               let snapshot =
                   { example with
@@ -154,7 +198,7 @@ let tests =
 
               let adding =
                   updated
-                  |> openDetail (SettingsDetail.Provider None)
+                  |> openDetail (SettingsDetail.AddProvider ProviderPresets.chatGpt)
                   |> fields
                       [ (DetailFieldId.Provider ProviderField.Name), "subscriber"
                         (DetailFieldId.Provider ProviderField.Kind), "chatgpt"
@@ -174,8 +218,13 @@ let tests =
                   "ChatGPT saves only its own credentials fields"
 
               let updated, _ = receive (Notification.Settings(id, added)) saving
-              let _, effects = detail (DetailAction.RemoveProvider "primary") updated
-              let _, version, patch = settingsUpdate effects
+
+              let saving, effects =
+                  updated
+                  |> openDetail (SettingsDetail.Provider(Some "primary"))
+                  |> detail (DetailAction.RemoveProvider "primary")
+
+              let id, version, patch = settingsUpdate effects
               Expect.equal version added.version "collection picks up the new version"
 
               Expect.equal
@@ -186,6 +235,14 @@ let tests =
                     ConfigurationSection.Model None
                     ConfigurationSection.ClassifierModel None ]
                   "removal clears both references atomically"
+
+              let deleted = snapshotWith patch added
+              let returned, _ = receive (Notification.Settings(id, deleted)) saving
+
+              Expect.equal
+                  returned.panel.Value.state
+                  (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Providers, Some deleted))
+                  "delete returns to the refreshed provider list"
 
           testCase "default and classifier forms validate limits and clear independently"
           <| fun () ->
@@ -266,43 +323,35 @@ let tests =
 
               let settings = config snapshot
 
-              let _, effects =
-                  act (ClientAction.StepSetting(PanelField.SettingsRow SettingsRowId.GlobalPermissionMode, 2)) settings
-
-              let _, _, mode = settingsUpdate effects
+              let unsandboxed = PanelField.SettingsRow SettingsRowId.AllowUnsandboxed
+              let _, effects = act (ClientAction.StepSetting(unsandboxed, 1)) settings
+              let _, _, patch = settingsUpdate effects
 
               Expect.equal
-                  mode
-                  [ ConfigurationSection.Permissions(Some { initial with mode = Some "bypass" }) ]
-                  "change mode only"
+                  patch
+                  [ ConfigurationSection.Permissions(
+                        Some
+                            { initial with
+                                allow_unsandboxed = Some true }
+                    ) ]
+                  "changing unsandboxed access preserves mode and rules"
 
               for group in [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ] do
                   let _, (_, _, patch) =
                       settings
-                      |> openDetail (SettingsDetail.Rules group)
-                      |> field DetailFieldId.Rules "read(/work/*)\r\n\r\nshell(git status)"
+                      |> openDetail SettingsDetail.Rules
+                      |> field (DetailFieldId.Rules group) "read(/work/*)\r\n\r\nshell(git status)"
                       |> save
 
+                  let entries = Some [ "read(/work/*)"; "shell(git status)" ]
+
                   let expected =
-                      ConfigForms.setRules group (Some [ "read(/work/*)"; "shell(git status)" ]) initial
+                      match group with
+                      | RuleGroup.Allow -> { initial with allow = entries }
+                      | RuleGroup.Ask -> { initial with ask = entries }
+                      | RuleGroup.Deny -> { initial with deny = entries }
 
                   Expect.equal patch [ ConfigurationSection.Permissions(Some expected) ] "writes one rules group"
-
-              let _, (_, _, toggled) =
-                  settings
-                  |> openDetail (SettingsDetail.Rules RuleGroup.Allow)
-                  |> field DetailFieldId.AllowUnsandboxed "true"
-                  |> save
-
-              Expect.equal
-                  toggled
-                  [ ConfigurationSection.Permissions(
-                        Some
-                            { initial with
-                                allow = Some []
-                                allow_unsandboxed = Some true }
-                    ) ]
-                  "editing host scope preserves deny rules and mode"
 
               let _, (_, _, patch) =
                   settings
@@ -380,9 +429,81 @@ let tests =
                         url = Some "https://example.test/mcp" }
                       "HTTP sends one authentication shape and no stdio fields"
 
-              let _, effects = detail (DetailAction.RemoveMount 0) collection
-              let _, _, patch = settingsUpdate effects
+              let saving, effects =
+                  collection
+                  |> openDetail (SettingsDetail.Mount(Some 0))
+                  |> detail (DetailAction.RemoveMount 0)
+
+              let id, _, patch = settingsUpdate effects
               Expect.equal patch [ ConfigurationSection.Mcp(Some []) ] "removing the last mount clears the collection"
+
+              let cleared = snapshotWith patch snapshot
+              let returned, _ = receive (Notification.Settings(id, cleared)) saving
+
+              Expect.equal
+                  returned.panel.Value.state
+                  (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Mcp, Some cleared))
+                  "delete returns to the refreshed mount list"
+
+          testCase "deleting the last of two MCP mounts selects the previous mount"
+          <| fun () ->
+              let mount =
+                  { prefix = "first"
+                    command = Some "/work/server"
+                    args = None
+                    env = None
+                    url = None
+                    auth = None
+                    required = None }
+
+              let snapshot =
+                  snapshotWith [ ConfigurationSection.Mcp(Some [ mount; { mount with prefix = "last" } ]) ] example
+
+              let saving, effects =
+                  config snapshot
+                  |> openDetail (SettingsDetail.Collection SettingsCollection.Mcp)
+                  |> selectRow "1"
+                  |> openDetail (SettingsDetail.Mount(Some 1))
+                  |> detail (DetailAction.RemoveMount 1)
+
+              let id, _, patch = settingsUpdate effects
+              let saved = snapshotWith patch snapshot
+              Expect.equal saved.config.mcp (Some [ mount ]) "the first mount survives"
+              let returned, _ = receive (Notification.Settings(id, saved)) saving
+
+              Expect.equal
+                  (returned.panel.Value.listSelections.TryFind collectionList)
+                  (Some "0")
+                  "the surviving mount is selected"
+
+          testCase "deleting the only Stop hook selects Add stop hook"
+          <| fun () ->
+              let group = HookGroup.Stop
+
+              let hook =
+                  { command = "stop"
+                    matcher = None
+                    timeout_ms = None }
+
+              let snapshot =
+                  snapshotWith [ ConfigForms.hookSection group example.config [ hook ] ] example
+
+              let saving, effects =
+                  config snapshot
+                  |> openDetail (SettingsDetail.Collection SettingsCollection.Hooks)
+                  |> selectRow (group.key + ":0")
+                  |> openDetail (SettingsDetail.Hook(group, Some 0))
+                  |> detail (DetailAction.RemoveHook(group, 0))
+
+              let id, _, patch = settingsUpdate effects
+              let saved = snapshotWith patch snapshot
+              Expect.isEmpty (ConfigForms.hookList group saved.config) "the Stop group is empty"
+              let returned, _ = receive (Notification.Settings(id, saved)) saving
+
+              Expect.equal
+                  (returned.panel.Value.listSelections.TryFind collectionList)
+                  (Some(group.key + ":add"))
+                  "selection stays in Stop"
 
           testCase "ordered hooks support add edit move and delete with no matcher on stop"
           <| fun () ->
@@ -402,7 +523,7 @@ let tests =
 
                   let collection =
                       config snapshot
-                      |> openDetail (SettingsDetail.Collection(SettingsCollection.Hooks group))
+                      |> openDetail (SettingsDetail.Collection SettingsCollection.Hooks)
 
                   let creating = collection |> openDetail (SettingsDetail.Hook(group, None))
 
@@ -444,15 +565,37 @@ let tests =
                       [ { first with command = "edited" }; second ]
                       "editing preserves index"
 
-                  let _, effects = detail (DetailAction.MoveHook(group, 1, -1)) collection
-                  let _, _, patch = settingsUpdate effects
+                  let moving, effects =
+                      collection
+                      |> openDetail (SettingsDetail.Hook(group, Some 1))
+                      |> detail (DetailAction.MoveHook(group, 1, -1))
+
+                  let id, _, patch = settingsUpdate effects
+                  let moved = snapshotWith patch updated
+
+                  Expect.equal (ConfigForms.hookList group moved.config) [ second; first ] "reorder on the host"
+
+                  let returned, _ = receive (Notification.Settings(id, moved)) moving
 
                   Expect.equal
-                      (ConfigForms.hookList group (snapshotWith patch updated).config)
-                      [ second; first ]
-                      "reorder on the host"
+                      returned.panel.Value.state
+                      (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Hooks, Some moved))
+                      "move returns to the refreshed hook list"
 
-                  let _, effects = detail (DetailAction.RemoveHook(group, 0)) collection
+                  let list =
+                      { panel = PanelKind.SettingsDetail
+                        slot = PanelListSlot.Main }
+
+                  Expect.equal
+                      (returned.panel.Value.listSelections.TryFind list)
+                      (Some(group.key + ":0"))
+                      "focus follows the moved hook"
+
+                  let _, effects =
+                      collection
+                      |> openDetail (SettingsDetail.Hook(group, Some 0))
+                      |> detail (DetailAction.RemoveHook(group, 0))
+
                   let _, _, patch = settingsUpdate effects
 
                   Expect.equal
@@ -490,8 +633,7 @@ let tests =
                   settings |> openDetail (SettingsDetail.Collection SettingsCollection.Mcp)
 
               let hooks =
-                  settings
-                  |> openDetail (SettingsDetail.Collection(SettingsCollection.Hooks group))
+                  settings |> openDetail (SettingsDetail.Collection SettingsCollection.Hooks)
 
               for index in [ -1; 1 ] do
                   let mountForm = SettingsDetail.Mount(Some index)
@@ -528,7 +670,7 @@ let tests =
 
               let collection =
                   config example
-                  |> openDetail (SettingsDetail.Collection(SettingsCollection.Hooks group))
+                  |> openDetail (SettingsDetail.Collection SettingsCollection.Hooks)
 
               let disconnected, _ =
                   ClientTransition.update 0L (ClientEvent.Disconnected "lost connection") collection
@@ -552,7 +694,11 @@ let tests =
               let refreshed, _ = receive (Notification.Settings(id, updated)) reconnecting
               Expect.equal refreshed.panel.Value.settings (Some updated) "the active collection shows the refresh"
 
-              let _, effects = detail (DetailAction.RemoveHook(group, 0)) refreshed
+              let _, effects =
+                  refreshed
+                  |> openDetail (SettingsDetail.Hook(group, Some 0))
+                  |> detail (DetailAction.RemoveHook(group, 0))
+
               let _, version, patch = settingsUpdate effects
               Expect.equal version updated.version "the edit uses the refreshed version"
               Expect.equal patch [ ConfigForms.hookSection group updated.config [] ] "the edit uses the refreshed list"
@@ -595,27 +741,61 @@ let tests =
                   |> field DetailFieldId.Instructions instructions
                   |> detail DetailAction.Save
 
-              let tools =
-                  ready
-                  |> openDetail SettingsDetail.SessionTools
-                  |> field (DetailFieldId.SessionTools ToolSelectionField.Mode) "list"
+              let browsing, effects = act ClientAction.BrowseTools ready
 
-              let chat, _ = detail DetailAction.Save tools
+              let id =
+                  match sent effects with
+                  | [ Request.Settings(id,
+                                       SettingsRequest.Capabilities { session_id = None
+                                                                      profile = Some "reviewer" }) ] -> id
+                  | actual -> failtestf "Expected the draft's catalog, got %A" actual
+
+              let entries =
+                  [ for name in [ "probe"; "run" ] ->
+                        { name = name
+                          description = ""
+                          description_truncated = None
+                          source = "Galatea"
+                          selected = true } ]
+
+              let loaded, _ =
+                  receive
+                      (Notification.Capabilities(
+                          id,
+                          { session_id = None
+                            entries = entries
+                            cursor = None
+                            inherited_tools = Some [ "probe"; "run" ] }
+                      ))
+                      browsing
+
+              let chat =
+                  loaded
+                  |> apply (ClientAction.ToggleTool "probe")
+                  |> apply (ClientAction.ToggleTool "run")
+
               Expect.equal (ClientState.conversation chat).setup.tools (Some []) "empty whitelist is explicit"
 
-              let ready, _ =
-                  chat
-                  |> openDetail SettingsDetail.SessionTools
-                  |> field (DetailFieldId.SessionTools ToolSelectionField.Names) "probe\nrun"
-                  |> detail DetailAction.Save
-
-              let _, effects =
-                  ready
+              let sendPrompt state =
+                  state
+                  |> apply ClientAction.ClosePanel
                   |> apply ClientAction.ClosePanel
                   |> apply (ClientAction.InsertComposerText "hello")
                   |> act ClientAction.ComposerEnter
+                  |> snd
+                  |> sent
 
-              match sent effects with
+              match sendPrompt chat with
+              | [ Request.Message { target = MessageTarget.Selector("draft", setup) } ] ->
+                  Expect.equal setup.tools (Some []) "all unchecked tools submit an explicit empty whitelist"
+              | actual -> failtestf "Expected draft admission, got %A" actual
+
+              let ready =
+                  chat
+                  |> apply (ClientAction.ToggleTool "probe")
+                  |> apply (ClientAction.ToggleTool "run")
+
+              match sendPrompt ready with
               | [ Request.Message { target = MessageTarget.Selector("draft", setup) } ] ->
                   Expect.equal
                       setup
@@ -628,6 +808,255 @@ let tests =
                           tools = Some [ "probe"; "run" ] }
                       "every creation-only selection reaches the wire"
               | actual -> failtestf "Expected draft admission, got %A" actual
+
+          testCase "draft Tools keeps hidden inherited tools on filtered edits and discards stale catalog pages"
+          <| fun () ->
+              let request effects =
+                  match
+                      sent effects
+                      |> List.choose (function
+                          | Request.Settings(id, SettingsRequest.Capabilities query) -> Some(id, query)
+                          | _ -> None)
+                  with
+                  | [ value ] -> value
+                  | other -> failtestf "expected one catalog query, got %A" other
+
+              let entry =
+                  { name = "probe"
+                    description = "Find the needle in files"
+                    description_truncated = None
+                    source = "Galatea"
+                    selected = true }
+
+              let page id baseline =
+                  Notification.Capabilities(
+                      id,
+                      { session_id = None
+                        entries = [ entry ]
+                        cursor = Some "1"
+                        inherited_tools = baseline }
+                  )
+
+              let opened, effects =
+                  config example
+                  |> apply ClientAction.ClosePanel
+                  |> apply (ClientAction.InsertComposerText "/tools")
+                  |> act ClientAction.ComposerEnter
+
+              let oldId, oldQuery = request effects
+              Expect.equal opened.panel.Value.name PanelKind.Tools "/tools opens the draft checklist"
+              Expect.isNone oldQuery.session_id "draft identity has no Session"
+
+              let filtered, effects =
+                  opened
+                  |> apply (
+                      ClientAction.UpdatePanel(
+                          PanelOwner.Active,
+                          PanelAction.SetFieldText(PanelField.CapabilityQuery, "needle")
+                      )
+                  )
+                  |> act ClientAction.SearchCapabilities
+
+              let baselineId, baselineQuery = request effects
+              Expect.equal baselineQuery.query "" "fetch the full selection before searching"
+              let stale, _ = receive (page oldId (Some [ "stale" ])) filtered
+
+              Expect.equal
+                  (ClientState.conversation stale).capabilities.Value.baseline
+                  DraftToolBaseline.Pending
+                  "superseded baseline"
+
+              let searching, effects =
+                  receive (page baselineId (Some [ "probe"; "run"; "hidden" ])) stale
+
+              let searchId, search = request effects
+              Expect.equal search.query "needle" "the search follows the baseline request"
+              let loaded, _ = receive (page searchId None) searching
+              let edited, effects = act (ClientAction.ToggleTool "probe") loaded
+              Expect.isEmpty (sent effects) "draft edits do not send a Bind"
+
+              Expect.equal
+                  (ClientState.conversation edited).setup.tools
+                  (Some [ "run"; "hidden" ])
+                  "unseen inherited tools survive unchecking"
+
+              let loading, effects = act ClientAction.SearchCapabilities edited
+              let beforeReload, _ = request effects
+              let reloaded, effects = receive Notification.ToolCatalogChanged loading
+              let reloadId, reload = request effects
+              Expect.equal reload.query "" "reload retires old pagination and requests a fresh baseline"
+              let stale, _ = receive (page beforeReload None) reloaded
+
+              Expect.equal
+                  (ClientState.conversation stale).setup.tools
+                  (Some [ "run"; "hidden" ])
+                  "explicit tools survive a reload"
+
+              Expect.equal
+                  (ClientState.conversation stale).capabilities.Value.baseline
+                  DraftToolBaseline.Pending
+                  "the old page is discarded"
+
+              let profiled =
+                  ClientConversations.change
+                      stale.selected
+                      (fun view ->
+                          ConversationState.setup
+                              { view.setup with
+                                  profile = Some "reviewer" }
+                              view)
+                      stale
+
+              let profiled, effects = act (ClientAction.OpenPanel PanelKind.Tools) profiled
+              let profileId, profileQuery = request effects
+              Expect.equal profileQuery.profile (Some "reviewer") "the new draft profile owns the request"
+              let stale, _ = receive (page reloadId (Some [ "stale" ])) profiled
+
+              Expect.equal
+                  (ClientState.conversation stale).capabilities.Value.baseline
+                  DraftToolBaseline.Pending
+                  "the old profile's response is discarded"
+
+              let snapshot =
+                  { session "live" None "live" SessionRunState.Idle with
+                      selector = "draft" }
+
+              let bound, effects = receive (Notification.Session snapshot) stale
+              let liveId, liveQuery = request effects
+
+              Expect.equal
+                  (liveQuery.session_id, liveQuery.profile)
+                  (Some "live", None)
+                  "binding replaces the draft identity"
+
+              let stale, _ = receive (page profileId (Some [ "stale" ])) bound
+              Expect.equal stale.panel.Value.request (Some liveId) "a late draft reply cannot settle the bound panel"
+
+              Expect.isEmpty
+                  (ClientState.conversation stale).capabilities.Value.entries
+                  "the bound catalog does not retain draft data"
+
+          testCase "refreshing filtered inherited Tools replaces the baseline before toggles"
+          <| fun () ->
+              let query effects =
+                  match sent effects with
+                  | [ Request.Settings(id, SettingsRequest.Capabilities request) ] -> id, request
+                  | other -> failtestf "Expected one capabilities request, got %A" other
+
+              let respond id names inherited state =
+                  let entries =
+                      [ for name in names ->
+                            { name = name
+                              description = ""
+                              description_truncated = None
+                              source = "Galatea"
+                              selected = true } ]
+
+                  receive
+                      (Notification.Capabilities(
+                          id,
+                          { session_id = None
+                            entries = entries
+                            cursor = None
+                            inherited_tools = inherited }
+                      ))
+                      state
+
+              let initial = config example |> apply ClientAction.ClosePanel
+
+              let draft =
+                  ClientConversations.change
+                      initial.selected
+                      (fun view ->
+                          ConversationState.setup
+                              { view.setup with
+                                  profile = Some "reviewer" }
+                              view)
+                      initial
+
+              let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) draft
+              let id, request = query effects
+              Expect.equal request.profile (Some "reviewer") "catalog includes the draft profile"
+
+              let loaded =
+                  respond id [ "read"; "grep" ] (Some [ "read"; "grep" ]) opened
+                  |> fst
+                  |> apply (
+                      ClientAction.UpdatePanel(
+                          PanelOwner.Active,
+                          PanelAction.SetFieldText(PanelField.CapabilityQuery, "read")
+                      )
+                  )
+
+              let search state =
+                  let loading, effects = act ClientAction.SearchCapabilities state
+                  let id, request = query effects
+                  Expect.equal request.query "" "refresh starts with the unfiltered baseline"
+                  id, loading
+
+              let finishSearch id tools state =
+                  let searching, effects = respond id tools (Some tools) state
+                  let searchId, request = query effects
+                  Expect.equal request.query "read" "the filtered page follows the baseline"
+                  respond searchId [ "read" ] None searching |> fst
+
+              let id, loading = search loaded
+              let filtered = finishSearch id [ "read"; "grep" ] loading
+
+              Expect.equal
+                  (ClientState.draftToolSelection (ClientState.conversation filtered))
+                  (Some [ "read"; "grep" ])
+                  "old inherited selection"
+
+              let id, loading = search filtered
+              let capabilities = (ClientState.conversation loading).capabilities.Value
+              Expect.equal capabilities.notice (Some "Refreshing tools…") "baseline refresh is visible"
+              let premature, effects = act (ClientAction.ToggleTool "read") loading
+              Expect.isEmpty effects "an inherited toggle waits for the baseline"
+              Expect.isNone (ClientState.conversation premature).setup.tools "no stale allowlist is pinned"
+
+              let refreshed = finishSearch id [ "read"; "edit" ] premature
+              let toggled = apply (ClientAction.ToggleTool "read") refreshed
+
+              Expect.equal
+                  (ClientState.conversation toggled).setup.tools
+                  (Some [ "edit" ])
+                  "the toggle uses the fresh baseline"
+
+          testCase "an oversized draft baseline requires explicit empty selection"
+          <| fun () ->
+              let draft = ClientState.create "/work" "draft"
+              let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) draft
+              let id = sent effects |> List.exactlyOne |> Request.id
+
+              let entry =
+                  { name = "probe"
+                    description = ""
+                    description_truncated = None
+                    source = "Galatea"
+                    selected = true }
+
+              let loaded, _ =
+                  receive
+                      (Notification.Capabilities(
+                          id,
+                          { session_id = None
+                            entries = [ entry ]
+                            cursor = None
+                            inherited_tools = None }
+                      ))
+                      opened
+
+              let refused = apply (ClientAction.ToggleTool "probe") loaded
+              Expect.isNone (ClientState.conversation refused).setup.tools "unchecking cannot discard unknown defaults"
+              let empty = apply ClientAction.StartEmptyDraftTools refused
+              Expect.equal (ClientState.conversation empty).setup.tools (Some []) "explicitly start empty"
+              let selected = apply (ClientAction.ToggleTool "probe") empty
+
+              Expect.equal
+                  (ClientState.conversation selected).setup.tools
+                  (Some [ "probe" ])
+                  "listed tools can now be selected"
 
           testCase "a profile draft can restore its inherited raw prompt"
           <| fun () ->
@@ -661,7 +1090,9 @@ let tests =
           <| fun () ->
               let active =
                   ClientState.create "/work" "original"
-                  |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit "reviewer"))
+                  |> ClientPanels.openPanel (
+                      PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", Some SessionPermissionMode.Bypass))
+                  )
 
               let picker, effects = detail (DetailAction.StartProfile true) active
 
@@ -680,6 +1111,13 @@ let tests =
               Expect.notEqual created.selected active.selected "the selected folder starts a new draft"
               Expect.equal draft.workdir "/alternate" "uses the chosen workdir"
               Expect.equal draft.setup.profile (Some "reviewer") "preserves the originating profile"
+
+              Expect.equal
+                  (ClientState.permissionMode None created)
+                  SessionPermissionMode.Bypass
+                  "reflects the known profile mode"
+
+              Expect.isNone draft.setup.permissionMode "displaying the inherited mode leaves the draft inheriting"
               Expect.isNone draft.session "no Session exists until message admission"
               Expect.isNone created.panel "returns to the conversation"
 

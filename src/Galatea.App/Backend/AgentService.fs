@@ -426,6 +426,9 @@ type internal AgentService
 
     member _.ChannelWorkReady = router.HasReadyWork
 
+    member _.TrySealIfDrained(seal) =
+        router.TrySealIfDrained(agent.Busy, seal)
+
     member _.GetProfile name =
         lock profileGate (fun () -> Profiles.get directory name)
 
@@ -450,6 +453,20 @@ type internal AgentService
 
     member _.ToolCatalog(session: Session) =
         toolCatalog session.settings.mode session.parent session.workspaceWrite
+
+    member this.DraftToolCatalog(profile) =
+        result {
+            let! role = traverseOption (fun name -> this.GetProfile name) profile
+            let _, (catalog, _, _, _), names = Volatile.Read(&available)
+
+            let selected =
+                role
+                |> Option.bind _.tools
+                |> Option.map Set.ofList
+                |> Option.defaultValue names
+
+            return catalog, selected
+        }
 
     member _.Notices =
         [ if configuration.Current.model.IsNone then
@@ -509,7 +526,10 @@ type internal AgentService
                                 agent.SyncTools(session.id, change) |> ignore
                     )
 
-                mounts |> Option.iter configuration.MarkMcpLoaded
+                mounts
+                |> Option.iter (fun mounts ->
+                    configuration.MarkMcpLoaded mounts
+                    transport.Publish Notification.ToolCatalogChanged)
 
                 for session in sessions do
                     publishSession session.id

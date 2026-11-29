@@ -82,7 +82,7 @@ let private inspect columns lines initial verify =
                 state <-
                     ClientTransition.commitPreparedReaders prepared state
                     |> ClientPresentation.prepareReaderLayouts
-                        (fun height _ -> height)
+                        (fun bounds reader -> reader.Layout(bounds.Width, bounds.Height))
                         (prepared |> Map.keys |> Set.ofSeq)
                         bounds
 

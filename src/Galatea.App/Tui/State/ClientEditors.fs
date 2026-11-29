@@ -93,21 +93,15 @@ module ClientPanelUpdate =
                                       region = FocusRegion.Panel },
                                     false
                                 ) } }
-            | Some panel, PanelAction.ClearSelectedField when
+            | Some _, PanelAction.ClearSelectedField when
                 state.panel |> Option.exists (fun panel -> panel.settingField.IsSome)
                 ->
-                let slot =
-                    if panel.name = PanelKind.ModelPicker then
-                        PanelListSlot.Main
-                    else
-                        PanelListSlot.SettingsFields
-
                 { next with
                     interaction =
                         { next.interaction with
                             focusIntent =
                                 FocusIntent.Return(
-                                    { key = Some(PanelControlKey.list panel.name slot)
+                                    { key = Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
                                       region = FocusRegion.Panel },
                                     false
                                 ) } }

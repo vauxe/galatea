@@ -467,7 +467,7 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
             Galatea.TestSupport.withAsyncCleanup
                 (fun () ->
                     task {
-                        do! waitFor "client composer" (fun () -> device.Contains "Message Galatea")
+                        do! waitFor "client composer" (fun () -> device.Contains "❯ ")
                         return! check device peer renderer (fun () -> created) cancellation.Token
                     })
                 (fun () ->
@@ -3825,7 +3825,10 @@ let tests =
                             device.Push "\u001b"
                             do! waitFor "Config restored" (fun () -> device.Contains "◇ Config")
                             device.Push "\u001b"
-                            do! waitFor "Config closed" (fun () -> device.Contains "Message Galatea")
+
+                            do!
+                                waitFor "Config closed" (fun () ->
+                                    device.Contains "❯ " && not (device.Contains "◇ Config"))
                         })
                 testCaseTask "Avatar: Display opens Config and switches Chars, Pixel, Braille, and Kitty live"
                 <| fun () ->
@@ -3846,6 +3849,12 @@ let tests =
                                     do! waitFor "Display settings focused" (fun () -> device.Contains "Avatar display")
 
                                     device.Push "\r"
+
+                                    do!
+                                        waitFor "Display choices" (fun () ->
+                                            device.Contains "◇ Config · Avatar display")
+
+                                    device.Push "\u001b[B\r"
 
                                     do!
                                         waitFor "live Pixel mode frame" (fun () ->
@@ -3936,7 +3945,7 @@ let tests =
 
                                             do!
                                                 waitFor "Chars restores the menu hint" (fun () ->
-                                                    device.Contains "↑↓ move · ←→/Enter change · / filter")
+                                                    device.Contains "←→ step · Enter choose · / filter")
                                         })
                     }
 
@@ -4000,7 +4009,8 @@ let tests =
 
                                         do!
                                             waitFor "omni-palette overlays the existing image" (fun () ->
-                                                device.Contains "Search…" && renderer.Request.Scrims <> shaded)
+                                                device.Contains "Enter run · Esc close"
+                                                && renderer.Request.Scrims <> shaded)
 
                                         Expect.isFalse
                                             (device.Output
@@ -4012,7 +4022,7 @@ let tests =
 
                                         do!
                                             waitFor "outside click closes omni-palette" (fun () ->
-                                                not (device.Contains "Search…"))
+                                                not (device.Contains "Enter run · Esc close"))
                                     })
                     }
                 testCaseTask
@@ -4291,7 +4301,7 @@ let tests =
                 <| fun () ->
                     withClient true false (fun device _ renderer _ _ ->
                         task {
-                            do! waitFor "normal overlay" (fun () -> device.Contains "Message Galatea")
+                            do! waitFor "normal overlay" (fun () -> device.Contains "❯ ")
                             device.Push "retained draft\u001bv"
                             do! waitFor "hidden stage" (fun () -> device.Contains "[Esc show UI]")
 
@@ -5136,7 +5146,7 @@ let tests =
                                                 task {
                                                     do!
                                                         waitFor "client composer" (fun () ->
-                                                            presentation.ScreenContains "Message Galatea"
+                                                            presentation.ScreenContains "❯ "
                                                             && presentation.ScreenContains
                                                                 "Interface preferences were not loaded")
 
@@ -5218,9 +5228,9 @@ let tests =
                                                     do! pickerRow "Avatar display"
                                                     presentation.Push "\u001b[C"
                                                     do! pickerRow "chars"
-                                                    presentation.Push "\r"
+                                                    presentation.Push "\u001b[C"
                                                     do! pickerRow "pixel"
-                                                    presentation.Push "\r"
+                                                    presentation.Push "\u001b[C"
                                                     do! shown "braille"
 
                                                     do!
@@ -5239,7 +5249,7 @@ let tests =
 
                                                     Expect.isFalse
                                                         (presentation.ScreenContains "Edit · Display")
-                                                        "Enter keeps Display in the list"
+                                                        "arrow stepping keeps Display in the list"
 
                                                     presentation.Push "\u001b"
 

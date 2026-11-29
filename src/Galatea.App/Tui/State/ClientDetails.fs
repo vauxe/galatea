@@ -36,7 +36,13 @@ module internal ClientDetails =
 
     let private openSettings detail settings state =
         let next =
-            ClientPanels.openPanel (PanelState.SettingsDetail(detail, settings)) state
+            let openPanel =
+                if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.ModelPicker) then
+                    ClientPanels.switch
+                else
+                    ClientPanels.openPanel
+
+            openPanel (PanelState.SettingsDetail(detail, settings)) state
 
         let fields = ConfigForms.seedValues detail settings (conversation state).setup
         ClientPanels.update (DetailForms.seedValues fields) next
@@ -54,8 +60,7 @@ module internal ClientDetails =
                 []
             | _ -> state, []
         | SettingsDetail.SessionProfile _
-        | SettingsDetail.Instructions
-        | SettingsDetail.SessionTools ->
+        | SettingsDetail.Instructions ->
             if (conversation state).session.IsSome then
                 state, []
             else
@@ -68,6 +73,8 @@ module internal ClientDetails =
             match panel.settings with
             | Some settings ->
                 match detail with
+                | SettingsDetail.Provider(Some name) when not ((ConfigForms.providers settings.config).ContainsKey name) ->
+                    state, []
                 | SettingsDetail.Mount(Some index) when
                     (ConfigForms.mounts settings.config |> List.tryItem index).IsNone
                     ->
@@ -79,12 +86,12 @@ module internal ClientDetails =
                 | _ -> openSettings detail (Some settings) state, []
             | None -> notice "Load configuration before editing defaults." state
 
-    let private saveSettings destination snapshot sections state =
+    let private saveSettings selection snapshot sections state =
         if not state.connected then
             notice "Reconnect to save configuration." state
         else
             querySettings
-                (RequestContext.DetailSettingsSave destination)
+                (RequestContext.DetailSettingsSave selection)
                 (SettingsRequest.Update(snapshot.version, sections))
                 state
 
@@ -125,67 +132,64 @@ module internal ClientDetails =
                     { setup with
                         instructions = if text = "" then None else Some text })
                 state
-        | PanelState.SettingsDetail(SettingsDetail.SessionTools, _) ->
-            submitSetup
-                (fun setup ->
-                    { setup with
-                        tools = DetailForms.tools DetailFieldId.SessionTools read })
-                state
         | PanelState.SettingsDetail(detail, Some settings) ->
             match ConfigForms.sections detail settings.config read with
-            | Ok sections -> saveSettings SettingsSaveDestination.Parent settings sections state
+            | Ok sections ->
+                let selection =
+                    match detail with
+                    | SettingsDetail.Provider(Some original) ->
+                        let name = read ConfigForms.providerNameField
+                        if name = original then None else Some("provider:" + name)
+                    | _ -> None
+
+                saveSettings selection settings sections state
             | Error reason -> notice reason state
         | PanelState.ProfileDetail ProfileDetail.New -> saveProfile None panel state
-        | PanelState.ProfileDetail(ProfileDetail.Edit name) -> saveProfile (Some name) panel state
+        | PanelState.ProfileDetail(ProfileDetail.Edit(name, _)) -> saveProfile (Some name) panel state
         | _ -> state, []
 
-    let private changeCollection action detail settings state =
+    let private editEntry action detail settings state =
         let config = settings.config
 
-        let save section =
-            saveSettings (SettingsSaveDestination.Collection None) settings [ section ] state
-
         match action, detail with
-        | DetailAction.RemoveProvider name, SettingsCollection.Providers ->
-            saveSettings
-                (SettingsSaveDestination.Collection None)
-                settings
-                (ConfigForms.providerChanges config (Some name) None)
-                state
-        | DetailAction.RemoveMount index, SettingsCollection.Mcp ->
-            let items = ConfigForms.mounts config
+        | DetailAction.RemoveProvider name, SettingsDetail.Provider(Some original) when name = original ->
+            saveSettings None settings (ConfigForms.providerChanges config (Some name) None) state
+        | DetailAction.RemoveMount index, SettingsDetail.Mount(Some original) when index = original ->
+            let mounts = List.removeAt index (ConfigForms.mounts config)
 
-            if index >= 0 && index < items.Length then
-                ConfigurationSection.Mcp(Some(List.removeAt index items)) |> save
-            else
-                state, []
-        | DetailAction.RemoveHook(group, index), SettingsCollection.Hooks expected when group = expected ->
-            let items = ConfigForms.hookList group config
+            let row =
+                if mounts.IsEmpty then
+                    "add"
+                else
+                    string<int> (min index (mounts.Length - 1))
 
-            if index >= 0 && index < items.Length then
-                items |> List.removeAt index |> ConfigForms.hookSection group config |> save
-            else
-                state, []
-        | DetailAction.MoveHook(group, index, delta), SettingsCollection.Hooks expected when group = expected ->
+            saveSettings (Some row) settings [ ConfigurationSection.Mcp(Some mounts) ] state
+        | DetailAction.RemoveHook(group, index), SettingsDetail.Hook(expected, Some original) when
+            group = expected && index = original
+            ->
+            let hooks = List.removeAt index (ConfigForms.hookList group config)
+
+            let row =
+                if hooks.IsEmpty then
+                    "add"
+                else
+                    string<int> (min index (hooks.Length - 1))
+
+            saveSettings (Some(group.key + ":" + row)) settings [ ConfigForms.hookSection group config hooks ] state
+        | DetailAction.MoveHook(group, index, delta), SettingsDetail.Hook(expected, Some original) when
+            group = expected && index = original
+            ->
             let items = ConfigForms.hookList group config
             let destination = index + delta
 
-            if
-                index >= 0
-                && index < items.Length
-                && destination >= 0
-                && destination < items.Length
-            then
-                items
-                |> List.removeAt index
-                |> List.insertAt destination items[index]
-                |> ConfigForms.hookSection group config
-                |> fun section ->
-                    saveSettings
-                        (SettingsSaveDestination.Collection(Some(string<int> destination)))
-                        settings
-                        [ section ]
-                        state
+            if destination >= 0 && destination < items.Length then
+                let updated = items |> List.removeAt index |> List.insertAt destination items[index]
+
+                saveSettings
+                    (Some(group.key + ":" + string<int> destination))
+                    settings
+                    [ ConfigForms.hookSection group config updated ]
+                    state
             else
                 state, []
         | _ -> state, []
@@ -197,11 +201,20 @@ module internal ClientDetails =
         match state.panel with
         | Some panel ->
             match action, panel.state with
-            | DetailAction.Open detail, (PanelState.Settings _ | PanelState.SettingsDetail _ | PanelState.ModelPicker _) ->
+            | DetailAction.Open detail, (PanelState.Settings _ | PanelState.ModelPicker _) ->
                 if ClientRequests.savingDefaults state then
                     state, []
                 else
                     openDetail detail panel state
+            | DetailAction.Open detail, PanelState.SettingsDetail(SettingsDetail.Collection collection, _) ->
+                if panel.request.IsSome || ClientRequests.savingDefaults state then
+                    state, []
+                else
+                    match detail, collection with
+                    | (SettingsDetail.Provider _ | SettingsDetail.AddProvider _), SettingsCollection.Providers
+                    | SettingsDetail.Mount _, SettingsCollection.Mcp
+                    | SettingsDetail.Hook _, SettingsCollection.Hooks -> openDetail detail panel state
+                    | _ -> state, []
             | DetailAction.SetSessionPermission mode, PanelState.Settings _ ->
                 ClientSettingsActions.setSessionPermission mode state
             | DetailAction.ToggleRawPrompt, PanelState.Settings _ when (conversation state).session.IsNone ->
@@ -209,7 +222,16 @@ module internal ClientDetails =
             | DetailAction.SetSessionProfile name, PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) when
                 panel.request.IsNone
                 ->
-                submitSetup (fun setup -> { setup with profile = name }) state
+                submitSetup
+                    (fun setup ->
+                        { setup with
+                            profile = name
+                            profilePermissionMode =
+                                if setup.profile = name then
+                                    setup.profilePermissionMode
+                                else
+                                    None })
+                    state
             | DetailAction.CancelSessionDelete, PanelState.Sessions _ when panel.request.IsNone ->
                 setDeletion None state, []
             | DetailAction.NewProfile, PanelState.Profiles _ ->
@@ -219,9 +241,8 @@ module internal ClientDetails =
             | _ when panel.request.IsSome -> state, []
             | DetailAction.Save, _ -> save panel state
             | DetailAction.ClearModel, PanelState.SettingsDetail(SettingsDetail.Model classifier, Some settings) ->
-                saveSettings SettingsSaveDestination.Parent settings [ ConfigForms.modelSection classifier None ] state
-            | _, PanelState.SettingsDetail(SettingsDetail.Collection collection, Some settings) ->
-                changeCollection action collection settings state
+                saveSettings None settings [ ConfigForms.modelSection classifier None ] state
+            | _, PanelState.SettingsDetail(detail, Some settings) -> editEntry action detail settings state
             | DetailAction.OpenProfile name, PanelState.Profiles names when List.contains name names ->
                 ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Loading name)) state
                 |> profile (ProfileRequest.Get name)
@@ -232,11 +253,11 @@ module internal ClientDetails =
                     startProfile name (conversation state).workdir state
             | DetailAction.ConfirmProfileDeleteNamed name, PanelState.Profiles names when List.contains name names ->
                 ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name)) state, []
-            | DetailAction.ConfirmProfileDelete, PanelState.ProfileDetail(ProfileDetail.Edit name) ->
+            | DetailAction.ConfirmProfileDelete, PanelState.ProfileDetail(ProfileDetail.Edit(name, _)) ->
                 ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name)) state, []
             | DetailAction.DeleteProfile, PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name) ->
                 profile (ProfileRequest.Delete name) state
-            | DetailAction.StartProfile browse, PanelState.ProfileDetail(ProfileDetail.Edit name) ->
+            | DetailAction.StartProfile browse, PanelState.ProfileDetail(ProfileDetail.Edit(name, _)) ->
                 if browse then
                     ClientPathPicker.openSetting (PanelField.ProfileDirectory name) state
                 else

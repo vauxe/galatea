@@ -88,15 +88,24 @@ module internal CliRequest =
         exchange connection cancellation cancellation ignore request
 
 module internal PrintClient =
-    let private subscribe connection cancellation selector =
+    let private subscribeWith observe connection cancellation selector =
         task {
-            match! CliRequest.send connection cancellation (Request.Subscribe(CliRequest.id (), Some selector)) with
+            match!
+                CliRequest.exchange
+                    connection
+                    cancellation
+                    cancellation
+                    observe
+                    (Request.Subscribe(CliRequest.id (), Some selector))
+            with
             | Ok(Notification.Subscribed(_, Some session)) -> return Ok session
             | Ok _ -> return Error "The host did not confirm the Session subscription."
             | Error reason -> return Error reason
         }
 
-    let private continueSession connection cancellation workdir =
+    let private subscribe = subscribeWith ignore
+
+    let private continueSession send workdir =
         let eligible (entry: SessionListEntry) =
             entry.snapshot.parent.IsNone
             && entry.snapshot.state <> SessionRunState.Closed
@@ -117,7 +126,7 @@ module internal PrintClient =
                             page_size = Some 100 }
                     )
 
-                match! CliRequest.send connection cancellation query with
+                match! send query with
                 | Ok(Notification.Sessions(_, page)) ->
                     let latest =
                         page.entries
@@ -134,15 +143,17 @@ module internal PrintClient =
 
         scan None None
 
-    let resolve connection cancellation selection =
+    let resolveWith observe connection cancellation selection =
+        let send = CliRequest.exchange connection cancellation cancellation observe
+
         task {
             match selection with
             | SessionSelection.New -> return Ok None
             | SessionSelection.ContinueWorkdir workdir ->
-                let! latest = continueSession connection cancellation workdir
+                let! latest = continueSession send workdir
                 return Result.map Some latest
             | SessionSelection.Resume selector ->
-                match! subscribe connection cancellation selector with
+                match! subscribeWith observe connection cancellation selector with
                 | Error reason -> return Error reason
                 | Ok session ->
                     let query =
@@ -153,7 +164,7 @@ module internal PrintClient =
                                 include_ended = true }
                         )
 
-                    match! CliRequest.send connection cancellation query with
+                    match! send query with
                     | Ok(Notification.Sessions(_, { entries = [ entry ] })) when
                         entry.snapshot.state <> SessionRunState.Closed
                         ->
@@ -162,6 +173,8 @@ module internal PrintClient =
                     | Ok _ -> return Error("No open Session matches " + selector + ".")
                     | Error reason -> return Error reason
         }
+
+    let resolve = resolveWith ignore
 
     let readPrompt (input: Stream option) positional cancellation =
         task {

@@ -212,6 +212,9 @@ let tests =
                 <| fun () ->
                     for code, button, action, modifiers in
                         [ 3, NoButton, Release, Modifiers.None
+                          96, WheelUp, Press, Modifiers.None
+                          97, WheelDown, Press, Modifiers.None
+                          100, WheelUp, Press, Modifiers.Shift
                           31, NoButton, Release, (Modifiers.Shift ||| Modifiers.Alt ||| Modifiers.Ctrl)
                           35, NoButton, Move, Modifiers.None
                           67, WheelRight, Press, Modifiers.None ] do

@@ -39,12 +39,12 @@ module internal TranscriptSummaryLayout =
 
     let summarySource (entry: TranscriptEntry) = model entry |> snd
 
-    let summaryStatusRange (entry: TranscriptEntry) =
+    let summaryStatus (entry: TranscriptEntry) =
         let parts, _ = model entry
 
         parts
         |> List.tryFind (fun part -> part.role = StatusPart)
-        |> Option.map (fun part -> part.start, part.start + part.text.Length)
+        |> Option.map (fun part -> part.start, part.start + part.text.Length, part.text)
 
     let private elements (part: SummaryPart) =
         let enumerator = StringInfo.GetTextElementEnumerator part.text
@@ -291,10 +291,33 @@ module internal TranscriptSummaryLayout =
 
     let summaryGlyphs width marker (entry: TranscriptEntry) =
         let parts, _ = model entry
+        let width = max 0 width
 
         let specs =
             if parts |> List.exists (fun part -> part.role = ActionPart) then
                 fitTool width marker parts
+            elif entry.kind = Tool || entry.kind = Reasoning then
+                let budget = width - TextWidth.measure marker
+                let parts = parts |> List.map (fun part -> part, elements part)
+                let all = joinParts parts
+
+                match parts |> List.tryFind (fun (part, _) -> part.role = StatusPart) with
+                | Some(status, badge) when specWidth all > budget ->
+                    let remaining = budget - specWidth badge - TextWidth.measure summarySeparator
+
+                    if remaining > 0 then
+                        parts
+                        |> List.map (fun (part, specs) ->
+                            part,
+                            (if part.role = StatusPart then
+                                 specs
+                             else
+                                 clipSpecs remaining false specs))
+                        |> joinParts
+                        |> clipSpecs budget false
+                    else
+                        clipSpecs budget false (elements status)
+                | _ -> clipSpecs budget false all
             else
                 parts |> List.map (fun part -> part, elements part) |> joinParts
 

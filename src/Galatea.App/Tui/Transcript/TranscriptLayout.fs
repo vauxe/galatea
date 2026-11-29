@@ -16,8 +16,6 @@ module internal TranscriptLayout =
     let private bodyIndent width kind =
         match kind with
         | Tool
-        | Reasoning when width >= 6 -> 4
-        | Tool
         | Reasoning
         | UserMessage
         | AssistantMessage when width >= 4 -> 2
@@ -32,39 +30,20 @@ module internal TranscriptLayout =
                 sourceStart = -1
                 sourceEnd = -1 })
 
-    let private headerRows width spineRole (entry: TranscriptEntry) showDisclosure =
-        if String.IsNullOrWhiteSpace entry.label then
+    let private headerRows width (entry: TranscriptEntry) showDisclosure hidden =
+        let toolOrReasoning = entry.kind = Tool || entry.kind = Reasoning
+
+        if not toolOrReasoning && String.IsNullOrWhiteSpace entry.label then
             []
         else
-            let toolOrReasoning = entry.kind = Tool || entry.kind = Reasoning
-
-            let inset =
-                if toolOrReasoning && width >= 6 then 3
-                elif toolOrReasoning && width >= 4 then 2
-                else 0
-
-            let width = max 1 (width - inset)
-
-            let firstPrefix =
-                if inset = 3 then
-                    match spineRole with
-                    | SpineRole.Start -> "╭─ "
-                    | SpineRole.Middle -> "├─ "
-                    | SpineRole.End -> "╰─ "
-                    | SpineRole.Single -> "╶─ "
-                    | SpineRole.None -> "   "
-                    |> decoration
-                else
-                    decoration (String.replicate inset " ")
-
-            let continuationPrefix =
-                if inset = 3 then
-                    if spineRole = SpineRole.Start || spineRole = SpineRole.Middle then
-                        decoration "│  "
+            let badgeWidth =
+                entry.summary.parts
+                |> List.tryPick (fun (role, text) ->
+                    if role = StatusPart then
+                        Some(TextWidth.measure text)
                     else
-                        decoration "   "
-                else
-                    firstPrefix
+                        None)
+                |> Option.defaultValue 0
 
             let isSubagentMessage =
                 entry.kind = Message
@@ -91,29 +70,65 @@ module internal TranscriptLayout =
                         sourceStart = -1
                         sourceEnd = -1 })
 
-            let labelCells = summaryGlyphs width marker entry
-            let cells = Array.append markerCells labelCells
+            let minimum = TextWidth.measure marker + max 1 badgeWidth
+
+            let success =
+                if
+                    toolOrReasoning
+                    && badgeWidth = 0
+                    && width > minimum + 2
+                    && (entry.state = ItemState.Complete || entry.state = ItemState.Returned)
+                then
+                    decoration " ✓"
+                    |> Array.map (fun cell ->
+                        { cell with
+                            role = CellRole.DetailSuccess })
+                else
+                    [||]
+
+            let width = width - success.Length
+
+            let omission =
+                if hidden = 0 then
+                    ""
+                else
+                    let count = sprintf " … %d" hidden
+
+                    if width - TextWidth.measure count >= minimum then count
+                    elif width > minimum then "…"
+                    else ""
+
+            let labelWidth = width - TextWidth.measure omission
+            let labelCells = summaryGlyphs labelWidth marker entry
+            let cells = Array.concat [ markerCells; labelCells; decoration omission; success ]
+            let width = width + success.Length
             let rows = ResizeArray<TranscriptRow>()
             let mutable first = 0
             let mutable columns = 0
 
             let add finish =
-                let prefix = if rows.Count = 0 then firstPrefix else continuationPrefix
-
-                let content = Array.append prefix cells[first .. finish - 1]
-                rows.Add(row entry content true false DetailHeader -1 -1)
+                rows.Add(row entry cells[first .. finish - 1] true false DetailHeader -1 -1)
 
                 first <- finish
                 columns <- 0
 
-            for index = 0 to cells.Length - 1 do
-                if columns > 0 && columns + cells[index].width > width then
-                    add index
+            if toolOrReasoning then
+                let mutable finish = 0
 
-                columns <- columns + cells[index].width
+                while finish < cells.Length && columns + cells[finish].width <= width do
+                    columns <- columns + cells[finish].width
+                    finish <- finish + 1
 
-            if first < cells.Length then
-                add cells.Length
+                add finish
+            else
+                for index = 0 to cells.Length - 1 do
+                    if columns > 0 && columns + cells[index].width > width then
+                        add index
+
+                    columns <- columns + cells[index].width
+
+                if first < cells.Length then
+                    add cells.Length
 
             rows |> Seq.toList
 
@@ -143,20 +158,12 @@ module internal TranscriptLayout =
         row entry cells true false Omission -1 -1
 
 
-    let private streamingIndent width role (entry: TranscriptEntry) =
-        let indent = bodyIndent width entry.kind
-
-        if entry.kind = Reasoning && indent = 4 then
-            decoration (
-                if role = SpineRole.Start || role = SpineRole.Middle then
-                    "│ ⋮ "
-                else
-                    "  ⋮ "
-            )
-        elif entry.kind = Reasoning || entry.kind = AssistantMessage then
-            decoration (String.replicate indent " ")
-        else
+    let private detailRail indent =
+        if indent = 0 then
             [||]
+        else
+            decoration "┆ "
+            |> Array.map (fun cell -> { cell with role = CellRole.DetailRail })
 
     let private layoutLines width indent (entry: TranscriptEntry) (lines: TranscriptLine array) =
         let rendered = ResizeArray<TranscriptRow>()
@@ -287,12 +294,19 @@ module internal TranscriptLayout =
 
     let layoutPrepared
         width
-        role
         (entry: TranscriptEntry)
         (prepared: TranscriptPrepared)
         (previous: IReadOnlyDictionary<TranscriptLine array, TranscriptRow list> option)
         =
-        let indent = streamingIndent width role entry
+        let widthOfIndent = bodyIndent width entry.kind
+
+        let indent =
+            match entry.kind with
+            | Tool
+            | Reasoning -> detailRail widthOfIndent
+            | AssistantMessage -> decoration (String.replicate widthOfIndent " ")
+            | _ -> [||]
+
         let width = max 1 (width - bodyIndent width entry.kind)
         let chunks = prepared.Value
 
@@ -324,7 +338,7 @@ module internal TranscriptLayout =
             if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted then
                 []
             else
-                headerRows width SpineRole.None entry (entry.kind = Shell)
+                headerRows width entry (entry.kind = Shell) 0
                 |> List.map (fun row -> row.WithPrefix indent)
 
         let notice = omissionRow width entry
@@ -409,7 +423,7 @@ module internal TranscriptLayout =
 
         row entry fullCells true false DetailHeader -1 -1
 
-    let presentRows width spineRole (entry: TranscriptEntry) (body: TranscriptRow list) =
+    let presentRows width (entry: TranscriptEntry) (body: TranscriptRow list) =
         let indent = bodyIndent width entry.kind
         let continuation = decoration (String.replicate indent " ")
 
@@ -417,56 +431,28 @@ module internal TranscriptLayout =
             rows
             |> List.mapi (fun index (row: TranscriptRow) -> row.WithPrefix(if index = 0 then first else cont))
 
-        if entry.kind = Tool || entry.kind = Reasoning then
-            let hasBody = not body.IsEmpty
-
-            let autoFolds =
-                entry.complete && (TranscriptPresentation.summaryBadge entry.state).IsNone
-
-            let showDisclosure = hasBody && (autoFolds || List.length body > 4)
-
-            let header = headerRows width spineRole entry showDisclosure
-            let continues = spineRole = SpineRole.Start || spineRole = SpineRole.Middle
-
-            let first, bodyCont =
-                if indent = 4 then
-                    if entry.kind = Reasoning then
-                        let trace = decoration (if continues then "│ ⋮ " else "  ⋮ ")
-
-                        trace, trace
-                    elif continues then
-                        let trunk = decoration "│   "
-                        trunk, trunk
-                    else
-                        decoration "  └ ", continuation
-                else
-                    continuation, continuation
-
-            let indentBody first continuation rows =
-                if entry.kind = Reasoning then
-                    rows
-                else
-                    withIndent first continuation rows
-
-            if entry.expanded || not hasBody then
-                header @ indentBody first bodyCont body
-            elif autoFolds then
-                if header.IsEmpty then
-                    indentBody first bodyCont (List.truncate 1 body)
-                else
-                    header
-            elif List.length body <= 4 then
-                header @ indentBody first bodyCont body
+        let retry =
+            if entry.readFailed then
+                layoutLines
+                    (max 1 (width - indent))
+                    (if entry.kind = Tool || entry.kind = Reasoning then
+                         detailRail indent
+                     else
+                         continuation)
+                    entry
+                    [| { cells = decoration "Full text could not be loaded. Press Enter on this message to retry."
+                         breakAfter = true
+                         horizontal = false
+                         style = ReadFailure
+                         lineStart = -1
+                         lineEnd = -1
+                         tableSubRow = None } |]
             else
-                let hidden = List.length body - 4
-                let noun = if hidden = 1 then "line" else "lines"
+                []
 
-                let omitted =
-                    (omissionRow (max 1 (width - indent)) entry (sprintf "… %d earlier %s (expand)" hidden noun))
-                        .WithPrefix
-                        first
-
-                header @ [ omitted ] @ indentBody bodyCont bodyCont (List.skip hidden body)
+        if entry.kind = Tool || entry.kind = Reasoning then
+            let hidden = if entry.expanded then 0 else max 0 (body.Length - 3)
+            headerRows width entry true hidden @ List.skip hidden body @ retry
         elif entry.kind = Compacted then
             let hasBody = not body.IsEmpty
             let seam = compactedSeamRow width entry hasBody
@@ -476,10 +462,18 @@ module internal TranscriptLayout =
             else
                 [ seam ]
         elif entry.kind = UserMessage then
-            let beam = if indent = 0 then continuation else decoration "▐ "
-
-            // Delivery labels remain above the literal input; its body gets a left beam.
             let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
-            headers @ withIndent beam beam content
+
+            let divider =
+                row entry (decoration (String.replicate width "─")) true false UserDivider -1 -1
+
+            let beam =
+                if indent = 0 then
+                    continuation
+                else
+                    decoration "▐ "
+                    |> Array.map (fun cell -> { cell with role = CellRole.UserBeam })
+
+            divider :: (headers @ withIndent beam beam content @ retry @ [ divider ])
         else
-            body
+            body @ retry

@@ -174,6 +174,7 @@ let tests =
                                 kind = TranscriptKind.AssistantMessage
                                 summary = TranscriptSummary.plain ""
                                 text = "A completed reply."
+                                readFailed = false
                                 state = ItemState.Complete
                                 complete = true
                                 expanded = true } ]
@@ -205,7 +206,7 @@ let tests =
 
                     let prepared =
                         ClientPresentation.prepareReaderLayouts
-                            (ConversationView.transcriptHeight false)
+                            (fun bounds reader -> reader.Layout(bounds.Width, bounds.Height))
                             (initial.interaction.readers |> Map.keys)
                             bounds
                             initial
@@ -217,7 +218,7 @@ let tests =
 
                     let repeated =
                         ClientPresentation.prepareReaderLayouts
-                            (ConversationView.transcriptHeight false)
+                            (fun bounds reader -> reader.Layout(bounds.Width, bounds.Height))
                             (prepared.interaction.readers |> Map.keys)
                             bounds
                             prepared
@@ -253,6 +254,7 @@ let tests =
                                     kind = TranscriptKind.AssistantMessage
                                     summary = TranscriptSummary.plain ""
                                     text = "First line\nSecond line\nThird line"
+                                    readFailed = false
                                     state = ItemState.Complete
                                     complete = true
                                     expanded = true } ]

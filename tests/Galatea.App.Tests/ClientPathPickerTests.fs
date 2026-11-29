@@ -665,7 +665,7 @@ let tests =
                             Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! shown "Message Galatea"
+                                        do! shown "❯ "
                                         presentation.Push "/Status\r"
                                         do! shown "◇ Status"
 
@@ -716,100 +716,82 @@ let tests =
                                         do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
                                         presentation.Push "\u001b[B"
                                         do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        do! shown "Session"
-                                        do! shown "Defaults & providers"
-
-                                        let! listBounds =
-                                            presentation.WaitForBounds(key PanelKind.Settings, lifetime.Token)
-
-                                        let x, y = listBounds.X + 1, listBounds.Y + 1
-                                        presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-
-                                        Expect.stringStarts
-                                            (presentation.FocusedListItem |> Option.defaultValue "")
-                                            "Model"
-                                            "clicking a heading leaves the selected row alone"
-
-                                        presentation.Push(String.replicate 8 "\u001b[B")
-
-                                        let! moved =
-                                            Galatea.TestSupport.TestWait.Until(
-                                                (fun () ->
-                                                    presentation.FocusedListItem
-                                                    |> Option.exists (fun row ->
-                                                        row.StartsWith("Provider", StringComparison.Ordinal))),
-                                                TimeSpan.FromSeconds 3.
-                                            )
-
-                                        Expect.isTrue
-                                            moved
-                                            ("Down skips Defaults & providers header. Screen:\n" + presentation.Screen)
-
-                                        presentation.Push "\u001b[A"
-
-                                        let! movedBack =
-                                            Galatea.TestSupport.TestWait.Until(
-                                                (fun () ->
-                                                    presentation.FocusedListItem
-                                                    |> Option.exists (fun row ->
-                                                        row.StartsWith("Instructions", StringComparison.Ordinal))),
-                                                TimeSpan.FromSeconds 3.
-                                            )
-
-                                        Expect.isTrue
-                                            movedBack
-                                            ("Up skips Defaults & providers header. Screen:\n" + presentation.Screen)
-
-                                        presentation.Push(String.replicate 3 "\u001b[A")
-
-                                        let! reachedTools =
-                                            Galatea.TestSupport.TestWait.Until(
-                                                (fun () ->
-                                                    presentation.FocusedListItem
-                                                    |> Option.exists (fun row ->
-                                                        row.StartsWith("Allowed tools", StringComparison.Ordinal))),
-                                                TimeSpan.FromSeconds 3.
-                                            )
-
-                                        Expect.isTrue
-                                            reachedTools
-                                            "Up reaches Allowed tools through the draft creation fields"
-
-                                        presentation.Push "\u001b[A\r"
+                                        let settingsList = key PanelKind.Settings
+                                        presentation.Push "/workdir\u001b[B"
+                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
+                                        do! shown "Working directory"
+                                        presentation.Push "\r"
                                         do! shown "Choose Working directory"
                                         presentation.Push "\u001b"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
 
                                         Expect.stringStarts
                                             (presentation.FocusedListItem |> Option.defaultValue "")
                                             "Working directory"
                                             "cancel returns to the same row"
 
-                                        presentation.Push "\u001b[1;3C"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        presentation.Push "\u001b[H\u001b[A"
-                                        do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
-                                        presentation.Push "provider\u001b[B"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        do! shown "Provider"
+                                        presentation.Push "\u001b"
+                                        do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
+                                        presentation.Push "/Providers\u001b[B\r"
+
+                                        let providers =
+                                            PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
+
+                                        do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
+                                        do! shown "+ Add provider"
+                                        let! listBounds = presentation.WaitForBounds(providers, lifetime.Token)
+                                        let x, y = listBounds.X + 1, listBounds.Y + 1
+                                        presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+                                        Expect.stringStarts
+                                            (presentation.FocusedListItem |> Option.defaultValue "")
+                                            "openai"
+                                            "clicking a heading keeps the configured provider selected"
+
+                                        presentation.Push "\u001b[B"
+
+                                        let! moved =
+                                            Galatea.TestSupport.TestWait.Until(
+                                                (fun () ->
+                                                    presentation.FocusedListItem
+                                                    |> Option.exists (fun row ->
+                                                        row.StartsWith("Anthropic", StringComparison.Ordinal))),
+                                                TimeSpan.FromSeconds 3.
+                                            )
+
+                                        Expect.isTrue moved "Down skips the separator and preset heading"
+
                                         presentation.Push "\r"
-                                        do! presentation.WaitForFocusedMetric("settings-detail:list", lifetime.Token)
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        presentation.Push "\u001b[A"
-                                        do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
 
-                                        Expect.isFalse
-                                            (presentation.ScreenContains "Edit · Provider")
-                                            "Enter leaves the closed choice selected"
+                                        do!
+                                            presentation.WaitForFocusedMetric(
+                                                "settings-detail:entry:detail:provider:name",
+                                                lifetime.Token
+                                            )
 
                                         presentation.Push "\u001b"
-                                        do! shown "Working directory"
+                                        do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
+
+                                        Expect.stringStarts
+                                            (presentation.FocusedListItem |> Option.defaultValue "")
+                                            "Anthropic"
+                                            "Escape returns from the direct provider form"
+
+                                        presentation.Push "\u001b"
+                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
+
+                                        Expect.stringStarts
+                                            (presentation.FocusedListItem |> Option.defaultValue "")
+                                            "Providers"
+                                            "Escape returns from the collection to its Config row"
+
+                                        presentation.Push "\u001b"
+                                        do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
                                         presentation.Push "\u001b"
                                         do! presentation.WaitForFocusedRegion("composer", lifetime.Token)
                                         presentation.Push "\u0010Avatar\r"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+
+                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
                                         do! shown "Avatar model"
                                         presentation.Push "\r"
                                         do! shown "Choose Model"

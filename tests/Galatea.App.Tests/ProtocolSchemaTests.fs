@@ -55,7 +55,7 @@ let private generate () =
         schema["description"] <- JsonValue.Create "At most 256 UTF-8 bytes."
         schema
 
-    let collaborationField typeName fieldName : JsonNode option =
+    let constrainedField typeName fieldName : JsonNode option =
         match typeName, fieldName with
         | "RequestWire.Btw", "session_id" -> Some(identity ())
         | "RequestWire.Btw", "question"
@@ -91,9 +91,9 @@ let private generate () =
             schema["const"] <- JsonValue.Create "context"
             Some schema
         | ("Profile" | "ProfileWire.Named"), "name"
-        | ("ChannelMemberSpec" | "RequestWire.Submit"), "profile" ->
+        | ("ChannelMemberSpec" | "RequestWire.Submit" | "SettingsWire.Capabilities"), "profile" ->
             let schema = valueSchema "string"
-            schema["pattern"] <- JsonValue.Create CollaborationChecks.profileNamePattern
+            schema["pattern"] <- JsonValue.Create RequestChecks.profileNamePattern
             let reserved = JsonObject()
             reserved["const"] <- JsonValue.Create "all"
             schema["not"] <- reserved
@@ -125,9 +125,20 @@ let private generate () =
             schema["maxLength"] <- JsonValue.Create ClientLimits.maxInstructionsUtf8Bytes
             schema["description"] <- JsonValue.Create "At most 64 KiB of UTF-8."
             Some schema
-        | "Profile", "tools" ->
+        | ("SettingsWire.Capabilities" | "CapabilityPage"), "session_id" -> Some(identity ())
+        | "SettingsWire.Capabilities", "query" ->
+            let schema = valueSchema "string"
+            schema["maxLength"] <- JsonValue.Create 256
+            Some schema
+        | "SettingsWire.Capabilities", "page_size" ->
+            let schema = valueSchema "integer"
+            schema["minimum"] <- JsonValue.Create 1
+            schema["maximum"] <- JsonValue.Create 100
+            Some schema
+        | "Profile", "tools"
+        | "CapabilityPage", "inherited_tools" ->
             let schema = valueSchema "array"
-            schema["maxItems"] <- JsonValue.Create 4096
+            schema["maxItems"] <- JsonValue.Create ClientLimits.maxToolNames
             schema["uniqueItems"] <- JsonValue.Create true
             schema["items"] <- identity ()
             Some schema
@@ -216,7 +227,7 @@ let private generate () =
 
         for name, target, optional in fields do
             properties[name] <-
-                match collaborationField typeName name with
+                match constrainedField typeName name with
                 | Some schema -> schema
                 | None ->
                     let schema = shape target
@@ -250,6 +261,17 @@ let private generate () =
             restriction["properties"] <- JsonObject([ KeyValuePair("coordinator", JsonValue.Create false :> JsonNode) ])
             schema["if"] <- condition
             schema["then"] <- restriction
+
+        let draftOnly =
+            match typeName with
+            | "SettingsWire.Capabilities" -> Some "profile"
+            | "CapabilityPage" -> Some "inherited_tools"
+            | _ -> None
+
+        for field in Option.toList draftOnly do
+            let restriction = JsonObject()
+            restriction["required"] <- strings [ "session_id"; field ]
+            schema["not"] <- restriction
 
         schema["properties"] <- properties
         schema["required"] <- strings required
@@ -493,6 +515,27 @@ let tests =
               let definitions = (nonNull schema["$defs"]).AsObject()
               Expect.isTrue (definitions.ContainsKey "HistoryWire.Context") "context request schema"
               Expect.isTrue (definitions.ContainsKey "ContextBreakdownSnapshot") "context reply schema"
+
+          testCase "capability schemas support drafts and describe the inherited selection limit"
+          <| fun () ->
+              use document = JsonDocument.Parse(generate ())
+              let definitions = document.RootElement.GetProperty("$defs")
+              let request = definitions.GetProperty "SettingsWire.Capabilities"
+              let reply = definitions.GetProperty "CapabilityPage"
+              let fields (schema: JsonElement) = schema.GetProperty "properties"
+
+              let required (schema: JsonElement) =
+                  schema.GetProperty("required").EnumerateArray()
+                  |> Seq.map (fun item -> item.GetString() |> nonNull)
+                  |> Seq.toList
+
+              for schema in [ request; reply ] do
+                  Expect.isFalse (List.contains "session_id" (required schema)) "drafts omit session_id"
+                  Expect.isTrue ((fields schema).TryGetProperty("session_id") |> fst) "Sessions retain their ID"
+
+              Expect.isTrue ((fields request).TryGetProperty("profile") |> fst) "drafts can select a profile"
+              let inherited = (fields reply).GetProperty "inherited_tools"
+              Expect.equal (inherited.GetProperty("maxItems").GetInt32()) 4096 "bounded baseline"
 
           testCase "settings schema covers every configuration section and omits visual preferences"
           <| fun () ->

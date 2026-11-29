@@ -32,9 +32,10 @@ let snapshot session : SessionSnapshot =
           window_tokens = 1000L } }
 
 let capabilities session : CapabilityPage =
-    { session_id = session
+    { session_id = Some session
       entries = []
-      cursor = None }
+      cursor = None
+      inherited_tools = None }
 
 let hostStatus: HostStatusSnapshot =
     { instance = "test-host"

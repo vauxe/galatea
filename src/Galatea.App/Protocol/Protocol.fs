@@ -37,8 +37,8 @@ module SessionSetup =
     let internal validateDetails instructions profile tools =
         result {
             let! _ = RequestChecks.instructions instructions
-            let! _ = traverseOption (CollaborationChecks.profileName "$.profile") profile
-            do! CollaborationChecks.tools tools
+            let! _ = traverseOption (RequestChecks.profileName "$.profile") profile
+            do! RequestChecks.toolNames "$.tools" tools
         }
 
     let validate setup =
@@ -182,6 +182,7 @@ type Notification =
     | Quitting of id: string
     | Sessions of id: string * items: SessionPage
     | Capabilities of id: string * items: CapabilityPage
+    | ToolCatalogChanged
     | Renamed of id: string * session: string
     | Profile of id: string * items: ProfileReply
     | Channel of id: string * items: ChannelReply

@@ -11,10 +11,9 @@ open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
 
 /// The background host of an application data directory. An interactive launch starts it when no shared host is
-/// running; it outlives the terminal and exits after a period without clients or active Sessions.
+/// running; it serves attached clients and drains work after they leave.
 module internal Supervisor =
-    /// How long a background host waits without clients or running or waiting Sessions before it exits.
-    let idleExit = TimeSpan.FromMinutes 5.
+    let firstConnectionGrace = TimeSpan.FromSeconds 15.
 
     let private startupLimit = TimeSpan.FromSeconds 60.
 
@@ -70,65 +69,68 @@ module internal Supervisor =
         | :? IOException
         | :? UnauthorizedAccessException -> None
 
-    /// Whether another process holds the supervisor lock, so a background host is starting or running.
-    let private startingElsewhere directory =
-        match BackendDiscovery.claimSupervisor directory with
-        | Ok claim ->
-            claim.Dispose()
-            false
-        | Error detail -> detail = BackendDiscovery.supervisorBusy
-
-    /// The running shared host's socket path, starting the background host when none runs.
-    let ensure directory (cancellation: CancellationToken) =
+    /// Attach with the real client so discovery itself never opens and drops a connection.
+    let connect directory attach (cancellation: CancellationToken) =
         task {
-            cancellation.ThrowIfCancellationRequested()
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter startupLimit
+            let token = deadline.Token
+            let mutable child: (Process * Task<string>) option = None
+            let mutable outcome = None
 
-            match BackendDiscovery.running directory with
-            | Error detail -> return Error detail
-            | Ok(Some path) -> return Ok path
-            | Ok None ->
-                cancellation.ThrowIfCancellationRequested()
-                use child = launch directory
-                use _stdout = child.StandardOutput
-                use stderr = child.StandardError
-                let errors = stderr.ReadToEndAsync cancellation
-                let elapsed = Stopwatch.StartNew()
-                let mutable outcome = None
+            let release (hostChild: Process) =
+                hostChild.StandardOutput.Dispose()
+                hostChild.StandardError.Dispose()
+                hostChild.Dispose()
 
-                while outcome.IsNone do
-                    cancellation.ThrowIfCancellationRequested()
+            let start () =
+                let hostChild = launch directory
+                child <- Some(hostChild, hostChild.StandardError.ReadToEndAsync token)
 
-                    match BackendDiscovery.running directory with
-                    | Error detail -> outcome <- Some(Error detail)
-                    | Ok(Some path) -> outcome <- Some(Ok path)
-                    | Ok None when elapsed.Elapsed > startupLimit ->
-                        outcome <- Some(Error "The background host did not start within 60 seconds.")
-                    | Ok None when child.HasExited ->
-                        let! diagnostics = errors
-                        let diagnostics = diagnostics.Trim()
-                        let lostRace = diagnostics = "galatea: " + BackendDiscovery.supervisorBusy
+            let startIfUnclaimed () =
+                match BackendDiscovery.claimSupervisor directory with
+                | Ok claim ->
+                    claim.Dispose()
+                    start ()
+                | Error detail when detail = BackendDiscovery.supervisorBusy -> ()
+                | Error detail -> outcome <- Some(Error detail)
 
-                        if lostRace && startingElsewhere directory then
-                            do! Task.Delay(100, cancellation)
-                        else
-                            let detail =
-                                if diagnostics <> "" && not lostRace then
-                                    diagnostics
+            try
+                try
+                    while outcome.IsNone do
+                        token.ThrowIfCancellationRequested()
+
+                        match! attach token with
+                        | Error detail -> outcome <- Some(Error detail)
+                        | Ok(Some connection) -> outcome <- Some(Ok connection)
+                        | Ok None ->
+                            match child with
+                            | None -> startIfUnclaimed ()
+                            | Some(hostChild, errors) when hostChild.HasExited ->
+                                let! diagnostic = errors
+                                let diagnostic = diagnostic.Trim()
+                                let exitCode = hostChild.ExitCode
+                                child <- None
+                                release hostChild
+
+                                if exitCode = 0 || diagnostic = "galatea: " + BackendDiscovery.supervisorBusy then
+                                    startIfUnclaimed ()
                                 else
-                                    logTail directory
-                                    |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
+                                    let detail =
+                                        if diagnostic <> "" then
+                                            diagnostic
+                                        else
+                                            logTail directory |> Option.defaultValue $"it exited with code %d{exitCode}"
 
-                            outcome <- Some(Error("The background host did not start: " + detail))
-                    // A child that lost the supervisor lock to a concurrent launch exits; the winner starts
-                    // listening, after loading configuration and starting its tools.
-                    | Ok None -> do! Task.Delay(100, cancellation)
+                                    outcome <- Some(Error("The background host did not start: " + detail))
+                            | Some _ -> ()
 
-                return outcome.Value
+                            if outcome.IsNone then
+                                do! Task.Delay(100, token)
+
+                    return outcome.Value
+                with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                    return Error $"The background host did not start within %.0f{startupLimit.TotalSeconds} seconds."
+            finally
+                child |> Option.iter (fst >> release)
         }
-
-    /// The running shared host's socket path.
-    let running directory =
-        BackendDiscovery.running directory
-        |> Result.bind (function
-            | Some path -> Ok path
-            | None -> Error "No background host is running.")

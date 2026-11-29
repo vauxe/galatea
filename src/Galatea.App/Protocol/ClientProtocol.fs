@@ -36,7 +36,15 @@ module ClientProtocol =
             use document = document
             let root = document.RootElement
 
-            match HostJson.decode<Notification> root with
+            let decoded =
+                HostJson.decode<Notification> root
+                |> Result.bind (function
+                    | Notification.Capabilities(id, page) ->
+                        CapabilityPage.validate page
+                        |> Result.map (fun page -> Notification.Capabilities(id, page))
+                    | notification -> Ok notification)
+
+            match decoded with
             | Ok notification -> Ok notification
             | Error text ->
                 match replyId root with

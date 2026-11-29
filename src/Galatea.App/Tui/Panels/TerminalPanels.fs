@@ -14,14 +14,12 @@ module internal TerminalPanels =
             else
                 min 96 (max 1 (width - 4))
 
-        let bodyHeight = max 1 (height - 2)
-
         let frame =
             { state = state
               panel = panel
               terminalLink = terminalLink
               width = bodyWidth
-              height = bodyHeight
+              height = max 1 (height - 2)
               dispatch = dispatch
               palette = palette }
 
@@ -32,8 +30,8 @@ module internal TerminalPanels =
 
         let content =
             match panel.state with
-            | PanelState.QuickSetup(settings, dialect) ->
-                DetailPanels.quickSetup frame settings dialect |> PanelContent.elements
+            | PanelState.QuickSetup(settings, preset) ->
+                DetailPanels.quickSetup frame settings preset |> PanelContent.elements
             | PanelState.Reference _ -> ReferencePanel.view frame |> PanelContent.elements
             | PanelState.Question question -> QuestionPanel.view frame question
             | PanelState.Item _
@@ -61,8 +59,10 @@ module internal TerminalPanels =
             | PanelState.Close -> ClosePanel.view frame
             | PanelState.Leave -> LeavePanel.view frame
             | PanelState.Call id -> CallPanel.view frame id
-            | PanelState.ModelPicker(destination, _, _, customProvider) ->
-                ModelPickerPanel.view frame destination customProvider
+            | PanelState.ModelPicker(_, _, customProvider, saveDefault) ->
+                ModelPickerPanel.view frame customProvider saveDefault
+            | PanelState.ChoicePicker picker -> SettingsPanel.choicePicker frame picker
+            | PanelState.BackdropDim -> SettingsPanel.backdropDim frame
             | PanelState.Tools -> ToolsPanel.view frame
 
         let view =
@@ -139,7 +139,7 @@ module internal TerminalPanels =
             let bounds =
                 { Rect.Empty with
                     Width = bodyWidth
-                    Height = bodyHeight }
+                    Height = frame.height }
 
             let terminal = state.interaction.terminal
 
@@ -189,7 +189,7 @@ module internal TerminalPanels =
             |> Option.defaultValue (
                 match panel.name with
                 | PanelKind.Context -> "c compact now · t manage tools · Esc close"
-                | PanelKind.QuickSetup -> "↑↓ field · ←→ dialect · Enter/Ctrl+S save · Esc cancel"
+                | PanelKind.QuickSetup -> "↑↓ field · ←→ preset · Enter/Ctrl+S save · Esc cancel"
                 | PanelKind.Btw -> "Esc close"
                 | PanelKind.Question -> "↑↓ select · Enter answer · Esc cancel"
                 | PanelKind.Rewind -> "↑↓ prompt · Enter rewind · Esc cancel"
@@ -216,16 +216,22 @@ module internal TerminalPanels =
             |> inset
 
         let total = UiMeasure.height body width
+
         let key = PanelControlKey.scroll panel.name PanelScroll.Content
+
+        let headerHeight =
+            header |> List.sumBy (fun element -> UiMeasure.height element width)
 
         let height =
             if TerminalLayout.isDockedGate panel.name then
-                min height (total + actionHeight + 1 + keybarHeight)
+                min height (total + actionHeight + headerHeight + keybarHeight)
             else
                 height
 
-        let visibleActions = min actionHeight (max 0 (height - 2 - keybarHeight))
-        let bodyHeight = max 1 (height - visibleActions - 1 - keybarHeight)
+        let visibleActions =
+            min actionHeight (max 0 (height - headerHeight - 1 - keybarHeight))
+
+        let bodyHeight = max 1 (height - visibleActions - headerHeight - keybarHeight)
 
         let actions =
             if visibleActions = actionHeight then
@@ -333,10 +339,13 @@ module internal TerminalPanels =
                     | PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _ | ChannelDetail.Add _) ->
                         TerminalKeys.bind bindings "Ctrl+S" (fun () ->
                             renderDispatch frame (ClientAction.Channel ChannelAction.Save))
+                    | PanelState.BackdropDim ->
+                        TerminalKeys.bind bindings "Ctrl+S" (fun () ->
+                            renderDispatch frame ClientAction.SubmitBackdropDim)
                     | PanelState.QuickSetup _ ->
                         TerminalKeys.bind bindings "Ctrl+S" (fun () ->
                             renderDispatch frame ClientAction.SaveQuickSetup)
-                    | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) ->
+                    | PanelState.SettingsDetail((SettingsDetail.SessionProfile _ | SettingsDetail.Collection _), _) ->
                         ()
                     | PanelState.SettingsDetail _
                     | PanelState.ProfileDetail(ProfileDetail.New | ProfileDetail.Edit _) ->

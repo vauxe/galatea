@@ -347,37 +347,71 @@ module internal Listing =
         }
 
 module internal Capabilities =
-    /// The tools a Session can select, with its selection.
-    let page (tools: Map<string, ToolSpec * string>) (session: Session) (query: CapabilityQuery) =
+    let page (tools: Map<string, ToolSpec * string>) (selected: Set<string>) (query: CapabilityQuery) =
         result {
-            do! check (query.query.Length <= 256) "Capability search is too long."
+            do!
+                SettingsRequest.validate (SettingsRequest.Capabilities query)
+                |> Result.map ignore
 
-            do! check (query.page_size >= 1 && query.page_size <= 100) "Capability page size must be between 1 and 100."
-
-            let entries =
-                [ for KeyValue(name, (spec, source)) in tools do
-                      if name.Contains(query.query, StringComparison.OrdinalIgnoreCase) then
-                          { name = name
-                            description = UnicodeText.prefixUtf8Bytes 1_024L spec.description
-                            source = source
-                            selected = session.settings.tools.Contains name } ]
+            let matches =
+                tools
+                |> Map.toList
+                |> List.filter (fun (name, (spec, source)) ->
+                    CapabilityEntry.matches query.query name spec.description source)
 
             let! offset =
                 match query.cursor with
                 | None -> Ok 0
                 | Some cursor ->
                     match Int32.TryParse cursor with
-                    | true, value when value >= 0 && value <= entries.Length -> Ok value
+                    | true, value when value >= 0 && value <= matches.Length -> Ok value
                     | _ -> Error "Capabilities changed or cursor does not match; refresh the list."
 
-            let page = entries |> List.skip offset |> List.truncate query.page_size
+            let entries =
+                matches
+                |> List.skip offset
+                |> List.truncate query.page_size
+                |> List.map (fun (name, (spec, source)) ->
+                    let description = UnicodeText.prefixUtf8Bytes 1_024L spec.description
 
-            return
-                { session_id = BackendProjection.sessionText session.id
-                  entries = page
+                    { name = name
+                      description = description
+                      description_truncated =
+                        if description.Length < spec.description.Length then
+                            Some true
+                        else
+                            None
+                      source = source
+                      selected = selected.Contains name })
+
+            let page =
+                { session_id = query.session_id
+                  entries = entries
                   cursor =
-                    if offset + page.Length < entries.Length then
-                        Some(string<int> (offset + page.Length))
+                    if offset + entries.Length < matches.Length then
+                        Some(string<int> (offset + entries.Length))
                     else
-                        None }
+                        None
+                  inherited_tools = None }
+
+            if
+                query.session_id.IsNone
+                && query.query = ""
+                && query.cursor.IsNone
+                && selected.Count <= ClientLimits.maxToolNames
+            then
+                let inherited =
+                    { page with
+                        inherited_tools = Some(Set.toList selected) }
+
+                if
+                    Result.isOk (CapabilityPage.validate inherited)
+                    && (HostJson.serializeToUtf8Bytes inherited).Length
+                       <= ClientLimits.maxReplyUtf8Bytes
+                then
+                    return inherited
+                else
+                    return page
+            else
+                return page
         }

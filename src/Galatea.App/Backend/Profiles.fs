@@ -183,7 +183,7 @@ module internal Profiles =
 
     let private target data name =
         result {
-            let! name = CollaborationChecks.profileName "$.name" name
+            let! name = RequestChecks.profileName "$.name" name
             let! folder = folder data
             let path = Path.Combine(folder, name + ".md")
             do! directFile path
@@ -197,7 +197,7 @@ module internal Profiles =
                 let name = Path.GetFileNameWithoutExtension path |> nonNull
 
                 if
-                    Result.isOk (CollaborationChecks.profileName "$.name" name)
+                    Result.isOk (RequestChecks.profileName "$.name" name)
                     && Result.isOk (directFile path)
                 then
                     Some name

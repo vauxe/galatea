@@ -98,12 +98,14 @@ type ItemState =
 type ContentAvailability =
     | Exact
     | Chunked
+    | ReadFailed
     | Partial
 
     member this.key =
         match this with
         | ContentAvailability.Exact -> "exact"
         | ContentAvailability.Chunked -> "chunked"
+        | ContentAvailability.ReadFailed -> "read_failed"
         | ContentAvailability.Partial -> "partial"
 
 [<RequireQualifiedAccess>]
@@ -457,6 +459,40 @@ module ClientItem =
             RecordField.Reasoning
         else
             RecordField.Text
+
+    let needsTextRead (item: ClientItem) =
+        item.availability = Some ContentAvailability.Chunked
+        || item.availability = Some ContentAvailability.ReadFailed
+
+    let hasConversationBody (item: ClientItem) =
+        item.kind = ItemKind.User || item.kind = ItemKind.Assistant
+
+    let private bodyFields (item: ClientItem) =
+        let count = item.partCount |> Option.defaultValue 0L |> int
+
+        match item.parts with
+        | [] when count = 0 -> Seq.singleton RecordField.Text
+        | [ HistoryPart.Text _ ] when count <= 1 -> Seq.singleton RecordField.Text
+        | parts ->
+            seq {
+                for index, part in List.indexed parts do
+                    match part with
+                    | HistoryPart.Text _ -> yield RecordField.Part index
+                    | HistoryPart.Saved(_, preview, _) when
+                        int64 (Encoding.UTF8.GetByteCount preview)
+                        >= ClientLimits.recordPartPreviewUtf8Bytes - 3L
+                        ->
+                        yield RecordField.Part index
+                    | HistoryPart.Image _
+                    | HistoryPart.Saved _ -> ()
+
+                for index = parts.Length to count - 1 do
+                    yield RecordField.Part index
+            }
+
+    let missingBodyField (item: ClientItem) =
+        bodyFields item
+        |> Seq.tryFind (fun field -> not (item.fullText.ContainsKey field))
 
     let isShell (item: ClientItem) =
         item.kind = ItemKind.Shell

@@ -476,7 +476,7 @@ module internal ClientDrafts =
                             restored.feedback
 
                 { restored with
-                    feedback = ClientFeedback.progress "Recovered message restored." feedback },
+                    feedback = ClientFeedback.confirm "Recovered message restored." feedback },
                 []
             else
                 validationFailed

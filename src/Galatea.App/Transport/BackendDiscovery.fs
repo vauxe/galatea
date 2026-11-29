@@ -32,15 +32,15 @@ module internal BackendDiscovery =
     let private directoryMode = fileMode ||| UnixFileMode.UserExecute
 
     let private inspect path =
-        let code, owner, mode =
+        let code, owner, mode, inode =
             if OperatingSystem.IsLinux() then
                 let mutable status = Unchecked.defaultof<HostFilePath.LinuxStatus>
-                let code = HostFilePath.statx (-100, path, 0x100, 0x9u, &status)
+                let code = HostFilePath.statx (-100, path, 0x100, 0x109u, &status)
 
-                if code = 0 && status.mask &&& 0x9u <> 0x9u then
+                if code = 0 && status.mask &&& 0x109u <> 0x109u then
                     raise (IOException "Cannot verify backend discovery type and ownership.")
 
-                code, status.owner, status.mode
+                code, status.owner, status.mode, status.inode
             elif OperatingSystem.IsMacOS() then
                 let mutable status = Unchecked.defaultof<DarwinStatus>
 
@@ -50,27 +50,27 @@ module internal BackendDiscovery =
                     else
                         Native.lstatInode64 (path, &status)
 
-                code, status.owner, status.mode
+                code, status.owner, status.mode, status.inode
             else
                 raise (PlatformNotSupportedException "Unix host discovery requires Linux or macOS.")
 
         if code = 0 then
-            Some(owner, int mode &&& 0xF000, enum<UnixFileMode> (int mode &&& 0xFFF))
+            Some(owner, int mode &&& 0xF000, enum<UnixFileMode> (int mode &&& 0xFFF), inode)
         elif Marshal.GetLastPInvokeError() = 2 then
             None
         else
             raise (IOException("Cannot inspect " + path, ComponentModel.Win32Exception(Marshal.GetLastPInvokeError())))
 
-    let private requireOwner (owner, _, _) =
+    let private requireOwner (owner, _, _, _) =
         check (owner = Native.geteuid ()) "Backend discovery must belong to the current user."
 
-    let private requirePrivate expectedMode (_, _, mode as entry) =
+    let private requirePrivate expectedMode (_, _, mode, _ as entry) =
         result {
             do! requireOwner entry
             do! check (mode = expectedMode) "Backend discovery permissions must allow only the current user."
         }
 
-    let private requireKind expectedKind detail (_, kind, _) = check (kind = expectedKind) detail
+    let private requireKind expectedKind detail (_, kind, _, _) = check (kind = expectedKind) detail
 
     let private requireDirectory =
         requireKind 0x4000 "The application directory must be a directory and must not be a symbolic link."
@@ -192,10 +192,25 @@ module internal BackendDiscovery =
                 | Some entry ->
                     do! requireSocket entry
                     do! requireOwner entry
-                    File.Delete path
                 | None -> ()
 
                 return path
+            })
+
+    let prepareSocketStaging (path: string) =
+        attempt (fun () ->
+            result {
+                // The staging name fits wherever host.sock fits.
+                let staging = Path.Combine(Path.GetDirectoryName path |> nonNull, ".host.tmp")
+
+                match inspect staging with
+                | Some entry ->
+                    do! requireSocket entry
+                    do! requireOwner entry
+                    File.Delete staging
+                | None -> ()
+
+                return staging
             })
 
     let private privateSocket directory entry =
@@ -214,11 +229,11 @@ module internal BackendDiscovery =
                 do! check (path = expected) "The host socket must be inside the application directory."
 
                 match inspect path with
-                | None -> return false
-                | Some entry ->
+                | None -> return None
+                | Some((_, _, _, inode) as entry) ->
                     do! requireSocket entry
                     do! privateSocket directory entry
-                    return true
+                    return Some(struct (inode, File.GetLastWriteTimeUtc path))
             })
 
     let listenerAbsent (error: SocketException) =
@@ -250,7 +265,6 @@ module internal BackendDiscovery =
                                     Blocking = false
                                 )
 
-                            // The host sets permissions before Listen. A bound path alone can be seen during startup.
                             socket.Connect(UnixDomainSocketEndPoint path)
 
                         match inspect path with

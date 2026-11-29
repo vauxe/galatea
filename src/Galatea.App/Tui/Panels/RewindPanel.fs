@@ -52,7 +52,7 @@ module internal RewindPanel =
         let selectedCandidate =
             candidates
             |> List.tryFind (fun (input, _) -> Some input = selected)
-            |> Option.orElseWith (fun () -> List.tryHead candidates)
+            |> Option.orElseWith (fun () -> List.tryLast candidates)
 
         let fork input () =
             renderDispatchMany frame [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ]
@@ -63,6 +63,7 @@ module internal RewindPanel =
         let laterTurns =
             candidates
             |> List.tryFindIndex (fun (input, _) -> Some input = selected)
+            |> Option.map (fun index -> candidates.Length - index - 1)
             |> Option.defaultValue 0
 
         let headline =

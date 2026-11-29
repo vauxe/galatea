@@ -264,13 +264,14 @@ module RecordProjection =
                                     ItemKind.Reasoning
                                     "Reasoning"
                                     (Some reasoning)
-                                    content.complete with
+                                    (int64 (Text.Encoding.UTF8.GetByteCount reasoning) < ClientLimits.recordReasoningPreviewUtf8Bytes
+                                                                                         - 3L) with
                                   state = ItemState.Complete
                                   call = Some turn
                                   turn = Some turn }
                       | None -> ()
 
-                      if not (String.IsNullOrEmpty text) then
+                      if not content.parts.IsEmpty || not content.complete then
                           yield
                               { baseItem
                                     message

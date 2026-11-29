@@ -35,7 +35,50 @@ let tests =
         "client bottom pane"
         [ testList
               "unit"
-              [ testCase "full terminal retains composer geometry and required controls"
+              [ testCase "composer rules stay distinct and progress has no completion mark"
+                <| fun _ ->
+                    let initial = draft ""
+
+                    for palette in
+                        [ TerminalTheme.createForBackground None
+                          TerminalTheme.createForBackground (Some(15uy, 19uy, 27uy))
+                          TerminalTheme.createForBackground (Some(240uy, 244uy, 249uy))
+                          TerminalTheme.avatarPalette ] do
+                        Expect.notEqual
+                            palette.ComposerBorder
+                            palette.Hairline
+                            "entry borders have a dedicated brighter color"
+
+                        let horizon = ClientChrome.horizonSpans palette 80 0 initial
+                        let footer = ClientBottomPane.datumSpans palette 80 initial
+
+                        for spans in [ horizon; footer ] do
+                            Expect.exists
+                                spans
+                                (fun span ->
+                                    span.NoSelect
+                                    && span.Text.Contains "─"
+                                    && span.Style.Foreground = palette.ComposerBorder)
+                                "each border uses the composer color"
+
+                    let loading =
+                        { initial with
+                            feedback = ClientFeedback.progress "Loading text to copy…" initial.feedback }
+
+                    Expect.equal
+                        (footer 80 loading).noticeTone
+                        FooterTone.Progress
+                        "in-progress feedback has no check mark"
+
+                    let copied =
+                        { initial with
+                            feedback = ClientFeedback.confirm "Copied." loading.feedback }
+
+                    Expect.equal
+                        (footer 80 copied).noticeTone
+                        FooterTone.Confirmation
+                        "finished copy is marked as success"
+                testCase "full terminal retains composer geometry and required controls"
                 <| fun _ ->
                     for draftRows in 1..6 do
                         let full = TerminalLayout.calculate 45 draftRows

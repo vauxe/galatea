@@ -66,7 +66,7 @@ module internal ClientRuntimeEvents =
                                 | ClipboardDelivery.Native -> "Copied."
                                 | ClipboardDelivery.Terminal -> "Copy request sent to terminal."
 
-                            ClientFeedback.progress message feedback
+                            ClientFeedback.confirm message feedback
                         | _ -> feedback }
 
             match result, pending.selection with
@@ -122,6 +122,7 @@ module internal ClientRuntimeEvents =
                 { state with
                     connected = false
                     pendingCopy = None
+                    recordProgress = Map.empty
                     pending = retained
                     metadataRefresh = []
                     conversations =
@@ -134,6 +135,7 @@ module internal ClientRuntimeEvents =
                                     queued = []
                                     capabilities =
                                         view.capabilities
+                                        |> Option.filter (fun _ -> view.session.IsSome)
                                         |> Option.map (fun capabilities ->
                                             { capabilities with
                                                 status = CapabilityStatus.Unavailable
@@ -192,8 +194,9 @@ module internal ClientRuntimeEvents =
                 (next, state.pending)
                 ||> Map.fold (fun current _ pending ->
                     match pending.context with
-                    | RequestContext.ModelPickerDefaultSave true ->
-                        modelDefaultWarning
+                    | RequestContext.ChatDefaultSave section ->
+                        chatDefaultWarning
+                            section
                             pending.target
                             "Applied to this chat; saving global default was unconfirmed after disconnect."
                             current
@@ -234,7 +237,7 @@ module internal ClientRuntimeEvents =
                     state.selected :: (state.conversations |> Map.keys |> Seq.toList)
                     |> List.distinct
                 feedback =
-                    ClientFeedback.progress
+                    ClientFeedback.confirm
                         ("Reconnected.")
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
@@ -242,8 +245,8 @@ module internal ClientRuntimeEvents =
 
         let refreshed, effects =
             match next.panel with
-            | Some({ state = PanelState.QuickSetup _ | PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
-                                                                                                                                    _) } as panel) ->
+            | Some({ state = PanelState.QuickSetup _ | PanelState.Settings _ | PanelState.ModelPicker _ } as panel)
+            | Some({ state = PanelState.SettingsDetail(SettingsDetail.Collection _, _) } as panel) ->
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
             | Some { state = PanelState.Status } ->
                 let id, next = requestId next

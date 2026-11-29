@@ -266,7 +266,15 @@ module private EditorText =
                 deleteRange state.Cursor other state
 
     let deleteToLineStart state =
-        deleteRange (EditorBoundaries.lineStart state.Text state.Cursor) state.Cursor state
+        let start = EditorBoundaries.lineStart state.Text state.Cursor
+
+        let first =
+            if start = state.Cursor then
+                previousBoundary state start
+            else
+                start
+
+        deleteRange first state.Cursor state
 
     let deleteToLineEnd state =
         let next =

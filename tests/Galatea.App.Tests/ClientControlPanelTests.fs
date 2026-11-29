@@ -137,7 +137,7 @@ let tests =
         "client control panels"
         [ testList
               "unit"
-              [ testCase "avatar command roots show the overlay toggle and search opens Config on Display"
+              [ testCase "avatar command roots show the overlay toggle and search opens Appearance on Display"
                 <| fun () ->
                     let state = ClientState.create (Path.GetTempPath()) "main"
 
@@ -214,6 +214,63 @@ let tests =
                         (config.panel.Value.listSelections.TryFind key)
                         (Some((PanelField.Avatar AvatarSettingField.Display).key))
                         "Display is selected"
+
+                testCaseTask "Config filters the full list while editors receive digits"
+                <| fun () ->
+                    task {
+                        use peer = new Galatea.App.ClientConnectionFixture()
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let token = lifetime.Token
+                        let presentation = TestPresentation(110, 32)
+
+                        let running =
+                            TerminalClient.runWith
+                                presentation.Device
+                                presentation.Attach
+                                (fun _ -> Ok())
+                                "/report"
+                                "draft"
+                                peer.Connection
+                                token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let list = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                                        do! presentation.WaitForFocusedRegion("composer", token)
+                                        presentation.Push "/config\r"
+                                        do! presentation.WaitForFocusedMetric(list, token)
+
+                                        let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                                        presentation.Push "/1234"
+                                        do! presentation.WaitForFocusedMetric(filter, token)
+                                        do! shown presentation token "⌕ 1234 (0/"
+                                        presentation.Push "\r"
+                                        do! presentation.WaitForFocusedMetric(list, token)
+                                        do! shown presentation token "No matching items."
+
+                                        presentation.Push "4"
+                                        do! presentation.WaitForFocusedMetric(list, token)
+                                        do! shown presentation token "No matching items."
+                                        presentation.Push "\u001b"
+                                        do! absent presentation token "1234"
+
+                                        presentation.Push "/Backdrop"
+                                        do! shown presentation token "Backdrop dim"
+                                        presentation.Push "\u001b[B\r"
+                                        let number = PanelControlKey.entry PanelKind.BackdropDim PanelField.BackdropDim
+                                        do! presentation.WaitForFocusedMetric(number, token)
+                                        presentation.Push "\u001537"
+                                        do! shown presentation token "▸ 37"
+                                        do! presentation.WaitForFocusedMetric(number, token)
+                                    })
+                                (fun () ->
+                                    task {
+                                        lifetime.Cancel()
+                                        do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    })
+                    }
 
                 testCase "Closing restored child Config returns to the composer after visiting root budget"
                 <| fun () ->
@@ -339,9 +396,23 @@ let tests =
                                 task {
                                     do! shown presentation token "Token budget"
                                     do! shown presentation token "1000"
+
                                     let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+
                                     do! presentation.TabToMetric(key, token)
-                                    presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\u001b[B\r"
+                                    presentation.Push(String.replicate 5 "\u001b[B")
+
+                                    let! selected =
+                                        TestWait.Until(
+                                            (fun () ->
+                                                presentation.FocusedListItem
+                                                |> Option.exists (fun row ->
+                                                    row.StartsWith("Token budget", StringComparison.Ordinal))),
+                                            2000
+                                        )
+
+                                    Expect.isTrue selected "keyboard navigation reaches the child's budget row"
+                                    presentation.Push "\r"
 
                                     let! arrived =
                                         TestWait.Until((fun () -> (fst (snapshot ())).selected = "root"), 2000)
@@ -365,6 +436,7 @@ let tests =
                         let entry: CapabilityEntry =
                             { name = "file.read"
                               description = "Read a file"
+                              description_truncated = None
                               source = "built-in"
                               selected = true }
 
@@ -380,7 +452,8 @@ let tests =
                                                 { query = ""
                                                   entries = [ entry ]
                                                   cursor = None
-                                                  sessionId = "root"
+                                                  sessionId = Some "root"
+                                                  baseline = DraftToolBaseline.Pending
                                                   status = CapabilityStatus.Ready
                                                   notice = None } })
                                 state
@@ -832,16 +905,76 @@ let tests =
                                 "only the model changes"
                         })
 
+                testCaseTask "tool markers survive narrow layouts and CJK details wrap and scroll"
+                <| fun () ->
+                    let entry =
+                        { name = "file.read"
+                          description = "首行说明\n读取指定文件内容并保留原样。\n第三行描述。\n最后一行仍可滚动查看。"
+                          description_truncated = Some true
+                          source = "MCP (workspace-files)"
+                          selected = true }
+
+                    let state =
+                        initial PanelKind.Tools
+                        |> ClientConversations.change "draft" (fun view ->
+                            { view with
+                                capabilities =
+                                    Some
+                                        { query = ""
+                                          entries = [ entry ]
+                                          cursor = None
+                                          sessionId = Some "root"
+                                          baseline = DraftToolBaseline.Pending
+                                          status = CapabilityStatus.Ready
+                                          notice = None } })
+
+                    inspectSized 40 18 state (fun presentation token actOnLoop _ _ ->
+                        task {
+                            do! shown presentation token "[✓] file.read"
+                            do! shown presentation token "首行说明"
+
+                            for query in [ "WoRkSpAcE"; "读取指定" ] do
+                                do!
+                                    actOnLoop (
+                                        ClientAction.UpdatePanel(
+                                            PanelOwner.Active,
+                                            PanelAction.SetFieldText(PanelField.CapabilityQuery, query)
+                                        )
+                                    )
+
+                                do! shown presentation token "[✓] file.read"
+
+                            do! shown presentation token "MCP · workspace-files"
+                            do! shown presentation token "1,024 UTF-8 bytes"
+
+                            let key =
+                                PanelControlKey.scroll PanelKind.Tools (PanelScroll.ToolDetails entry.name)
+
+                            do! presentation.TabToMetric(key, token)
+                            presentation.Push "\u001b[6~\u001b[6~"
+                            do! shown presentation token "最后一行仍可滚动查看。"
+                        })
+
                 testCaseTask "Allowed tools opens the checklist and Enter and Space toggle cumulatively"
                 <| fun () ->
                     let entry name =
                         { name = name
                           description = name + " description"
+                          description_truncated = None
                           source = "built-in"
                           selected = false }
 
                     let state =
                         initial PanelKind.Settings
+                        |> ClientPanels.update (
+                            PanelInteraction.update (
+                                PanelAction.SelectList(
+                                    { panel = PanelKind.Settings
+                                      slot = PanelListSlot.SettingsFields },
+                                    (PanelField.Session SettingField.Tools).key
+                                )
+                            )
+                        )
                         |> ClientConversations.change "draft" (fun view ->
                             { view with
                                 capabilities =
@@ -849,7 +982,8 @@ let tests =
                                         { query = ""
                                           entries = [ entry "file.read"; entry "file.write" ]
                                           cursor = None
-                                          sessionId = "root"
+                                          sessionId = Some "root"
+                                          baseline = DraftToolBaseline.Pending
                                           status = CapabilityStatus.Ready
                                           notice = None } })
 
@@ -860,7 +994,7 @@ let tests =
 
                             let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
                             do! presentation.TabToMetric(settingsKey, token)
-                            presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\r"
+                            presentation.Push "\r"
                             do! shown presentation token "◇ Allowed tools"
                             do! shown presentation token "[✓] file.read"
                             do! shown presentation token "/ filter"
@@ -882,7 +1016,8 @@ let tests =
                                 "a rapid second toggle uses the pending allowlist"
 
                             presentation.Push "\u001b"
-                            do! presentation.WaitForFocusedMetric(settingsKey, token)
+                            do! shown presentation token "◇ Config"
+                            do! presentation.TabToMetric(settingsKey, token)
                             let returned, _ = snapshot ()
 
                             Expect.equal
@@ -922,13 +1057,15 @@ let tests =
                             (ClientEvent.Received(
                                 Notification.Capabilities(
                                     id,
-                                    { session_id = "root"
+                                    { session_id = Some "root"
                                       entries =
                                         [ { name = "file.read"
                                             description = "Read"
+                                            description_truncated = None
                                             source = "built-in"
                                             selected = true } ]
-                                      cursor = None }
+                                      cursor = None
+                                      inherited_tools = None }
                                 )
                             ))
                             opened
@@ -974,7 +1111,7 @@ let tests =
                                 inspect state (fun presentation token _ _ snapshot ->
                                     task {
                                         let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
-                                        do! shown presentation token "Enter save default · s this session"
+                                        do! shown presentation token "[x] Also save as default for new chats"
                                         do! shown presentation token "1. fixture · ✓"
                                         do! presentation.TabToMetric(key, token)
                                         presentation.Push "\u001b[C"
@@ -1224,7 +1361,7 @@ let tests =
                                 (view |> ConversationState.bind (child.session)))
 
                         let horizon =
-                            ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 100 0 false state
+                            ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 100 0 state
                             |> List.map _.Text
                             |> String.concat ""
 
@@ -1342,10 +1479,29 @@ let tests =
                                 task {
                                     do! shown presentation token "0 subsequent turn(s)"
                                     do! presentation.TabToMetric("rewind:list", token)
-                                    presentation.Push "\u001b[B"
+
+                                    Expect.stringContains
+                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        "Prompt 3"
+                                        "opens on the latest prompt"
+
+                                    let screen = presentation.Screen
+
+                                    Expect.isTrue
+                                        (screen.IndexOf("Prompt 1", StringComparison.Ordinal) < screen.IndexOf(
+                                            "Prompt 3",
+                                            StringComparison.Ordinal
+                                        ))
+                                        "older prompts are above newer prompts"
+
+                                    presentation.Push "\u001b[A"
+                                    do! shown presentation token "1 subsequent turn(s)"
+                                    presentation.Push "\u001b[D"
+                                    do! shown presentation token "2 subsequent turn(s)"
+                                    presentation.Push "\u001b[C"
                                     do! shown presentation token "1 subsequent turn(s)"
                                     presentation.Push "\u001b[B"
-                                    do! shown presentation token "2 subsequent turn(s)"
+                                    do! shown presentation token "0 subsequent turn(s)"
                                 })
                     }
 

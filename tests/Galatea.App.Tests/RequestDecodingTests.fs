@@ -144,7 +144,8 @@ let private requests: (string * Request) list =
       Request.Settings(
           "s",
           SettingsRequest.Capabilities
-              { session_id = "s"
+              { session_id = Some "s"
+                profile = None
                 query = "tool"
                 cursor = Some "c"
                 page_size = 10 }
@@ -169,6 +170,33 @@ let tests =
                   match ClientProtocol.encode request |> Protocol.decode 65_536 with
                   | Ok decoded -> Expect.equal decoded request name
                   | Error found -> failtestf "%s: %A" name found
+
+          testCase "draft capability queries omit the session ID and validate identity"
+          <| fun () ->
+              let request =
+                  Request.Settings(
+                      "draft-tools",
+                      SettingsRequest.Capabilities
+                          { session_id = None
+                            profile = Some "reviewer"
+                            query = ""
+                            cursor = None
+                            page_size = 30 }
+                  )
+
+              let wire = ClientProtocol.encode request
+              Expect.isFalse (wire.Contains "session_id") "a draft omits its session ID"
+              Expect.equal (Protocol.decode 4096 wire) (Ok request) "draft query round trip"
+
+              refuses
+                  (Some "tools")
+                  "$.session_id must be nonempty and at most 256 UTF-8 bytes."
+                  """{"kind":"settings","operation":"capabilities","id":"tools","session_id":"  "}"""
+
+              refuses
+                  (Some "tools")
+                  "$.profile is only available for drafts."
+                  """{"kind":"settings","operation":"capabilities","id":"tools","session_id":"s","profile":"reviewer"}"""
 
           testCase "a missing member names its path and keeps the request id"
           <| fun () ->

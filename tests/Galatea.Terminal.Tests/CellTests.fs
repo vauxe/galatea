@@ -11,7 +11,36 @@ let tests =
         "cells"
         [ testList
               "unit"
-              [ testCase "frame selection is inclusive, directional, grapheme aware and trims physical padding"
+              [ testCase "editor fills keep backdrop background and replace glyph, foreground and attributes"
+                <| fun () ->
+                    let buffer = CellBuffer(5, 1)
+                    let background = Rgb(31uy, 28uy, 36uy)
+
+                    let backdrop =
+                        { Style.Default with
+                            Foreground = Indexed 8uy
+                            Background = background
+                            Attributes = TextAttributes.Dim }
+
+                    buffer.Write(0, 0, "中影", backdrop) |> ignore
+                    buffer.CaptureBackdrop()
+                    let text = Style.foreground (Indexed 15uy)
+                    buffer.FillEditor(0, 0, 3, 1, text)
+
+                    for x in 0..2 do
+                        let cell = buffer[x, 0]
+                        Expect.equal cell.Text " " "the editor clears avatar glyphs"
+
+                        Expect.equal
+                            cell.Style
+                            (Style.withBackground background text)
+                            "only the backdrop background is inherited"
+
+                    buffer.Fill(0, 0, 2, 1, Style.Default)
+                    Expect.equal buffer[0, 0].Text "中" "other transparent controls keep the backdrop glyph"
+                    Expect.equal buffer[0, 0].Style backdrop "the ordinary fill keeps its original style"
+
+                testCase "frame selection is inclusive, directional, grapheme aware and trims physical padding"
                 <| fun () ->
                     let buffer = CellBuffer(14, 4)
                     buffer.Write(0, 0, "a中 é  ", Style.Default) |> ignore
@@ -71,6 +100,41 @@ let tests =
                         (selection.Extract(struct (2, 0), struct (7, 5)))
                         (Some "alpha   beta\n\n  /tmp/long_identifier")
                         "spaces and path survive wrapping"
+
+                testCase "editor snapshot copies soft wraps and real blank lines without the prompt"
+                <| fun () ->
+                    let source = "中abcde\n\n123456\nxyz"
+                    let bounds = { X = 0; Y = 0; Width = 8; Height = 8 }
+                    let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                    let editor =
+                        Ui.editor
+                            { Editor = TextEditor source
+                              OnChange = ignore
+                              Prompt = "> "
+                              PromptStyle = Style.Default
+                              Placeholder = ""
+                              Wrap = true
+                              Multiline = true
+                              MinimumRows = 1
+                              MaximumRows = 8 }
+                        |> Ui.key "editor"
+
+                    let tree = UiLayout.arrange UiViewState.Empty "editor" editor bounds bounds
+
+                    UiDraw.draw
+                        Theme.Plain
+                        UiViewState.Empty
+                        "editor"
+                        (System.Collections.Generic.HashSet())
+                        ValueNone
+                        Style.Default
+                        buffer
+                        tree
+                    |> ignore
+
+                    let copied = (CellSelection.Snapshot buffer).Extract(struct (0, 0), struct (7, 7))
+                    Expect.equal copied (Some source) "wrap and empty editor padding add no extra newline"
 
                 testCase "soft wraps preserve leading spaces and non-breaking spaces"
                 <| fun () ->

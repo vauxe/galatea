@@ -74,7 +74,7 @@ type internal ClientTransport =
     inherit IDisposable
     abstract Instance: string
     abstract Mode: HostMode
-    /// Clients currently attached; a supervisor counts them to decide that it is idle.
+    /// Admitted clients, including connections whose requests or output are still cleaning up.
     abstract Clients: int
     abstract ReadPublication<'T> : (unit -> 'T) -> 'T
     abstract PublishPrepared: (unit -> Notification list) -> unit
@@ -206,6 +206,7 @@ type internal ClientOutput
                 do! pump.WaitAsync(TimeSpan.FromSeconds 10.)
             with :? TimeoutException ->
                 disconnect ()
+                do! pump
         }
 
     interface IDisposable with

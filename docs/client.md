@@ -299,7 +299,7 @@ Send `{"kind":"settings","id":"read","operation":"get"}` to retrieve a snapshot.
 | `project` | Resolved model and provider defaults for the optional `workdir`. |
 | `provider_models` | Explicitly configured model suggestions by provider name, independent of the bundled image-capability catalog. Clients can also accept a model ID from the user. |
 | `provider_readiness` | Map from configured provider names to `ProviderReadiness` objects with required `credential_present` (boolean) and `status` (display text). Presence checks use the host environment or registration-file existence. |
-| `preset_env_present` | Present starter credential references: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `CHATGPT_AUTH_FILE` for the default `chatgpt/default.json` registration. Contains names only. |
+| `preset_env_present` | Present starter credential references: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `CHATGPT_AUTH_FILE` for the default `chatgpt/default.json` registration. Contains names only. |
 | `model_choices`, `reasoning_choices` | Available suggestions across the configuration. |
 | `restart_required` | `true` if the saved MCP configuration differs from the last successfully loaded configuration. |
 | `notices` | Optional messages from the reload, including a failure to activate newly saved MCP settings. The host may summarize omitted notices to fit the reply byte limit. |
@@ -316,7 +316,7 @@ The host refuses stale versions and validates the entire candidate with the same
 
 Send `{"kind":"settings","id":"reload-tools","operation":"reload"}` to re-read `config.json` and reload MCP mounts and Skills. The reply carries the updated settings with any notices. A failed reload returns a correlated `problem`. The host publishes updated Session snapshots to attached clients.
 
-Capability queries list selectable tools (`name`, `description` capped at 1,024 UTF-8 bytes, `source`, and `selected`) without invoking tools, models, or credentials.
+Capability queries take an optional `session_id`, optional `profile` (for unbound drafts), `query`, optional `cursor`, and `page_size` (default `30`), matching `query` across tool `name`, `description`, and `source` without invoking tools, models, or credentials. Each reply carries the echoed optional `session_id`, optional `cursor`, `entries` (`name`, `description` capped at 1,024 UTF-8 bytes, optional `description_truncated`, `source`, and `selected`), and optional `inherited_tools` on the unfiltered first page of a draft query so clients can preserve off-page inherited selections when toggling filtered entries.
 
 ## Local access
 

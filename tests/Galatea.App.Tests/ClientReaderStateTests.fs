@@ -42,7 +42,238 @@ let tests =
         "client reader state"
         [ testList
               "unit"
-              [ testCase "popping and closing panels evicts their readers while preserving covered readers"
+              [ testCase "the last reader row gives the composer focus only on ordinary navigation"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+                    let key = initial.readerKey
+
+                    let openConversation =
+                        ClientEvent.Act(ClientAction.FocusRegion FocusRegion.Conversation)
+
+                    let act action (state: ClientSnapshot) =
+                        ClientTransition.update 0L (ClientEvent.Act action) state |> fst
+
+                    let initial = ClientTransition.update 0L openConversation initial |> fst
+
+                    let entry =
+                        { id = "stream"
+                          kind = TranscriptKind.UserMessage
+                          summary = TranscriptSummary.plain ""
+                          text = "one\ntwo\nthree"
+                          readFailed = false
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let reader = TranscriptState().SetEntries([ entry ]).Layout(30, 4).MoveToStart()
+                    let start = act (ClientAction.SetReader(key, reader)) initial
+                    let read action = act (ClientAction.Reader(key, action))
+
+                    for action in [ ReaderAction.Scroll 3; ReaderAction.Page 1; ReaderAction.JumpToLatest ] do
+                        let next = start |> read action
+                        Expect.isTrue (next.interaction.reader key).Follow "reached the bottom"
+                        Expect.equal next.focusOrigin.region FocusRegion.Composer "focus returns to the editor"
+
+                    let down = ReaderAction.MoveCursor(1, false)
+                    let middle = start |> read down
+
+                    Expect.equal
+                        middle.focusOrigin.region
+                        FocusRegion.Conversation
+                        "keep reading while above the last text row"
+
+                    let bottom = middle |> read down
+                    Expect.isTrue (bottom.interaction.reader key).Follow "the final navigable row precedes the divider"
+                    Expect.equal bottom.focusOrigin.region FocusRegion.Composer "plain Down restores composer focus"
+
+                    let selecting =
+                        start
+                        |> read ReaderAction.ToggleSelection
+                        |> read down
+                        |> read down
+                        |> read (ReaderAction.Page 1)
+
+                    Expect.equal
+                        selecting.focusOrigin.region
+                        FocusRegion.Conversation
+                        "keyboard selection retains focus"
+
+                    Expect.isSome (selecting.interaction.reader key).Selection "keyboard selection survives"
+
+                    let shifted =
+                        start |> read (ReaderAction.MoveCursor(1, true)) |> read (ReaderAction.Page 1)
+
+                    Expect.equal
+                        shifted.focusOrigin.region
+                        FocusRegion.Conversation
+                        "a Shift selection keeps focus while scrolling"
+
+                    Expect.isSome (shifted.interaction.reader key).Selection "the Shift selection remains available"
+
+                    let shiftedUp =
+                        bottom
+                        |> act (ClientAction.FocusRegion FocusRegion.Conversation)
+                        |> act (ClientAction.SetReader(key, (bottom.interaction.reader key).Layout(30, 2)))
+                        |> read (ReaderAction.MoveCursor(-1, true))
+
+                    let selected = (shiftedUp.interaction.reader key).SelectedText
+                    Expect.isNonEmpty selected "Shift+Up selects the preceding line"
+
+                    Expect.isFalse
+                        (shiftedUp.interaction.reader key).Follow
+                        "the selected line is above the bottom viewport"
+
+                    let latest = shiftedUp |> read ReaderAction.JumpToLatest
+                    Expect.isTrue (latest.interaction.reader key).Follow "End resumes following the bottom"
+                    Expect.equal latest.focusOrigin.region FocusRegion.Conversation "End preserves reader focus"
+                    Expect.equal (latest.interaction.reader key).SelectedText selected "End preserves the selection"
+
+                    let covered = shiftedUp |> act (ClientAction.OpenPanel PanelKind.Help)
+                    let latestBehindPanel = covered |> read ReaderAction.JumpToLatest
+                    Expect.equal latestBehindPanel.panel covered.panel "the panel stays open"
+                    Expect.equal latestBehindPanel.focusOrigin covered.focusOrigin "the panel retains focus"
+
+                testCase "collapsing a detail from its expanded body anchors the keyboard cursor on its title"
+                <| fun () ->
+                    let source =
+                        toolItem "detail" ItemKind.Tool 1L ItemState.Returned "one\ntwo\nthree\nfour"
+
+                    let initial = withItem source |> ClientPresentationFixture.initialize 60 20
+                    let key = initial.readerKey
+                    let toggle = ClientEvent.Act(ClientAction.Reader(key, ReaderAction.ExpandFocused))
+
+                    let update event state =
+                        ClientTransition.update 0L event state |> fst
+
+                    let opened = update toggle initial
+                    let expanded = opened.interaction.reader key
+                    Expect.isTrue (expanded.Entry source.id).Value.expanded "Enter expands the block"
+
+                    let cursor = TranscriptPosition.Text { entryId = source.id; offset = 0 }
+
+                    let navigated =
+                        update (ClientEvent.Act(ClientAction.SetReader(key, expanded.SetCursor cursor))) opened
+
+                    let collapsed = update toggle navigated
+                    let reader = collapsed.interaction.reader key
+                    Expect.isFalse (reader.Entry source.id).Value.expanded "Enter collapses the block"
+
+                    Expect.equal
+                        reader.Cursor
+                        (Some(TranscriptPosition.Summary { entryId = source.id; offset = 0 }))
+                        "cursor returns to the title"
+                testCase "a conversation body failure adds a real retry at the reader cursor"
+                <| fun () ->
+                    let key = ReaderKey.Conversation "main"
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    ConversationState.bind "session" initial.conversations["main"]
+                                ) }
+
+                    let message =
+                        { HistoryResponseFixtures.user "session" "prompt" None 1L "" with
+                            body =
+                                MessageContent.Input(
+                                    InputSource.User,
+                                    { parts = [ HistoryPart.Text "visible preview" ]
+                                      part_count = 1
+                                      complete = false },
+                                    false
+                                ) }
+
+                    let update event state = ClientTransition.update 0L event state
+                    let loading, _ = update (ClientEvent.Received(Notification.Message message)) initial
+
+                    let read, _ =
+                        loading.pending
+                        |> Map.toSeq
+                        |> Seq.find (fun (_, request) -> request.recordRead.IsSome)
+
+                    let shown (state: ClientSnapshot) =
+                        state.interaction.readers[key].Entry("input:prompt").Value.text
+
+                    Expect.equal (shown loading) "visible preview" "loading has no placeholder instruction"
+
+                    let failed, effects =
+                        update
+                            (ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some read
+                                      session = None
+                                      code = ProblemCode.Unavailable
+                                      text = "read failed" }
+                            ))
+                            loading
+
+                    Expect.isEmpty effects "a failed body waits for an explicit retry"
+
+                    Expect.isEmpty
+                        (ClientState.inputHistory false failed)
+                        "a failed preview is never recalled as a complete prompt"
+
+                    let failed, _ =
+                        failed
+                        |> update (
+                            ClientEvent.Received(
+                                Notification.Message(
+                                    HistoryResponseFixtures.assistant "session" "reply" (Some "prompt") 2L "answer" []
+                                )
+                            )
+                        )
+
+                    let reader = failed.interaction.readers[key].Layout(80, 10).MoveToStart()
+                    Expect.equal (shown failed) "visible preview" "the retry hint stays outside the source"
+
+                    let hint =
+                        reader.VisibleRows |> Array.findIndex (fun row -> row.style = ReadFailure)
+
+                    Expect.stringContains reader.VisibleRows[hint].text "Press Enter" "the reader explains how to retry"
+                    Expect.isNone (reader.HitTest(10, hint)) "the decorative line has no text hit"
+
+                    let reply =
+                        reader.Entries
+                        |> List.find (fun entry -> entry.kind = TranscriptKind.AssistantMessage)
+
+                    let copied =
+                        reader
+                            .BeginSelection({ entryId = "input:prompt"; offset = 0 })
+                            .ExtendSelection(
+                                { entryId = reply.id
+                                  offset = reply.text.Length }
+                            )
+
+                    Expect.equal copied.SelectedText "visible preview\n\nanswer" "cross-message copy excludes the hint"
+
+                    let positioned =
+                        ClientTransition.commitReaders (failed.interaction.readers.Add(key, reader)) failed
+
+                    let retrying, effects =
+                        update (ClientEvent.Act(ClientAction.Reader(key, ReaderAction.ExpandFocused))) positioned
+
+                    Expect.equal (shown retrying) "visible preview" "the hint clears while retrying"
+
+                    Expect.isFalse
+                        (retrying.interaction.readers[key].Rows
+                         |> Array.exists (fun row -> row.style = ReadFailure))
+                        "the retry clears the decoration"
+
+                    Expect.isTrue
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.ReadHistory(id,
+                                                                     { view = HistoryReadView.RecordText(record,
+                                                                                                         RecordField.Text,
+                                                                                                         range) })) ->
+                                 id <> read && record = RecordId.create "prompt" && range.offset = 0L
+                             | _ -> false))
+                        "Enter schedules a fresh read for the focused message"
+
+                testCase "popping and closing panels evicts their readers while preserving covered readers"
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"
                     let parent = ReaderKey.Panel("main", PanelKind.Help, Some ReaderSlot.Help)
@@ -91,6 +322,7 @@ let tests =
                           kind = TranscriptKind.Notice
                           summary = TranscriptSummary.plain "Notice"
                           text = "alpha\nbeta\ngamma\ndelta"
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = true }
@@ -638,6 +870,89 @@ let tests =
 
                     Expect.equal (ClientText.materialize accumulated) firstText "older progress is immutable"
 
+                testCase "copy after returning to a Session restarts an invalidated continuation"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let initial =
+                        { initial with
+                            conversations =
+                                initial.conversations.Add(
+                                    "main",
+                                    ConversationState.bind "session" initial.conversations["main"]
+                                ) }
+
+                    let message =
+                        { HistoryResponseFixtures.assistant "session" "reply" None 1L "" [] with
+                            body =
+                                MessageContent.Assistant(
+                                    { parts = [ HistoryPart.Text "preview" ]
+                                      part_count = 1
+                                      complete = false },
+                                    None,
+                                    []
+                                ) }
+
+                    let update = ClientTransition.update 0L
+                    let act action = update (ClientEvent.Act action)
+
+                    let request effects =
+                        effects
+                        |> List.choose (function
+                            | ClientEffect.Send(Request.ReadHistory(id,
+                                                                    { view = HistoryReadView.RecordText(_, _, range) })) ->
+                                Some(id, range.offset)
+                            | _ -> None)
+                        |> List.exactlyOne
+
+                    let reply id start finish text state =
+                        update
+                            (ClientEvent.Received(
+                                Notification.History(
+                                    id,
+                                    HistoryReply.RecordText
+                                        { record = RecordId.create "reply"
+                                          field = RecordField.Text
+                                          range_start = start
+                                          range_end = finish
+                                          total_bytes = 8L
+                                          complete = finish = 8L
+                                          text = text }
+                                )
+                            ))
+                            state
+
+                    let loading, effects =
+                        update (ClientEvent.Received(Notification.Message message)) initial
+
+                    let first, _ = request effects
+                    let partial, effects = reply first 0L 4L "part" loading
+                    let stale, offset = request effects
+                    Expect.equal offset 4L "the original automatic read has a second page in flight"
+
+                    let away, _ = act (ClientAction.SelectSession "other") partial
+                    Expect.isFalse away.pending[stale].current "leaving invalidates the in-flight page"
+                    Expect.isEmpty away.recordProgress "leaving discards the original prefix"
+
+                    let returned, _ = act (ClientAction.SelectSession "session") away
+                    let copying, effects = act ClientAction.CopyLatest returned
+                    let restarted, offset = request effects
+                    Expect.notEqual restarted stale "copy owns a new request"
+                    Expect.equal offset 0L "copy restarts from the first byte"
+                    Expect.isSome copying.pendingCopy "copy waits on the new request"
+
+                    let copying, effects = reply restarted 0L 4L "full" copying
+                    let continuation, _ = request effects
+
+                    let afterStale, effects = reply stale 4L 8L " old" copying
+                    Expect.isEmpty effects "the old response has no visible effect"
+                    Expect.equal afterStale.pendingCopy copying.pendingCopy "the old response leaves copy pending"
+                    Expect.equal afterStale.recordProgress copying.recordProgress "the new prefix survives the old page"
+
+                    let completed, effects = reply continuation 4L 8L "text" afterStale
+                    Expect.equal effects [ ClientEffect.Copy("main", "fulltext") ] "copy emits the exact full reply"
+                    Expect.isNone completed.feedback.progress "the loading hint clears"
+
                 testCase "malformed retained slices fail without copying or requesting another chunk"
                 <| fun () ->
                     let item =
@@ -782,6 +1097,7 @@ let tests =
                           kind = TranscriptKind.Message
                           summary = TranscriptSummary.plain ("Agent")
                           text = "0123456789abcdefghijklmnop\nsecond line\nthird line\nfourth line"
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = true }
@@ -853,6 +1169,7 @@ let tests =
                           kind = TranscriptKind.Message
                           summary = TranscriptSummary.plain ("Agent")
                           text = "repeat repeat"
+                          readFailed = false
                           state = ItemState.Complete
                           complete = true
                           expanded = true }
@@ -962,11 +1279,21 @@ let tests =
                     let rendered = reader.Rows |> Array.map _.text |> String.concat "\n"
 
                     Expect.equal
-                        (reader.Rows |> Array.filter (fun row -> row.text <> "") |> Array.length)
+                        (reader.Rows
+                         |> Array.filter (fun row -> row.style = DetailHeader)
+                         |> Array.length)
                         3
-                        "completed unexpanded reasoning and consecutive tools fold to individual 1-line spine rows"
+                        "each detail has a single title"
 
-                    Expect.stringContains rendered "▸ Reasoning" "reasoning folds to a summary spine row"
+                    for body in [ "reasoning text"; "first file contents"; "second file contents" ] do
+                        Expect.stringContains rendered body "completed detail keeps its preview"
+
+                    for entry in reader.Entries do
+                        let rows =
+                            reader.Rows
+                            |> Array.filter (fun row -> row.entryId = entry.id && not row.IsEmpty)
+
+                        Expect.isLessThanOrEqual rows.Length 4 "title and at most three preview rows"
 
                     let expandedState =
                         { state with
@@ -1039,6 +1366,7 @@ let tests =
                           kind = TranscriptKind.Message
                           summary = TranscriptSummary.plain ("Agent")
                           text = chunk
+                          readFailed = false
                           state = ItemState.Streaming
                           complete = false
                           expanded = true }

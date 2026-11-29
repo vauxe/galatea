@@ -32,7 +32,8 @@ module NotificationMode =
 type ClientPreferences =
     { companion: CompanionOptions
       avatar: AvatarOptions option
-      notifications: NotificationMode }
+      notifications: NotificationMode
+      backdropDim: int }
 
 /// Local presentation preferences, read at startup and saved atomically on edit.
 /// Callers choose the exact path; this module never discovers application data on its own.
@@ -40,7 +41,8 @@ module ClientPreferences =
     let defaults: ClientPreferences =
         { companion = CompanionOptions.defaults
           avatar = None
-          notifications = NotificationMode.Desktop }
+          notifications = NotificationMode.Desktop
+          backdropDim = 60 }
 
     let private gate = obj ()
 
@@ -53,7 +55,12 @@ module ClientPreferences =
     type File =
         { companion: JsonElement option
           avatar: JsonElement option
-          notifications: string option }
+          notifications: string option
+          backdrop_dim: int option }
+
+    let validBackdropDim value = value >= 0 && value <= 100
+
+    let backdropDimError = "Backdrop dim must be an integer from 0 to 100."
 
     let private requireAbsolute path =
         check
@@ -122,10 +129,14 @@ module ClientPreferences =
                 |> Option.defaultValue defaults.notifications.key
                 |> NotificationMode.parse
 
+            let dim = defaultArg file.backdrop_dim defaults.backdropDim
+            do! check (validBackdropDim dim) backdropDimError
+
             return
                 { companion = companion
                   avatar = avatar
-                  notifications = mode }
+                  notifications = mode
+                  backdropDim = dim }
         }
 
     let load path =
@@ -136,6 +147,12 @@ module ClientPreferences =
             | None -> return defaults
             | Some text ->
                 let! root = StrictJson.parseObject "Preferences" text
+
+                match root.TryGetProperty "backdrop_dim" with
+                | true, value when value.ValueKind <> JsonValueKind.Number || not (fst (value.TryGetInt32())) ->
+                    do! Error backdropDimError
+                | _ -> ()
+
                 use normalized = new MemoryStream()
                 use writer = new Utf8JsonWriter(normalized)
                 writer.WriteStartObject()
@@ -166,6 +183,8 @@ module ClientPreferences =
 
             let! companion = CompanionOptions.toJson preferences.companion |> CompanionOptions.tryParse
 
+            do! check (validBackdropDim preferences.backdropDim) backdropDimError
+
             let serialized =
                 let file: File =
                     { companion =
@@ -178,7 +197,12 @@ module ClientPreferences =
                         if preferences.notifications = defaults.notifications then
                             None
                         else
-                            Some preferences.notifications.key }
+                            Some preferences.notifications.key
+                      backdrop_dim =
+                        if preferences.backdropDim = defaults.backdropDim then
+                            None
+                        else
+                            Some preferences.backdropDim }
 
                 JsonSerializer.Serialize(file, writeOptions) + "\n"
 

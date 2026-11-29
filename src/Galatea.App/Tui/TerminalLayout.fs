@@ -20,6 +20,8 @@ module TerminalLayout =
     let panelSurface =
         function
         | PanelKind.ModelPicker
+        | PanelKind.ChoicePicker
+        | PanelKind.BackdropDim
         | PanelKind.Btw
         | PanelKind.PromptHistory
         | PanelKind.Question

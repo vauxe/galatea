@@ -146,7 +146,131 @@ let private records (view: SessionView) =
 let private projectionTests =
     testList
         "agent backend projection/unit"
-        [ testCase "inline tool diffs are capped at a UTF-8 boundary and remain pageable"
+        [ testCase "assistant body completeness is independent of reasoning and arguments"
+          <| fun () ->
+              let large = String.replicate 7_000 "界"
+
+              let call =
+                  { id = "call"
+                    name = "shell"
+                    arguments = large }
+
+              let project body =
+                  let view = linear [ body ]
+                  BackendProjection.messageRecord context (fun _ -> None) (List.head view.chain)
+
+              let make text =
+                  match turn text [ call ] with
+                  | MessageBody.Assistant assistant ->
+                      project (
+                          MessageBody.Assistant
+                              { assistant with
+                                  reasoning = Some large }
+                      )
+                  | _ -> failwith "Expected assistant"
+
+              match (make "short").body with
+              | MessageContent.Assistant(content, Some reasoning, [ call ]) ->
+                  Expect.isTrue content.complete "only the body determines its completeness"
+                  Expect.isFalse call.arguments_complete "arguments remain bounded"
+                  Expect.isLessThan reasoning.Length large.Length "reasoning remains bounded"
+              | other -> failtestf "Unexpected projection %A" other
+
+              match (make large).body with
+              | MessageContent.Assistant(content, _, _) ->
+                  Expect.isFalse content.complete "a capped body can be read in slices"
+                  Expect.equal content.parts [ HistoryPart.Text(String.replicate 1_365 "界") ] "4 KiB UTF-8 preview"
+              | other -> failtestf "Unexpected projection %A" other
+
+          testCase "capability search matches every field before pagination and bounds UTF-8 descriptions"
+          <| fun () ->
+              let spec name description source =
+                  name,
+                  ({ name = name
+                     description = description
+                     schema = "{}" },
+                   source)
+
+              let catalog =
+                  [ spec "a-LOOK" "unrelated" "Galatea"
+                    spec "b-description" ("Look " + String.replicate 600 "界") "MCP (files)"
+                    spec "c-source" "unrelated" "MCP (look)"
+                    spec "d-unrelated" "unrelated" "Galatea"
+                    spec "e-exact" (String.replicate 1024 "x") "Galatea" ]
+                  |> Map.ofList
+
+              let query =
+                  { session_id = None
+                    profile = None
+                    query = "lOoK"
+                    cursor = None
+                    page_size = 1 }
+
+              let selected = Set.ofList [ "b-description"; "d-unrelated" ]
+
+              let page query =
+                  Capabilities.page catalog selected query |> Result.defaultWith failtest
+
+              let first = page query
+
+              Expect.sequenceEqual
+                  (List.map (fun (entry: CapabilityEntry) -> entry.name) first.entries)
+                  [ "a-LOOK" ]
+                  "name match"
+
+              Expect.isNone first.inherited_tools "filtered pages omit the full selection"
+              let second = page { query with cursor = first.cursor }
+              let tool = List.exactlyOne second.entries
+              Expect.equal tool.name "b-description" "description match"
+              Expect.isTrue tool.selected "selection belongs to the inherited set"
+              Expect.equal tool.description_truncated (Some true) "the host marks truncation"
+              Expect.equal (Galatea.App.Common.Utf8.encode tool.description).Length 1022 "complete CJK characters fit"
+              let last = page { query with cursor = second.cursor }
+
+              Expect.sequenceEqual
+                  (List.map (fun (entry: CapabilityEntry) -> entry.name) last.entries)
+                  [ "c-source" ]
+                  "source match"
+
+              Expect.isNone last.cursor "all filtered entries are accounted for"
+              let unfiltered = page { query with query = ""; page_size = 5 }
+              Expect.equal unfiltered.inherited_tools (Some(Set.toList selected)) "full baseline on the first page"
+              Expect.isNone (List.last unfiltered.entries).description_truncated "exactly 1,024 bytes are complete"
+
+          testCase "oversized inherited selections are omitted while the catalog remains available"
+          <| fun () ->
+              let spec =
+                  { name = "read"
+                    description = ""
+                    schema = "{}" }
+
+              let catalog = Map.ofList [ "read", (spec, "Galatea") ]
+
+              let query =
+                  { session_id = None
+                    profile = None
+                    query = ""
+                    cursor = None
+                    page_size = 30 }
+
+              let names count suffix =
+                  [ for i in 1..count -> string<int> i + suffix ] |> Set.ofList
+
+              let page tools =
+                  Capabilities.page catalog (Set.add "read" tools) query
+                  |> Result.defaultWith failtest
+
+              Expect.equal (page (names 4095 "")).inherited_tools.Value.Length 4096 "the count boundary is inclusive"
+
+              for selection in
+                  [ names 4096 ""
+                    names 4095 (String.replicate 250 "x")
+                    Set.singleton (String.replicate 257 "x") ] do
+                  let result = page selection
+                  Expect.isNone result.inherited_tools "oversized count, line, or identity omits the baseline"
+                  Expect.equal (List.exactlyOne result.entries).name "read" "the page remains usable"
+
+          testCase "inline tool diffs are capped at a UTF-8 boundary and remain pageable"
           <| fun () ->
               let patch = "+" + String.replicate 1_500 "😀"
               let outcome = Outcome.Returned [ Part.Diff(patch, None) ]
@@ -739,7 +863,7 @@ let private projectionTests =
 
               Expect.equal decoded (Ok notification) "a projected question is readable over HTTP"
 
-          testCase "truncated arguments and outcomes make their message records incomplete"
+          testCase "truncated arguments and outcomes keep their own completeness flags"
           <| fun () ->
               let longText = String.replicate 2_000 "界"
 
@@ -768,7 +892,7 @@ let private projectionTests =
               match messages[0].body, messages[1].body with
               | MessageContent.Assistant(content, _, [ call ]), MessageContent.Result(_, ToolReply.Finished outcome) ->
                   Expect.isFalse call.arguments_complete "the call preview was cut"
-                  Expect.isFalse content.complete "the assistant record reports the truncated call"
+                  Expect.isTrue content.complete "the separate call preview leaves the body complete"
                   Expect.isFalse outcome.complete "the outcome preview was cut"
               | bodies -> failtestf "Expected an assistant and its result, got %A" bodies
 
@@ -2446,6 +2570,126 @@ let private e2eTests =
                       | other -> failtestf "expected history, got %A" other
                   })
 
+          testCaseTask "the draft catalog reuses the root tools and profile without creating a Session"
+          <| fun () ->
+              let model = FakeModel()
+
+              let adapter (name: string) source =
+                  { tool name ToolKind.Read (fun _ -> Target.Path "/ignored") with
+                      source = source
+                      run = fun _ _ _ -> failtest "Catalog lookup must not execute a tool." }
+
+              let configure (services: Services) =
+                  let snapshot = services.toolSnapshot
+
+                  let adapters =
+                      [ adapter "files_lookup" (ToolSource.External("files", "MCP (files)"))
+                        adapter "skill" (ToolSource.Local "Galatea") ]
+
+                  { services with
+                      toolSnapshot =
+                          { snapshot with
+                              tools = adapters @ snapshot.tools } }
+
+              Fixtures.withDirectory "draft-tool-catalog" (fun directory ->
+                  backendWith configure directory model (fun client _ ->
+                      task {
+                          let query =
+                              { session_id = None
+                                profile = None
+                                query = ""
+                                cursor = None
+                                page_size = 30 }
+
+                          let request id query =
+                              Request.Settings(id, SettingsRequest.Capabilities query)
+
+                          let page =
+                              function
+                              | Notification.Capabilities(_, page) -> page
+                              | other -> failtestf "expected catalog page: %A" other
+
+                          let! first = client.Ask(request "catalog" query)
+                          let catalog = page first
+                          Expect.isNone catalog.session_id "draft response stays sessionless"
+                          let entries = catalog.entries |> List.map _.name
+                          Expect.contains entries "ask_user" "core tools are present"
+                          Expect.contains entries "files_lookup" "mounted tools are present"
+                          Expect.contains entries "skill" "the Skill loader is present"
+
+                          Expect.sequenceEqual
+                              catalog.inherited_tools.Value
+                              entries
+                              "default selection is the root catalog"
+
+                          let profile =
+                              { name = "reviewer"
+                                display_name = None
+                                provider = None
+                                model = None
+                                reasoning_effort = None
+                                permission_mode = Some SessionPermissionMode.Plan
+                                tools = Some [ "files_lookup"; "skill" ]
+                                raw_prompt = None
+                                system_prompt = "Review changes." }
+
+                          let! saved = client.Ask(Request.Profile("save", ProfileRequest.Save profile))
+
+                          Expect.equal
+                              saved
+                              (Notification.Profile("save", ProfileReply.Saved profile))
+                              "profile is saved"
+
+                          let! reply =
+                              client.Ask(
+                                  request
+                                      "profile-catalog"
+                                      { query with
+                                          profile = Some profile.name
+                                          page_size = 1 }
+                              )
+
+                          let projected = page reply
+
+                          Expect.equal
+                              projected.inherited_tools
+                              profile.tools
+                              "the full profile selection is present on a short page"
+
+                          Expect.isSome projected.cursor "the complete root catalog remains pageable"
+
+                          let! filtered =
+                              client.Ask(
+                                  request
+                                      "source"
+                                      { query with
+                                          profile = Some profile.name
+                                          query = "MCP · FILES" }
+                              )
+
+                          let tool = (page filtered).entries |> List.exactlyOne
+                          Expect.equal tool.name "files_lookup" "source search uses the displayed label"
+                          Expect.isTrue tool.selected "profile marks the tool selected"
+
+                          let! missing =
+                              client.Ask(
+                                  request
+                                      "unknown-session"
+                                      { query with
+                                          session_id = Some "missing" }
+                              )
+
+                          problemOf missing |> ignore
+
+                          let! unknownProfile =
+                              client.Ask(request "unknown-profile" { query with profile = Some "missing" })
+
+                          problemOf unknownProfile |> ignore
+                          Expect.isEmpty model.Requests "no model request was made"
+                          use store = Store.Open(Config.storeDirectory directory)
+                          Expect.isEmpty (store.OpenRootSessions()) "no Session was created"
+                      }))
+
           testCaseTask "the tools page describes configured adapters and core tools"
           <| fun () ->
               let model = FakeModel()
@@ -2461,7 +2705,8 @@ let private e2eTests =
                               Request.Settings(
                                   "catalog",
                                   SettingsRequest.Capabilities
-                                      { session_id = session
+                                      { session_id = Some session
+                                        profile = None
                                         query = ""
                                         cursor = None
                                         page_size = 20 }
@@ -5494,7 +5739,8 @@ let private shellHostTests =
                                       Request.Settings(
                                           "catalog-" + string enabled,
                                           SettingsRequest.Capabilities
-                                              { session_id = session
+                                              { session_id = Some session
+                                                profile = None
                                                 query = "shell"
                                                 page_size = 20
                                                 cursor = None }
@@ -5502,7 +5748,7 @@ let private shellHostTests =
                                   )
                               with
                               | Notification.Capabilities(_, page) ->
-                                  let tool = List.exactlyOne page.entries
+                                  let tool = page.entries |> List.find (fun entry -> entry.name = "shell")
                                   Expect.equal (tool.description.Contains "unsandboxed") enabled "catalog description"
                                   Expect.isTrue tool.selected "shell stays selected"
                               | other -> failtestf "expected capabilities, got %A" other

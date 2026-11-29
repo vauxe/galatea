@@ -5,7 +5,7 @@ open Galatea.Terminal
 open PanelControls
 
 module internal ModelPickerPanel =
-    let view (frame: PanelRenderFrame) destination customProvider =
+    let view (frame: PanelRenderFrame) customProvider saveDefault =
         let panel = frame.panel
         let activeModel, _ = ClientState.modelPickerBinding panel frame.state
         let settings = ClientState.modelPickerSettings panel frame.state
@@ -70,11 +70,10 @@ module internal ModelPickerPanel =
                     customKey provider,
                     ("Custom model…", plain ""),
                     fun () -> act (ModelPickerAction.EditCustom provider) ]
-              if destination = ModelPickerDestination.DefaultOnly then
-                  "",
-                  [ "advanced",
-                    ("Model limits & advanced…", plain ""),
-                    fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ] ]
+              "",
+              [ "advanced",
+                ("Model limits & advanced…", plain ""),
+                fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ] ]
 
         let modelList =
             groups
@@ -87,30 +86,10 @@ module internal ModelPickerPanel =
                 TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
                     act (ModelPickerAction.StepEffort 1))
 
-                if destination = ModelPickerDestination.Interactive then
-                    bindings.Bind(
-                        "S",
-                        fun () ->
-                            let selected = bindings.SelectedListIndex()
-                            let entries = groups |> flattenMenuGroups
-
-                            selected
-                            |> Option.bind (fun index -> List.tryItem index entries)
-                            |> Option.iter (function
-                                | PanelListRow.Item(key, _, _) ->
-                                    providers
-                                    |> List.tryPick (fun provider ->
-                                        SettingFields.modelChoicesFor provider settings
-                                        |> List.tryFind (fun model -> modelKey provider model = key)
-                                        |> Option.map (fun model -> provider, model))
-                                    |> Option.iter (fun (provider, model) ->
-                                        act (ModelPickerAction.ApplySessionOnly(provider, model)))
-                                | _ -> ())
-                    ))
-
+                bindings.Bind(KeyPress.Of Key.Space, fun () -> act ModelPickerAction.ToggleDefault))
 
         PanelContent.build {
-
+            yield saveDefaultToggle frame saveDefault (fun () -> act ModelPickerAction.ToggleDefault)
 
             if noProviders then
                 yield
@@ -119,13 +98,10 @@ module internal ModelPickerPanel =
                         [ "quick-setup",
                           "Quick setup…",
                           fun () -> renderDispatch frame (ClientAction.OpenPanel PanelKind.QuickSetup)
-                          if destination = ModelPickerDestination.DefaultOnly then
-                              "advanced",
-                              "Model limits & advanced…",
-                              fun () ->
-                                  renderDispatch
-                                      frame
-                                      (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ]
+                          "advanced",
+                          "Model limits & advanced…",
+                          fun () ->
+                              renderDispatch frame (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ]
             else
                 yield modelList
 
@@ -136,12 +112,5 @@ module internal ModelPickerPanel =
                     renderPageEntryAccept frame "Custom model ID" PanelField.CustomModel "" (fun () ->
                         act (ModelPickerAction.ApplyProvider(customProvider, custom)))
 
-            yield
-                renderMenuHint
-                    frame
-                    (match destination with
-                     | ModelPickerDestination.Interactive ->
-                         "↑↓ model · ←→ effort · Enter save default · s this session · Esc cancel"
-                     | ModelPickerDestination.SessionOnly -> "↑↓ model · ←→ effort · Enter apply to chat · Esc back"
-                     | ModelPickerDestination.DefaultOnly -> "↑↓ model · ←→ effort · Enter save default · Esc back")
+            yield renderMenuHint frame "↑↓ model · ←→ effort · Enter apply · Space toggle default · Esc cancel"
         }

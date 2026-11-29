@@ -73,7 +73,7 @@ let tests =
                         Expect.equal (File.ReadAllText path) "keep" "keeps a regular file intact")) ]
           testList
               "integration"
-              [ testCase "only the lock holder removes a stale socket during preparation" (fun () ->
+              [ testCase "socket preparation leaves the stale endpoint in place until publication" (fun () ->
                     withDirectorySync "discovery-" (fun directory ->
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         let path = leaveStaleSocket directory
@@ -84,7 +84,10 @@ let tests =
 
                         Expect.isTrue (File.Exists path) "discovery leaves the stale socket in place"
                         Expect.equal (BackendDiscovery.prepareSocket directory |> ok) path "prepares the path"
-                        Expect.isFalse (File.Exists path) "preparation unlinks the stale socket"))
+
+                        Expect.isTrue
+                            (File.Exists path)
+                            "preparation preserves the stale entry for atomic replacement"))
                 testCase "discovery requires private permissions before returning a live path" (fun () ->
                     withDirectorySync "discovery-" (fun directory ->
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok

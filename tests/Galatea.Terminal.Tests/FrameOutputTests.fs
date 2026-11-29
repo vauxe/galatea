@@ -199,6 +199,29 @@ let tests =
                     Expect.stringStarts output "\u001b[?2026h" "the frame is one synchronized update"
                     Expect.stringEnds output "\u001b[?2026l" "the synchronized update is closed"
 
+                testCase "the visible cursor uses the cell foreground without dim on every output path"
+                <| fun () ->
+                    let fg = Rgb(220uy, 212uy, 202uy)
+                    let style = Style.foreground fg |> Style.withAttributes TextAttributes.Dim
+                    let cells = written 6 1 [ 0, 0, "  ", style ]
+                    let first = frame cells (ValueSome(struct (0, 0)))
+                    let moved = frame cells (ValueSome(struct (1, 0)))
+                    let hidden = frame cells ValueNone
+                    let prefix = "\u001b[0;38;2;220;212;202m"
+
+                    Expect.stringContains
+                        (FrameOutput.render full ValueNone first)
+                        (prefix + "\u001b[1;1H\u001b[?25h")
+                        "full frame"
+
+                    let cursorOnly = FrameOutput.render full (ValueSome first) moved
+                    Expect.stringContains cursorOnly (prefix + "\u001b[1;2H\u001b[?25h") "cursor-only frame"
+
+                    Expect.stringContains
+                        (FrameOutput.render full (ValueSome moved) hidden)
+                        "\u001b[0m\u001b[?25l"
+                        "hiding resets the active color"
+
                 testCase "an unchanged frame writes nothing"
                 <| fun () ->
                     let cells = written 10 2 [ 0, 0, "same", Style.Default ]
@@ -295,7 +318,7 @@ let tests =
                         "\u001b[?2026h\u001b[?25l\u001b[11;13H\u001b[0;32my\u001b[0m\u001b[?2026l"
                         "minimal output"
 
-                testCase "moving only the cursor writes only a cursor position"
+                testCase "cursor-only updates write cursor style and position without redrawing cells"
                 <| fun () ->
                     let cells = written 10 2 [ 0, 0, "text", Style.Default ]
                     let before = frame cells (ValueSome(struct (0, 0)))
@@ -304,12 +327,12 @@ let tests =
 
                     Expect.equal
                         (FrameOutput.render options (ValueSome before) next)
-                        "\u001b[1;5H\u001b[?25h"
+                        "\u001b[0m\u001b[1;5H\u001b[?25h"
                         "cursor move"
 
                     Expect.equal
                         (FrameOutput.render options (ValueSome next) (frame cells ValueNone))
-                        "\u001b[?25l"
+                        "\u001b[0m\u001b[?25l"
                         "hiding the cursor"
 
                 testCase "adjacent cells that would join are separated by a cursor move"

@@ -43,37 +43,12 @@ module internal CollaborationChecks =
             (path + " must be a 1–64 character ASCII identifier and cannot be all.")
         |> Result.map (fun () -> value)
 
-    let profileNamePattern = @"^[a-z0-9][a-z0-9_-]{0,63}(?![\s\S])"
-
-    let private profileIdentifier =
-        Regex(profileNamePattern, RegexOptions.CultureInvariant)
-
-    let profileName path (value: string) =
-        check
-            (profileIdentifier.IsMatch value && value <> "all")
-            (path + " must be a 1–64 character lowercase ASCII identifier and cannot be all.")
-        |> Result.map (fun () -> value)
-
-    let tools values =
-        values
-        |> traverseOption (fun names ->
-            result {
-                do! check (List.length names <= 4096) "$.tools has too many entries."
-
-                for name in names do
-                    let! _ = RequestChecks.identity "$.tools entry" name
-                    ()
-
-                do! check (Set.count (Set.ofList names) = List.length names) "$.tools has duplicate entries."
-            })
-        |> Result.map ignore
-
     let profile (profile: Profile) =
         result {
-            let! _ = profileName "$.profile.name" profile.name
+            let! _ = RequestChecks.profileName "$.profile.name" profile.name
             let! _ = traverseOption (RequestChecks.identity "$.profile.display_name") profile.display_name
             do! RequestChecks.modelOptions profile.provider profile.model profile.reasoning_effort
-            do! tools profile.tools
+            do! RequestChecks.toolNames "$.tools" profile.tools
             do! RequestChecks.instructionText "$.profile.system_prompt" profile.system_prompt
             return profile
         }
@@ -92,7 +67,7 @@ module ProfileRequest =
             match request with
             | ProfileRequest.Get name
             | ProfileRequest.Delete name ->
-                let! _ = CollaborationChecks.profileName "$.name" name
+                let! _ = RequestChecks.profileName "$.name" name
                 ()
             | ProfileRequest.Save profile ->
                 let! _ = CollaborationChecks.profile profile
@@ -285,7 +260,7 @@ module ChannelRequest =
             }
         | ChannelMemberSpec.Profile(profile, workdir, name, provider, model, effort) ->
             result {
-                let! _ = CollaborationChecks.profileName "$.profile" profile
+                let! _ = RequestChecks.profileName "$.profile" profile
                 let! _ = RequestChecks.nonBlank "$.workdir" workdir
                 let! _ = traverseOption handle name
                 do! RequestChecks.modelOptions provider model effort

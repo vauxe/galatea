@@ -418,6 +418,72 @@ let private integrationTests =
                           do! waitFor (fun state -> state.panel.IsNone) "the next key closes the panel"
               }
 
+          testCaseTask "the live conversation pins and jumps through earlier user prompts"
+          <| fun () ->
+              task {
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  use client = new ClientOwner(fun _ -> Ok())
+                  let terminal = client.Terminal
+
+                  let session =
+                      { QueryResponseFixtures.snapshot "s" with
+                          selector = "source" }
+
+                  do! client.Notify(Notification.Session session)
+
+                  let first = HistoryResponseFixtures.user "s" "one" None 1L "\nFirst prompt"
+                  let second = HistoryResponseFixtures.user "s" "two" (Some "one") 2L "Second prompt"
+                  let third = HistoryResponseFixtures.user "s" "three" (Some "two") 3L "Third prompt"
+
+                  for message in [ first; second; third ] do
+                      do! client.Notify(Notification.Message message)
+
+                  let stream =
+                      [ for i in 1..35 -> $"Streaming paragraph %d{i}" ] |> String.concat "\n\n"
+
+                  do! client.Notify(Notification.Delta("s", Some third.id, false, stream))
+                  do! terminal.WaitFor("Streaming paragraph 35", deadline.Token)
+                  Expect.isFalse (terminal.Screen.Contains "↑ ▐") "the streaming tail adds no sticky row"
+
+                  let! bounds = terminal.WaitForBounds("conversation", deadline.Token)
+                  let x, y = bounds.X + 1, bounds.Y + 1
+
+                  let mouse button row suffix =
+                      sprintf "\u001b[<%d;%d;%d%c" button x row suffix
+
+                  terminal.Push(mouse 64 (y + 3) 'M')
+                  do! terminal.WaitFor("↑ ▐ Third prompt", deadline.Token)
+                  let rows = terminal.Screen.Split '\n'
+                  let firstRow = rows[bounds.Y].Substring bounds.X
+                  Expect.stringStarts firstRow "↑ ▐ Third prompt" "fixed first row"
+
+                  let click () =
+                      terminal.Push(mouse 0 y 'M' + mouse 0 y 'm')
+
+                  for shown, target in [ "Second prompt", third; "First prompt", second ] do
+                      click ()
+                      do! terminal.WaitFor("↑ ▐ " + shown, deadline.Token)
+                      let! snapshot = client.Snapshot()
+                      let reader = snapshot.interaction.reader snapshot.readerKey
+
+                      Expect.equal
+                          reader.VisibleRows[0].style
+                          UserDivider
+                          "the opening rule is at the top of the transcript"
+
+                      Expect.equal
+                          reader.VisibleRows[0].entryId
+                          ("input:" + target.id)
+                          "click lands at the user message start"
+
+                  click ()
+                  do! terminal.WaitForAbsent("↑ ▐", deadline.Token)
+                  let! snapshot = client.Snapshot()
+                  let reader = snapshot.interaction.reader snapshot.readerKey
+                  Expect.equal reader.Top 0 "the first prompt starts the viewport"
+                  Expect.isNone reader.Selection "the fixed row does not participate in selection"
+              }
+
           testCaseTask "deferred retained copy reports helper failure to its originating Session"
           <| fun () ->
               task {

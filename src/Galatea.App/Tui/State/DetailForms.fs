@@ -240,7 +240,7 @@ module internal DetailForms =
                 do! check openRoot "Choose an open root Session."
                 return ChannelMemberSpec.Session(sid, handle)
             | ChannelMemberSource.Profile ->
-                let! name = CollaborationChecks.profileName "Profile" (value ChannelMemberField.Profile)
+                let! name = RequestChecks.profileName "Profile" (value ChannelMemberField.Profile)
                 let directory = value ChannelMemberField.Workdir
                 do! check (System.IO.Path.IsPathFullyQualified directory) "Choose a working directory."
 

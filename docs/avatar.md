@@ -8,8 +8,9 @@ For rendering internals, material profiles, secondary motion schemas, native bui
 
 Place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/companions/<id>/` beside `tui.json`. The client only discovers this explicit preferences directory. It does not search the working directory. Restart, reload Config, or change the **Companion** character in Config to rediscover installed packs. Invalid packs are skipped with a warning.
 
-Run `/config` and open the **Client** section:
+Run `/config` and scroll to the **Client** section (or press `/` to filter):
 
+- **Backdrop dim** controls how much occupied UI surfaces dim either backdrop (`0`–`100`, default `60`, saved as `backdrop_dim` in `tui.json` and omitted when `60`; `0` skips frosted scrims). Step by 5% live with `Left`/`Right`/`Space`, or press `Enter` (or click the value) to enter an exact integer.
 - **Companion** cycles through `auto`, installed pack IDs in sorted order, and `off`.
 - **Companion display** cycles through `chars`, `pixel`, and `braille`. Display values are case-insensitive. Older `auto`, `kitty`, and `sixel` values load as `chars`.
 - **Companion color** switches between `color` (default) and `mono` in any display mode.
@@ -89,7 +90,7 @@ dotnet build src/Galatea.App/Galatea.App.fsproj -c Release --no-restore
 
 Either configure it inside the running terminal client or edit `<GALATEA_HOME>/tui.json`:
 
-- **In the terminal client**: Run `/avatar` (or pick `avatar` in `Ctrl+P`) to open **Avatar · Model** in Config, then press `Enter` to pick an absolute `.pmx` 2.0 file. Once a model is set, **Avatar display** and **Avatar color** appear in the same group. Changes validate, save atomically to `tui.json`, and apply live. Use **Clear** in the Model picker to disable the avatar.
+- **In the terminal client**: Run `/avatar` (or pick `avatar` in `Ctrl+P`) to open **Client** in Config focused on **Avatar model**, then press `Enter` to pick an absolute `.pmx` 2.0 file. Once a model is set, **Avatar display** and **Avatar color** appear in the same group. Changes validate, save atomically to `tui.json`, and apply live. Use **Clear** in the Model picker to disable the avatar.
 - **In `tui.json`**:
 
 ```json

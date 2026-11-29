@@ -98,12 +98,195 @@ let private observationEntries turn _observation sequence reasoning answer =
           state = "complete"
           availability = "exact" |} |]
 
+let private recordReads effects =
+    effects
+    |> List.choose (function
+        | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.RecordText(record, field, range) })) ->
+            Some(id, record, field, range)
+        | _ -> None)
+
+let private packet notification =
+    ClientTransition.update 0L (ClientEvent.Received notification)
+
+let private sliced (id, record, field, range: HistoryRange) (text: string) total =
+    let finish = range.offset + int64 (System.Text.Encoding.UTF8.GetByteCount text)
+
+    packet (
+        Notification.History(
+            id,
+            HistoryReply.RecordText
+                { record = record
+                  field = field
+                  range_start = range.offset
+                  range_end = finish
+                  total_bytes = total
+                  complete = finish = total
+                  text = text }
+        )
+    )
+
+let private body parts =
+    { parts = parts
+      part_count = List.length parts
+      complete = false }
+
 let tests =
     testList
         "client history state"
         [ testList
               "unit"
-              [ testCase "a search keeps the transcript read independent and does not complete it"
+              [ testCase "a streamed assistant retains the long body while its committed text is read in UTF-8 slices"
+                <| fun () ->
+                    let prefix = String.replicate 5_461 "界"
+                    let tail = "🤝 finished"
+                    let text = prefix + tail
+                    let initial = seeded "main" "session"
+
+                    let streamed =
+                        receive (Notification.Delta("session", Some "turn", false, text)) initial
+
+                    let message =
+                        { HistoryResponseFixtures.assistant "session" "reply" (Some "turn") 2L "" [] with
+                            body =
+                                MessageContent.Assistant(
+                                    body [ HistoryPart.Text(String.replicate 1_365 "界") ],
+                                    None,
+                                    []
+                                ) }
+
+                    let committed, effects = packet (Notification.Message message) streamed
+
+                    let item (state: ClientSnapshot) =
+                        state.conversations["main"].items["stream:turn"]
+
+                    let shown (state: ClientSnapshot) =
+                        state.interaction.readers[ReaderKey.Conversation "main"].Entry("stream:turn").Value.text
+
+                    Expect.equal
+                        (item committed).record
+                        (Some(RecordId.create "reply"))
+                        "the stream is associated with its committed record"
+
+                    Expect.equal (shown committed) text "the committed preview never replaces the completed stream"
+                    let first = recordReads effects |> List.exactlyOne
+                    let _, _, field, range = first
+                    Expect.equal field RecordField.Text "a single text body uses its retained field"
+                    Expect.equal range.maximumBytes 16_384 "a background request uses the existing chunk limit"
+                    let same, duplicate = packet (Notification.Message message) committed
+                    Expect.isEmpty (recordReads duplicate) "a repeated commit does not duplicate the active read"
+
+                    let total = int64 (System.Text.Encoding.UTF8.GetByteCount text)
+                    let partial, effects = sliced first prefix total same
+                    let second = recordReads effects |> List.exactlyOne
+                    let _, _, _, range = second
+                    Expect.equal range.offset 16_383L "continuation uses the byte count"
+                    Expect.equal (shown partial) text "partial reads do not replace the streamed body"
+                    let completed, effects = sliced second tail total partial
+                    Expect.isEmpty (recordReads effects) "an exact record stops scheduling"
+                    Expect.equal (shown completed) text "the canonical body is complete"
+                    Expect.equal (item completed).availability (Some ContentAvailability.Exact) "the body is reconciled"
+
+                testCase
+                    "history auto-reads bounded multipart body text and drops replies after leaving the conversation"
+                <| fun () ->
+                    let loaded, effects =
+                        apply (ClientAction.LoadHistory(None, None)) (seeded "main" "session")
+
+                    let id, _ = sentHistory effects
+
+                    let user =
+                        { HistoryResponseFixtures.user "session" "user" None 1L "" with
+                            body =
+                                MessageContent.Input(
+                                    InputSource.User,
+                                    body
+                                        [ HistoryPart.Text "left preview"
+                                          HistoryPart.Image("file.png", "image/png", None)
+                                          HistoryPart.Saved("saved.txt", String.replicate 1_365 "界", None)
+                                          HistoryPart.Text "right preview" ],
+                                    false
+                                ) }
+
+                    let assistant name parent sequence =
+                        { HistoryResponseFixtures.assistant "session" name (Some parent) sequence "" [] with
+                            body = MessageContent.Assistant(body [ HistoryPart.Text "assistant preview" ], None, []) }
+
+                    let records = [ user; assistant "a1" "user" 2L; assistant "a2" "a1" 3L ]
+
+                    let page =
+                        Notification.History(
+                            id,
+                            HistoryReply.Conversation
+                                { snapshot = Some 3L
+                                  cursor = None
+                                  messages = records
+                                  tasks = [] }
+                        )
+
+                    let loaded, effects = packet page loaded
+                    let reads = recordReads effects
+                    Expect.hasLength reads 2 "only two records are in flight"
+
+                    let readUser pending =
+                        pending |> Seq.find (fun (_, record, _, _) -> record = RecordId.create "user")
+
+                    let other =
+                        reads |> List.find (fun (_, record, _, _) -> record <> RecordId.create "user")
+
+                    let loaded, effects = sliced other "assistant full" 14L loaded
+                    Expect.hasLength (recordReads effects) 1 "the released slot advances to another record"
+                    let left = readUser reads
+                    let loaded, effects = sliced left "left in full" 12L loaded
+                    let saved = readUser (recordReads effects)
+                    let _, _, field, _ = saved
+                    Expect.equal field (RecordField.Part 2) "the image keeps its original index"
+                    let loaded, effects = sliced saved "saved in full" 13L loaded
+                    let right = readUser (recordReads effects)
+                    let loaded, effects = sliced right "right in full" 13L loaded
+                    let item = loaded.conversations["main"].items["input:user"]
+
+                    Expect.equal
+                        (item.fullText.TryFind(RecordField.Part 2))
+                        (Some "saved in full")
+                        "the Saved text is retained by index"
+
+                    let view = loaded.interaction.readers[ReaderKey.Conversation "main"]
+
+                    Expect.equal
+                        (view.Entry("input:user").Value.text)
+                        "left in full\n\nImage attachment\n\nText attachment · saved in full\n\nright in full"
+                        "attachments remain between their original text parts"
+
+                    Expect.isEmpty (recordReads effects) "multipart reads are complete"
+
+                    let afterOther =
+                        loaded.pending
+                        |> Map.toSeq
+                        |> Seq.find (fun (_, request) -> request.recordRead.IsSome)
+
+                    let pendingId, request = afterOther
+                    let read = request.recordRead.Value
+                    let original = loaded.conversations["main"].items[read.source.entry]
+                    let away, _ = apply (ClientAction.NewSession "elsewhere") loaded
+                    let returned, _ = apply (ClientAction.SelectSession "main") away
+
+                    let late, _ =
+                        sliced
+                            (pendingId,
+                             read.source.record,
+                             read.field,
+                             { offset = read.offset
+                               maximumBytes = 16_384 })
+                            "stale"
+                            5L
+                            returned
+
+                    Expect.equal
+                        late.conversations["main"].items[read.source.entry].fullText
+                        original.fullText
+                        "switching away invalidates the original background reply"
+
+                testCase "a search keeps the transcript read independent and does not complete it"
                 <| fun _ ->
                     let loading, effects =
                         seeded "main" "session" |> apply (ClientAction.LoadHistory(None, None))

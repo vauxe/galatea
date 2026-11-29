@@ -19,8 +19,6 @@ open Galatea.App.Transport
 
 let private isComposerRow (row: string) =
     row.StartsWith("❯ ", StringComparison.Ordinal)
-    || ([ 0..9 ]
-        |> List.exists (fun frame -> row.StartsWith(ClientChrome.pulseGlyph frame + " ", StringComparison.Ordinal)))
 
 /// Reconstruct PTY output; raw ANSI diffs do not contain complete visible lines.
 type private PtyScreen() =
@@ -511,7 +509,7 @@ let private run setupOnly () =
 
                 nextWorkRequest
 
-            until (fun () -> screen.Contains "Message Galatea" && screen.Contains "? keys") "initial render"
+            until (fun () -> screen.Contains "❯ " && screen.Contains "? keys") "initial render"
 
             until
                 (fun () ->
@@ -582,9 +580,9 @@ let private run setupOnly () =
                     |> emit
 
                 until (fun () -> screen.Contains "No model configured. …standing by.") "confirmed unconfigured landing"
-                write "\r"
+                write "/setup\r"
                 let load = nextRequest ()
-                Expect.equal (requireText load "kind") "settings" "empty Enter opens Quick Setup"
+                Expect.equal (requireText load "kind") "settings" "/setup opens Quick Setup"
                 do! Notification.Settings(requireText load "id", initial) |> Protocol.encode |> emit
                 until (fun () -> screen.Contains "◇ Quick setup") "single-screen setup"
                 write "\u001b[C"
@@ -700,13 +698,7 @@ let private run setupOnly () =
                 until (fun () -> screen.Contains "stream-visible") "stream while editing"
                 let activeRows = screen.Rows
 
-                let activeComposerY =
-                    activeRows
-                    |> Array.findIndexBack (fun row ->
-                        row.StartsWith("❯ ", StringComparison.Ordinal)
-                        || (List.exists
-                                (fun glyph -> row.StartsWith(glyph + " ", StringComparison.Ordinal))
-                                [ "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" ]))
+                let activeComposerY = activeRows |> Array.findIndexBack isComposerRow
 
                 Expect.isFalse (screen.Contains "Describe what you want to do.") "conversation contains no introduction"
 
@@ -715,6 +707,8 @@ let private run setupOnly () =
                 Expect.stringContains activeHorizon "Fix login" "the actual Session title appears in the horizon"
                 Expect.stringContains activeHorizon "fake" "wide horizon keeps the configured model"
                 Expect.isFalse (activeHorizon.Contains "working") "routine work state stays out of horizon"
+                Expect.isFalse (screen.Contains "Waiting for model") "assistant text removes the waiting row"
+                Expect.stringStarts activeRows[activeComposerY] "❯ " "streaming does not change the input prompt"
 
                 Expect.stringContains
                     activeRows[23]
@@ -1320,7 +1314,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 )
 
             write "\u0012"
-            until (fun () -> screen.Contains "Filter history…") "Ctrl+R opens the prompt history drawer"
+            until (fun () -> screen.Contains "↑↓ select · Enter use") "Ctrl+R opens the prompt history drawer"
             write "retained"
             until (fun () -> screen.Contains "❯ retained prompt") "the filtered prompt is selected"
             write "\r"
@@ -1360,7 +1354,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     && text "query" request = "")
 
             until
-                (fun () -> screen.Contains "Find in conversation" && screen.Contains "Type to filter")
+                (fun () -> screen.Contains "Find in conversation" && not (screen.Contains "⌕ selection"))
                 "first Escape clears the filter"
 
             do! respond "history" (text "id" cleared) """{"messages":[],"tasks":[]}"""
@@ -1378,6 +1372,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     screen.Contains "Copy request sent to terminal."
 
                 until (fun () -> screen.Clipboard = [ "reply selection marker" ] && sent ()) "OSC 52 reply and footer"
+                until (fun () -> not (sent ())) "OSC 52 confirmation expires while idle"
 
                 do!
                     send (
@@ -1552,13 +1547,72 @@ let private runKeyboardWorkflow remoteClipboard () =
                 screen.Rows |> Array.findIndex (fun row -> row.Contains "◇ Config")
 
             let top = configTop ()
-            write "/model"
-            until (fun () -> screen.Contains "[Esc Clear filter]") "inline Config filter"
+            write "/Backdrop"
+            until (fun () -> screen.Contains "⌕ Backdrop" && screen.Contains "‹ 60% ›") "Client setting filter"
             Expect.equal (configTop ()) top "filter preserves sheet geometry"
+            write "\u001b[B\r"
+            until (fun () -> screen.Contains "Percent (0–100)") "exact backdrop dim editor"
+            write "\u001537\r"
+            until (fun () -> screen.Contains "‹ 37% ›") "exact dim applied from numeric keystrokes"
+            write "\u001b"
+
+            until
+                (fun () ->
+                    screen.Rows[configTop ()].Contains "/ filter"
+                    && not (screen.Contains "[Esc Clear filter]"))
+                "clear backdrop filter"
+
+            write "/Providers"
+            until (fun () -> screen.Contains "⌕ Providers" && screen.Contains "configured") "providers filter"
+            write "\u001b[B\r"
+
+            until
+                (fun () ->
+                    let rows =
+                        screen.Rows |> Array.map (fun row -> row.Trim().TrimStart('❯', '•').TrimStart())
+
+                    [ "+ Add provider"
+                      "Anthropic"
+                      "OpenAI"
+                      "DeepSeek"
+                      "OpenAI-Compatible"
+                      "ChatGPT" ]
+                    |> List.forall (fun label -> Array.contains label rows))
+                "provider collection and shared presets"
+
+            write "\u001b"
+            until (fun () -> screen.Rows[configTop ()].Contains "⌕ Providers") "collection returns to Config"
+            write "\u001b"
+
+            until
+                (fun () ->
+                    screen.Rows[configTop ()].Contains "/ filter"
+                    && not (screen.Contains "[Esc Clear filter]"))
+                "clear provider filter"
+
+            write "/1234"
+            until (fun () -> screen.Contains "⌕ 1234 (0/") "filter accepts digits"
+            write "\r4"
+            until (fun () -> screen.Contains "No matching items.") "digits leave the empty list in place"
             clickTextButton 0 "Esc Clear filter"
-            until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "Escape button restores list"
-            write "\r"
-            until (fun () -> screen.Contains "Enter apply to chat") "SessionOnly model picker"
+
+            until
+                (fun () ->
+                    screen.Rows[configTop ()].Contains "/ filter"
+                    && not (screen.Contains "[Esc Clear filter]"))
+                "Escape button restores list"
+
+            write "/model"
+
+            until
+                (fun () ->
+                    screen.Contains "⌕ model"
+                    && screen.Contains "Classifier model"
+                    && screen.Contains "Avatar model")
+                "model filter spans groups"
+
+            write "\u001b[B\r"
+            until (fun () -> screen.Contains "[x] Also save as default for new chats") "shared model picker"
 
             let! pickerQuery =
                 expectRequest "session picker settings" (fun request ->
@@ -1568,8 +1622,16 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u001b"
 
             until
-                (fun () -> screen.Contains "◇ Config" && screen.Rows[configTop ()].Contains "/ filter")
-                "model picker returns to Config"
+                (fun () -> screen.Contains "◇ Config" && screen.Rows[configTop ()].Contains "⌕ model")
+                "model picker returns to the Config filter"
+
+            write "\u001b"
+
+            until
+                (fun () ->
+                    screen.Rows[configTop ()].Contains "/ filter"
+                    && not (screen.Contains "[Esc Clear filter]"))
+                "clear model filter"
 
             write "/Token budget"
             until (fun () -> screen.Rows[configTop ()].Contains "⌕ Token budget") "budget filter"
@@ -1970,7 +2032,7 @@ printf 'edited PTY draft' > "$1"
                                         | None ->
                                             do!
                                                 Fixtures.eventually 8. "provider client ready" (fun () ->
-                                                    screenShows "Message Galatea")
+                                                    screenShows "❯ ")
 
                                             write "PTY provider smoke\r"
 
@@ -1997,8 +2059,7 @@ printf 'edited PTY draft' > "$1"
 
                                             do!
                                                 Fixtures.eventually 8. "return to the Session from Alerts" (fun () ->
-                                                    screenShows "Message Galatea"
-                                                    && not (screen.Contains "startup_probe"))
+                                                    screenShows "❯ " && not (screen.Contains "startup_probe"))
 
                                         write "interrupt PTY draft"
 
@@ -2123,7 +2184,7 @@ printf 'edited PTY draft' > "$1"
 
                                                     horizon.Contains usage
                                                     && composer.StartsWith("❯ ", StringComparison.Ordinal)
-                                                    && composer.Contains "Message Galatea"
+                                                    && String.IsNullOrWhiteSpace(composer.Substring(2))
                                                     && not (
                                                         screen.Contains "Working"
                                                         || screen.Contains "Waiting for model"

@@ -8,7 +8,7 @@ module internal SessionHistory =
     let spec =
         { name = BuiltInTool.SessionHistory
           description =
-            "Query sessions, messages, messages_fts and tasks with one read-only SQLite statement. Use $session_id and $workdir for the current Session."
+            "Query sessions, messages, messages_fts and tasks with one read-only SQLite statement. Use $session_id and $workdir for the current Session. The read-only allowlist includes json_each and json_valid, for example SELECT j.key FROM messages m CROSS JOIN json_each(m.body) j WHERE m.session_id = $session_id AND json_valid(m.body). Results have row and character limits, a two-second timeout, and cannot contain BLOBs."
           schema =
             """{"type":"object","properties":{"sql":{"type":"string","description":"Nonblank SQL without NUL, up to 16384 UTF-8 bytes.","minLength":1,"maxLength":16384}},"required":["sql"],"additionalProperties":false}""" }
 

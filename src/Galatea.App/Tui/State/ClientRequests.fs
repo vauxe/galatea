@@ -40,7 +40,8 @@ module internal ClientRequests =
                 | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
                 | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, _) }),
-                  RequestContext.RecordText entry -> RequestSource.RecordText(record, entry, field)
+                  (RequestContext.RecordText entry | RequestContext.ConversationBody entry) ->
+                    RequestSource.RecordText(record, entry, field)
                 | _ -> RequestSource.Operation
 
             FeedbackOwner.Request(pending.target, pending.operation, source)
@@ -140,7 +141,8 @@ module internal ClientRequests =
 
             let supersedes previous =
                 not (isDefaultSave previous.request)
-                && previous.panelScope = panelScope
+                && (previous.panelScope = panelScope
+                    || operation = ClientOperation.Settings SettingsOperation.Capabilities)
                 && requestOwner previous = owner
 
             let order =

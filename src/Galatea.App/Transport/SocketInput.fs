@@ -30,7 +30,47 @@ module internal SocketInput =
         with :? ObjectDisposedException ->
             true
 
-    type private SocketTransport(directory: string, maximumClients: int, ready: unit -> unit) =
+    type Admissions() =
+        let gate = obj ()
+        let mutable count = 0
+        let mutable accepting = true
+        let mutable everAdmitted = false
+
+        let mutable changed =
+            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let signal () =
+            let previous = changed
+            changed <- TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            previous.SetResult()
+
+        member _.TryAdmit() =
+            lock gate (fun () ->
+                if accepting then
+                    count <- count + 1
+                    everAdmitted <- true
+                    signal ()
+                    true
+                else
+                    false)
+
+        member _.Release() =
+            lock gate (fun () ->
+                count <- count - 1
+                signal ())
+
+        member _.Snapshot() =
+            lock gate (fun () -> count, everAdmitted, changed.Task)
+
+        member _.TrySeal(observed: Task) =
+            lock gate (fun () ->
+                if accepting && count = 0 && observed = changed.Task then
+                    accepting <- false
+                    true
+                else
+                    false)
+
+    type private SocketTransport(directory: string, maximumClients: int, ready: unit -> unit, admissions: Admissions) =
         let instance = Guid.NewGuid().ToString("N")
         let publicationGate = obj ()
         let lifecycle = obj ()
@@ -259,17 +299,36 @@ module internal SocketInput =
 
                 let serveClient (socket: Socket) stop =
                     task {
-                        use client = socket
-
                         try
-                            do! serve handlers client stop
-                        with
-                        | :? SocketException
-                        | :? IOException
-                        | :? ObjectDisposedException -> ()
-                        // boundary: Unexpected client teardown faults stop the listener before the task is pruned.
-                        | failure -> fail handlers failure
+                            use client = socket
+
+                            try
+                                do! serve handlers client stop
+                            with
+                            | :? SocketException
+                            | :? IOException
+                            | :? ObjectDisposedException -> ()
+                            // boundary: Unexpected client teardown faults stop the listener before the task is pruned.
+                            | failure -> fail handlers failure
+                        finally
+                            admissions.Release()
                     }
+
+                let reject =
+                    Notification.Problem
+                        { id = None
+                          session = None
+                          code = ProblemCode.Unavailable
+                          text = "The shared host has too many clients." }
+                    |> NotificationLine.encode
+                    |> fun line -> Utf8.encode (line + "\n")
+
+                let rejectCapacity (socket: Socket) =
+                    try
+                        socket.Blocking <- false
+                        socket.Send(reject, SocketFlags.None) |> ignore
+                    with :? SocketException ->
+                        ()
 
                 let! failure =
                     task {
@@ -282,7 +341,11 @@ module internal SocketInput =
                                     if not (peerClosed socket) then
                                         do! makeRoom ()
 
-                                        if active.Count < maximumClients && not token.IsCancellationRequested then
+                                        if
+                                            active.Count < maximumClients
+                                            && not token.IsCancellationRequested
+                                            && admissions.TryAdmit()
+                                        then
                                             let stop = CancellationTokenSource.CreateLinkedTokenSource token
 
                                             active.Add(
@@ -292,6 +355,8 @@ module internal SocketInput =
                                             )
 
                                             admitted <- true
+                                        elif active.Count >= maximumClients && not token.IsCancellationRequested then
+                                            rejectCapacity socket
                                 finally
                                     if not admitted then
                                         socket.Dispose()
@@ -325,17 +390,23 @@ module internal SocketInput =
                     match BackendDiscovery.prepareSocket directory with
                     | Error detail -> return Error detail
                     | Ok path ->
-                        listener.Bind(UnixDomainSocketEndPoint path)
+                        match BackendDiscovery.prepareSocketStaging path with
+                        | Error detail -> return Error detail
+                        | Ok staging ->
+                            let mutable published = false
 
-                        try
-                            File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                            listener.Listen maximumClients
-                            ready ()
-                            do! accept handlers cancellation
-                            return Ok()
-                        finally
-                            listener.Dispose()
-                            File.Delete path
+                            try
+                                listener.Bind(UnixDomainSocketEndPoint staging)
+                                File.SetUnixFileMode(staging, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                listener.Listen maximumClients
+                                File.Move(staging, path, overwrite = true)
+                                published <- true
+                                ready ()
+                                do! accept handlers cancellation
+                                return Ok()
+                            finally
+                                listener.Dispose()
+                                File.Delete(if published then path else staging)
                 finally
                     listener.Dispose()
                     finished.TrySetResult() |> ignore
@@ -351,7 +422,11 @@ module internal SocketInput =
         interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Shared
-            member _.Clients = lock publicationGate (fun () -> clients.Count)
+
+            member _.Clients =
+                let count, _, _ = admissions.Snapshot()
+                count
+
             member _.ReadPublication read = lock publicationGate read
 
             member _.PublishPrepared prepare =
@@ -381,5 +456,8 @@ module internal SocketInput =
                         listener.Dispose()
                         shutdown.Dispose())
 
+    let createWithAdmissions directory maximumClients ready admissions =
+        new SocketTransport(directory, maximumClients, ready, admissions) :> ClientTransport
+
     let create directory maximumClients ready =
-        new SocketTransport(directory, maximumClients, ready) :> ClientTransport
+        createWithAdmissions directory maximumClients ready (Admissions())
