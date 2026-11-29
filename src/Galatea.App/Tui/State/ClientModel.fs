@@ -873,6 +873,7 @@ type ClipboardPending =
 type StagePreferenceEdit =
     | CyclePmxDisplay
     | SetCompanionDisplay of CellDisplay
+    | SetCompanionCharacter of string
     | ToggleColor
 
 [<RequireQualifiedAccess>]
@@ -1006,6 +1007,7 @@ type ClientAction =
     | EnableCompanion of CompanionOptions
     | EnableAvatar of AvatarOptions
     | DisableAvatar of string
+    | AvatarNotice of string
     | Avatar of AvatarAction
     | EditStagePreferences of StagePreferenceEdit
     | PanAvatar of columns: int * rows: int * dx: int * dy: int

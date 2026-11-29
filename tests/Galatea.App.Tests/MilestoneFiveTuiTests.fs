@@ -125,13 +125,13 @@ type private Packs(?installed: bool) =
     let root = TestPaths.temporaryPath "m5b-"
     let companions = Path.Combine(root, "companions")
 
-    let add id =
+    let add id color =
         let directory = Path.Combine(companions, id)
         Directory.CreateDirectory directory |> ignore
         use bitmap = new SKBitmap(32, 48, SKColorType.Rgba8888, SKAlphaType.Premul)
         use canvas = new SKCanvas(bitmap)
         canvas.Clear SKColors.Transparent
-        use paint = new SKPaint(Color = SKColors.Coral)
+        use paint = new SKPaint(Color = color)
         canvas.DrawRect(SKRect(8.f, 2.f, 28.f, 48.f), paint)
         use png = SKImage.FromBitmap bitmap
         use bytes = png.Encode(SKEncodedImageFormat.Png, 100)
@@ -148,12 +148,15 @@ type private Packs(?installed: bool) =
         Directory.CreateDirectory companions |> ignore
 
         if defaultArg installed true then
-            add "deepseek"
-            add "claude"
+            add "deepseek" SKColors.Coral
+            add "claude" SKColors.Coral
 
     member _.Root = root
     member _.Directory = companions
-    member _.Add id = add id
+
+    member _.Add(id, ?color) =
+        add id (defaultArg color SKColors.Coral)
+
     member _.Preferences = Path.Combine(root, "tui.json")
 
     interface IDisposable with
@@ -166,6 +169,14 @@ let private companionState model =
         "main"
         (fun view -> (view |> ConversationState.modelChoice (BindingChoice.Explicit model)))
         snapshot
+
+let private selectCompanion mode (snapshot: ClientSnapshot) =
+    { snapshot with
+        preferences =
+            { snapshot.preferences with
+                companion =
+                    { snapshot.preferences.companion with
+                        Mode = mode } } }
 
 let private renderAsync (view: CompanionView) avatar snapshot width height =
     view.PublishScenario(width, height, avatar, snapshot)
@@ -187,6 +198,42 @@ let private draw width height element =
     |> ignore
 
     cells
+
+let private expectPlaceholder width height element =
+    let cells = draw width height (Option.get element)
+    let struct (struct (r, g, b), _) = TerminalTheme.stageColors palette
+
+    for x, y in [ 0, 0; width / 2, height / 2; width - 1, height - 1 ] do
+        Expect.equal cells[x, y].Text " " "placeholder is blank"
+        Expect.equal cells[x, y].Style.Background (Rgb(r, g, b)) "placeholder uses the stage background"
+
+let private changeRevision (packs: Packs) id =
+    let manifest = Path.Combine(packs.Directory, id, "pack.json")
+    File.WriteAllText(manifest, File.ReadAllText(manifest).Replace("Fixture", "Updated fixture"))
+
+let private elementBindings (element: Element) =
+    let focus =
+        { new IFocusControl with
+            member _.FocusNext() = ()
+            member _.FocusPrevious() = ()
+            member _.FocusVertical _ = ()
+            member _.FocusHorizontal _ = ()
+            member _.Focus _ = () }
+
+    let bindings = Bindings(focus)
+    element.Configure |> List.iter (fun configure -> configure bindings)
+    bindings
+
+let private click column row bounds (bindings: Bindings) =
+    bindings.Click.Value
+        { Column = column
+          Row = row
+          LocalColumn = column - bounds.X
+          LocalRow = row - bounds.Y
+          Bounds = bounds
+          Button = Left
+          Modifiers = Modifiers.None
+          ClickCount = 1 }
 
 let private preferencesTests =
     testList
@@ -268,6 +315,8 @@ let private preferencesTests =
 
               for value in
                   [ """{"mode":"../escape"}"""
+                    """{"mode":"AUTO"}"""
+                    """{"mode":"Off"}"""
                     """{"mode":42}"""
                     """{"display":"invalid"}"""
                     """{"display":"mono"}"""
@@ -1495,9 +1544,283 @@ let private companionTests =
                                           Mode = CompanionMode.Off } } }
 
                   Expect.isNone (view.Resolve off) "off"
+                  Expect.isNone (view.NextCharacter off) "off has no shortcut"
                   let! stage = renderAsync view interaction off 80 24
                   Expect.isNone stage "off backdrop"
               }
+          testCaseTask "next companion follows sorted healthy character IDs"
+          <| fun () ->
+              task {
+                  use packs = new Packs(installed = false)
+                  use view = new CompanionView(Some packs.Directory, ignore)
+
+                  let next id =
+                      view.NextCharacter(state false |> selectCompanion (CompanionMode.Character id))
+
+                  let reload () =
+                      view.SetPacks(CompanionCatalog.discover packs.Directory)
+
+                  Expect.isNone (next "missing") "empty catalog has no shortcut"
+
+                  for id in [ "off"; "auto"; "deepseek" ] do
+                      packs.Add id
+
+                  reload ()
+                  Expect.equal (view.Packs |> List.map _.Id) [ "deepseek" ] "discovery rejects reserved IDs"
+                  Expect.isNone (view.NextCharacter(state false)) "one Auto match does not overwrite Auto"
+                  Expect.isNone (next "deepseek") "one selected pack cannot cycle"
+                  Expect.equal (next "missing") (Some "deepseek") "missing selection can recover"
+
+                  for id in [ "qwen"; "claude" ] do
+                      packs.Add id
+
+                  reload ()
+
+                  Expect.equal
+                      (view.NextCharacter(companionState "claude"))
+                      (Some "deepseek")
+                      "Auto uses its resolved ID"
+
+                  for current, expected in
+                      [ "claude", "deepseek"
+                        "deepseek", "qwen"
+                        "qwen", "claude"
+                        "missing", "claude" ] do
+                      Expect.equal (next current) (Some expected) "cycle and wrap in catalog order"
+              }
+          testCaseTask "character cycling excludes duplicate IDs that resolve to a faulted first pack"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  let original = Path.Combine(packs.Directory, "deepseek")
+                  let duplicate = Path.Combine(packs.Directory, "duplicate")
+                  Directory.Move(original, duplicate)
+                  packs.Add "deepseek"
+                  changeRevision packs "deepseek"
+                  packs.Add "qwen"
+
+                  let load folder =
+                      CompanionPack.load (Path.Combine(packs.Directory, folder)) |> ok
+
+                  let first, second = load "deepseek", load "duplicate"
+                  let claude, qwen = load "claude", load "qwen"
+                  use view = new CompanionView(None, ignore)
+                  view.SetPacks([ claude; first; second; qwen ], [])
+
+                  let choose id =
+                      state false |> selectCompanion (CompanionMode.Character id)
+
+                  Expect.equal (view.NextCharacter(choose "deepseek")) (Some "qwen") "duplicate IDs cycle once"
+                  File.Delete(Path.Combine(original, "pose.png"))
+                  let! broken = renderAsync view interaction (choose "deepseek") 80 24
+                  Expect.isNone broken "the explicitly resolved first pack fails to render"
+                  Expect.isSome (view.BeforeFrame()) "the first revision is faulted"
+                  Expect.isNone (view.Resolve(choose "deepseek")) "explicit resolution still finds the first revision"
+                  Expect.equal (view.NextCharacter(choose "claude")) (Some "qwen") "skip the unresolvable ID"
+                  Expect.equal (view.NextCharacter(choose "qwen")) (Some "claude") "wrap past the unresolvable ID"
+
+                  view.SetPacks([ claude; second; first; qwen ], [])
+                  Expect.equal (view.Resolve(choose "deepseek")) (Some second) "the healthy first match is selectable"
+                  Expect.equal (view.NextCharacter(choose "claude")) (Some "deepseek") "the ID becomes a candidate"
+              }
+          testCaseTask "a render failure from a moved directory cannot disable the rediscovered pack"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  use renderer = new CompanionRenderer()
+                  use release = new ManualResetEventSlim(false)
+                  use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                  let started =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let original = Path.Combine(packs.Directory, "deepseek")
+                  let moved = Path.Combine(packs.Directory, "moved")
+
+                  use view =
+                      new CompanionView(
+                          Some packs.Directory,
+                          ignore,
+                          renderFrame =
+                              (fun request ->
+                                  if request.Pack.RootDirectory = original then
+                                      started.SetResult()
+
+                                      if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                          failtest "old directory render was not released"
+
+                                  renderer.Render request)
+                      )
+
+                  let snapshot = state false
+                  let initial = view.Resolve snapshot |> Option.get
+                  view.PublishScenario(80, 24, interaction, snapshot)
+                  expectPlaceholder 80 24 (view.RenderBackdrop(80, 24, interaction, ignore, palette))
+
+                  try
+                      do! started.Task.WaitAsync lifetime.Token
+                      Directory.Move(original, moved)
+                      view.SetPacks(CompanionCatalog.discover packs.Directory)
+                      let rediscovered = view.Resolve snapshot |> Option.get
+                      Expect.equal rediscovered.RootDirectory moved "the pack now resolves at its new location"
+                      Expect.equal rediscovered.AssetRevision initial.AssetRevision "moving preserves revision"
+                      release.Set()
+                      do! view.WaitForRenderAsync().WaitAsync lifetime.Token
+                      Expect.isNone (view.BeforeFrame()) "the removed directory's failure is discarded"
+                      Expect.equal (view.Resolve snapshot) (Some rediscovered) "the new location remains healthy"
+                      let! stage = renderAsync view interaction snapshot 80 24
+                      Expect.isSome stage "the new location renders"
+                      Expect.isTrue (view.Poke(40, 12)) "the new frame supplies artwork and hit data"
+                  finally
+                      release.Set()
+              }
+          testCaseTask "2D coalesces streaming lips but presents blink, emotion, and silence immediately"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  use renderer = new CompanionRenderer()
+                  let requests = ConcurrentQueue<CompanionRenderRequest>()
+                  let mutable timestamp = 0L
+
+                  use view =
+                      new CompanionView(
+                          Some packs.Directory,
+                          ignore,
+                          getTimestamp = (fun () -> Interlocked.Read(&timestamp)),
+                          renderFrame =
+                              (fun request ->
+                                  requests.Enqueue request
+                                  renderer.Render request)
+                      )
+
+                  let idle = state false
+
+                  let stream chunks pressure =
+                      let current = idle.sessions["main"]
+
+                      { idle with
+                          director =
+                              { idle.director with
+                                  streamingChunks = chunks }
+                          sessions =
+                              idle.sessions.Add(
+                                  "main",
+                                  { current with
+                                      context =
+                                          { current.context with
+                                              estimated_tokens = Some pressure } }
+                              ) }
+                      |> withItems [ item "stream" ItemKind.Assistant ItemState.Streaming "streaming" None ]
+
+                  let check now avatar snapshot expectedLip expectedFace =
+                      task {
+                          Interlocked.Exchange(&timestamp, int64 (now * float Stopwatch.Frequency))
+                          |> ignore
+
+                          view.Publish(80, 24, avatar, snapshot)
+                          Expect.equal view.Output.Value.Lip expectedLip "the director keeps its original lip cadence"
+                          let before = requests.Count
+                          let! _ = view.RenderBackdropReadyAsync(80, 24, avatar, ignore, palette)
+
+                          let faces =
+                              requests.ToArray() |> Array.skip before |> Array.map _.FaceKey |> Array.toList
+
+                          Expect.equal faces (Option.toList expectedFace) $"2D face requests at %f{now}s"
+                      }
+
+                  let at now snapshot lip expected =
+                      check now interaction snapshot lip expected
+
+                  do! at 0. idle LipStep.Closed (Some "calm_open")
+                  do! at 1. (stream 1 0L) LipStep.Small (Some "cheerful_lip_small")
+                  do! at 1.04 (stream 2 0L) LipStep.Wide None
+                  do! at 1.10 (stream 3 0L) LipStep.HappyOpen None
+                  do! at 1.181 (stream 3 0L) LipStep.HappyOpen (Some "cheerful_lip_happy_open")
+                  do! at 1.21 (stream 4 0L) LipStep.Closed None
+                  do! at 1.23 idle LipStep.Closed (Some "cheerful_open")
+                  do! at 1.25 (stream 1 0L) LipStep.Small (Some "cheerful_lip_small")
+
+                  do! at 3.70 (stream 2 0L) LipStep.Wide (Some "cheerful_lip_wide")
+                  do! at 3.75 (stream 3 0L) LipStep.HappyOpen None
+                  do! at 3.801 (stream 4 0L) LipStep.Closed (Some "cheerful_half")
+                  Expect.equal view.Output.Value.Blink BlinkPhase.HalfClosed "blink changes the face immediately"
+                  do! at 4.02 (stream 4 900L) LipStep.Closed (Some "cheerful_open")
+                  do! at 4.58 (stream 5 900L) LipStep.Small (Some "cheerful_lip_small")
+                  do! at 4.64 (stream 6 900L) LipStep.Wide (Some "calm_lip_wide")
+                  Expect.isTrue view.Output.Value.Speaking "emotion changes during the same stream"
+
+                  let mono =
+                      { interaction with
+                          color = StageColor.Mono }
+
+                  do! at 4.68 (stream 7 900L) LipStep.HappyOpen None
+                  do! check 4.70 mono (stream 7 900L) LipStep.HappyOpen (Some "calm_lip_happy_open")
+                  do! check 5.01 mono (stream 8 900L) LipStep.Closed (Some "calm_open")
+                  do! check 5.02 mono (stream 9 900L) LipStep.Small None
+                  do! check 5.35 interaction (stream 9 900L) LipStep.Small (Some "calm_lip_small")
+                  do! check 5.371 interaction (stream 9 900L) LipStep.Closed (Some "calm_open")
+                  Expect.isTrue view.Output.Value.Speaking "a quiet stream closes before it completes"
+
+                  do! at 5.39 (stream 9 900L |> withItems []) LipStep.Closed None
+                  do! at 5.40 (stream 4 900L) LipStep.Closed None
+                  do! at 5.42 (stream 5 900L) LipStep.Small (Some "calm_lip_small")
+              }
+          for switchSession in [ true; false ] do
+              testCaseTask (
+                  if switchSession then
+                      "switching streaming Sessions resets companion lip pacing"
+                  else
+                      "a chunk immediately reopens the companion mouth after a streaming pause"
+              )
+              <| fun () ->
+                  task {
+                      use packs = new Packs()
+                      use renderer = new CompanionRenderer()
+                      let faces = ConcurrentQueue<string>()
+                      let mutable timestamp = 0L
+
+                      use view =
+                          new CompanionView(
+                              Some packs.Directory,
+                              ignore,
+                              getTimestamp = (fun () -> Interlocked.Read(&timestamp)),
+                              renderFrame =
+                                  (fun request ->
+                                      faces.Enqueue request.FaceKey
+                                      renderer.Render request)
+                          )
+
+                      let stream chunks (snapshot: ClientSnapshot) =
+                          { snapshot with
+                              director =
+                                  { snapshot.director with
+                                      streamingChunks = chunks } }
+                          |> ClientConversations.change
+                              snapshot.active.target
+                              (ConversationItems.put (item "stream" ItemKind.Assistant ItemState.Streaming "text" None))
+
+                      let renderAt milliseconds snapshot face =
+                          task {
+                              Interlocked.Exchange(&timestamp, milliseconds * Stopwatch.Frequency / 1000L)
+                              |> ignore
+
+                              view.Publish(80, 24, interaction, snapshot)
+                              let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
+                              Expect.isTrue view.Output.Value.Speaking "the director still observes streaming"
+                              Expect.equal view.Output.Value.FaceKey face "the director selects the expected face"
+                              Expect.sequenceEqual (faces.ToArray()) [ face ] "the face renders on this frame"
+                              faces.Clear()
+                          }
+
+                      let first = stream 1 (state false)
+                      do! renderAt 1000L first "cheerful_lip_small"
+
+                      if switchSession then
+                          do! renderAt 1020L (switchTo "other" false first |> stream 2) "cheerful_lip_wide"
+                      else
+                          do! renderAt 1351L first "cheerful_open"
+                          do! renderAt 1360L (stream 2 first) "cheerful_lip_wide"
+                  }
           for corrupt in [ false; true ] do
               testCaseTask (
                   if corrupt then
@@ -1516,6 +1839,8 @@ let private companionTests =
                       view.PublishScenario(84, 24, interaction, snapshot)
                       Expect.equal view.Output.Value.Pose PoseSlot.Proud "uncached pose selected"
                       let path = Path.Combine(packs.Directory, "deepseek", "proud.png")
+                      Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
+                      view.SetPacks(CompanionCatalog.discover packs.Directory)
 
                       if corrupt then
                           File.WriteAllBytes(path, [| 1uy |])
@@ -1530,6 +1855,12 @@ let private companionTests =
                       let notice = view.BeforeFrame() |> Option.get
                       Expect.stringContains notice "Companion disabled (deepseek):" "notice identifies pack"
                       Expect.isNone (view.BeforeFrame()) "notice is one-time"
+
+                      match view.TakeDiscoveryWarningChange() with
+                      | Some(CompanionDiscoveryWarning.Show warning) ->
+                          Expect.stringContains warning "broken: " "discovery reports its own warning"
+                      | other -> failtestf "Expected a discovery warning, got %A" other
+
                       let misses = view.CacheMisses
                       let! disabled = renderAsync view interaction snapshot 84 24
                       Expect.isNone disabled "faulted pack stays disabled"
@@ -1537,7 +1868,196 @@ let private companionTests =
                       packs.Add "deepseek"
                       view.SetPacks(CompanionCatalog.discover packs.Directory)
                       Expect.isNone (view.Resolve snapshot) "same revision stays disabled after reload"
+
+                      Expect.equal (view.NextCharacter snapshot) (Some "claude") "faulted Auto can recover"
+                      Expect.isNone (view.NextCharacter(companionState "claude")) "cycling skips the faulted pack"
+
+                      changeRevision packs "deepseek"
+                      view.SetPacks(CompanionCatalog.discover packs.Directory)
+
+                      Expect.equal
+                          (view.NextCharacter(companionState "claude"))
+                          (Some "deepseek")
+                          "new revision can cycle"
+
+                      let! recovered = renderAsync view interaction snapshot 84 24
+                      Expect.isSome recovered "new revision renders"
+                      Expect.isTrue (view.Poke(42, 12)) "new revision is pickable"
+                      Expect.isNone (view.BeforeFrame()) "recovered revision has no notice"
                   }
+          for remove in [ false; true ] do
+              testCaseTask (
+                  if remove then
+                      "removing the displayed pack clears its frame before another pack is ready"
+                  else
+                      "revising the displayed pack clears its frame before its new revision is ready"
+              )
+              <| fun () ->
+                  task {
+                      use packs = new Packs()
+                      use renderer = new CompanionRenderer()
+                      use release = new ManualResetEventSlim(false)
+
+                      let replacement =
+                          TaskCompletionSource<CompanionRenderRequest>(
+                              TaskCreationOptions.RunContinuationsAsynchronously
+                          )
+
+                      let mutable requests = 0
+
+                      use view =
+                          new CompanionView(
+                              Some packs.Directory,
+                              ignore,
+                              renderFrame =
+                                  (fun request ->
+                                      requests <- requests + 1
+
+                                      if requests = 2 then
+                                          replacement.SetResult request
+
+                                          if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                              failtest "replacement was not released"
+
+                                      renderer.Render request)
+                          )
+
+                      let snapshot = state false
+
+                      try
+                          let! initial = renderAsync view interaction snapshot 80 24
+                          Expect.isSome initial "original stage"
+                          let original = view.Resolve(snapshot).Value
+
+                          if remove then
+                              Directory.Delete(Path.Combine(packs.Directory, original.Id), true)
+                          else
+                              changeRevision packs original.Id
+
+                          view.SetPacks(CompanionCatalog.discover packs.Directory)
+                          Expect.isFalse (view.Poke(40, 12)) "the removed revision loses its hit map immediately"
+
+                          view.PublishScenario(80, 24, interaction, snapshot)
+                          expectPlaceholder 80 24 (view.RenderBackdrop(80, 24, interaction, ignore, palette))
+                          let! request = replacement.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                          Expect.notEqual
+                              request.Pack.AssetRevision
+                              original.AssetRevision
+                              "render uses the new revision"
+
+                          Expect.equal request.Pack.Id (if remove then "claude" else original.Id) "selected pack"
+                          release.Set()
+                          do! view.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+                          Expect.isNone (view.BeforeFrame()) "accept the replacement"
+                          Expect.isTrue (view.Poke(40, 12)) "replacement frame is pickable"
+                      finally
+                          release.Set()
+                  }
+          testCaseTask "rescanning retains the frame and pending request and switching retains only the visible art"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  use renderer = new CompanionRenderer()
+                  use releaseOld = new ManualResetEventSlim(false)
+                  use releaseNew = new ManualResetEventSlim(false)
+
+                  let oldStarted =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let newStarted =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let actions = ResizeArray<ClientAction>()
+
+                  use view =
+                      new CompanionView(
+                          Some packs.Directory,
+                          ignore,
+                          renderFrame =
+                              (fun request ->
+                                  if request.Pack.Id = "claude" then
+                                      newStarted.TrySetResult() |> ignore
+
+                                      if not (releaseNew.Wait(TimeSpan.FromSeconds 5.)) then
+                                          failtest "new character render was not released"
+                                  elif request.Color = StageColor.Mono then
+                                      oldStarted.TrySetResult() |> ignore
+
+                                      if not (releaseOld.Wait(TimeSpan.FromSeconds 5.)) then
+                                          failtest "old character render was not released"
+
+                                  renderer.Render request)
+                      )
+
+                  let snapshot = state false
+
+                  let mono =
+                      { interaction with
+                          color = StageColor.Mono }
+
+                  let backdrop avatar =
+                      view.RenderBackdrop(80, 24, avatar, actions.Add, palette) |> Option.get
+
+                  let center element =
+                      let cells = draw 80 24 element
+                      cells[40, 12].Style.Background
+
+                  try
+                      let! initial = renderAsync view interaction snapshot 80 24
+                      let original = center initial.Value
+                      view.PublishScenario(80, 24, mono, snapshot)
+                      let prior = backdrop mono
+                      do! oldStarted.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                      let pending = view.WaitForRenderAsync()
+
+                      view.SetPacks(CompanionCatalog.discover packs.Directory)
+                      view.PublishScenario(80, 24, mono, snapshot)
+                      Expect.equal (center (backdrop mono)) original "rescan keeps the original pixels"
+
+                      Expect.isTrue
+                          (obj.ReferenceEquals(view.WaitForRenderAsync(), pending))
+                          "rescan preserves pending work"
+
+                      Expect.isFalse pending.IsCompleted "the in-flight request remains pending"
+                      Expect.isTrue (view.Poke(40, 12)) "rescan keeps current character picking"
+
+                      let next = selectCompanion (CompanionMode.Character "claude") snapshot
+                      view.PublishScenario(80, 24, mono, next)
+                      let retained = backdrop mono
+                      Expect.equal (center retained) original "old pixels stay visible across selection"
+                      Expect.isFalse (view.Poke(40, 12)) "retained pixels cannot poke the new character"
+
+                      let bounds =
+                          { Rect.Empty with
+                              Width = 80
+                              Height = 24 }
+
+                      let dispatch = ClientAction.FocusRegion FocusRegion.Composer
+                      click 40 12 bounds (elementBindings retained)
+                      Expect.sequenceEqual actions [ dispatch ] "old character is treated as backdrop"
+                      actions.Clear()
+                      click 40 12 bounds (elementBindings prior)
+
+                      Expect.sequenceEqual
+                          actions
+                          [ dispatch ]
+                          "a click held over the switch cannot poke the old character"
+
+                      releaseOld.Set()
+                      do! newStarted.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                      Expect.isNone (view.BeforeFrame()) "obsolete completion has no feedback"
+                      Expect.equal (center (backdrop mono)) original "obsolete Mono frame is discarded"
+
+                      releaseNew.Set()
+                      do! view.WaitForRenderAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+                      let rendered = backdrop mono
+                      Expect.notEqual (center rendered) original "current request replaces the retained frame"
+                      Expect.isTrue (view.Poke(40, 12)) "new character is pickable"
+                  finally
+                      releaseOld.Set()
+                      releaseNew.Set()
+              }
           testCaseTask "switching conversations clears companion proud pose"
           <| fun () ->
               task {
@@ -1572,6 +2092,79 @@ let private companionTests =
                   view.SetPacks(CompanionCatalog.discover packs.Directory)
                   Expect.equal (view.Resolve(state false) |> Option.map _.Id) (Some "deepseek") "reload"
                   Expect.isNone (isolated.Resolve(state false)) "no home probing"
+              }
+          testCaseTask "pack discovery reports changed sorted problems once and can report them after recovery"
+          <| fun () ->
+              task {
+                  use packs = new Packs(installed = false)
+                  use view = new CompanionView(None, ignore)
+                  let first = Path.Combine(packs.Directory, "broken-a")
+                  let second = Path.Combine(packs.Directory, "broken-b")
+
+                  let discover () =
+                      CompanionCatalog.discover packs.Directory
+
+                  Directory.CreateDirectory first |> ignore
+                  let catalog = discover ()
+                  let detail = snd catalog |> List.exactlyOne
+                  view.SetPacks catalog
+                  view.SetPacks catalog
+                  Expect.isNone (view.BeforeFrame()) "discovery produces no render failure"
+
+                  Expect.equal
+                      (view.TakeDiscoveryWarningChange())
+                      (Some(CompanionDiscoveryWarning.Show detail))
+                      "one problem shows its detail"
+
+                  Expect.isNone (view.TakeDiscoveryWarningChange()) "warning is consumed"
+                  view.SetPacks catalog
+                  Expect.isNone (view.TakeDiscoveryWarningChange()) "the same catalog stays quiet"
+
+                  Directory.CreateDirectory second |> ignore
+                  let discovered, problems = discover ()
+
+                  let summary =
+                      Some(CompanionDiscoveryWarning.Show $"Companion packs skipped (2): %s{detail}")
+
+                  view.SetPacks(discovered, List.rev problems)
+
+                  Expect.equal
+                      (view.TakeDiscoveryWarningChange())
+                      summary
+                      "changed problems show their count and first sorted detail"
+
+                  view.SetPacks(discovered, problems)
+                  Expect.isNone (view.TakeDiscoveryWarningChange()) "reordered problems stay quiet"
+
+                  Directory.Delete first
+                  Directory.Delete second
+                  view.SetPacks(discover ())
+
+                  Expect.equal
+                      (view.TakeDiscoveryWarningChange())
+                      (Some CompanionDiscoveryWarning.Clear)
+                      "recovery clears the warning"
+
+                  Expect.isNone (view.TakeDiscoveryWarningChange()) "recovery is reported once"
+
+                  Directory.CreateDirectory first |> ignore
+                  Directory.CreateDirectory second |> ignore
+                  view.SetPacks(discover ())
+
+                  Expect.equal
+                      (view.TakeDiscoveryWarningChange())
+                      summary
+                      "the same problems can be reported again after recovery"
+
+                  Expect.isNone (view.TakeDiscoveryWarningChange()) "recurring warning is consumed"
+
+                  view.SetPacks([], [])
+                  view.SetPacks(discovered, problems)
+
+                  Expect.equal
+                      (view.TakeDiscoveryWarningChange())
+                      summary
+                      "recovery between frames also resets deduplication"
               }
           for mode in CellDisplay.Ordered do
               testCaseTask $"renders %A{mode} with frosted scrims and caches"
@@ -1620,6 +2213,7 @@ let private companionTests =
                   task {
                       use packs = new Packs()
                       let path = Path.Combine(packs.Root, "glyphs.bin")
+                      Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
 
                       if corrupt then
                           File.WriteAllBytes(path, [| 0uy |])
@@ -1631,6 +2225,12 @@ let private companionTests =
                       Expect.isNone chars "Chars yields native backdrop"
                       let notice = view.BeforeFrame() |> Option.get
                       Expect.stringContains notice "Companion chars unavailable (glyphs.bin)" "packaging notice"
+
+                      match view.TakeDiscoveryWarningChange() with
+                      | Some(CompanionDiscoveryWarning.Show warning) ->
+                          Expect.stringContains warning "broken: " "the discovery warning stays separate"
+                      | other -> failtestf "Expected a discovery warning, got %A" other
+
                       Expect.isFalse (view.Poke(40, 12)) "no stale hit frame"
                       Expect.isFalse view.WakeupScheduled "unavailable Chars stops animation"
                       let! chars = renderAsync view interaction snapshot 80 24
@@ -1918,28 +2518,40 @@ let private cadenceTests =
               task {
                   use packs = new Packs()
                   use release = new ManualResetEventSlim(false)
+                  use releaseLatest = new ManualResetEventSlim(false)
                   use renderer = new CompanionRenderer()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                   let started =
                       TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                  let requests = ConcurrentQueue<int>()
+                  let latestStarted =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let requests = ConcurrentQueue<CompanionRenderRequest>()
                   let mutable invalidations = 0
 
                   use view =
                       new CompanionView(
                           Some packs.Directory,
                           (fun () -> Interlocked.Increment(&invalidations) |> ignore),
+                          getTimestamp = (fun () -> 0L),
                           renderFrame =
                               (fun request ->
-                                  requests.Enqueue request.Columns
+                                  requests.Enqueue request
 
                                   if requests.Count = 1 then
                                       started.SetResult()
 
                                       if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                                           failtest "render was not released"
+
+                                      raise (CompanionAtlasUnavailable "obsolete viewport")
+
+                                  latestStarted.SetResult()
+
+                                  if not (releaseLatest.Wait(TimeSpan.FromSeconds 5.)) then
+                                      failtest "latest render was not released"
 
                                   renderer.Render request)
                       )
@@ -1951,27 +2563,46 @@ let private cadenceTests =
                       view.RenderBackdrop(width, 24, interaction, ignore, palette)
 
                   try
-                      Expect.isNone (request 80) "cold render returns before PNG decoding"
+                      Expect.isNone
+                          (view.RenderBackdrop(80, 24, interaction, ignore, palette))
+                          "viewport is unpublished"
+
+                      expectPlaceholder 80 24 (request 80)
                       do! started.Task.WaitAsync lifetime.Token
-                      Expect.isNone (request 81) "pending viewport returns immediately"
-                      Expect.isNone (request 82) "latest viewport replaces pending work"
+                      expectPlaceholder 81 24 (request 81)
+                      expectPlaceholder 80 24 (request 80)
                       release.Set()
-                      do! view.WaitForRenderAsync().WaitAsync lifetime.Token
-                      Expect.equal (List.ofSeq requests) [ 80; 82 ] "only the newest pending viewport renders"
+                      do! latestStarted.Task.WaitAsync lifetime.Token
+
+                      let first, latest =
+                          match List.ofSeq requests with
+                          | [ first; latest ] -> first, latest
+                          | other -> failtestf "Expected only the first and newest renders, got %A" other
+
+                      Expect.equal latest first "the newest request is structurally equal to the obsolete request"
+                      Expect.isFalse (obj.ReferenceEquals(first, latest)) "the requests are distinct instances"
+                      let idle = view.WaitForRenderAsync()
+                      Expect.isFalse idle.IsCompleted "an obsolete failure cannot complete the latest request"
+                      Expect.isNone (view.BeforeFrame()) "obsolete failure never reaches frame feedback"
+                      releaseLatest.Set()
+                      do! idle.WaitAsync lifetime.Token
 
                       Expect.isSome
-                          (view.RenderBackdrop(82, 24, interaction, ignore, palette))
+                          (view.RenderBackdrop(80, 24, interaction, ignore, palette))
                           "ready frame is delivered"
 
+                      Expect.isTrue (view.Poke(40, 12)) "the latest frame supplies the hit map"
+                      Expect.isNone (view.BeforeFrame()) "obsolete viewport failure is discarded"
                       Expect.isGreaterThan (Volatile.Read(&invalidations)) 0 "worker invalidates the UI"
                   finally
                       release.Set()
+                      releaseLatest.Set()
 
                   do! (view :> IAsyncDisposable).DisposeAsync().AsTask()
                   let afterDispose = Volatile.Read(&invalidations)
 
                   Expect.isNone
-                      (view.RenderBackdrop(82, 24, interaction, ignore, palette))
+                      (view.RenderBackdrop(80, 24, interaction, ignore, palette))
                       "disposed view cannot enqueue work"
 
                   Expect.equal (Volatile.Read(&invalidations)) afterDispose "no callbacks after disposal"
@@ -2086,7 +2717,7 @@ let private cadenceTests =
 
                   try
                       view.PublishScenario(80, 24, interaction, state false)
-                      Expect.isNone (view.RenderBackdrop(80, 24, interaction, ignore, palette)) "cold frame is pending"
+                      expectPlaceholder 80 24 (view.RenderBackdrop(80, 24, interaction, ignore, palette))
                       do! started.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
                       let disposal = (view :> IAsyncDisposable).DisposeAsync().AsTask()
@@ -2145,6 +2776,7 @@ let private cadenceTests =
                                     dispatch = ignore
                                     terminalLink = None
                                     nextCompanionDisplay = fun display -> display.Next
+                                    nextCompanionCharacter = None
                                     renderAvatar = Some(fun _ _ _ -> backdrop |> Option.map (fun stage -> stage, None)) }
                                   snapshot
                               |> draw 84 24
@@ -2885,6 +3517,14 @@ let private hiddenInputTests =
                                    [])
                               "PMX reset only"
 
+                      Expect.equal
+                          (handle "\t")
+                          (if pmx then
+                               [ ClientAction.Avatar AvatarAction.CycleComposition ]
+                           else
+                               [])
+                          "PMX keeps Tab view"
+
                       if pmx then
                           let fallback =
                               TerminalClientView.render
@@ -2898,6 +3538,7 @@ let private hiddenInputTests =
 
                                     terminalLink = None
                                     nextCompanionDisplay = fun display -> display.Next
+                                    nextCompanionCharacter = None
                                     renderAvatar = None }
                                   hidden
 
@@ -2967,6 +3608,7 @@ let private hintTests =
 
                             terminalLink = None
                             nextCompanionDisplay = fun display -> display.Next
+                            nextCompanionCharacter = Some "claude"
                             renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None)) }
                           snapshot
 
@@ -2977,6 +3619,7 @@ let private hintTests =
                   Expect.stringContains text "m display" "shared display"
                   Expect.stringContains text "c color" "both stages show the color shortcut"
                   Expect.equal (text.Contains "[Tab view]") pmx "PMX composition only"
+                  Expect.equal (text.Contains "[Tab next]") (not pmx) "character selection belongs to 2D"
                   Expect.equal (text.Contains "[r reset]") pmx "PMX camera reset only"
 
                   let bounds =
@@ -3009,7 +3652,11 @@ let private hintTests =
                         yield "stage.color", ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor
                         if pmx then
                             yield "stage.view", ClientAction.Avatar AvatarAction.CycleComposition
-                            yield "stage.reset", ClientAction.Avatar AvatarAction.ResetCamera ] do
+                            yield "stage.reset", ClientAction.Avatar AvatarAction.ResetCamera
+                        else
+                            yield
+                                "stage.next",
+                                ClientAction.EditStagePreferences(StagePreferenceEdit.SetCompanionCharacter "claude") ] do
                       let node = UiLayout.tryFind (fun node -> node.Element.Key = key) tree |> Option.get
                       let hits = UiLayout.pathAt node.Bounds.X node.Bounds.Y tree |> Option.get
                       Expect.equal (List.last hits).Element.Key key "chip is the actual hit target"
@@ -3038,7 +3685,60 @@ let private hintTests =
                       actions.Clear()
                       bindings.TryFind(KeyChord.tryParse chord |> Option.get).Value()
                       Expect.sequenceEqual actions [ action ] "restore key"
-                      Expect.isFalse (act action snapshot).interaction.avatar.Value.uiHidden "restore leaves the stage" ]
+                      Expect.isFalse (act action snapshot).interaction.avatar.Value.uiHidden "restore leaves the stage"
+
+          testCase "2D Tab stays bound in fallback and after the last chip is clipped"
+          <| fun () ->
+              let idle = state false
+
+              let snapshot =
+                  { idle with
+                      interaction =
+                          { idle.interaction with
+                              avatar = Some { interaction with uiHidden = true } } }
+
+              let actions = ResizeArray<ClientAction>()
+
+              let next =
+                  ClientAction.EditStagePreferences(StagePreferenceEdit.SetCompanionCharacter "claude")
+
+              for width, backdrop, candidate, showNext in
+                  [ 80, false, Some "claude", true
+                    38, true, Some "claude", false
+                    80, true, None, false
+                    80, false, None, false ] do
+                  let element =
+                      TerminalClientView.render
+                          { columns = width
+                            lines = 24
+                            palette = palette
+                            terminalLink = None
+                            pulse = 0
+                            dispatch = actions.Add
+                            nextCompanionDisplay = _.Next
+                            nextCompanionCharacter = candidate
+                            renderAvatar =
+                              if backdrop then
+                                  Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
+                              else
+                                  None }
+                          snapshot
+
+                  let cells = draw width 24 element
+                  let text = String.concat "" [ for col in 0 .. width - 1 -> cells[col, 23].Text ]
+                  Expect.isTrue (text.Contains "[m display]" && text.Contains "[c color]") "earlier chips fit"
+                  Expect.equal (text.Contains "[Tab next]") showNext "next chip follows the shared controls"
+
+                  let decoder = InputDecoder()
+                  let bindings = elementBindings element
+                  actions.Clear()
+
+                  for event in decoder.Feed([| 0x09uy |].AsSpan()) do
+                      match event with
+                      | KeyInput press -> bindings.TryFind press |> Option.iter (fun run -> run ())
+                      | _ -> failtestf "Unexpected Tab event %A" event
+
+                  Expect.sequenceEqual actions (candidate |> Option.map (fun _ -> next) |> Option.toList) "Tab action" ]
 
 let private settingsTests =
     testList
@@ -3096,7 +3796,203 @@ let private settingsTests =
 let private journeys =
     testList
         "e2e"
-        [ testCaseTask "runtime joins remaining tasks when companion disposal faults"
+        [ testCaseTask "discovery warnings allow sleep and clear only their own progress after recovery"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+                  let broken = Path.Combine(packs.Directory, "broken")
+                  Directory.CreateDirectory broken |> ignore
+                  let terminal = TestPresentation(width = 84, height = 24)
+                  use peer = new ClientConnectionFixture()
+                  use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                  use reconnect = new SemaphoreSlim(0, 1)
+                  use changed = new SemaphoreSlim(0, 1)
+
+                  let owner =
+                      TerminalClientRuntime.ClientRun(
+                          terminal.Device,
+                          (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
+                          Some packs.Preferences,
+                          packs.Root,
+                          "main",
+                          peer.Connection,
+                          lifetime,
+                          reconnect,
+                          changed,
+                          (fun _ _ -> failtest "PMX is disabled")
+                      )
+
+                  owner.Start()
+                  owner.LoadPreferences()
+                  let ui = owner.CreateUi TerminalClientView.prepare
+
+                  let recovered =
+                      TaskCompletionSource<ClientFeedback>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  ui.FrameCompleted <-
+                      fun _ ->
+                          let snapshot = owner.State
+
+                          if List.contains "qwen" snapshot.companionPacks then
+                              recovered.TrySetResult snapshot.feedback |> ignore
+
+                  owner.Attach(ui, terminal.Attach)
+                  let running = owner.Run(ui, owner.Receive())
+
+                  let reload () =
+                      task {
+                          let! accepted =
+                              ui.PostAsync((fun () -> owner.Act ClientAction.ReloadSettings), lifetime.Token)
+
+                          Expect.isTrue accepted "client accepts the rescan"
+                      }
+
+                  let exercise () =
+                      task {
+                          do! terminal.WaitFor("broken:", lifetime.Token)
+                          let snapshot = owner.State
+                          let warning = snapshot.feedback.progress |> Option.get
+                          Expect.equal warning.severity NoticeSeverity.Attention "discovery is attention"
+                          Expect.isEmpty snapshot.feedback.conditions "discovery raises no condition"
+                          let input = AvatarDirectorBridge.observe 301000L 301. 0 301. 300. snapshot
+                          Expect.isFalse input.HasError "the director sees a healthy session"
+                          let output, _ = AvatarDirector.step input AvatarDirector.initial
+                          Expect.equal output.Pose PoseSlot.Doze "the warning does not prevent inactivity sleep"
+
+                          Directory.Delete broken
+                          do! reload ()
+
+                          do!
+                              waitFor "recovery clears discovery progress" (fun () ->
+                                  owner.State.feedback.progress.IsNone)
+
+                          Directory.CreateDirectory broken |> ignore
+                          do! reload ()
+
+                          do!
+                              waitFor "the warning is reported again" (fun () ->
+                                  owner.State.feedback.progress = Some warning)
+
+                          let! accepted =
+                              ui.PostAsync(
+                                  (fun () -> owner.Act(ClientAction.Progress "Other progress")),
+                                  lifetime.Token
+                              )
+
+                          Expect.isTrue accepted "client accepts independent progress"
+                          Directory.Delete broken
+                          packs.Add "qwen"
+                          do! reload ()
+                          let! feedback = recovered.Task.WaitAsync lifetime.Token
+                          Expect.equal feedback.transient (Some "Other progress") "recovery preserves newer progress"
+                      }
+
+                  let cleanup () =
+                      task {
+                          lifetime.Cancel()
+                          do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                      }
+
+                  do! Galatea.TestSupport.withAsyncCleanup exercise cleanup
+              }
+          testCaseTask "hidden stage can switch before the first frame and click to wrap once ready"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  packs.Add("claude", SKColors.MediumSeaGreen)
+                  ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
+                  let terminal = TestPresentation(width = 84, height = 24)
+                  use peer = new ClientConnectionFixture()
+                  use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                  use reconnect = new SemaphoreSlim(0, 1)
+                  use changed = new SemaphoreSlim(0, 1)
+                  use release = new ManualResetEventSlim(false)
+
+                  let started =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let atlas =
+                      lazy
+                          (started.SetResult()
+
+                           if not (release.Wait(TimeSpan.FromSeconds 10.)) then
+                               failtest "atlas was not released"
+
+                           CompanionEncoder.packagedAtlas.Value)
+
+                  let owner =
+                      TerminalClientRuntime.ClientRun(
+                          terminal.Device,
+                          (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
+                          Some packs.Preferences,
+                          packs.Root,
+                          "main",
+                          peer.Connection,
+                          lifetime,
+                          reconnect,
+                          changed,
+                          (fun _ _ -> failtest "PMX is disabled"),
+                          companionGlyphAtlas = atlas
+                      )
+
+                  owner.Start()
+                  owner.LoadPreferences()
+                  let ui = owner.CreateUi TerminalClientView.prepare
+                  owner.Attach(ui, terminal.Attach)
+                  let running = owner.Run(ui, owner.Receive())
+
+                  let waitForCharacter id =
+                      task {
+                          do! waitFor $"selected character %s{id}" (fun () -> owner.State.companionCharacter = Some id)
+
+                          Expect.equal
+                              (ClientPreferences.load packs.Preferences |> ok).companion.Mode
+                              (CompanionMode.Character id)
+                              "character selection persisted"
+                      }
+
+                  let waitForArtwork id color =
+                      waitFor $"ready artwork for %s{id}" (fun () ->
+                          terminal.Cell(42, 12)
+                          |> Option.exists (fun cell -> cell.Background = Nullable color))
+
+                  let exercise () =
+                      task {
+                          do! started.Task.WaitAsync lifetime.Token
+                          let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, lifetime.Token)
+                          terminal.Push "\u001bv"
+                          do! terminal.WaitFor("[Tab next]", lifetime.Token)
+                          do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, lifetime.Token)
+
+                          let cell = terminal.Cell(42, 12).Value
+                          let struct (struct (r, g, b), _) = TerminalTheme.stageColors palette
+                          Expect.equal cell.Text " " "cold companion stage has no art"
+                          Expect.equal cell.Background (Nullable(TestColor.FromRgb(r, g, b))) "cold stage uses RGB"
+                          terminal.Push "\t"
+                          do! waitForCharacter "claude"
+                          release.Set()
+
+                          do! waitForArtwork "claude" (TestColor.FromRgb(60uy, 179uy, 113uy))
+
+                          let! chip = terminal.WaitForBounds("stage.next", lifetime.Token)
+                          let x, y = chip.X + 1, chip.Y + 1
+                          terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                          do! waitForCharacter "deepseek"
+                          do! waitForArtwork "deepseek" (TestColor.FromRgb(255uy, 127uy, 80uy))
+                          Expect.isTrue owner.State.interaction.avatar.Value.uiHidden "switches preserve hidden UI"
+                      }
+
+                  let cleanup () =
+                      task {
+                          release.Set()
+                          lifetime.Cancel()
+                          do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                      }
+
+                  do! Galatea.TestSupport.withAsyncCleanup exercise cleanup
+              }
+          testCaseTask "runtime joins remaining tasks when companion disposal faults"
           <| fun () ->
               task {
                   use packs = new Packs()
@@ -3270,47 +4166,91 @@ let private journeys =
           <| fun () ->
               task {
                   use packs = new Packs()
+                  Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
 
                   ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
 
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                  use reconnect = new SemaphoreSlim(0, 1)
+                  use changed = new SemaphoreSlim(0, 1)
 
-                  let running =
-                      TerminalClient.runWithPreferences
-                          terminal.Device
-                          terminal.Attach
-                          (fun _ -> Ok())
-                          (Some packs.Preferences)
-                          packs.Root
-                          "main"
-                          peer.Connection
-                          lifetime.Token
+                  let owner =
+                      TerminalClientRuntime.ClientRun(
+                          terminal.Device,
+                          (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
+                          Some packs.Preferences,
+                          packs.Root,
+                          "main",
+                          peer.Connection,
+                          lifetime,
+                          reconnect,
+                          changed,
+                          (fun _ _ -> failtest "PMX is disabled")
+                      )
+
+                  owner.Start()
+                  owner.LoadPreferences()
+                  let ui = owner.CreateUi TerminalClientView.prepare
+                  owner.Attach(ui, terminal.Attach)
+                  let running = owner.Run(ui, owner.Receive())
 
                   let exercise () =
                       task {
+                          do! terminal.WaitFor("broken:", lifetime.Token)
                           let! _ = terminal.WaitForBounds(AvatarControl.Stage.key, lifetime.Token)
                           terminal.Push "\u001bv"
                           do! terminal.WaitFor("[m display]", lifetime.Token)
+
+                          do!
+                              waitFor "pickable character before deleting a pose" (fun () ->
+                                  terminal.Cell(42, 12)
+                                  |> Option.exists (fun cell ->
+                                      cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))))
+
                           File.Delete(Path.Combine(packs.Directory, "deepseek", "proud.png"))
                           terminal.Push "\u001b[<0;43;13M\u001b[<0;43;13m"
                           do! terminal.WaitFor("Companion disabled (deepseek):", lifetime.Token)
-                          let! restore = terminal.WaitForBounds("stage.restore", lifetime.Token)
+
+                          let failed = AvatarDirectorBridge.observe 0L 0. 0 0. 300. owner.State
+                          Expect.isTrue failed.HasError "the render failure reaches the director"
 
                           Expect.isFalse
                               (terminal.ScreenContains "Message Galatea")
                               "the asset failure keeps viewing mode"
 
-                          let x, y = restore.X + 1, restore.Y + 1
-                          terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
-                          do! terminal.WaitForNoBounds(AvatarControl.Stage.key, lifetime.Token)
                           let cell = terminal.Cell(42, 12) |> Option.get
 
                           Expect.notEqual
                               cell.Background
                               (Nullable(TestColor.FromRgb(255uy, 127uy, 80uy)))
                               "native canvas replaces cached companion"
+
+                          do! terminal.WaitFor("[Tab next]", lifetime.Token)
+                          terminal.Push "\t"
+
+                          do!
+                              waitFor "fallback Tab persists a healthy pack" (fun () ->
+                                  let preferences = ClientPreferences.load packs.Preferences |> ok
+                                  preferences.companion.Mode = CompanionMode.Character "claude")
+
+                          do!
+                              waitFor "healthy character replaces the fallback" (fun () ->
+                                  terminal.Cell(42, 12)
+                                  |> Option.exists (fun cell ->
+                                      cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))))
+
+                          let recovered = owner.State
+                          Expect.isEmpty recovered.feedback.conditions "Tab clears the previous render failure"
+                          let input = AvatarDirectorBridge.observe 0L 0. 0 0. 300. recovered
+                          Expect.isFalse input.HasError "the healthy character sees no error"
+
+                          do! terminal.WaitForNoBounds("stage.next", lifetime.Token)
+                          let! restore = terminal.WaitForBounds("stage.restore", lifetime.Token)
+                          let x, y = restore.X + 1, restore.Y + 1
+                          terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                          do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
                       }
 
                   let cleanup () =

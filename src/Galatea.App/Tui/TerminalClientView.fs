@@ -15,6 +15,7 @@ module internal TerminalClientView =
           dispatch: ClientAction -> unit
 
           nextCompanionDisplay: CellDisplay -> CellDisplay
+          nextCompanionCharacter: string option
           renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option }
 
     let private safe = CommandSuggestions.safe
@@ -313,7 +314,14 @@ module internal TerminalClientView =
         | StageDisplay.Companion mode -> StagePreferenceEdit.SetCompanionDisplay(inputs.nextCompanionDisplay mode)
         |> ClientAction.EditStagePreferences
 
-    let private avatarHint (inputs: FrameInputs) columns backdropAvailable stage (snapshot: ClientSnapshot) =
+    let private avatarHint
+        (inputs: FrameInputs)
+        columns
+        backdropAvailable
+        stage
+        nextCharacter
+        (snapshot: ClientSnapshot)
+        =
         let avatar action = ClientAction.Avatar action
 
         let restore =
@@ -322,6 +330,9 @@ module internal TerminalClientView =
 
         let control key label action =
             clickChip inputs.palette.Muted ("stage." + key) label (fun () -> inputs.dispatch action)
+
+        let pad chip =
+            chip |> Ui.pad 1 0 0 0 |> Ui.fixedWidth (UiMeasure.width chip + 1)
 
         let preferenceError =
             snapshot.feedback.conditions.TryFind(
@@ -361,21 +372,29 @@ module internal TerminalClientView =
                   control "view" "Tab view" (avatar AvatarAction.CycleComposition)
                   control "reset" "r reset" (avatar AvatarAction.ResetCamera)
               | StageDisplay.Companion _ -> () ]
+            |> List.map pad
 
-        let restoreWidth = UiMeasure.width restore
+        let available = columns - UiMeasure.width restore
 
         let noticeWidth =
-            if preferenceError.IsSome || not backdropAvailable then
-                min 18 (max 0 (columns - restoreWidth))
-            else
-                0
+            let minimum = min 18 (max 0 available)
+
+            match preferenceError, nextCharacter with
+            | Some(message, _), Some _ ->
+                let remaining = available - List.sumBy UiMeasure.width controls
+                max minimum (min remaining (TextWidth.measure (" · " + message)))
+            | Some _, _ -> minimum
+            | None, _ when not backdropAvailable -> minimum
+            | None, _ -> 0
+
+        let controls =
+            [ yield! controls
+              for action in Option.toList nextCharacter do
+                  control "next" ClientKeys.companionNextHint action |> pad ]
 
         Ui.horizontal
             [ yield restore
-              yield!
-                  controls
-                  |> List.map (fun chip -> chip |> Ui.pad 1 0 0 0 |> Ui.fixedWidth (UiMeasure.width chip + 1))
-                  |> fitRow (columns - restoreWidth - noticeWidth)
+              yield! fitRow (available - noticeWidth) controls
               for message, color in Option.toList notice do
                   yield
                       Ui.spans Ellipsis [ [ Ui.span (" · " + message) (TerminalTheme.foreground color) ] ]
@@ -674,6 +693,13 @@ module internal TerminalClientView =
         let element =
             match snapshot.interaction.avatar with
             | Some { uiHidden = true; display = stage } ->
+                let nextCharacter =
+                    match stage with
+                    | StageDisplay.Companion _ ->
+                        inputs.nextCompanionCharacter
+                        |> Option.map (StagePreferenceEdit.SetCompanionCharacter >> ClientAction.EditStagePreferences)
+                    | StageDisplay.Pmx _ -> None
+
                 Ui.layers
                     [ match backdrop with
                       | Some(character, _) -> yield character
@@ -686,7 +712,7 @@ module internal TerminalClientView =
                               |> Ui.fill
                               |> Ui.backdrop
                       yield
-                          avatarHint inputs columns backdrop.IsSome stage snapshot
+                          avatarHint inputs columns backdrop.IsSome stage nextCharacter snapshot
                           |> Ui.fixedWidth columns
                           |> Ui.frostedScrim inputs.palette.Scrim 0.72
                           |> Ui.placed 0 (lines - 1)
@@ -694,6 +720,10 @@ module internal TerminalClientView =
                 |> Ui.bind (fun bindings ->
                     bindAction bindings KeyActionId.ToggleUiOverlay toggleUi
                     bindAction bindings KeyActionId.PanelDismiss escape
+
+                    nextCharacter
+                    |> Option.iter (fun action ->
+                        TerminalKeys.bindPress bindings (KeyPress.Of Key.Tab) (fun () -> dispatch action))
 
                     if backdrop.IsNone then
                         let reset =

@@ -89,6 +89,7 @@ let private frame width height dispatch state =
 
               terminalLink = None
               nextCompanionDisplay = fun display -> display.Next
+              nextCompanionCharacter = None
               renderAvatar = None }
             state
 

@@ -439,6 +439,61 @@ let private unitTests =
 
               Expect.stringContains (settingsFooter None (filter "no matching setting" state)) subpage "empty list hint"
 
+          testCase "Config suggests lower bandwidth on remote Companion character and display rows"
+          <| fun () ->
+              let initial = configurationTab None
+
+              let select label avatar mode =
+                  let snapshot =
+                      { initial with
+                          preferences =
+                              { initial.preferences with
+                                  avatar = avatar
+                                  companion =
+                                      { initial.preferences.companion with
+                                          Mode = mode } } }
+
+                  let mutable selected = snapshot
+
+                  let spec =
+                      renderedList snapshot (fun action -> selected <- act action selected |> fst)
+
+                  spec.Items
+                  |> List.findIndex (fun row -> row.StartsWith(label + " ", StringComparison.Ordinal))
+                  |> spec.OnFocus
+
+                  selected
+
+              let choice = "↑↓ move · ←→/Enter change · / filter"
+              let ssh = Some "over SSH/Mosh"
+              let mux = Some "in tmux/screen"
+
+              for label in [ "Companion"; "Companion display" ] do
+                  let selected = select label None CompanionMode.Auto
+
+                  Expect.stringContains
+                      (settingsFooter ssh selected)
+                      "Use braille/mono over SSH/Mosh to save bandwidth, or ssh -C for SSH."
+                      "SSH and Mosh use the remote hint"
+
+                  Expect.stringContains
+                      (settingsFooter mux selected)
+                      "Use braille/mono in tmux/screen to save bandwidth."
+                      "multiplexers use the corresponding hint"
+
+                  Expect.stringContains (settingsFooter None selected) choice "local terminals keep controls"
+
+              Expect.stringContains
+                  (select "Companion" None CompanionMode.Off |> settingsFooter ssh)
+                  choice
+                  "Off keeps the normal choice hint"
+
+              Expect.stringContains
+                  (select "Companion" initial.preferences.avatar CompanionMode.Auto
+                   |> settingsFooter ssh)
+                  "↑↓ move · Read only · / filter"
+                  "a PMX model keeps the read-only hint"
+
           testCase "Config puts Companion color immediately after display"
           <| fun () ->
               let initial = configurationTab None
@@ -465,6 +520,39 @@ let private unitTests =
                   Expect.equal (spec.Items[display].Substring displayColumn) "‹ pixel ›" "display label"
                   Expect.stringStarts spec.Items[colorIndex] "Companion color  " "row order"
                   Expect.equal (spec.Items[colorIndex].Substring colorColumn) $"‹ %s{color.Key} ›" "color label"
+
+          testCase "Config rediscovers companion packs only after a saved mode change"
+          <| fun () ->
+              let initial = configurationTab None
+
+              let config =
+                  { initial with
+                      preferences = ClientPreferences.defaults
+                      companionPacks = [ "deepseek" ] }
+
+              let current = config.preferences.companion
+
+              for field, expected, expectedEffects in
+                  [ CompanionSettingField.Character,
+                    { current with
+                        Mode = CompanionMode.Character "deepseek" },
+                    [ ClientEffect.ReloadCompanionPacks ]
+                    CompanionSettingField.Display,
+                    { current with
+                        Display = CellDisplay.Pixel },
+                    []
+                    CompanionSettingField.Color, { current with Color = StageColor.Mono }, []
+                    CompanionSettingField.Emotes, { current with Emotes = false }, [] ] do
+                  match act (ClientAction.StepSetting(PanelField.Companion field, 1)) config with
+                  | pending, [ ClientEffect.SavePreferences(operation, requested) ] ->
+                      Expect.equal requested.companion expected $"%A{field} requests the new option"
+
+                      let saved, effects =
+                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) pending
+
+                      Expect.equal saved.preferences.companion expected $"%A{field} commits the new option"
+                      Expect.equal effects expectedEffects $"%A{field} follow-up effects"
+                  | _, effects -> failtestf "Expected one save, got %A" effects
 
           testCase "Config shows Companion as inactive while a PMX model is set and restores its choices after Clear"
           <| fun () ->
@@ -685,6 +773,85 @@ let private unitTests =
               let blocked, effects = edit color pending
               Expect.isEmpty effects "shortcut waits for Config"
               Expect.equal blocked.preferencesPending visibleConfig.preferencesPending "Config retains the save"
+
+          testCase "hidden companion character edits persist only on successful save"
+          <| fun () ->
+              let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
+
+              let visible =
+                  { initial with
+                      companionCharacter = Some "deepseek" }
+                  |> act (ClientAction.EnableCompanion initial.preferences.companion)
+                  |> fst
+
+              let hidden = act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) visible |> fst
+
+              let edit id =
+                  act (ClientAction.EditStagePreferences(StagePreferenceEdit.SetCompanionCharacter id))
+
+              let start id snapshot =
+                  match edit id snapshot with
+                  | pending, [ ClientEffect.SavePreferences(operation, preferences) ] -> pending, operation, preferences
+                  | _, effects -> failtestf "Expected one character save, got %A" effects
+
+              for id in [ ""; "../claude"; "a b"; "auto"; "AUTO"; "off"; "Off" ] do
+                  let updated, effects = edit id hidden
+                  Expect.isEmpty effects "invalid or reserved ID cannot save"
+                  Expect.isNone updated.preferencesPending "invalid ID never enters pending state"
+
+              let _, effects = edit "claude" visible
+              Expect.isEmpty effects "visible UI cannot use the stage shortcut"
+
+              let saving, operation, requested = start "claude" hidden
+              Expect.equal saving.preferences hidden.preferences "the stage waits for disk"
+              Expect.equal saving.preferencesPending.Value.origin PreferenceSaveOrigin.Stage "stage save"
+              Expect.equal requested.companion.Mode (CompanionMode.Character "claude") "save the selected character"
+
+              let blocked, effects = edit "deepseek" saving
+              Expect.isEmpty effects "repeat key is ignored during save"
+              Expect.equal blocked.preferencesPending saving.preferencesPending "first save remains pending"
+
+              let failed, effects =
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Error "disk full")) blocked
+
+              Expect.isEmpty effects "failed save has no side effects"
+              Expect.isNone failed.preferencesPending "failure releases admission"
+              Expect.equal failed.preferences hidden.preferences "failed save preserves preferences"
+              Expect.equal failed.notice (Some "disk full") "save failure is visible in the hint"
+
+              let retrying, retry, requested = start "claude" failed
+
+              temporary (fun root ->
+                  let path = Path.Combine(root, "tui.json")
+                  let result = ClientPreferences.save path requested
+                  result |> ok
+                  Expect.equal (ClientPreferences.load path |> ok) requested "new selection round trips"
+
+                  let saved, effects =
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(retry, result)) retrying
+
+                  Expect.isEmpty effects "shortcut saves without catalog discovery"
+                  Expect.isNone saved.preferencesPending "success releases admission"
+                  Expect.equal saved.preferences requested "success commits the selected character"
+
+                  Expect.equal
+                      saved.interaction.avatar
+                      hidden.interaction.avatar
+                      "stage controls and visibility persist"
+
+                  Expect.equal
+                      saved.companionCharacter
+                      hidden.companionCharacter
+                      "runtime still owns resolved character"
+
+                  let resolved, _ =
+                      ClientTransition.update 0L (ClientEvent.CompanionResolved(Some "claude")) saved
+
+                  Expect.equal resolved.companionCharacter (Some "claude") "runtime resolution updates the character"
+
+                  let unchanged, effects = edit "claude" resolved
+                  Expect.isEmpty effects "same character is ignored"
+                  Expect.isNone unchanged.preferencesPending "same character never enters pending state")
 
 
           testCase "Config filters all visible scopes and hides fields that do not apply"

@@ -52,6 +52,7 @@ Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`
 | `Alt+V` | Hide or show the UI over an active avatar |
 | `m` / `M` | Cycle and save the avatar display while the UI is hidden. Both stages cycle through `chars`, `pixel`, and `braille`. PMX adds a preferred image protocol when available or explicitly selected. |
 | `c` / `C` | Toggle and save `color` or `mono` on either hidden stage. The hint bar shows save errors. |
+| `Tab` (UI hidden) | Cycle PMX camera framing or save the next healthy 2D companion pack |
 | `Esc` | Dismiss menus, cancel inline edits, clear filters, dismiss `/` completion, interrupt running work, leave idle Shell mode, or (double-press when empty and idle) rewind/edit a prior prompt |
 | `Ctrl+C` | Inside menus, match `Esc` filter/edit/back behavior; in the composer, interrupt running work, clear draft text (undoable) and pending images, or exit an empty eligible composer |
 | `Ctrl+D` | Exit from an empty focused chat composer (asking if work is running); otherwise delete forward |
@@ -98,7 +99,7 @@ Refused and unconfirmed messages retain their pending images for recovery alongs
 
 ### Avatar overlay
 
-The [avatar](avatar.md#interaction) fills supported viewports behind the UI. Drag or scroll on the empty landing screen to move the PMX camera. Enter viewing mode with `Alt+V` or **Alt+V Hide UI**. Press `Esc` or `Alt+V`, or click **Esc show UI**, to return to the same draft and controls. The hidden stage consumes composer and palette input. Display, color, and PMX framing have individual controls along the bottom.
+The [avatar](avatar.md#interaction) fills supported viewports behind the UI. Drag or scroll on the empty landing screen to move the PMX camera. Enter viewing mode with `Alt+V` or **Alt+V Hide UI**. Press `Esc` or `Alt+V`, or click **Esc show UI**, to return to the same draft and controls. The hidden stage consumes composer and palette input. Display, color, 2D character switching, and PMX framing have individual controls along the bottom.
 
 ### Layout and status bars
 
@@ -141,7 +142,7 @@ See [Channels in the client protocol](client.md#channels) for mention routing, r
 
 ### Configuration and profile forms
 
-Config marks choices as `‹ value ›`. Use `Left` or `Right` to cycle them, or `Enter` to advance. Rows marked with a trailing `›` open a subpage with `Enter`. The footer shows the selected row's action or marks it read-only. **Avatar color** follows **Avatar display** when a PMX model is configured. For image-based **Avatar display** choices over SSH/Mosh or in tmux/screen, it shows the transport warning.
+Config marks choices as `‹ value ›`. Use `Left` or `Right` to cycle them, or `Enter` to advance. Rows marked with a trailing `›` open a subpage with `Enter`. The footer shows the selected row's action or marks it read-only. **Avatar color** follows **Avatar display** when a PMX model is configured. For image-based **Avatar display** choices over SSH/Mosh or in tmux/screen, it shows the transport warning. For active 2D **Companion** and **Companion display** choices over SSH/Mosh or in tmux/screen, it suggests lower-bandwidth options.
 
 Config collection rows open forms for providers, default model, classifier model, permissions, shell environment, MCP mounts, and lifecycle hooks. Provider renames update both model sections in the same save, model forms configure context/output limits and **Clear model**, and permission rules and environment allowlists take one entry per line. MCP forms show fields for the selected transport and authentication and trigger live reload on save (if activation fails, a pending banner stays visible so you can review the notice and retry with `/reload`). Hook entries run in display order and can be reordered within each group; stop hooks configure a command and timeout.
 

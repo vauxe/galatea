@@ -643,6 +643,7 @@ let tests =
 
                               terminalLink = None
                               nextCompanionDisplay = fun display -> display.Next
+                              nextCompanionCharacter = None
                               renderAvatar = None }
 
                         let presentation = TestPresentation(100, 24)

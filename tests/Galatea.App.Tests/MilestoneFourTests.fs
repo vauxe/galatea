@@ -52,6 +52,7 @@ let private render width height dispatch state =
 
           terminalLink = None
           nextCompanionDisplay = fun display -> display.Next
+          nextCompanionCharacter = None
           renderAvatar =
             state.interaction.avatar
             |> Option.map (fun _ -> fun _ _ _ -> Some(Ui.empty |> Ui.fill, None)) }

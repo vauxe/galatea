@@ -534,6 +534,7 @@ let private unitTests =
 
                         terminalLink = None
                         nextCompanionDisplay = fun display -> display.Next
+                        nextCompanionCharacter = None
                         renderAvatar = None }
 
                   let render () =
@@ -613,6 +614,7 @@ let private unitTests =
 
                         terminalLink = None
                         nextCompanionDisplay = fun display -> display.Next
+                        nextCompanionCharacter = None
                         renderAvatar = None }
 
                   let render () =
@@ -2565,6 +2567,7 @@ let private permissionFocusJourney =
 
                             terminalLink = None
                             nextCompanionDisplay = fun display -> display.Next
+                            nextCompanionCharacter = None
                             renderAvatar = None }
 
                       let app, running =
@@ -2628,6 +2631,7 @@ let private noticeJourney =
 
                         terminalLink = None
                         nextCompanionDisplay = fun display -> display.Next
+                        nextCompanionCharacter = None
                         renderAvatar = None }
 
                   let app, running =

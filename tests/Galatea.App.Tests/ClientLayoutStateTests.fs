@@ -134,6 +134,7 @@ let tests =
 
                               terminalLink = None
                               nextCompanionDisplay = fun display -> display.Next
+                              nextCompanionCharacter = None
                               renderAvatar =
                                 Some(fun columns rows _ ->
                                     Some(
@@ -247,6 +248,7 @@ let tests =
 
                               terminalLink = None
                               nextCompanionDisplay = fun display -> display.Next
+                              nextCompanionCharacter = None
                               renderAvatar =
                                 Some(fun _ _ _ ->
                                     Some(

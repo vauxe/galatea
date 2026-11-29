@@ -272,6 +272,8 @@ module internal TerminalClientRuntime =
                 ?glyphAtlas = companionGlyphAtlas
             )
 
+        let mutable companionDiscoveryProgress: ClientProgress option = None
+
         let framePalette () =
             let struct (columns, lines) = device.Size
 
@@ -1128,6 +1130,13 @@ module internal TerminalClientRuntime =
                 |> List.map (fun mode -> mode, companion.NextDisplay mode)
                 |> Map.ofList
 
+            let nextCompanionCharacter =
+                match state.preferences.avatar, state.interaction.avatar with
+                | None,
+                  Some { uiHidden = true
+                         display = StageDisplay.Companion _ } -> companion.NextCharacter state
+                | _ -> None
+
             let inputs: TerminalClientView.FrameInputs =
                 { columns = columns
                   lines = lines
@@ -1141,6 +1150,7 @@ module internal TerminalClientRuntime =
                   dispatch = act
 
                   nextCompanionDisplay = fun mode -> companionDisplays[mode]
+                  nextCompanionCharacter = nextCompanionCharacter
                   renderAvatar = renderAvatar }
 
             let prepared = render inputs state
@@ -1232,7 +1242,23 @@ module internal TerminalClientRuntime =
                         clearAvatar ()
                         act (ClientAction.DisableAvatar problem))
 
-                    companion.BeforeFrame() |> Option.iter (ClientAction.Notice >> act)
+                    companion.BeforeFrame() |> Option.iter (ClientAction.AvatarNotice >> act)
+
+                    match companion.TakeDiscoveryWarningChange() with
+                    | Some(CompanionDiscoveryWarning.Show warning) ->
+                        let feedback = ClientFeedback.attention warning state.feedback
+                        companionDiscoveryProgress <- feedback.progress
+                        state <- { state with feedback = feedback }
+                    | Some CompanionDiscoveryWarning.Clear ->
+                        match companionDiscoveryProgress, state.feedback.progress with
+                        | Some previous, Some current when obj.ReferenceEquals(previous, current) ->
+                            state <-
+                                { state with
+                                    feedback = { state.feedback with progress = None } }
+                        | _ -> ()
+
+                        companionDiscoveryProgress <- None
+                    | None -> ()
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets

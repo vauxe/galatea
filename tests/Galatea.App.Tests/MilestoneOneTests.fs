@@ -93,6 +93,7 @@ let private renderWith dispatch width height avatar (state: ClientSnapshot) =
 
               terminalLink = None
               nextCompanionDisplay = fun display -> display.Next
+              nextCompanionCharacter = None
               renderAvatar =
                 if avatar then
                     Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))

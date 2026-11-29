@@ -222,25 +222,55 @@ module AvatarDirector =
           ChunkAt = Double.NegativeInfinity
           LastNowSeconds = 0. }
 
+    let private blinkPeriod = 4.2
+    let private doubleBlinkEvery = 4L
+    let private lipSilenceSeconds = 0.35
+
+    let private blinkArc start =
+        let halfClosed = 0.05
+        let closed = 0.11
+
+        [ start, BlinkPhase.HalfClosed
+          start + halfClosed, BlinkPhase.Closed
+          start + (halfClosed + closed), BlinkPhase.HalfClosed
+          start + (halfClosed + closed + halfClosed), BlinkPhase.Open ]
+
+    let private singleBlink = blinkArc 3.8
+    let private doubleBlink = blinkArc 0.25 @ singleBlink
+
+    let private blinkCycle now =
+        int64 (floor (max 0. now / blinkPeriod))
+
+    let private blinkChanges cycle =
+        if cycle % doubleBlinkEvery = doubleBlinkEvery - 1L then
+            doubleBlink
+        else
+            singleBlink
+
     let private blinkAt now =
-        let cycle = int64 (floor (max 0. now / 4.2))
-        let phase = max 0. now % 4.2
+        let cycle = blinkCycle now
+        let started = float cycle * blinkPeriod
 
-        let arc elapsed =
-            if elapsed >= 0. && elapsed < 0.05 then
-                BlinkPhase.HalfClosed
-            elif elapsed >= 0.05 && elapsed < 0.16 then
-                BlinkPhase.Closed
-            elif elapsed >= 0.16 && elapsed < 0.21 then
-                BlinkPhase.HalfClosed
-            else
-                BlinkPhase.Open
+        blinkChanges cycle
+        |> List.tryFindBack (fun (offset, _) -> started + offset <= now)
+        |> Option.map snd
+        |> Option.defaultValue BlinkPhase.Open
 
-        let primary = arc (phase - 3.8)
+    let nextBlinkWakeup (now: float) (output: DirectorOutput) : float option =
+        if output.Pose = PoseSlot.Doze || output.DeepConcentration then
+            None
+        else
+            let cycle = blinkCycle now
 
-        if primary <> BlinkPhase.Open then primary
-        elif cycle % 4L = 3L then arc (phase - 0.25)
-        else BlinkPhase.Open
+            let nextChange cycle =
+                let started = float cycle * blinkPeriod
+
+                blinkChanges cycle
+                |> List.tryPick (fun (offset, _) ->
+                    let deadline = started + offset
+                    if deadline > now then Some deadline else None)
+
+            nextChange cycle |> Option.orElseWith (fun () -> nextChange (cycle + 1L))
 
     let private fatigue pressure =
         if pressure <= 0.55f then
@@ -450,7 +480,7 @@ module AvatarDirector =
         let speaking = selectedStreaming
 
         let lip =
-            if not speaking || now - chunkAt >= 0.35 then
+            if not speaking || now - chunkAt >= lipSilenceSeconds then
                 LipStep.Closed
             else
                 [| LipStep.Closed; LipStep.Small; LipStep.Wide; LipStep.HappyOpen |][lipIndex]
@@ -546,6 +576,9 @@ module AvatarDirector =
           ChunkAt = chunkAt
           LastNowSeconds = now }
 
+    let internal isLipSilent now (state: DirectorState) =
+        now - state.ChunkAt >= lipSilenceSeconds
+
     let nextWakeup (input: DirectorInput) (state: DirectorState) =
         [ for _, _, since in Option.toList state.Pending do
               yield since + 0.6
@@ -555,7 +588,7 @@ module AvatarDirector =
               yield since + 8.
               yield since + 20.001
           if state.Streaming then
-              yield state.ChunkAt + 0.35
+              yield state.ChunkAt + lipSilenceSeconds
           for age in Option.toList input.CacheAgeSeconds do
               yield input.NowSeconds + (input.CacheWarnSeconds - age)
               yield input.NowSeconds + (input.InactivitySleepSeconds - age)

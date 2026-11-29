@@ -105,6 +105,7 @@ module ClientKeys =
 
     let avatarDisplayHint = "m display"
     let stageColorHint = "c color"
+    let companionNextHint = "Tab next"
 
     let composerPresses =
         actions

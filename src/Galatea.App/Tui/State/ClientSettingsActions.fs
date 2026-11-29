@@ -147,6 +147,16 @@ module internal ClientSettingsActions =
                 save
                     { preferences with
                         companion = { companion with Display = display } }
+            | StageDisplay.Companion _, None, StagePreferenceEdit.SetCompanionCharacter id when
+                companion.Mode <> CompanionMode.Off
+                && CompanionValidation.validId id
+                && companion.Mode <> CompanionMode.Character id
+                ->
+                save
+                    { preferences with
+                        companion =
+                            { companion with
+                                Mode = CompanionMode.Character id } }
             | StageDisplay.Companion _, None, StagePreferenceEdit.ToggleColor when companion.Mode <> CompanionMode.Off ->
                 save
                     { preferences with
@@ -249,7 +259,7 @@ module internal ClientSettingsActions =
                             { next.interaction with
                                 avatar = display } }
                     |> resolveOperation ClientOperation.Preferences
-                    |> (if avatarEdit then
+                    |> (if avatarEdit || companionEdit then
                             resolveOperation ClientOperation.Avatar
                         else
                             id)
@@ -260,7 +270,7 @@ module internal ClientSettingsActions =
                       ClientEffect.ApplyAvatar saved.avatar
                   if not configSave && avatarEdit then
                       yield! saved.avatar |> Option.map ClientEffect.RefreshAvatarOptions |> Option.toList
-                  if configSave && companionEdit then
+                  if configSave && saved.companion.Mode <> state.preferences.companion.Mode then
                       ClientEffect.ReloadCompanionPacks ]
         | _ -> state, []
 

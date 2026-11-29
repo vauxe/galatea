@@ -97,7 +97,7 @@ module ClientTransition =
 
         let (|HiddenInput|_|) =
             function
-            | ClientEvent.Act(ClientAction.Avatar _ | ClientAction.PanAvatar _ | ClientAction.EditStagePreferences _ | ClientAction.EnableAvatar _ | ClientAction.DisableAvatar _ | ClientAction.EnableCompanion _ | ClientAction.ClearStage | ClientAction.RetryFrameCopy | ClientAction.Notice _ | ClientAction.Progress _ | ClientAction.SetExiting _ | ClientAction.RefreshGitBranch | ClientAction.RefreshSelectedSessionMetadata) ->
+            | ClientEvent.Act(ClientAction.Avatar _ | ClientAction.PanAvatar _ | ClientAction.EditStagePreferences _ | ClientAction.EnableAvatar _ | ClientAction.DisableAvatar _ | ClientAction.AvatarNotice _ | ClientAction.EnableCompanion _ | ClientAction.ClearStage | ClientAction.RetryFrameCopy | ClientAction.Notice _ | ClientAction.Progress _ | ClientAction.SetExiting _ | ClientAction.RefreshGitBranch | ClientAction.RefreshSelectedSessionMetadata) ->
                 None
             | ClientEvent.Act _ when hidden -> Some()
             | _ -> None
@@ -442,7 +442,8 @@ module ClientTransition =
                             avatar =
                                 Some
                                     { AvatarInteraction.createCompanion options with
-                                        uiHidden = hidden } } },
+                                        uiHidden = hidden } } }
+                |> resolveOperation ClientOperation.Avatar,
                 [])
         | ClientEvent.Act(ClientAction.EnableAvatar options) ->
             finish (fun state ->
@@ -456,6 +457,11 @@ module ClientTransition =
                 |> resolveOperation ClientOperation.Avatar,
                 [])
         | ClientEvent.Act(ClientAction.DisableAvatar problem) -> finish (actDisableAvatar problem)
+        | ClientEvent.Act(ClientAction.AvatarNotice text) ->
+            finish (fun state ->
+                { state with
+                    feedback = localFeedback ClientOperation.Avatar text state },
+                [])
         | ClientEvent.Act(ClientAction.EditStagePreferences edit) -> finish (actEditStagePreferences edit)
         | ClientEvent.Act(ClientAction.Avatar action) ->
             finish (fun state ->

@@ -543,6 +543,8 @@ type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
     member _.NextWakeup(input) =
         AvatarDirector.nextWakeup input director
 
+    member _.IsLipSilent(now) = AvatarDirector.isLipSilent now director
+
     member _.Publish(timestamp, snapshot: ClientSnapshot, onActivity) =
         let now = clock.Snapshot.At timestamp
         let nextIdentity = snapshot.active, snapshot.director.session

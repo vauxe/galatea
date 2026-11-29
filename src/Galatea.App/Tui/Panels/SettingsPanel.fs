@@ -568,6 +568,13 @@ module internal SettingsPanel =
                   Some link,
                   Some { Display = AvatarDisplay.Kitty | AvatarDisplay.Sixel } ->
                     $"Use chars %s{link}. Images may lag or fail to appear."
+                | Some { field = PanelField.Companion(CompanionSettingField.Character | CompanionSettingField.Display) },
+                  Some link,
+                  None when frame.state.preferences.companion.Mode <> Galatea.Avatar.CompanionMode.Off ->
+                    if link = "over SSH/Mosh" then
+                        $"Use braille/mono %s{link} to save bandwidth, or ssh -C for SSH."
+                    else
+                        $"Use braille/mono %s{link} to save bandwidth."
                 | Some { mode = RowMode.Choice _ }, _, _ -> "↑↓ move · ←→/Enter change · / filter · Esc close"
                 | Some { mode = RowMode.ReadOnly }, _, _ -> "↑↓ move · Read only · / filter · Esc close"
                 | _ -> "↑↓ move · Enter open · / filter · Esc close"

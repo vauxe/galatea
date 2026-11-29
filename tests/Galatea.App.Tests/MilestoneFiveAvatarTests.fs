@@ -454,6 +454,57 @@ let private directorTests =
                     13.02, BlinkPhase.HalfClosed
                     4.5, BlinkPhase.Open ] do
                   Expect.equal (first { input with NowSeconds = time }).Blink phase "physical blink arc"
+          testCase "blink wakeups follow phase changes across single and double blink cycles"
+          <| fun () ->
+              let atTime time = first { input with NowSeconds = time }
+
+              for start, transitions in
+                  [ 0.,
+                    [ 3.8, BlinkPhase.HalfClosed
+                      3.85, BlinkPhase.Closed
+                      3.96, BlinkPhase.HalfClosed
+                      4.01, BlinkPhase.Open
+                      8., BlinkPhase.HalfClosed ]
+                    12.59,
+                    [ 12.85, BlinkPhase.HalfClosed
+                      12.90, BlinkPhase.Closed
+                      13.01, BlinkPhase.HalfClosed
+                      13.06, BlinkPhase.Open
+                      16.40, BlinkPhase.HalfClosed
+                      16.45, BlinkPhase.Closed
+                      16.56, BlinkPhase.HalfClosed
+                      16.61, BlinkPhase.Open
+                      20.60, BlinkPhase.HalfClosed ] ] do
+                  let mutable now = start
+
+                  for expectedTime, phase in transitions do
+                      let deadline = AvatarDirector.nextBlinkWakeup now (atTime now) |> Option.get
+                      Expect.floatClose Accuracy.veryHigh deadline expectedTime "scheduled phase boundary"
+                      Expect.notEqual (atTime (deadline - 0.002)).Blink phase "previous phase before the deadline"
+                      Expect.equal (atTime deadline).Blink phase "new phase at the deadline"
+                      now <- deadline
+
+              for now, expected in [ 3.7995, 3.8; 4.0095, 4.01 ] do
+                  let deadline = AvatarDirector.nextBlinkWakeup now (atTime now) |> Option.get
+                  Expect.floatClose Accuracy.veryHigh deadline expected "wake at the next boundary within 1 ms"
+
+              Expect.equal (atTime 4.0095).Blink BlinkPhase.HalfClosed "the eyes are still partly closed"
+          testCase "dozing and deep concentration have no blink wakeups"
+          <| fun () ->
+              let dozing =
+                  first
+                      { input with
+                          NowSeconds = 301.
+                          InactivitySeconds = 301. }
+
+              Expect.equal dozing.Pose PoseSlot.Doze "the director is asleep"
+              Expect.isNone (AvatarDirector.nextBlinkWakeup 301. dozing) "asleep"
+
+              let thinking = { input with IsThinking = true }
+              let _, state = AvatarDirector.step thinking AvatarDirector.initial
+              let deep, _ = at 8. thinking state
+              Expect.isTrue deep.DeepConcentration "the director is in deep concentration"
+              Expect.isNone (AvatarDirector.nextBlinkWakeup 8. deep) "deep concentration"
           testCase "lip sync only advances on chunks and rests after 350 ms"
           <| fun () ->
               let stream = { input with IsStreaming = true }
@@ -678,6 +729,39 @@ let private packTests =
                   CompanionPack.load link |> refused
               finally
                   Directory.Delete link
+          testCase "reserved mode names are refused as pack and release IDs"
+          <| fun () ->
+              for id in [ "auto"; "off"; "AUTO"; "Off" ] do
+                  use fixture = new PackFixture()
+
+                  fixture.Manifest(
+                      manifest.Replace("\"id\":\"deepseek\"", $"\"id\":\"%s{id}\"", StringComparison.Ordinal)
+                  )
+
+                  let root = Path.Combine(fixture.Root, "catalog")
+                  let candidate = Path.Combine(root, "candidate")
+                  Directory.CreateDirectory candidate |> ignore
+
+                  for file in Directory.GetFiles fixture.Root do
+                      File.Copy(file, Path.Combine(candidate, Path.GetFileName file |> nonNull))
+
+                  Expect.equal (CompanionPack.load candidate) (Error "Invalid companion ID.") id
+
+                  Expect.equal
+                      (CompanionCatalog.discover root)
+                      ([], [ "candidate: Invalid companion ID." ])
+                      $"discovery rejects %s{id}"
+
+                  let bytes = packZip fixture ""
+                  let spec = { release bytes with Id = id }
+                  let installed = Path.Combine(fixture.Root, "installed")
+
+                  Expect.equal
+                      (CompanionPackInstaller.installZipBytes installed spec bytes)
+                      (Error "Invalid release character ID.")
+                      $"installation rejects %s{id}"
+
+                  Expect.isFalse (Directory.Exists installed) "rejection precedes staging"
           testCase "catalog discovers sorted valid packs reports broken packs and matches models"
           <| fun () ->
               use fixture = new PackFixture()

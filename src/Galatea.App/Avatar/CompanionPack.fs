@@ -35,6 +35,8 @@ module internal CompanionValidation =
         && value.Length <= 32
         && alnum value[0]
         && (value |> Seq.forall (fun c -> alnum c || c = '_' || c = '-'))
+        && not (String.Equals(value, "auto", StringComparison.OrdinalIgnoreCase))
+        && not (String.Equals(value, "off", StringComparison.OrdinalIgnoreCase))
 
     let plainPath (path: string) =
         try

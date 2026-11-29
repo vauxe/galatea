@@ -6,7 +6,7 @@ For rendering internals, material profiles, secondary motion schemas, native bui
 
 ## Use a 2D companion
 
-Place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/companions/<id>/` beside `tui.json`. The client only discovers this explicit preferences directory. It does not search the working directory. Restart, reload Config, or save a Companion choice to rediscover installed packs.
+Place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/companions/<id>/` beside `tui.json`. The client only discovers this explicit preferences directory. It does not search the working directory. Restart, reload Config, or change the **Companion** character in Config to rediscover installed packs. Invalid packs are skipped with a warning.
 
 Run `/config` and open the **Client** section:
 
@@ -20,6 +20,8 @@ Run `/config` and open the **Client** section:
 | `chars` (default) | Fits terminal glyphs to the sprite's shapes, gradients, and soft edges. |
 | `pixel` | Uses half blocks with crisp alpha cutouts, selective outlines, and ordered dithering. |
 | `braille` | Stipples dots over the backdrop. Bright tones draw more dots on dark backdrops and dark tones draw more on light backdrops. |
+
+Over SSH, enable transport compression (`ssh -C` or `Compression yes` in `~/.ssh/config`) to reduce terminal bandwidth. Using `braille` or `mono` reduces redraw size further on low-bandwidth links.
 
 Choices save atomically to `tui.json` and apply live. Existing preferences without `companion`, or with `companion: null`, use the defaults. Saves omit `color` when it is `color` and omit the entire object when all values are defaults. Use `"color": "mono"` with one of the three supported display values.
 
@@ -41,7 +43,7 @@ A configured PMX model takes precedence over 2D packs. In Config, **Companion** 
 
 ### Pack format
 
-A pack contains `pack.json`, a license file, transparent RGBA PNG pose bases, and optional inner-face patches and emote overlays. Paths are relative to the pack root. This minimal pack uses one pose for missing variants:
+A pack contains `pack.json`, a license file, transparent RGBA PNG pose bases, and optional inner-face patches and emote overlays. Paths are relative to the pack root. Pack IDs use lowercase letters, digits, underscores, and hyphens; `auto` and `off` are reserved. This minimal pack uses one pose for missing variants:
 
 ```json
 {
@@ -140,7 +142,8 @@ Both stages support diagnostics. Click a rendered 2D character cell to trigger a
 | Double-click character | Reset camera |
 | `Arrows` / `Shift+Arrows` (UI hidden) | Orbit / pan camera |
 | `+` / `-` (UI hidden) | Zoom in or out |
-| `Tab` or **Tab view** (UI hidden) | Cycle camera framing |
+| `Tab` or **Tab view** (UI hidden, PMX) | Cycle camera framing |
+| `Tab` or **Tab next** (UI hidden, 2D) | Save the next healthy installed companion pack in sorted order, skipping `auto` and `off`. Shown when another healthy pack is available. |
 | `r` / `R` or **r reset** (UI hidden) | Restore the default camera |
 | `m` / `M` or **m display** (UI hidden) | Save the next companion display in the `chars`, `pixel`, `braille` cycle. The cycle skips `chars` after an atlas failure. PMX cycles through the same cell modes and then its preferred image protocol, when available or explicitly selected. Auto image selection is disabled over SSH/Mosh and in tmux/screen. |
 | `c` / `C` or **c color** (UI hidden) | Save the other color setting, `color` or `mono`. |
@@ -148,6 +151,6 @@ Both stages support diagnostics. Click a rendered 2D character cell to trigger a
 | Search **Avatar: Diagnostics** (`/` or `Ctrl+P`) | Toggle framing, action, expression, and frame-timing overlay |
 | Search **Avatar: Reset camera** (`/` or `Ctrl+P`) | Restore default camera |
 
-Display and color changes save to `tui.json` and update Config. The hint bar shows any save error. Narrow windows prioritize **Esc show UI** and fit complete controls beside it.
+Display, color, and 2D character changes save to `tui.json` and update Config. The hint bar shows any save error. Narrow windows prioritize **Esc show UI** and fit complete controls beside it.
 
 To export frame-timing statistics on exit, set `GALATEA_FRAME_METRICS` to an output file path before launching. (Timestamps measure up to terminal write completion, not monitor presentation.)

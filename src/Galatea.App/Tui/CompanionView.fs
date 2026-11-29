@@ -9,6 +9,15 @@ open System.Threading.Channels
 open Galatea.Avatar
 open Galatea.Terminal
 
+type private CompanionRenderFailure =
+    | GlyphAtlasUnavailable of string
+    | PackAssetReadFailed of string
+
+[<RequireQualifiedAccess>]
+type internal CompanionDiscoveryWarning =
+    | Show of string
+    | Clear
+
 /// The UI owns acting state; the worker exclusively owns bitmap and frame caches.
 type internal CompanionView
     (
@@ -17,7 +26,8 @@ type internal CompanionView
         ?inactivitySleepSeconds: float,
         ?glyphAtlas: Lazy<GlyphFitter.Template array>,
         ?discoverOnCreate: bool,
-        ?renderFrame: CompanionRenderRequest -> TerminalFrame.Image
+        ?renderFrame: CompanionRenderRequest -> TerminalFrame.Image,
+        ?getTimestamp: unit -> int64
     ) =
     let renderer =
         new CompanionRenderer(64, defaultArg glyphAtlas CompanionEncoder.packagedAtlas)
@@ -25,23 +35,36 @@ type internal CompanionView
     let sleepSeconds =
         defaultArg inactivitySleepSeconds AvatarDirector.defaultSleepSeconds
 
-    let runner = AvatarDirectorRunner(sleepSeconds)
+    let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
+    let runner = AvatarDirectorRunner(sleepSeconds, getTimestamp)
     let clock = runner.Clock
 
     let mutable packs: CompanionPack list = []
-    let mutable errors = []
+    let mutable discoveryProblems = []
+    let mutable reportedDiscoveryProblems = Some []
     let mutable output: DirectorOutput option = None
     let mutable selected: CompanionPack option = None
     let mutable options = CompanionOptions.defaults
     let mutable columns, rows = 0, 0
     let mutable cellWidth, cellHeight = 8, 16
-    let mutable image: TerminalFrame.Image option = None
+    let mutable image: (CompanionRenderRequest * TerminalFrame.Image) option = None
     let mutable wakeup: CancellationTokenSource option = None
     let mutable disposed = false
     let wakeupGate = obj ()
     let mutable faulted = Set.empty
     let mutable charsUnavailable = false
-    let mutable notice: string option = None
+    let mutable renderNotice: string option = None
+
+    let packKey (pack: CompanionPack) = pack.Id, pack.AssetRevision
+    let healthy pack = not (faulted.Contains(packKey pack))
+
+    let packInstance (pack: CompanionPack) =
+        pack.Id, pack.AssetRevision, pack.RootDirectory
+
+    let packAvailable pack =
+        healthy pack
+        && (packs
+            |> List.exists (fun candidate -> packInstance candidate = packInstance pack))
 
     let supportsDisplay mode =
         mode <> CellDisplay.Chars || not charsUnavailable
@@ -49,10 +72,23 @@ type internal CompanionView
     let canRender width height (avatar: AvatarInteraction) =
         match avatar.display with
         | StageDisplay.Companion mode ->
-            selected.IsSome
+            not disposed
+            && (selected |> Option.exists packAvailable)
             && supportsDisplay mode
             && CompanionRenderer.shouldRender width height
         | StageDisplay.Pmx _ -> false
+
+    let backdropAvailable width height avatar =
+        output.IsSome
+        && width = columns
+        && height = rows
+        && canRender width height avatar
+
+    let matchesSelection (request: CompanionRenderRequest) =
+        request.Columns = columns
+        && request.Rows = rows
+        && (selected
+            |> Option.exists (fun pack -> packInstance pack = packInstance request.Pack && packAvailable pack))
 
     let cancelWakeup () =
         lock wakeupGate (fun () ->
@@ -65,9 +101,14 @@ type internal CompanionView
 
     let setPacks (discovered: CompanionPack list, problems: string list) =
         packs <- discovered
-        faulted <- Set.intersect faulted (discovered |> Seq.map (fun pack -> pack.Id, pack.AssetRevision) |> Set.ofSeq)
-        errors <- problems
-        image <- None
+        faulted <- Set.intersect faulted (discovered |> Seq.map packKey |> Set.ofSeq)
+        discoveryProblems <- List.sort problems
+
+        if discoveryProblems.IsEmpty && reportedDiscoveryProblems <> Some [] then
+            // Reset deduplication even if another scan arrives before the next frame.
+            reportedDiscoveryProblems <- None
+
+        image <- image |> Option.filter (fun (request, _) -> packAvailable request.Pack)
 
     do
         if defaultArg discoverOnCreate true then
@@ -87,7 +128,10 @@ type internal CompanionView
     let token = cancellation.Token
     let mutable requested: CompanionRenderRequest option = None
 
-    let mutable completed: (CompanionRenderRequest * Result<TerminalFrame.Image, Choice<string, string>>) option =
+    let mutable speakingFace: struct (DirectorEmotion * BlinkPhase * float) option =
+        None
+
+    let mutable completed: (CompanionRenderRequest * Result<TerminalFrame.Image, CompanionRenderFailure>) option =
         None
 
     let mutable idle =
@@ -110,15 +154,19 @@ type internal CompanionView
                                     try
                                         Ok((defaultArg renderFrame renderer.Render) request)
                                     with
-                                    | CompanionAtlasUnavailable message -> Error(Choice1Of2 message)
+                                    | CompanionAtlasUnavailable message -> Error(GlyphAtlasUnavailable message)
                                     | (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
-                                        Error(Choice2Of2 error.Message)
+                                        Error(PackAssetReadFailed error.Message)
 
                                 lock renderGate (fun () ->
                                     cacheHits <- renderer.CacheHits
                                     cacheMisses <- renderer.CacheMisses
 
-                                    if not token.IsCancellationRequested && requested = Some request then
+                                    if
+                                        not token.IsCancellationRequested
+                                        && (requested
+                                            |> Option.exists (fun current -> obj.ReferenceEquals(current, request)))
+                                    then
                                         completed <- Some(request, rendered)
                                         idle.TrySetResult() |> ignore
                                         invalidate ())
@@ -133,12 +181,14 @@ type internal CompanionView
                 })
         )
 
-    let resetRender () =
-        lock renderGate (fun () ->
-            requested <- None
-            completed <- None
-            idle.TrySetResult() |> ignore)
+    let clearRequest () =
+        requested <- None
+        completed <- None
+        speakingFace <- None
+        idle.TrySetResult() |> ignore
 
+    let resetRender () =
+        lock renderGate clearRequest
         image <- None
 
     let takeCompleted () =
@@ -153,23 +203,23 @@ type internal CompanionView
 
         match ready with
         | Some(request, result) when
-            selected
-            |> Option.exists (fun pack -> pack.Id = request.Pack.Id && pack.AssetRevision = request.Pack.AssetRevision)
+            matchesSelection request
+            && request.CellPixelWidth = cellWidth
+            && request.CellPixelHeight = cellHeight
             ->
             match result with
-            | Ok frame when request.Columns = columns && request.Rows = rows -> image <- Some frame
-            | Ok _ -> ()
+            | Ok frame -> image <- Some(request, frame)
             | Error problem ->
                 resetRender ()
 
                 match problem with
-                | Choice1Of2 message ->
+                | GlyphAtlasUnavailable message ->
                     charsUnavailable <- true
-                    notice <- Some message
-                | Choice2Of2 message ->
-                    faulted <- faulted.Add(request.Pack.Id, request.Pack.AssetRevision)
+                    renderNotice <- Some message
+                | PackAssetReadFailed message ->
+                    faulted <- faulted.Add(packKey request.Pack)
                     selected <- None
-                    notice <- Some($"Companion disabled (%s{request.Pack.Id}): %s{message}")
+                    renderNotice <- Some($"Companion disabled (%s{request.Pack.Id}): %s{message}")
 
                 cancelWakeup ()
         | _ -> ()
@@ -188,12 +238,7 @@ type internal CompanionView
         let deadlines =
             [ if now < value.TransitionStartedAt + transitionDuration then
                   yield min (now + 0.04) (value.TransitionStartedAt + transitionDuration)
-              if value.Pose <> PoseSlot.Doze && not value.DeepConcentration then
-                  let cycle = floor (now / 4.2)
-
-                  for offset in [ 0.25; 0.30; 0.41; 0.46; 3.8; 3.85; 3.96; 4.01; 4.2 ] do
-                      if (offset >= 3.8 || int64 cycle % 4L = 3L) && cycle * 4.2 + offset > now + 0.001 then
-                          yield cycle * 4.2 + offset
+              yield! AvatarDirector.nextBlinkWakeup now value |> Option.toList
               yield! runner.NextWakeup input |> Option.toList ]
 
         match
@@ -211,8 +256,7 @@ type internal CompanionView
 
             task {
                 try
-                    let remaining () =
-                        deadline - timeline.At(Stopwatch.GetTimestamp())
+                    let remaining () = deadline - timeline.At(getTimestamp ())
 
                     // Re-arm only when the timer fires ahead of the monotonic deadline.
                     let mutable delay = remaining ()
@@ -235,28 +279,28 @@ type internal CompanionView
         else
             mode.Next.Next
 
-    let backdropElement height (avatar: AvatarInteraction) dispatch (frame: TerminalFrame.Image option) =
+    let poke frame column row =
+        match frame with
+        | Some(request, (value: TerminalFrame.Image)) when
+            image.IsSome
+            && matchesSelection request
+            && (let struct (material, _) = value.Hit(column, row) in material >= 0)
+            ->
+            runner.Poke()
+            invalidate ()
+            true
+        | _ -> false
+
+    let backdropElement height (avatar: AvatarInteraction) dispatch draw frame =
         let nextMode =
             match avatar.display with
             | StageDisplay.Companion mode -> Some(nextDisplay mode)
             | StageDisplay.Pmx _ -> None
 
-        let draw painter =
-            frame |> Option.iter (fun value -> value.Draw(painter, enableGraphics = false))
-
         let configurePointer (bindings: Bindings) =
             bindings.Click <-
                 Some(fun args ->
-                    let material =
-                        frame
-                        |> Option.map (fun value ->
-                            let struct (material, _) = value.Hit(args.LocalColumn, args.LocalRow) in material)
-                        |> Option.defaultValue -1
-
-                    if material >= 0 then
-                        runner.Poke()
-                        invalidate ()
-                    elif not avatar.uiHidden then
+                    if not (poke frame args.LocalColumn args.LocalRow) && not avatar.uiHidden then
                         dispatch (ClientAction.FocusRegion FocusRegion.Composer))
 
         Ui.canvas
@@ -304,12 +348,25 @@ type internal CompanionView
 
     member _.BeforeFrame() =
         takeCompleted ()
-        let pending = notice
-        notice <- None
+        let pending = renderNotice
+        renderNotice <- None
         pending
 
+    member _.TakeDiscoveryWarningChange() =
+        if reportedDiscoveryProblems = Some discoveryProblems then
+            None
+        else
+            reportedDiscoveryProblems <- Some discoveryProblems
+
+            match discoveryProblems with
+            | [] -> Some CompanionDiscoveryWarning.Clear
+            | [ problem ] -> Some(CompanionDiscoveryWarning.Show problem)
+            | first :: _ ->
+                Some(
+                    CompanionDiscoveryWarning.Show $"Companion packs skipped (%d{discoveryProblems.Length}): %s{first}"
+                )
+
     member _.Packs = packs
-    member _.DiscoveryErrors = errors
     member _.Output = output
     member _.CacheHits = lock renderGate (fun () -> cacheHits + readyHits)
     member _.CacheMisses = lock renderGate (fun () -> cacheMisses)
@@ -318,12 +375,12 @@ type internal CompanionView
         wakeup |> Option.exists (fun source -> not source.IsCancellationRequested)
 
     member _.Suspend() =
+        selected <- None
         cancelWakeup ()
         resetRender ()
 
     member _.SetPacks(catalog) =
         setPacks catalog
-        resetRender ()
         invalidate ()
 
     member _.WaitForRenderAsync() = lock renderGate (fun () -> idle.Task)
@@ -332,7 +389,38 @@ type internal CompanionView
         let model, provider = AvatarDirectorBridge.activeCharacterHint snapshot
 
         CompanionCatalog.resolve snapshot.preferences.companion.Mode model provider (Some "deepseek") packs
-        |> Option.filter (fun pack -> not (faulted.Contains(pack.Id, pack.AssetRevision)))
+        |> Option.filter healthy
+
+    member this.NextCharacter(snapshot: ClientSnapshot) =
+        let current =
+            match snapshot.preferences.companion.Mode with
+            | CompanionMode.Off -> None
+            | CompanionMode.Character id -> Some id
+            | CompanionMode.Auto -> this.Resolve snapshot |> Option.map _.Id
+
+        let candidates =
+            packs
+            |> List.map _.Id
+            |> List.filter CompanionValidation.validId
+            |> List.distinctBy _.ToLowerInvariant()
+            |> List.filter (fun id ->
+                CompanionCatalog.resolve (CompanionMode.Character id) None None None packs
+                |> Option.exists healthy)
+
+        match snapshot.preferences.companion.Mode, candidates with
+        | CompanionMode.Off, _
+        | _, [] -> None
+        | _, first :: _ ->
+            let index =
+                candidates
+                |> List.tryFindIndex (fun id ->
+                    current
+                    |> Option.exists (fun value -> String.Equals(id, value, StringComparison.OrdinalIgnoreCase)))
+
+            match index with
+            | Some index when candidates.Length > 1 -> Some candidates[(index + 1) % candidates.Length]
+            | Some _ -> None
+            | None -> Some first
 
     member _.ConfigureTerminal(capabilities: TerminalCapabilities) =
         let width, height = capabilities.CellPixels |> Option.defaultValue (8, 16)
@@ -355,25 +443,33 @@ type internal CompanionView
             else
                 this.Resolve snapshot
 
-        let struct (input, value, _) =
-            runner.Publish(Stopwatch.GetTimestamp(), snapshot, ignore)
+        let struct (input, value, changed) =
+            runner.Publish(getTimestamp (), snapshot, ignore)
 
+        if not value.Speaking || changed then
+            speakingFace <- None
 
         output <- Some value
 
-        if canRender width height avatar then
+        match avatar.display with
+        | StageDisplay.Companion mode when canRender width height avatar ->
+            lock renderGate (fun () ->
+                if
+                    requested
+                    |> Option.exists (fun request ->
+                        not (matchesSelection request)
+                        || request.Mode <> mode
+                        || request.Color <> avatar.color
+                        || request.EmotesEnabled <> options.Emotes)
+                then
+                    clearRequest ())
+
             schedule input value
-        else
+        | _ ->
             cancelWakeup ()
             resetRender ()
 
-    member _.Poke(column, row) =
-        match image with
-        | Some frame when let struct (material, _) = frame.Hit(column, row) in material >= 0 ->
-            runner.Poke()
-            invalidate ()
-            true
-        | _ -> false
+    member _.Poke(column, row) = poke image column row
 
     member _.NextDisplay(mode: CellDisplay) = nextDisplay mode
 
@@ -382,13 +478,13 @@ type internal CompanionView
     member _.RenderBackdrop
         (width, height, avatar: AvatarInteraction, dispatch: ClientAction -> unit, palette: TerminalPalette)
         =
-        takeCompleted ()
+        if backdropAvailable width height avatar then
+            takeCompleted ()
 
         match selected, output, avatar.display with
-        | Some pack, Some value, StageDisplay.Companion mode when
-            width = columns && height = rows && canRender width height avatar
-            ->
-            let progress, previousFace = AvatarDirector.faceDissolve clock.Time value
+        | Some pack, Some value, StageDisplay.Companion mode when backdropAvailable width height avatar ->
+            let now = clock.Time
+            let progress, previousFace = AvatarDirector.faceDissolve now value
 
             let struct (backdrop, foreground) = TerminalTheme.stageColors palette
 
@@ -411,6 +507,36 @@ type internal CompanionView
 
             lock renderGate (fun () ->
                 if not disposed then
+                    let lipSilent = value.Lip = LipStep.Closed && runner.IsLipSilent now
+
+                    let request =
+                        match requested, speakingFace with
+                        | Some previous, Some struct (emotion, blink, updatedAt) when
+                            value.Speaking
+                            && value.Emotion = emotion
+                            && value.Blink = blink
+                            && request.FaceKey <> previous.FaceKey
+                            && now - updatedAt < 0.18
+                            && not lipSilent
+                            && { request with
+                                   FaceKey = previous.FaceKey
+                                   PreviousFaceKey = previous.PreviousFaceKey
+                                   DissolveProgress = previous.DissolveProgress } = previous
+                            ->
+                            previous
+                        | _ -> request
+
+                    if lipSilent then
+                        speakingFace <- None
+                    elif value.Speaking then
+                        let updatedAt =
+                            match requested with
+                            | Some previous when previous.FaceKey = request.FaceKey ->
+                                speakingFace |> Option.map (fun struct (_, _, updatedAt) -> updatedAt)
+                            | _ -> Some now
+
+                        speakingFace <- updatedAt |> Option.map (fun time -> struct (value.Emotion, value.Blink, time))
+
                     if requested <> Some request then
                         completed <- None
                         requested <- Some request
@@ -419,24 +545,31 @@ type internal CompanionView
                             idle <- TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         work.Writer.TryWrite request |> ignore
-                    elif image.IsSome then
+                    elif image |> Option.exists (fun (rendered, _) -> rendered = request) then
                         readyHits <- readyHits + 1L)
 
             takeCompleted ()
 
-            image
-            |> Option.map (fun frame -> backdropElement height avatar dispatch (Some frame))
-        | _ ->
-            image <- None
-            None
+            if backdropAvailable width height avatar then
+                let frame = image
+
+                let draw (painter: Painter) =
+                    match frame with
+                    | Some(_, value) -> value.Draw(painter, enableGraphics = false)
+                    | None ->
+                        let struct (r, g, b) = backdrop
+                        painter.FillAll(Style.Default |> Style.withBackground (Rgb(r, g, b)))
+
+                Some(backdropElement height avatar dispatch draw frame)
+            else
+                None
+        | _ -> None
 
     member _.LayoutBackdrop(width, height, avatar: AvatarInteraction, dispatch) =
-        match selected, output, avatar.display with
-        | Some _, Some _, StageDisplay.Companion _ when
-            width = columns && height = rows && canRender width height avatar
-            ->
-            Some(backdropElement height avatar dispatch None)
-        | _ -> None
+        if backdropAvailable width height avatar then
+            Some(backdropElement height avatar dispatch ignore image)
+        else
+            None
 
     member _.RenderDiagnostics(avatar: AvatarInteraction, palette: TerminalPalette) =
         match selected, output, avatar.display with
