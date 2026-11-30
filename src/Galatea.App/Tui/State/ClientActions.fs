@@ -166,6 +166,8 @@ module internal ClientActions =
                     | ActiveSurface.Session _ -> selectedSession state |> Option.bind _.question
 
                 PanelState.Question question
+            elif name = PanelKind.Rewind then
+                PanelState.Rewind(Some((state.interaction.reader state.readerKey).ScrollState()))
             elif name = PanelKind.Diagnostics then
                 let inspection =
                     state.panel
@@ -604,12 +606,19 @@ module internal ClientActions =
         let view = conversation next
 
         match view.items.TryFind id with
-        | Some value when
-            view.expanded.Contains id
-            && value.availability = Some ContentAvailability.Chunked
-            ->
-            let field = ClientItem.textField value
-            ClientReads.loadText id field next
+        | Some value when view.expanded.Contains id ->
+            let fields =
+                if value.kind = ItemKind.Tool then
+                    ClientItem.missingToolFields value
+                elif ClientItem.needsTextRead value then
+                    [ ClientItem.textField value ]
+                else
+                    []
+
+            ((next, []), fields)
+            ||> List.fold (fun (next, effects) field ->
+                let next, added = ClientReads.loadText id field next
+                next, effects @ added)
         | _ -> next, []
 
     let private copyLatestSession (state: ClientSnapshot) =
@@ -637,8 +646,8 @@ module internal ClientActions =
             | Some reply -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.active.target, reply.text) ]
             | None -> validationFailed ClientOperation.Copy "No completed reply is available to copy." state
 
-    let actBrowseInput direction (state: ClientSnapshot) =
-        match inputNavigation direction state with
+    let actBrowseInput direction atTopRow atBottomRow (state: ClientSnapshot) =
+        match inputNavigation direction atTopRow atBottomRow state with
         | None -> state, []
         | Some(key, entries, index) ->
             let next =
@@ -660,6 +669,18 @@ module internal ClientActions =
             |> Option.defaultValue ""
 
         let next = updateEditor key (fun _ -> editor) state
+
+        let next =
+            match next.interaction.historySearch with
+            | Some search when search.key = key && previousText <> editor.Text ->
+                let prompts = promptHistory next
+                let selected = prompts |> Array.tryItem (selectedPrompt next prompts)
+
+                { next with
+                    interaction =
+                        { next.interaction with
+                            historySearch = Some { search with selected = selected } } }
+            | _ -> next
 
         let next =
             if previousText = editor.Text then
@@ -830,13 +851,19 @@ module internal ClientActions =
         let before = editor.Text.Substring(0, position)
 
         let canComplete =
-            not editor.HasSelection
+            state.interaction.historySearch.IsNone
+            && not editor.HasSelection
             && not shell
             && (position = 0 || Char.IsWhiteSpace before[before.Length - 1])
             && before.Split("```").Length % 2 = 1
             && before.Split('`').Length % 2 = 1
 
-        if part = "!" && position = 0 && not shell then
+        if
+            part = "!"
+            && position = 0
+            && not shell
+            && state.interaction.historySearch.IsNone
+        then
             match state.active with
             | ActiveSurface.Channel _ -> actNotice "Available in a private Session." state
             | ActiveSurface.Session _ -> actSetShellMode true state
@@ -1036,7 +1063,6 @@ module internal ClientActions =
             | PanelKind.Settings -> Some PanelField.SettingsFilter, true
             | PanelKind.Tools -> Some PanelField.CapabilityQuery, true
             | PanelKind.Search -> Some PanelField.Query, false
-            | PanelKind.PromptHistory -> Some PanelField.PromptHistoryQuery, false
             | PanelKind.Sessions -> Some PanelField.SessionQuery, true
             | PanelKind.PathPicker -> Some PanelField.PathFilter, true
             | PanelKind.Profiles -> Some PanelField.ProfileFilter, true
@@ -1129,6 +1155,10 @@ module internal ClientActions =
     let actExitEmptyComposer (state: ClientSnapshot) =
         let recoveredWork = not state.recoveredDrafts.IsEmpty
 
+        let pendingChannelPost =
+            state.pending
+            |> Map.exists (fun _ pending -> pending.context = RequestContext.UnconfirmedChannelPost)
+
         let pendingHistoryChange =
             state.pending
             |> Map.exists (fun _ pending ->
@@ -1137,10 +1167,12 @@ module internal ClientActions =
                 | Request.Control(_, ControlRequest.Fork _) -> true
                 | _ -> false)
 
-        if recoveredWork || pendingHistoryChange then
+        if recoveredWork || pendingHistoryChange || pendingChannelPost then
             let message =
                 if pendingHistoryChange then
                     "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
+                elif pendingChannelPost then
+                    "An unconfirmed channel post remains. Retry it before exiting, or use /quit."
                 else
                     "Recovered drafts remain. Review them before exiting, or use /quit."
 

@@ -98,7 +98,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 `galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). `--json` emits one compact [status object](client.md#host-status-and-deletion) per line. The client count includes the status connection, and the Session byte total sums regular files under `agent/sessions` while skipping symlinks (erroring past 1,000,000 entries or 64 levels).
 
-`galatea delete` commits removal of stored messages and tasks before removing attachments and task outputs while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions.
+`galatea delete` removes Session directories (attachments and task outputs) before committing removal of stored messages and tasks while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions. If directory cleanup fails (for example, due to a permission error), closed database records stay addressable so retrying `galatea delete` completes cleanup.
 
 ### One-shot execution
 
@@ -106,15 +106,15 @@ Interactive launches require a terminal on both stdin and stdout; use print mode
 
 By default, print mode creates a new root Session. Pass `--continue` (`-c`) to reuse the most recently active open root in the canonical working directory (exiting with code 2 if none matches), or `--resume <selector>` (`-r`) to target a specific open Session. The two flags are mutually exclusive. Interactive continuation resolves the target on a short connection before attaching on a fresh one so the terminal receives the normal host greeting, open Session snapshots, and startup notices.
 
-In print mode, `--workdir` selects an existing directory, `--max-budget` sets a positive token budget, and `--provider`, `--model`, `--effort`, and `--permission-mode auto|ask|plan|bypass` override Session settings (saved as binding or budget updates on resumed Sessions).
+In print mode, `--workdir` selects an existing directory, `--max-budget` sets a positive token budget, and `--provider`, `--model`, `--effort`, and `--permission-mode auto|ask|plan|bypass` override Session settings. For resumed Sessions, print mode submits `require_idle: true` and any overrides atomically on the `message` request (`idle_overrides`) so a busy Session is refused without altering its settings or budget.
 
 | `--output-format` | stdout |
 |---|---|
-| `text` (default) | Assistant text as it streams, with committed text as a fallback. |
-| `json` | One result with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, and `error`. |
+| `text` (default) | Assistant text as it streams, appending any unstreamed committed suffix on turn commit (failing if committed text diverges). |
+| `json` | One result built from verified committed assistant messages (including `record_text` reads when chunked) with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, and `error`. |
 | `stream-json` | One compact [protocol notification](client.md#synchronization) per line for the submitted turn. |
 
-Diagnostics write to stderr. A selected Session that is already running a turn or waiting for input is refused with exit code 2 before any overrides or submissions run, and a print turn that opens a question or approval prompt cancels itself and exits with code 2. `Ctrl+C` and `SIGTERM` request cancellation while the connection stays open. Print mode leaves the shared host running.
+Diagnostics write to stderr. A selected Session that is already running a turn, queued, or waiting for input is refused atomically with exit code 2 without modifying settings or cancelling another client's turn, and a print turn that opens a question or approval prompt cancels itself and exits with code 2 once attached. `Ctrl+C` and `SIGTERM` request cancellation only after the submitted receipt has attached. Print mode leaves the shared host running.
 
 ### External editor and clipboard helpers
 
@@ -305,7 +305,7 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The Session and channel stores use SQLite WAL schema version 1 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
+The Session store uses SQLite WAL schema version 1 and the channel store uses schema version 2 (migrating v1 channel stores automatically at startup; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.
@@ -329,5 +329,6 @@ Summary of fixed code limits (each owning document defines exact behavior):
 | provider response body | 4 MiB + 512 B per output token | [Providers](providers.md#response-limits) |
 | MCP tool discovery | 256 pages or 4,096 tools | [Execution](execution.md#mcp) |
 | local attached clients | 32 socket connections | [Shared host connections](#shared-host-connections) |
+| queued client inputs per Session | 64 pending messages (internal task/agent reports exempt) | [Agent core](agent.md#store) |
 
-Session budgets are checked between model steps against recorded spend (child spend counts toward its root); one in-flight step can overshoot.
+Within a budgeted root subtree, charged provider operations serialize across Sessions sharing that root (child spend counts toward its root); at most one admitted charged operation can overshoot.

@@ -117,10 +117,58 @@ let private conversation pageSize =
     { ConversationQuery.empty with
         pageSize = pageSize }
 
+let private project context fileLength (view: SessionView) (query: ConversationQuery) =
+    let position =
+        query.cursor
+        |> Option.map (
+            BackendProjection.decodeCursor
+            >> Result.defaultWith (snd >> failtest)
+            >> _.position
+        )
+
+    let watermark =
+        position
+        |> Option.map _.watermark
+        |> Option.defaultWith (fun () -> view.chain |> List.fold (fun seq stored -> max seq stored.sequence) 0L)
+
+    let newestFirst =
+        view.chain
+        |> List.filter (fun stored -> stored.sequence <= watermark && stored.sequence > defaultArg query.after 0L)
+        |> List.rev
+        |> fun messages ->
+            match position with
+            | None -> messages
+            | Some cursor ->
+                messages
+                |> List.skipWhile (fun stored -> stored.message.id <> cursor.before.message)
+                |> List.tail
+        |> List.truncate (query.pageSize + 1)
+
+    let tasks (messages: StoredMessage list) =
+        view.tasks
+        |> List.filter (fun task ->
+            messages
+            |> List.exists (fun stored ->
+                match stored.message.body with
+                | MessageBody.Assistant _ -> stored.message.id = task.turn
+                | MessageBody.Result(_, TaskReply.Started(id, _)) -> task.id = id
+                | _ -> false))
+
+    BackendProjection.projectPage
+        context
+        fileLength
+        view.session.id
+        query
+        { tip = position |> Option.map _.tip |> Option.defaultValue view.session.head
+          watermark = watermark
+          newestFirst = newestFirst }
+        tasks
+    |> Result.mapError snd
+
 /// Every page from the newest backwards, following cursors.
 let private allPages (view: SessionView) (query: ConversationQuery) =
     let rec go cursor acc guard =
-        match BackendProjection.page context (fun _ -> None) view { query with cursor = cursor } with
+        match project context (fun _ -> None) view { query with cursor = cursor } with
         | Error reason -> failtest reason
         | Ok page ->
             let acc = page.messages :: acc
@@ -364,7 +412,7 @@ let private projectionTests =
                       tasks = [ first; second ] }
 
               let page =
-                  BackendProjection.page context (fun _ -> None) view (conversation 1)
+                  project context (fun _ -> None) view (conversation 1)
                   |> Result.defaultWith failtest
 
               Expect.equal
@@ -373,7 +421,7 @@ let private projectionTests =
                   "latest assistant cannot pull tasks from the earlier turn"
 
               let page =
-                  BackendProjection.page
+                  project
                       context
                       (fun _ -> None)
                       { view with
@@ -535,15 +583,14 @@ let private projectionTests =
                   if file = missing then None else Some 42L
 
               let newer =
-                  BackendProjection.page context length view (conversation 2)
-                  |> Result.defaultWith failtest
+                  project context length view (conversation 2) |> Result.defaultWith failtest
 
               Expect.isEmpty requested "result and task previews do not read file lengths"
 
               requested.Clear()
 
               let older =
-                  BackendProjection.page
+                  project
                       context
                       length
                       view
@@ -933,43 +980,309 @@ let private projectionTests =
 
               Expect.equal snapshot.binding.permission_mode SessionPermissionMode.Ask "snapshot mode"
 
-          testCase "a history cursor survives appending messages but expires after a rewind"
+          testCaseTask "history cursors keep a frozen tip across appends and refuse immediate or repeated rewinds"
           <| fun () ->
-              let before = linear [ user "one"; turn "a" []; user "two" ]
-              let view = linear [ user "one"; turn "a" []; user "two"; turn "b" [] ]
-              Expect.equal view.pathPosition 0L "no rewind yet"
+              Fixtures.withDirectory "history-cursor" (fun directory ->
+                  task {
+                      use store = Store.Open directory
 
-              let first =
-                  BackendProjection.page context (fun _ -> None) before (conversation 2)
-                  |> Result.defaultWith failtest
+                      let root =
+                          store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
 
-              Expect.isSome first.cursor "there is an older page"
+                      let append text = store.Append(root.id, user text, at)
+                      let first = append "one"
+                      let second = append "two"
+                      let tip = append "three"
 
-              let continuation =
-                  { conversation 2 with
-                      cursor = first.cursor }
+                      let read query =
+                          BackendProjection.readPage store context (fun _ -> None) root.id query
 
-              let older =
-                  BackendProjection.page context (fun _ -> None) view continuation
-                  |> Result.defaultWith failtest
+                      let newest () =
+                          read (conversation 1) |> Result.defaultWith (snd >> failtest)
 
-              Expect.equal older.snapshot first.snapshot "the cursor keeps the original snapshot"
-              Expect.equal (older.messages |> List.map _.id) [ "m0" ] "the cursor continues to older messages"
+                      let following (snapshot: ConversationPage) =
+                          { conversation 1 with
+                              cursor = snapshot.cursor }
 
-              let rewound =
-                  BackendProjection.ofLog
-                      { view.session with
-                          head = Some(MessageId "m1") }
-                      view.chain
-                      []
+                      let expectRefused query =
+                          match read query with
+                          | Error(ProblemCode.Refused, reason) ->
+                              Expect.stringContains reason "refresh" "actionable refusal"
+                          | other -> failtestf "Expected cursor refusal, got %A" other
 
-              Expect.equal rewound.pathPosition 4L "abandoned messages move the path position"
-              Expect.equal rewound.historyPosition 4L "history keeps every sequence"
+                      let frozen = newest ()
+                      append "four" |> ignore
+                      let older = read (following frozen) |> Result.defaultWith (snd >> failtest)
+                      Expect.equal older.snapshot frozen.snapshot "appending preserves the snapshot"
 
-              Expect.equal
-                  (BackendProjection.page context (fun _ -> None) rewound continuation)
-                  (Error "Conversation path changed; refresh the Session before reading history.")
-                  "the rewind invalidates the cursor"
+                      Expect.equal
+                          (older.messages |> List.map _.id)
+                          [ BackendProjection.messageText second.message.id ]
+                          "continues before the same ID"
+
+                      let latest = newest ()
+                      store.MoveHead(root.id, Some tip.message.id)
+                      expectRefused (following latest)
+                      append "new branch" |> ignore
+                      expectRefused (following latest)
+
+                      store.MoveHead(root.id, Some second.message.id)
+                      expectRefused (following frozen)
+                      store.MoveHead(root.id, Some first.message.id)
+                      append "second rewind" |> ignore
+                      expectRefused (following frozen)
+
+                      expectRefused
+                          { conversation 1 with
+                              after = Some tip.sequence }
+
+                      match
+                          read
+                              { conversation 1 with
+                                  cursor = Some "malformed" }
+                      with
+                      | Error(ProblemCode.InvalidRequest, _) -> ()
+                      | other -> failtestf "Expected invalid cursor syntax, got %A" other
+                  })
+
+          testCaseTask "conversation pages center on a record and carry the issuing turn on result searches"
+          <| fun () ->
+              Fixtures.withDirectory "history-search" (fun directory ->
+                  task {
+                      use store = Store.Open directory
+
+                      let root =
+                          store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                      let append body = store.Append(root.id, body, at)
+                      let first = append (user "older")
+
+                      let call =
+                          { id = "call"
+                            name = "probe"
+                            arguments = "{}" }
+
+                      let issuer = append (turn "working" [ call ])
+
+                      let result =
+                          append (
+                              MessageBody.Result(
+                                  call.id,
+                                  TaskReply.Finished(Outcome.Returned [ Part.Text "matched output" ])
+                              )
+                          )
+
+                      let newest = append (turn "newer" [])
+
+                      let read query =
+                          BackendProjection.readPage store context (fun _ -> None) root.id query
+
+                      let ids (page: ConversationPage) = page.messages |> List.map _.id
+
+                      let id (stored: StoredMessage) =
+                          BackendProjection.messageText stored.message.id
+
+                      let centered =
+                          read
+                              { conversation 2 with
+                                  around = Some(RecordId.create (id issuer)) }
+                          |> Result.defaultWith (snd >> failtest)
+
+                      Expect.equal
+                          (ids centered)
+                          [ id issuer; id result ]
+                          "the centered window includes a newer neighbor"
+
+                      Expect.isSome centered.cursor "older ancestor remains"
+
+                      Expect.equal
+                          (ids (
+                              read
+                                  { conversation 2 with
+                                      cursor = centered.cursor }
+                              |> Result.defaultWith (snd >> failtest)
+                          ))
+                          [ id first ]
+                          "cursor follows the emitted ancestor"
+
+                      let search =
+                          { conversation 1 with
+                              query = Some "MaTcHeD" }
+
+                      let matched = read search |> Result.defaultWith (snd >> failtest)
+                      Expect.equal (ids matched) [ id result ] "matched tool result"
+                      append (turn "not in snapshot" []) |> ignore
+                      let continuation = { search with cursor = matched.cursor }
+
+                      Expect.equal
+                          (ids (read continuation |> Result.defaultWith (snd >> failtest)))
+                          [ id issuer ]
+                          "its issuing turn is included in the frozen search"
+
+                      Expect.isError
+                          (read
+                              { continuation with
+                                  query = Some "newer" })
+                          "cursor is scoped to its search"
+
+                      store.MoveHead(root.id, Some result.message.id)
+                      Expect.isError (read continuation) "search cannot continue after its original tip was rewound"
+                      Expect.isFalse (store.IsOnBranch(root.id, newest.message.id)) "original tip has left the branch"
+                  })
+
+          testCaseTask "conversation snapshots deliver isolated input after attachment"
+          <| fun () ->
+              Fixtures.withDirectory "history-isolated" (fun directory ->
+                  task {
+                      use store = Store.Open directory
+
+                      let root =
+                          store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                      let first = store.Append(root.id, user "visible", at)
+
+                      let isolated = store.QueueIsolated(root.id, [ Part.Text "isolated" ], at)
+
+                      let read query =
+                          BackendProjection.readPage store context (fun _ -> None) root.id query
+                          |> Result.defaultWith (snd >> failtest)
+
+                      let page = read (conversation 1)
+                      Expect.equal page.snapshot (Some 1L) "snapshot excludes hidden arrival 2"
+
+                      Expect.equal
+                          (page.messages |> List.map _.id)
+                          [ BackendProjection.messageText first.message.id ]
+                          "hidden input is absent"
+
+                      store.AttachQueued(root.id, isolated = isolated.message.id) |> ignore
+
+                      let incremental =
+                          read
+                              { conversation 1 with
+                                  after = page.snapshot }
+
+                      Expect.equal
+                          (incremental.messages |> List.map _.id)
+                          [ BackendProjection.messageText isolated.message.id ]
+                          "after 1 delivers newly attached arrival 2"
+                  })
+
+          testCaseTask "conversation search batches preserve substring matches, issuers, and page bounds"
+          <| fun () ->
+              Fixtures.withDirectory "history-search-batches" (fun directory ->
+                  task {
+                      use store = Store.Open directory
+
+                      let root =
+                          store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                      let append body = store.Append(root.id, body, at)
+
+                      for _ in 1..600 do
+                          append (user "older history") |> ignore
+
+                      let call =
+                          { id = "reused"
+                            name = "probe"
+                            arguments = "{}" }
+
+                      let result text =
+                          append (MessageBody.Result(call.id, TaskReply.Finished(Outcome.Returned [ Part.Text text ])))
+
+                      let firstIssuer = append (turn "first issuer" [ call ])
+                      let firstResult = result "prefix MiXeDneedle suffix"
+
+                      for _ in 1..40 do
+                          append (user "between results") |> ignore
+
+                      let unrelated = append (turn "unmatched reused call" [ call ])
+                      result "unrelated output" |> ignore
+                      let secondIssuer = append (turn "second issuer" [ call ])
+                      let secondResult = result "prefix MIXEDneedle suffix"
+
+                      let notification =
+                          append (
+                              MessageBody.Input(Source.Task(TaskId "completed"), [ Part.Text "mixedNEEDLE report" ])
+                          )
+
+                      let id (stored: StoredMessage) =
+                          BackendProjection.messageText stored.message.id
+
+                      let ids (page: ConversationPage) = page.messages |> List.map _.id
+
+                      let read query =
+                          BackendProjection.readPage store context (fun _ -> None) root.id query
+                          |> Result.defaultWith (snd >> failtest)
+
+                      let search =
+                          { conversation 2 with
+                              query = Some "xEdNeEd" }
+
+                      let newest = read search
+
+                      Expect.equal
+                          (ids newest)
+                          [ id secondResult; id notification ]
+                          "case-insensitive substring matches"
+
+                      Expect.isSome newest.cursor "another matching page remains"
+                      let middle = read { search with cursor = newest.cursor }
+                      Expect.equal (ids middle) [ id firstResult; id secondIssuer ] "issuer survives a batch boundary"
+                      let oldest = read { search with cursor = middle.cursor }
+                      Expect.equal (ids oldest) [ id firstIssuer ] "only the correct older issuer is included"
+                      Expect.isNone oldest.cursor "search is exhausted"
+
+                      let centered =
+                          read
+                              { search with
+                                  around = Some(RecordId.create (id firstResult)) }
+
+                      Expect.equal (ids centered) (ids middle) "around centers within the filtered ordering"
+
+                      let missing =
+                          read
+                              { search with
+                                  around = Some(RecordId.create (id unrelated)) }
+
+                      Expect.equal (ids missing) (ids newest) "an unselected target uses the first search page"
+
+                      let incremental =
+                          read
+                              { search with
+                                  after = Some firstResult.sequence
+                                  pageSize = 8 }
+
+                      Expect.equal
+                          (ids incremental)
+                          [ id secondIssuer; id secondResult; id notification ]
+                          "after bounds both matches and their issuing turns"
+
+                      let withoutIssuer =
+                          read
+                              { search with
+                                  after = Some secondIssuer.sequence
+                                  pageSize = 8 }
+
+                      Expect.equal
+                          (ids withoutIssuer)
+                          [ id secondResult; id notification ]
+                          "issuer before after is excluded"
+
+                      let database = Path.Combine(directory, "agent.sqlite")
+
+                      use connection =
+                          new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={database};Pooling=False")
+
+                      connection.Open()
+                      use command = connection.CreateCommand()
+                      command.CommandText <- "UPDATE messages SET body = 'invalid JSON' WHERE seq < @first;"
+                      command.Parameters.AddWithValue("@first", firstIssuer.sequence) |> ignore
+                      Expect.equal (command.ExecuteNonQuery()) 600 "the older history cannot be decoded"
+                      let bounded = read search
+                      Expect.equal (ids bounded) (ids newest) "recent search does not decode the older history"
+                      Expect.equal bounded.cursor newest.cursor "bounded search preserves the exact cursor"
+                  })
 
           testCase "a streaming step names the message it follows until its turn is stored"
           <| fun () ->
@@ -1202,6 +1515,8 @@ let private message id selector workdir text =
             )
           text = text
           attachments = []
+          require_idle = None
+          idle_overrides = None
           context_only = false }
 
 let private toSession id session text =
@@ -1210,6 +1525,8 @@ let private toSession id session text =
           target = MessageTarget.Session session
           text = text
           attachments = []
+          require_idle = None
+          idle_overrides = None
           context_only = false }
 
 let private acceptedOf =
@@ -2224,6 +2541,8 @@ let private e2eTests =
                                                   )
                                                 text = "create with another provider"
                                                 attachments = []
+                                                require_idle = None
+                                                idle_overrides = None
                                                 context_only = false }
                                       )
 
@@ -2267,6 +2586,8 @@ let private e2eTests =
                                                   instructions = Some supplemental }
                                           )
                                         text = "check history"
+                                        require_idle = None
+                                        idle_overrides = None
                                         context_only = true
                                         attachments = [] }
 
@@ -2537,6 +2858,8 @@ let private e2eTests =
                               )
                             text = "命令"
                             attachments = []
+                            require_idle = None
+                            idle_overrides = None
                             context_only = true }
 
                       let! receipt = client.Ask(Request.Message submitted)
@@ -6035,6 +6358,8 @@ let private planModeTests =
                                                 target = MessageTarget.Selector("planning", setup)
                                                 text = "plan"
                                                 attachments = []
+                                                require_idle = None
+                                                idle_overrides = None
                                                 context_only = false }
                                       )
 
@@ -6229,6 +6554,474 @@ let private planModeTests =
                       Expect.isOk result "the composed backend ran"
                   }) ]
 
+let private batchStorageTests =
+    let withService name run =
+        Fixtures.withDirectory name (fun directory ->
+            task {
+                File.WriteAllText(Path.Combine(directory, "config.json"), "{}")
+                let config = Config.parse "{}" |> Result.defaultWith failtest
+                use store = Store.Open(Config.storeDirectory directory)
+                use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                let model = FakeModel()
+
+                let services: Services =
+                    { model = fun _ -> model.Adapter
+                      toolSnapshot =
+                        { tools = []
+                          planTools = []
+                          childTools = []
+                          writableChildTools = [] }
+                      stop = HookRunner.stop config.hooks
+                      liveTools = None
+                      fileTracker = FileTracker()
+                      notices = []
+                      close = fun () -> Task.CompletedTask }
+
+                use service =
+                    new AgentService(
+                        directory,
+                        ClientSettings.State(directory, config),
+                        store,
+                        transport,
+                        services,
+                        ignore
+                    )
+
+                let send request =
+                    ClientHandlers.respond (AgentRequests.handle service) request CancellationToken.None
+
+                do! run directory store service send
+            })
+
+    testList
+        "batch storage regressions/integration"
+        [ testCaseTask "idle admission refuses competing work and commits binding, budget and receipt together"
+          <| fun () ->
+              withService "idle-admission" (fun directory store service send ->
+                  task {
+                      let root =
+                          service.Host.CreateSession({ settings with directory = directory }, budget = 500L)
+                          |> Result.defaultWith failtest
+
+                      let id = BackendProjection.sessionText root.id
+
+                      let submit =
+                          match toSession "headless" id "next prompt" with
+                          | Request.Message request ->
+                              { request with
+                                  require_idle = Some true
+                                  idle_overrides =
+                                      Some
+                                          { binding =
+                                              Some
+                                                  { BindingRequest.empty with
+                                                      model = Some "new-model" }
+                                            max_budget = Some 25L } }
+                          | _ -> failtest "expected message"
+
+                      let! initial =
+                          send (
+                              Request.Sessions(
+                                  "before",
+                                  { SessionsQuery.empty with
+                                      session_id = Some id }
+                              )
+                          )
+
+                      match initial with
+                      | Notification.Sessions(_, { entries = [ entry ] }) ->
+                          Expect.equal
+                              entry.snapshot.state
+                              SessionRunState.Idle
+                              "headless client selected an idle Session"
+                      | other -> failtestf "Expected the initial listing, got %A" other
+
+                      store.Queue(
+                          root.id,
+                          MessageBody.Input(Source.Harness "user-shell", [ Part.Text "competing" ]),
+                          at
+                      )
+                      |> Result.defaultWith failtest
+                      |> ignore
+
+                      let! busy = send (Request.Message submit)
+
+                      match busy with
+                      | Notification.Problem problem ->
+                          Expect.equal problem.code ProblemCode.Refused "busy admission is refused"
+                          Expect.stringContains problem.text "busy" "reports the admission conflict"
+                      | other -> failtestf "Expected a busy refusal, got %A" other
+
+                      let unchanged = store.Session(root.id).Value
+                      Expect.equal unchanged.settings root.settings "model and settings remain untouched"
+                      Expect.equal unchanged.budget (Some 500L) "budget remains untouched"
+                      Expect.isNone (store.Received(root.id, submit.id)) "no receipt on refusal"
+                      Expect.hasLength (store.AttachQueued root.id) 1 "only the competing input was queued"
+
+                      let database = Path.Combine(store.Directory, "agent.sqlite")
+
+                      use connection =
+                          new Microsoft.Data.Sqlite.SqliteConnection($"Data Source=%s{database};Pooling=False")
+
+                      connection.Open()
+                      use sql = connection.CreateCommand()
+
+                      sql.CommandText <-
+                          "CREATE TRIGGER reject_idle_receipt BEFORE INSERT ON messages WHEN NEW.client_id = 'headless' BEGIN SELECT RAISE(ABORT, 'test rollback'); END;"
+
+                      sql.ExecuteNonQuery() |> ignore
+
+                      try
+                          let! _ = send (Request.Message submit)
+                          failtest "expected the receipt insert to fail"
+                      with :? Microsoft.Data.Sqlite.SqliteException as failure ->
+                          Expect.stringContains failure.Message "test rollback" "trigger rejected the receipt insert"
+
+                      Expect.equal
+                          (store.Session(root.id).Value).settings
+                          root.settings
+                          "write failure rolls settings back"
+
+                      Expect.equal (store.Session(root.id).Value).budget root.budget "write failure rolls budget back"
+                      Expect.isNone (store.Received(root.id, submit.id)) "write failure stores no receipt"
+
+                      sql.CommandText <- "DROP TRIGGER reject_idle_receipt;"
+                      sql.ExecuteNonQuery() |> ignore
+
+                      let! received = send (Request.Message submit)
+                      let acceptedId, _, _ = acceptedOf received
+                      Expect.equal acceptedId id "same Session admitted the retry"
+                      let changed = store.Session(root.id).Value
+                      Expect.equal changed.settings.model "new-model" "model is committed with the receipt"
+                      Expect.equal changed.budget (Some 25L) "budget is committed with the receipt"
+                      Expect.isSome (store.Received(root.id, submit.id)) "receipt is durable"
+                      let! repeated = send (Request.Message submit)
+                      Expect.equal repeated received "redelivery bypasses admission"
+
+                      let! fresh =
+                          send (
+                              Request.Message
+                                  { submit with
+                                      target =
+                                          MessageTarget.Selector(
+                                              "fresh-idle",
+                                              { SessionSetup.empty with
+                                                  workdir = Some directory }
+                                          ) }
+                          )
+
+                      Expect.stringContains (problemOf fresh) "existing Session" "new roots use SessionSetup"
+                      Expect.isNone (store.Session(Selectors.session "fresh-idle")) "invalid overrides create no root"
+                  })
+
+          testCaseTask "explicit require_idle false keeps the legacy request receipt"
+          <| fun () ->
+              withService "legacy-idle-digest" (fun directory store _ send ->
+                  task {
+                      let root =
+                          store.CreateSession({ settings with directory = directory }, None, None, at)
+                          |> Result.defaultWith failtest
+
+                      let original =
+                          match toSession "unchanged-request" (BackendProjection.sessionText root.id) "prompt" with
+                          | Request.Message request -> { request with context_only = true }
+                          | _ -> failtest "expected request"
+
+                      let! first = send (Request.Message original)
+                      first |> acceptedOf |> ignore
+
+                      let! replay =
+                          send (
+                              Request.Message
+                                  { original with
+                                      require_idle = Some false }
+                          )
+
+                      Expect.equal replay first "an explicit false preserves receipt identity"
+
+                      let! conflict =
+                          send (
+                              Request.Message
+                                  { original with
+                                      require_idle = Some true }
+                          )
+
+                      Expect.stringContains (problemOf conflict) "already used" "true changes admission semantics"
+                  })
+
+          testCaseTask "a malformed session listing cursor correlates an invalid request"
+          <| fun () ->
+              withService "invalid-session-cursor" (fun _ _ _ send ->
+                  task {
+                      let query =
+                          { SessionsQuery.empty with
+                              cursor = Some "30" }
+
+                      let! response = send (Request.Sessions("bad-cursor", query))
+
+                      match response with
+                      | Notification.Problem problem ->
+                          Expect.equal problem.id (Some "bad-cursor") "request correlation"
+                          Expect.equal problem.code ProblemCode.InvalidRequest "malformed keyset cursor"
+                      | other -> failtestf "Expected invalid cursor, got %A" other
+                  })
+
+          testCaseTask "a partial subtree directory deletion keeps every row and the same request can retry"
+          <| fun () ->
+              withService "retry-delete" (fun _ store _ send ->
+                  task {
+                      let root =
+                          store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                      let child () =
+                          store.CreateSession(settings, Some root.id, None, at)
+                          |> Result.defaultWith failtest
+
+                      let busy, sibling = child (), child ()
+                      let blocked = store.SessionDirectory busy.id
+                      let removable = store.SessionDirectory sibling.id
+
+                      for folder in [ store.SessionDirectory root.id; blocked; removable ] do
+                          Directory.CreateDirectory folder |> ignore
+                          File.WriteAllText(Path.Combine(folder, "item"), "stored")
+
+                      let original = File.GetUnixFileMode blocked
+
+                      let request =
+                          Request.DeleteSession("retry-delete", BackendProjection.sessionText root.id, true)
+
+                      File.SetUnixFileMode(blocked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+                      try
+                          let! first = send request
+
+                          match first with
+                          | Notification.Problem problem ->
+                              Expect.equal problem.code ProblemCode.Unavailable "retryable storage error"
+
+                              Expect.stringContains
+                                  problem.text
+                                  "storage cleanup failed"
+                                  "storage failure is identified"
+                          | other -> failtestf "Expected a storage failure, got %A" other
+
+                          for session in [ root; busy; sibling ] do
+                              Expect.isTrue (store.Session session.id).Value.closed "closed DB rows remain for retry"
+
+                          Expect.isTrue (Directory.Exists blocked) "failed directory remains"
+                          Expect.isFalse (Directory.Exists removable) "sibling cleanup continued"
+                      finally
+                          if Directory.Exists blocked then
+                              File.SetUnixFileMode(blocked, original)
+
+                      let! repeated = send request
+
+                      Expect.equal
+                          repeated
+                          (Notification.Deleted("retry-delete", BackendProjection.sessionText root.id, 3))
+                          "same request completes"
+
+                      Expect.isEmpty (store.Sessions()) "subtree rows removed"
+
+                      Expect.isEmpty
+                          (Directory.GetDirectories(Path.Combine(store.Directory, "sessions")))
+                          "no orphan directories"
+                  })
+
+          testCaseTask "child Session snapshots display the delegated prompt before and after execution"
+          <| fun () ->
+              withService "child-preview" (fun _ store service _ ->
+                  task {
+                      let root =
+                          store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                      let opening = store.Append(root.id, user "root prompt", at)
+
+                      let child =
+                          store.CreateAgentSession(
+                              settings,
+                              root.id,
+                              opening.message.id,
+                              "inspect the file",
+                              at,
+                              false
+                          )
+                          |> Result.defaultWith failtest
+
+                      let preview id =
+                          (service.ObserveSession id).Value.snapshot.preview
+
+                      Expect.equal (preview child.id) "inspect the file" "queued prompt preview"
+                      let prompt = store.AttachQueued child.id |> List.exactlyOne
+                      let reply = store.Append(child.id, turn "child reply" [], at)
+
+                      let grandchild =
+                          store.CreateAgentSession(
+                              settings,
+                              child.id,
+                              reply.message.id,
+                              "grandchild prompt",
+                              at,
+                              false
+                          )
+                          |> Result.defaultWith failtest
+
+                      store.Append(
+                          child.id,
+                          MessageBody.Input(Source.Agent grandchild.id, [ Part.Text "grandchild report" ]),
+                          at
+                      )
+                      |> ignore
+
+                      Expect.equal
+                          (preview child.id)
+                          "inspect the file"
+                          "the descendant report leaves its preview intact"
+
+                      store.MoveHead(child.id, Some prompt.message.id)
+                      Expect.equal (preview child.id) "inspect the file" "rewind keeps the attached prompt"
+                      Expect.equal (preview root.id) "root prompt" "root preview stays the same"
+                  })
+
+          testCaseTask "invalid first messages leave the same selector reusable with creation options"
+          <| fun () ->
+              withService "validate-first" (fun directory store _ send ->
+                  task {
+                      let setup =
+                          { SessionSetup.empty with
+                              workdir = Some directory
+                              raw_prompt = Some true }
+
+                      let textFile = Path.Combine(directory, "valid.txt")
+                      File.WriteAllText(textFile, "valid text")
+                      let badImage = Path.Combine(directory, "broken.png")
+                      File.WriteAllBytes(badImage, [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |])
+
+                      for selector, attachments in
+                          [ "bad-path", [ "missing.txt" ]; "bad-image", [ badImage ]; "empty", [] ] do
+                          let request attachments =
+                              Request.Message
+                                  { id = "first"
+                                    target = MessageTarget.Selector(selector, setup)
+                                    text = ""
+                                    attachments = attachments
+                                    require_idle = None
+                                    idle_overrides = None
+                                    context_only = true }
+
+                          let! invalid = send (request attachments)
+
+                          match invalid with
+                          | Notification.Problem problem -> Expect.equal problem.code ProblemCode.Refused "bad input"
+                          | other -> failtestf "Expected input refusal, got %A" other
+
+                          Expect.isNone (store.Session(Selectors.session selector)) "validation runs before creation"
+                          let! retried = send (request [ "valid.txt" ])
+
+                          match retried with
+                          | Notification.Accepted(_, id, _, _) ->
+                              Expect.equal
+                                  id
+                                  (BackendProjection.sessionText (Selectors.session selector))
+                                  "same selector accepted with setup"
+                          | other -> failtestf "Expected the fixed first message to succeed, got %A" other
+                  })
+
+          testCaseTask
+              "failed durable first-message writes discard new roots and queue refusals discard existing attachments"
+          <| fun () ->
+              withService "rollback-input" (fun directory store service send ->
+                  task {
+                      let attachment = Path.Combine(directory, "attachment.txt")
+                      File.WriteAllText(attachment, "staged data")
+                      let selector = "staged-root"
+                      let createdId = Selectors.session selector
+
+                      let newRequest =
+                          Request.Message
+                              { id = "staged"
+                                target =
+                                  MessageTarget.Selector(
+                                      selector,
+                                      { SessionSetup.empty with
+                                          workdir = Some directory
+                                          raw_prompt = Some true }
+                                  )
+                                text = ""
+                                attachments = [ attachment ]
+                                require_idle = None
+                                idle_overrides = None
+                                context_only = false }
+
+                      let database = Path.Combine(store.Directory, "agent.sqlite")
+
+                      use connection =
+                          new Microsoft.Data.Sqlite.SqliteConnection($"Data Source=%s{database};Pooling=False")
+
+                      connection.Open()
+                      use command = connection.CreateCommand()
+
+                      command.CommandText <-
+                          "CREATE TRIGGER refuse_admission BEFORE INSERT ON messages WHEN NEW.client_id = 'staged' BEGIN SELECT RAISE(ABORT, 'simulated write refusal'); END;"
+
+                      command.ExecuteNonQuery() |> ignore
+
+                      try
+                          let! reply = send newRequest
+                          failtestf "Expected the simulated storage failure, got %A" reply
+                      with :? Microsoft.Data.Sqlite.SqliteException as failure ->
+                          Expect.stringContains failure.Message "simulated write refusal" "durable admission failed"
+
+                      Expect.isNone (store.Session createdId) "the unpublished root was discarded"
+
+                      Expect.isFalse
+                          (Directory.Exists(store.SessionDirectory createdId))
+                          "the staged attachment and directory were removed"
+
+                      Expect.isEmpty (service.OpenSessionSnapshots()) "the provisional root never published"
+
+                      let existing =
+                          store.CreateSession({ settings with directory = directory }, None, None, at)
+                          |> Result.defaultWith failtest
+
+                      for n in 1..64 do
+                          store.Queue(
+                              existing.id,
+                              user "queued",
+                              at,
+                              { id = string<int> n
+                                digest = "digest" }
+                          )
+                          |> Result.defaultWith failtest
+                          |> ignore
+
+                      let! refused =
+                          send (
+                              Request.Message
+                                  { id = "overflow"
+                                    target = MessageTarget.Session(BackendProjection.sessionText existing.id)
+                                    text = ""
+                                    attachments = [ attachment ]
+                                    require_idle = None
+                                    idle_overrides = None
+                                    context_only = false }
+                          )
+
+                      match refused with
+                      | Notification.Problem problem ->
+                          Expect.equal problem.code ProblemCode.Refused "the backend surfaces queue capacity"
+
+                          Expect.stringContains
+                              problem.text
+                              "Too many queued inputs"
+                              "the user can retry after draining"
+                      | other -> failtestf "Expected capacity refusal, got %A" other
+
+                      let files = Path.Combine(store.SessionDirectory existing.id, "files")
+                      Expect.isEmpty (Directory.GetFiles files) "the existing root's staged files were rolled back"
+                      Expect.isSome (store.Session existing.id) "the existing root remains"
+                  }) ]
+
 let tests =
     testList
         "agent backend"
@@ -6244,4 +7037,5 @@ let tests =
           skillRetentionTests
           sideQuestionTransportTests
           subscriptionTests
-          hostStatusTests ]
+          hostStatusTests
+          batchStorageTests ]

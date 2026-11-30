@@ -36,6 +36,8 @@ let private mkRequest target text =
           target = target
           text = text
           attachments = []
+          require_idle = None
+          idle_overrides = None
           context_only = false }
 
 let private profileTests =
@@ -482,16 +484,23 @@ let private turnStateTests =
         [ testCase "public replies require attachment and explicit posts survive notices"
           <| fun () ->
               let pending = ChannelTurnState.Pending ReplyAudience.Channel
-              Expect.equal (ChannelTurnState.assistant (Some "private") pending) pending "unattached text stays private"
+
+              Expect.equal
+                  (ChannelTurnState.assistant (Some("assistant", "private")) pending)
+                  pending
+                  "unattached text stays private"
+
               let active = ChannelTurnState.attach pending
-              let final = ChannelTurnState.assistant (Some "reply") active
-              Expect.equal (ChannelTurnState.reply final) (Some "reply") "attached reply can be published"
+              let final = ChannelTurnState.assistant (Some("assistant", "reply")) active
+              Expect.equal (ChannelTurnState.reply final) (Some("assistant", "reply")) "attached reply can be published"
               let posted = final |> ChannelTurnState.posted |> ChannelTurnState.assistant None
               Expect.isFalse (ChannelTurnState.streams posted) "explicit posts suppress further public deltas"
               Expect.isFalse (ChannelTurnState.needsReply posted) "a notice cannot undo an explicit post"
 
               let revoked =
-                  final |> ChannelTurnState.revoke |> ChannelTurnState.assistant (Some "late")
+                  final
+                  |> ChannelTurnState.revoke
+                  |> ChannelTurnState.assistant (Some("assistant", "late"))
 
               Expect.isTrue (ChannelTurnState.attached revoked) "revoked turns retain relay attachment"
               Expect.isFalse (ChannelTurnState.needsReply revoked) "revoked turns publish no reply or fallback"
@@ -611,8 +620,9 @@ type private RoutingFixture(directory, sessions: string list, ?admit: unit -> Se
 
         this.Event session ChannelMemberEvent.StateChanged
 
-    member _.TryRequest request =
+    member _.TryRequest(request, ?id) =
         router.Request(
+            defaultArg id (Guid.NewGuid().ToString("N")),
             request,
             (function
             | ChannelMemberSpec.Human handle ->
@@ -730,7 +740,163 @@ let private routerTests =
 
     testList
         "channel worker/integration"
-        [ testCaseTask "member creation releases routing ownership and revalidates before commit"
+        [ testCaseTask "post retry keeps one receipt, broadcast and wake across archive and restart"
+          <| fun () ->
+              withDirectory "channel-post-retry-" (fun root ->
+                  task {
+                      let content = "@agent first and only"
+                      let id = "post-request"
+
+                      let! channel, original =
+                          task {
+                              use f = new RoutingFixture(root, [ "agent" ])
+                              let channel = create f ChannelKind.Group "Room" 6 [ human "user"; session "agent" ]
+
+                              let send handle text =
+                                  f.TryRequest(ChannelRequest.Post(channel, handle, text), id = id)
+
+                              let original = send (Some "user") content |> ok
+                              let repeated = send (Some "USER") content |> ok
+                              Expect.equal repeated original "case-insensitive handle redelivery"
+                              do! waitForStarts f 1
+                              f.Attach "agent"
+                              f.Event "agent" (ChannelMemberEvent.Assistant("assistant", Some "answer"))
+                              f.Release "agent"
+                              f.Request(ChannelRequest.SetMuted(channel, "agent", true)) |> ignore
+                              f.Request(ChannelRequest.Update(channel, None, None, Some true, None)) |> ignore
+                              f.Request(ChannelRequest.RemoveMember(channel, "user")) |> ignore
+
+                              Expect.equal
+                                  (send (Some "user") content |> ok)
+                                  original
+                                  "archived room returns the receipt"
+
+                              Expect.isError (send (Some "user") "changed") "changed content conflicts"
+                              Expect.isError (send (Some "someone") content) "changed handle conflicts"
+                              Expect.isError (send None content) "an omitted handle has a distinct digest"
+
+                              let posts =
+                                  f.Notices
+                                  |> List.choose (function
+                                      | Notification.ChannelMessage(_, _, _, message) when
+                                          message.sender_kind = ChannelActorKind.Human
+                                          ->
+                                          Some message
+                                      | _ -> None)
+
+                              Expect.hasLength posts 1 "only the insertion broadcasts"
+                              Expect.equal f.Attempts 1 "only the insertion starts a relay and wakes its target"
+                              return channel, original
+                          }
+
+                      use reopened = new RoutingFixture(root, [ "agent" ])
+
+                      let repeated =
+                          reopened.TryRequest(ChannelRequest.Post(channel, Some "user", content), id = id)
+
+                      Expect.equal (repeated |> ok) original "the receipt survives reconnect and store reopen"
+                      Expect.isEmpty reopened.Notices "redelivery produces no notification"
+                      Expect.equal reopened.Attempts 0 "redelivery creates no wake"
+                      Expect.hasLength (reopened.Timeline channel) 2 "one human row and one reply"
+                  })
+
+          testCaseTask "attachment advances only the dispatch watermark and only for the active membership"
+          <| fun () ->
+              withDirectory "channel-seen-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "agent" ])
+                      let channel = create f ChannelKind.Group "Room" 6 [ human "user"; session "agent" ]
+                      let snapshot () = f.Store.Get(channel).Value
+
+                      let seen () =
+                          (ChannelRouting.findSession "agent" (snapshot ())).Value.last_seen_seq
+
+                      post f channel "@agent first unread"
+                      do! waitForStarts f 1
+                      Expect.equal (seen ()) 0L "dispatch alone does not mark a message read"
+                      f.Release "agent"
+                      Expect.equal (seen ()) 0L "discarded input does not mark a message read"
+
+                      trigger f channel "agent"
+                      do! waitForStarts f 2
+                      let _, _, input = List.last f.Starts
+                      Expect.stringContains input "first unread" "retry sees the discarded input's messages"
+                      let through = (snapshot ()).latest_seq
+                      post f channel "newer unread"
+                      Expect.isGreaterThan (snapshot ()).latest_seq through "newer message followed dispatch"
+                      f.Attach "agent"
+                      f.Attach "agent"
+                      Expect.equal (seen ()) through "attachment consumes only the captured watermark"
+                      f.Release "agent"
+
+                      trigger f channel "agent"
+                      do! waitForStarts f 3
+                      f.Request(ChannelRequest.RemoveMember(channel, "agent")) |> ignore
+
+                      f.Request(ChannelRequest.AddMember(channel, ChannelMemberSpec.Session("agent", None)))
+                      |> ignore
+
+                      f.Attach "agent"
+                      Expect.equal (seen ()) 0L "revoked turn cannot mark the replacement membership"
+                  })
+
+          testCaseTask "a discarded pending turn still delivers its unread posts after router restart"
+          <| fun () ->
+              withDirectory "channel-seen-restart-" (fun root ->
+                  task {
+                      let! channel =
+                          task {
+                              use f = new RoutingFixture(root, [ "agent" ])
+                              let channel = create f ChannelKind.Group "Room" 6 [ human "user"; session "agent" ]
+                              post f channel "@agent survives restart"
+                              do! waitForStarts f 1
+                              return channel
+                          }
+
+                      use reopened = new RoutingFixture(root, [ "agent" ])
+                      trigger reopened channel "agent"
+                      do! waitForStarts reopened 1
+                      let _, _, input = List.exactlyOne reopened.Starts
+                      Expect.stringContains input "survives restart" "the original post is still unread"
+                  })
+
+          testCaseTask "auto-published replies reserve space for their locator and ignore clipped mentions"
+          <| fun () ->
+              withDirectory "channel-truncation-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "agent"; "long" ])
+
+                      let channel =
+                          create f ChannelKind.Group "Room" 6 [ session "agent"; session "long" ]
+
+                      let limit = int ChannelLimits.maximumContentBytes
+
+                      let bytes (text: string) =
+                          System.Text.Encoding.UTF8.GetByteCount text
+
+                      let exact = String.replicate (limit / 4) "😀"
+
+                      let suffix =
+                          "\n\n[Truncated at 16 KiB; full reply in Session agent, message full-id.]"
+
+                      let prefix = "😀" + String('x', limit - bytes suffix - 10) + " @long"
+                      let oversized = prefix + "handle " + String('z', limit)
+
+                      for i, text, expected in [ 1, exact, exact; 2, oversized, prefix + suffix ] do
+                          trigger f channel "agent"
+                          do! waitForStarts f i
+                          f.Attach "agent"
+                          f.Event "agent" (ChannelMemberEvent.Assistant("full-id", Some text))
+                          f.Release "agent"
+                          let message = f.Timeline channel |> List.last
+                          Expect.equal message.content expected "complete text or a UTF-8-safe prefix plus locator"
+                          Expect.equal (bytes message.content) limit "fits the exact byte cap"
+                          Expect.isEmpty message.mentions "clipped mentions never route to a shorter handle"
+
+                      Expect.equal f.Attempts 2 "only explicit triggers started turns"
+                  })
+
+          testCaseTask "member creation releases routing ownership and revalidates before commit"
           <| fun () ->
               withDirectory "channel-member-race-" (fun root ->
                   task {
@@ -762,7 +928,7 @@ let private routerTests =
                           )
 
                       let creating =
-                          Task.Run(fun () -> f.Router.Request(ChannelRequest.AddMember(ch, spec), prepare))
+                          Task.Run(fun () -> f.Router.Request("test", ChannelRequest.AddMember(ch, spec), prepare))
 
                       try
                           do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
@@ -814,7 +980,7 @@ let private routerTests =
                           )
 
                       let creating =
-                          Task.Run(fun () -> f.Router.Request(ChannelRequest.AddMember(ch, spec), prepare))
+                          Task.Run(fun () -> f.Router.Request("test", ChannelRequest.AddMember(ch, spec), prepare))
 
                       let mutable drain = Task.CompletedTask
 
@@ -921,7 +1087,8 @@ let private routerTests =
 
                       let lateEvents =
                           [ "delta", fun () -> f.Event "agent" (ChannelMemberEvent.Delta "private delta")
-                            "assistant", fun () -> f.Event "agent" (ChannelMemberEvent.Assistant(Some "private reply"))
+                            "assistant",
+                            fun () -> f.Event "agent" (ChannelMemberEvent.Assistant("assistant", Some "private reply"))
                             "notice", fun () -> f.Event "agent" ChannelMemberEvent.Notice
                             "tool",
                             fun () -> f.Router.Send("agent", "#" + ch, "explicit private-turn post") |> ok |> ignore ]
@@ -930,7 +1097,7 @@ let private routerTests =
                           trigger f ch "agent"
                           do! waitForStarts f (index + 1)
                           f.Attach "agent"
-                          f.Event "agent" (ChannelMemberEvent.Assistant(Some("public " + label)))
+                          f.Event "agent" (ChannelMemberEvent.Assistant("assistant", Some("public " + label)))
                           f.SetIdle "agent"
                           lateEvent ()
                           f.Release "agent"
@@ -964,7 +1131,7 @@ let private routerTests =
                       trigger f group "agent"
                       f.Request(ChannelRequest.SetMuted(group, "user", true)) |> ignore
                       f.Request(ChannelRequest.RemoveMember(group, "user")) |> ignore
-                      f.Event "agent" (ChannelMemberEvent.Assistant(Some "group reply"))
+                      f.Event "agent" (ChannelMemberEvent.Assistant("assistant", Some "group reply"))
                       f.Release "agent"
                       do! waitForStarts f 2
                       f.Attach "agent"
@@ -986,7 +1153,7 @@ let private routerTests =
                       |> ignore
 
                       f.Event "agent" (ChannelMemberEvent.Delta "revoked")
-                      f.Event "agent" (ChannelMemberEvent.Assistant(Some "revoked"))
+                      f.Event "agent" (ChannelMemberEvent.Assistant("assistant", Some "revoked"))
                       f.Release "agent"
 
                       // A fresh wake in another room puts a deterministic boundary after the revoked queue item.
@@ -1025,6 +1192,7 @@ let private routerTests =
                       let preparingAdd =
                           Task.Run(fun () ->
                               f.Router.Request(
+                                  "test",
                                   ChannelRequest.AddMember(cid, ChannelMemberSpec.Human "late"),
                                   fun _ ->
                                       preparing.Set()
@@ -1064,7 +1232,7 @@ let private routerTests =
                           "the late add never writes"
                   })
 
-          testCaseTask "truncation drops whitespace-only output and shutdown rejects further work"
+          testCaseTask "whitespace-only output is suppressed and shutdown rejects further work"
           <| fun () ->
               withDirectory "channel-shutdown-" (fun root ->
                   task {
@@ -1073,22 +1241,20 @@ let private routerTests =
                       trigger f ch "agent"
                       do! waitForStarts f 1
                       f.Attach "agent"
-                      let text = String(' ', int ChannelLimits.maximumContentBytes) + "below the limit"
-                      f.Event "agent" (ChannelMemberEvent.Assistant(Some text))
+                      let text = String(' ', int ChannelLimits.maximumContentBytes + 1)
+                      f.Event "agent" (ChannelMemberEvent.Assistant("assistant", Some text))
                       f.Release "agent"
                       let messages = f.Timeline ch
                       let notice = List.exactlyOne messages
 
-                      Expect.equal
-                          notice.sender_kind
-                          ChannelActorKind.System
-                          "the retained prefix is entirely whitespace"
+                      Expect.equal notice.sender_kind ChannelActorKind.System "the full reply is entirely whitespace"
 
                       do! f.Router.Stop()
                       Expect.isError (f.Router.Send("agent", "#" + ch, "late tool call")) "stopped router refuses send"
 
                       Expect.isError
                           (f.Router.Request(
+                              "test",
                               ChannelRequest.Trigger(ch, "agent"),
                               (fun _ -> failtest "unexpected member")
                           ))
@@ -1180,7 +1346,7 @@ let private coordinatorTests =
                       Expect.stringContains briefing "channel_read" "history tool guidance"
                       f.Attach "coord"
                       f.Event "coord" (ChannelMemberEvent.Delta "private delta")
-                      f.Event "coord" (ChannelMemberEvent.Assistant(Some "private answer"))
+                      f.Event "coord" (ChannelMemberEvent.Assistant("assistant", Some "private answer"))
                       f.Router.Send("coord", "#" + id, "@all work") |> ok |> ignore
                       do! eventually 4. "all three workers have started" (fun () -> f.Starts.Length = 4)
 
@@ -1188,7 +1354,11 @@ let private coordinatorTests =
                           f.Attach handle
                           let _, _, work = f.Starts |> List.find (fun (id, _, _) -> id = handle)
                           Expect.stringContains work "under coordinator @coord" "worker wake guidance"
-                          f.Event handle (ChannelMemberEvent.Assistant(Some("reply from " + handle + " @b")))
+
+                          f.Event
+                              handle
+                              (ChannelMemberEvent.Assistant("assistant", Some("reply from " + handle + " @b")))
+
                           f.Release handle
 
                       Expect.hasLength f.Starts 4 "busy coordinator still has its original turn"
@@ -1206,7 +1376,7 @@ let private coordinatorTests =
 
                       f.Attach "coord"
                       f.Event "coord" (ChannelMemberEvent.Delta "private synthesis")
-                      f.Event "coord" (ChannelMemberEvent.Assistant(Some "private synthesis"))
+                      f.Event "coord" (ChannelMemberEvent.Assistant("assistant", Some "private synthesis"))
                       f.Release "coord"
 
                       Expect.equal
@@ -1237,7 +1407,7 @@ let private coordinatorTests =
 
                       for index, handle, finalEvent in
                           [ 0, "a", ChannelMemberEvent.Notice
-                            2, "b", ChannelMemberEvent.Assistant(Some " \t") ] do
+                            2, "b", ChannelMemberEvent.Assistant("assistant", Some " \t") ] do
                           f.Request(ChannelRequest.Post(id, None, "@" + handle + " work")) |> ignore
                           do! eventually 4. "direct worker override" (fun () -> f.Starts.Length = index + 1)
                           let worker, _, _ = List.last f.Starts
@@ -1258,7 +1428,7 @@ let private coordinatorTests =
                           f.Release "coord"
                   })
 
-          testCaseTask "aborted, truncated, and closed worker turns wake the coordinator with a system notice"
+          testCaseTask "aborted, truncated, and closed worker turns send the coordinator their durable outcome"
           <| fun () ->
               withDirectory "coordinator-unpublished-" (fun root ->
                   task {
@@ -1281,25 +1451,41 @@ let private coordinatorTests =
                           match finalText with
                           | Some text ->
                               f.Attach handle
-                              f.Event handle (ChannelMemberEvent.Assistant(Some text))
+                              f.Event handle (ChannelMemberEvent.Assistant("assistant", Some text))
                           | None ->
                               f.Event handle ChannelMemberEvent.Notice
                               let channel = f.Store.Get(id).Value
                               let member_ = channel.members |> List.find (fun member_ -> member_.handle = handle)
-                              Expect.equal member_.last_seen_seq channel.latest_seq "admission advanced the cursor"
+                              Expect.equal member_.last_seen_seq 0L "admission left the unattached cursor unchanged"
 
                           f.Release(handle, state)
                           do! eventually 4. "the coordinator was woken" (fun () -> f.Starts.Length = count + 2)
 
                           let receiver, _, input = List.last f.Starts
-                          let notice = "@" + handle + " ended its turn without a reply."
                           Expect.equal receiver "coord" "the coordinator receives the wake"
-                          Expect.stringContains input notice "the wake includes the failure notice"
                           let timeline = f.Timeline id
                           let message = List.last timeline
-                          Expect.equal message.content notice "the failure notice is durable"
-                          Expect.equal message.sender_kind ChannelActorKind.System "the notice is a system message"
-                          Expect.hasLength timeline (count + 2) "only the human post and notice were added"
+
+                          if finalText = Some truncated then
+                              let locator = "[Truncated at 16 KiB; full reply in Session b, message assistant.]"
+
+                              Expect.isTrue
+                                  (message.content.EndsWith(locator, StringComparison.Ordinal))
+                                  "the reply stores the locator"
+
+                              Expect.stringContains input locator "the wake includes the locator"
+
+                              Expect.equal
+                                  message.sender_kind
+                                  ChannelActorKind.Session
+                                  "the truncated reply belongs to the worker"
+                          else
+                              let notice = "@" + handle + " ended its turn without a reply."
+                              Expect.stringContains input notice "the wake includes the failure notice"
+                              Expect.equal message.content notice "the failure notice is durable"
+                              Expect.equal message.sender_kind ChannelActorKind.System "the notice is a system message"
+
+                          Expect.hasLength timeline (count + 2) "one human post and one outcome were added"
                           f.Attach "coord"
                           f.Release "coord"
                   }) ]
@@ -1307,9 +1493,9 @@ let private coordinatorTests =
 let private channelStoreTests =
     testList
         "channel store/integration"
-        [ testCase "schema v1 persists coordinator changes, enforces TTL and clears a removed Session"
+        [ testCase "schema v2 persists coordinator changes, enforces TTL and clears a removed Session"
           <| fun () ->
-              withDirectorySync "channel-store-v1-" (fun root ->
+              withDirectorySync "channel-store-v2-" (fun root ->
                   let member_ = ChannelRouting.memberOf ChannelActorKind.Session "session" "Coord"
 
                   let group =
@@ -1321,7 +1507,7 @@ let private channelStoreTests =
                       connection.Open()
                       use command = connection.CreateCommand()
                       command.CommandText <- "PRAGMA user_version;"
-                      Expect.equal (command.ExecuteScalar() :?> int64) 1L "a fresh channel store has schema v1"
+                      Expect.equal (command.ExecuteScalar() :?> int64) 2L "a fresh channel store has schema v2"
 
                       let group = store.Create(ChannelKind.Group, "Board", 128, [ member_ ], Some "Coord")
 
@@ -1351,7 +1537,56 @@ let private channelStoreTests =
                   Expect.isNone (read ()).coordinator "member deletion clears a case-insensitive coordinator match"
                   Expect.isEmpty (read ()).members "the member was removed in the same operation")
 
-          testCase "a version 2 channel store is refused without changing its database"
+          testCase "schema v1 migrates in place and preserves existing rows"
+          <| fun () ->
+              withDirectorySync "channel-store-migration-" (fun root ->
+                  let member_ = ChannelRouting.memberOf ChannelActorKind.Human "user" "User"
+
+                  let channel, messages =
+                      use store = ChannelStore.Open root
+                      let group = store.Create(ChannelKind.Group, "Existing room", 6, [ member_ ], None)
+
+                      store.Append(group.channel_id, ChannelActorKind.Human, "user", "User", "original", [])
+                      |> ignore
+
+                      store.Get(group.channel_id).Value, store.Read(group.channel_id, None, [], 16)
+
+                  do
+                      use connection =
+                          ChannelDatabase.connect SqliteOpenMode.ReadWrite (ChannelDatabase.path root)
+
+                      connection.Open()
+                      use command = connection.CreateCommand()
+
+                      command.CommandText <-
+                          """
+                          DROP INDEX channel_client;
+                          ALTER TABLE channel_messages DROP COLUMN client_id;
+                          ALTER TABLE channel_messages DROP COLUMN client_digest;
+                          PRAGMA user_version = 1;
+                          """
+
+                      command.ExecuteNonQuery() |> ignore
+
+                  use store = ChannelStore.Open root
+                  Expect.equal (store.Get(channel.channel_id)) (Some channel) "channel and membership survive"
+                  Expect.equal (store.Read(channel.channel_id, None, [], 16)) messages "legacy messages survive"
+
+                  use connection =
+                      ChannelDatabase.connect SqliteOpenMode.ReadOnly (ChannelDatabase.path root)
+
+                  connection.Open()
+                  use command = connection.CreateCommand()
+                  command.CommandText <- "PRAGMA user_version;"
+                  Expect.equal (command.ExecuteScalar() :?> int64) 2L "version advances after migration"
+                  let client = { id = "migrated"; digest = "hash" }
+                  let sender (snapshot: ChannelSnapshot) = Ok(List.exactlyOne snapshot.members)
+                  let received = store.Post(channel.channel_id, client, "new", [], sender) |> ok
+                  let repeated = store.Post(channel.channel_id, client, "new", [], sender) |> ok
+                  Expect.equal (fst received) (fst repeated) "migrated store supports durable post receipts"
+                  Expect.isNone (snd repeated) "redelivery does not insert another message")
+
+          testCase "a version 3 channel store is refused without changing its database"
           <| fun () ->
               withDirectorySync "channel-store-refusal-" (fun root ->
                   let database = ChannelDatabase.path root
@@ -1363,7 +1598,7 @@ let private channelStoreTests =
 
                       command.CommandText <-
                           """
-                          PRAGMA user_version = 2;
+                          PRAGMA user_version = 3;
                           CREATE TABLE preserved(value TEXT);
                           INSERT INTO preserved VALUES ('keep');
                           """
@@ -2293,7 +2528,7 @@ let private profileServiceTests =
 
                                       command.ExecuteNonQuery() |> ignore
 
-                                  let creating = Task.Run(fun () -> service.ChannelRequest(request, prepare))
+                                  let creating = Task.Run(fun () -> service.ChannelRequest("test", request, prepare))
 
                                   try
                                       do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
@@ -2309,6 +2544,7 @@ let private profileServiceTests =
 
                                       let probe =
                                           service.ChannelRequest(
+                                              "test",
                                               ChannelRequest.Create(
                                                   ChannelKind.Dm,
                                                   "Probe",
@@ -2501,7 +2737,10 @@ let private profileServiceTests =
                               None
                           )
 
-                      service.ChangeSession((fun () -> service.ChannelRequest(request, prepare)), exclusive = true)
+                      service.ChangeSession(
+                          (fun () -> service.ChannelRequest("test", request, prepare)),
+                          exclusive = true
+                      )
 
                   let verifyRollback () =
                       Expect.isEmpty (service.Store.Sessions()) "the earlier Session was removed"
@@ -2554,6 +2793,7 @@ let private profileServiceTests =
                       service.ChangeSession(
                           (fun () ->
                               service.ChannelRequest(
+                                  "test",
                                   ChannelRequest.AddMember(
                                       channel.channel_id,
                                       ChannelMemberSpec.Profile(

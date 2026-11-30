@@ -277,8 +277,7 @@ type PanelState =
     | PathPicker of PathPickerState
     | Reference of ReferenceSearch option
     | Search of HistoryPage option
-    | PromptHistory
-    | Rewind
+    | Rewind of TranscriptScrollState option
     | Question of QuestionSnapshot option
     | Sessions of SessionBrowserState
     | Status
@@ -309,8 +308,7 @@ type PanelState =
         | PanelState.PathPicker _ -> PanelKind.PathPicker
         | PanelState.Reference _ -> PanelKind.Reference
         | PanelState.Search _ -> PanelKind.Search
-        | PanelState.PromptHistory -> PanelKind.PromptHistory
-        | PanelState.Rewind -> PanelKind.Rewind
+        | PanelState.Rewind _ -> PanelKind.Rewind
         | PanelState.Question _ -> PanelKind.Question
         | PanelState.Sessions _ -> PanelKind.Sessions
         | PanelState.Status -> PanelKind.Status
@@ -343,8 +341,7 @@ module PanelState =
         | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(None, None, None, true))
         | PanelKind.Reference -> Some(PanelState.Reference None)
         | PanelKind.Search -> Some(PanelState.Search None)
-        | PanelKind.PromptHistory -> Some(PanelState.PromptHistory)
-        | PanelKind.Rewind -> Some PanelState.Rewind
+        | PanelKind.Rewind -> Some(PanelState.Rewind None)
         | PanelKind.Question -> Some(PanelState.Question None)
         | PanelKind.Sessions -> Some(PanelState.Sessions SessionBrowserState.Empty)
         | PanelKind.Status -> Some(PanelState.Status)
@@ -559,6 +556,7 @@ type RequestContext =
     | ConversationBody of displayId: string
     | ChannelAnswer of channelId: string
     | ChannelCancel
+    | UnconfirmedChannelPost
     | QuickSetupSave of provider: string * model: string
     | SettingsRead of panel: PanelKind
     | CapabilitySearch of followUp: string option
@@ -1026,6 +1024,8 @@ type ClientAction =
     | MoveOmni of int
     | AcceptOmni of ClientAction option
     | AcceptSlash of ClientAction
+    | SearchPromptHistory
+    | MovePromptSearch of int
     | UsePromptHistory of string option
     | CloseOmniPalette
     | MoveSlash of int
@@ -1088,6 +1088,11 @@ module internal OmniPaletteState =
 module internal EmptyEditor =
     let value = TextEditor()
 
+type PromptSearchState =
+    { original: TextEditor
+      key: EditorKey
+      selected: string option }
+
 type TerminalInteractionState =
     { backtrackPrimed: bool
       clipboardPending: ClipboardPending option
@@ -1101,6 +1106,7 @@ type TerminalInteractionState =
       slashIndex: int
       slashDismissed: string option
       readers: Map<ReaderKey, TranscriptState>
+      historySearch: PromptSearchState option
       historyPositions: Map<EditorKey, string array * int>
       focusReturns: FocusReturn
       focusIntent: FocusIntent
@@ -1128,6 +1134,7 @@ module TerminalInteractionState =
           slashIndex = 0
           slashDismissed = None
           readers = Map.empty
+          historySearch = None
           historyPositions = Map.empty
           focusReturns = FocusReturns.empty
           focusIntent = FocusIntent.Unchanged
@@ -1356,6 +1363,18 @@ module internal ClientPanels =
           EditorColumns = otherColumns
           EditorSeen = otherSeen }
 
+    let restoreRewindScroll (panel: ClientPanel) (state: ClientSnapshot) =
+        match panel.state with
+        | PanelState.Rewind(Some origin) ->
+            let key = ReaderKey.Conversation panel.owner
+            let reader = (state.interaction.reader key).RestoreScroll origin
+
+            { state with
+                interaction =
+                    { state.interaction with
+                        readers = state.interaction.readers.Add(key, reader) } }
+        | _ -> state
+
     let private deactivate (state: ClientSnapshot) =
         match state.panel with
         | None -> state, None
@@ -1487,6 +1506,11 @@ module internal ClientPanels =
             |> evictClosedReaders
 
     let showConversation state =
+        let state =
+            [ yield! Option.toList state.panel
+              for panel, _ in state.coveredPanels -> panel ]
+            |> List.fold (fun current panel -> restoreRewindScroll panel current) state
+
         let next, _ = deactivate state
 
         { next with
@@ -1510,6 +1534,10 @@ module internal ClientPanels =
             if (FocusReturns.search state.interaction.focusReturns).IsSome then
                 showConversation state
             else
+                let state =
+                    state.panel
+                    |> Option.fold (fun current panel -> restoreRewindScroll panel current) state
+
                 deactivate state |> fst |> evictClosedReaders
 
         let next =

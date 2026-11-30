@@ -66,7 +66,6 @@ type PanelKind =
     | Reference
     | Sessions
     | Search
-    | PromptHistory
     | Status
     | Context
     | Question
@@ -98,7 +97,6 @@ type PanelKind =
         | PanelKind.Reference -> "reference"
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
-        | PanelKind.PromptHistory -> "prompt-history"
         | PanelKind.Status -> "status"
         | PanelKind.Context -> "context"
         | PanelKind.Question -> "question"
@@ -444,7 +442,6 @@ type PanelField =
     | TokenBudget
 
     | Query
-    | PromptHistoryQuery
     | SettingsFilter
     | SessionQuery
     | PathFilter
@@ -468,7 +465,6 @@ type PanelField =
         | PanelField.ProfileDirectory name -> "profile-directory:" + name
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
-        | PanelField.PromptHistoryQuery -> "prompt-history-query"
         | PanelField.SettingsFilter -> "settings-filter"
         | PanelField.SessionQuery -> "session-query"
         | PanelField.PathFilter -> "path-filter"
@@ -478,7 +474,6 @@ type PanelField =
     member this.searchLike =
         match this with
         | PanelField.Query
-        | PanelField.PromptHistoryQuery
         | PanelField.CapabilityQuery
         | PanelField.SettingsFilter
         | PanelField.SessionQuery

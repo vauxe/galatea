@@ -41,7 +41,7 @@ File tools run on the host under the backend account and resolve paths relative 
 - **Atomic writes and serialization**: Writes to the same resolved path are serialized within a host, flushed to a temporary file in the target directory, and atomically renamed while preserving Unix mode bits (saved outputs in `results/` use the same pattern). External processes can still race between the digest check and rename.
 - **Image reads**: Read from one open file handle up to 20 MiB before sRGB decoding and preparation.
 
-Successful text writes include a unified diff preview for clients. Patches over 4,096 UTF-8 bytes are retained as Session files. Model requests receive the tool's text summary.
+Successful text writes include a unified diff preview for clients. Patches over 4,096 UTF-8 bytes are retained as Session files; if saving the full patch fails with an I/O or permission error after the workspace file write succeeds, the tool still returns success with the 4 KiB preview and an explanatory text note. Model requests receive the tool's text summary.
 
 ## Web fetch
 

@@ -1,6 +1,8 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Buffers.Text
+open System.Text.Json
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
@@ -9,15 +11,11 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.App.Tools
 
-/// One Session as storage shows it to a client: the full active chain with sequences, its tasks, and positions.
-/// `historyPosition` is the latest sequence of any of its messages. `pathPosition` is the latest sequence that
-/// left the active chain through a rewind, so it changes whenever a rewind abandons messages.
+/// The full active chain with sequences and tasks, for operations such as forking.
 type internal SessionView =
     { session: Session
       chain: StoredMessage list
-      tasks: TaskRecord list
-      historyPosition: int64
-      pathPosition: int64 }
+      tasks: TaskRecord list }
 
 /// Where the full text of an item field lives.
 [<RequireQualifiedAccess>]
@@ -144,19 +142,12 @@ module internal BackendProjection =
             | _ -> acc
 
         let attached = walk session.head Set.empty []
-        let onChain = attached |> List.map _.message.id |> Set.ofList
-
         // Accepted input waiting for the next step boundary follows the chain, so clients show it at once.
         let queued = log |> List.filter _.queued
 
         { session = session
           chain = attached @ queued
-          tasks = tasks
-          historyPosition = log |> List.fold (fun latest stored -> max latest stored.sequence) 0L
-          pathPosition =
-            log
-            |> List.filter (fun stored -> not stored.queued && not (onChain.Contains stored.message.id))
-            |> List.fold (fun latest stored -> max latest stored.sequence) 0L }
+          tasks = tasks }
 
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId
@@ -488,19 +479,75 @@ module internal BackendProjection =
         | SessionState.Idle -> "idle", 2L
         | SessionState.Closed -> "closed", 2L
 
-    type private PageCursor = { snapshot: int64; before: int }
+    type PageCursor =
+        { session: SessionId
+          position: ConversationPosition
+          after: int64
+          query: string option }
 
     let private encodeCursor (cursor: PageCursor) =
-        string<int64> cursor.snapshot + ":" + string<int> cursor.before
+        let segment =
+            match cursor.position.before.segment with
+            | ConversationSegment.Attached -> "attached"
+            | ConversationSegment.Queued -> "queued"
 
-    let private decodeCursor (text: string) =
-        match text.Split ':' with
-        | [| snapshot; before |] ->
-            match Int64.TryParse snapshot, Int32.TryParse before with
-            | (true, snapshot), (true, before) when snapshot >= 0L && before >= 0 ->
-                Ok { snapshot = snapshot; before = before }
-            | _ -> Error "Conversation cursor is invalid."
-        | _ -> Error "Conversation cursor is invalid."
+        let fields =
+            [| sessionText cursor.session
+               cursor.position.tip |> Option.map messageText |> Option.defaultValue ""
+               string<int64> cursor.position.watermark
+               messageText cursor.position.before.message
+               segment
+               string<int64> cursor.after
+               cursor.query |> Option.map (fun text -> "1" + text) |> Option.defaultValue "0" |]
+
+        Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(fields).AsSpan())
+
+    let decodeCursor (text: string) =
+        let invalid = Error(ProblemCode.InvalidRequest, "Conversation cursor is invalid.")
+
+        try
+            if text.Length > 4096 then
+                invalid
+            else
+                let raw = Base64Url.DecodeFromChars(text.AsSpan())
+
+                match JsonSerializer.Deserialize<(string | null) array>(raw.AsSpan()) with
+                | [| NonNull session
+                     NonNull tip
+                     NonNull watermark
+                     NonNull before
+                     NonNull segment
+                     NonNull after
+                     NonNull filter |] when
+                    not (String.IsNullOrWhiteSpace session)
+                    && not (String.IsNullOrWhiteSpace before)
+                    && not (String.IsNullOrEmpty filter)
+                    ->
+                    let segment =
+                        match segment with
+                        | "attached" -> Some ConversationSegment.Attached
+                        | "queued" -> Some ConversationSegment.Queued
+                        | _ -> None
+
+                    match Int64.TryParse watermark, Int64.TryParse after, segment with
+                    | (true, watermark), (true, after), Some segment when
+                        after >= 0L && watermark > after && (filter = "0" || filter[0] = '1')
+                        ->
+                        Ok
+                            { session = SessionId session
+                              position =
+                                { tip = if tip = "" then None else Some(MessageId tip)
+                                  watermark = watermark
+                                  before =
+                                    { message = MessageId before
+                                      segment = segment } }
+                              after = after
+                              query = if filter = "0" then None else Some(filter.Substring 1) }
+                    | _ -> invalid
+                | _ -> invalid
+        with
+        | :? FormatException
+        | :? JsonException -> invalid
 
     let private fits (page: ConversationPage) =
         (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
@@ -516,126 +563,89 @@ module internal BackendProjection =
         | MessageBody.Summary text
         | MessageBody.Notice text -> [ text ]
 
-    /// The assistant turn on the chain that issued `callId` before `index`.
-    let private issuer (chain: StoredMessage array) index callId =
-        let mutable i = index - 1
-        let mutable found = None
+    let matchesSearch (text: string) (stored: StoredMessage) =
+        searchable stored
+        |> List.exists (fun value -> value.Contains(text, StringComparison.OrdinalIgnoreCase))
 
-        while i >= 0 && found.IsNone do
-            let stored = chain[i]
+    let projectPage context fileLength session (query: ConversationQuery) (window: ConversationWindow) fetchTasks =
+        let after = defaultArg query.after 0L
 
-            match stored.message.body with
-            | MessageBody.Assistant turn when turn.calls |> List.exists (fun call -> call.id = callId) ->
-                found <- Some stored
-            | _ -> ()
+        let rec build size =
+            let messages = window.newestFirst |> List.truncate size |> List.rev
 
-            i <- i - 1
+            let next =
+                if window.newestFirst.Length > size then
+                    let oldest = List.head messages
 
-        found
+                    Some(
+                        encodeCursor
+                            { session = session
+                              position =
+                                { tip = window.tip
+                                  watermark = window.watermark
+                                  before =
+                                    { message = oldest.message.id
+                                      segment =
+                                        if oldest.queued then
+                                            ConversationSegment.Queued
+                                        else
+                                            ConversationSegment.Attached } }
+                              after = after
+                              query = query.query }
+                    )
+                else
+                    None
 
-    /// A page of chain messages in `(after, snapshot]`, oldest first, with the tasks they refer to.
-    /// A search matches message text and keeps each matching result's issuing turn.
-    let page context fileLength (view: SessionView) (query: ConversationQuery) : Result<ConversationPage, string> =
+            let page =
+                { snapshot = Some window.watermark
+                  messages = messages |> List.map (messageRecord context fileLength)
+                  tasks = fetchTasks messages |> List.map (taskRecord context)
+                  cursor = next }
+
+            if fits page then
+                Ok page
+            elif size <= 1 then
+                Error(ProblemCode.TooLarge, "Conversation record cannot fit within the notification limit.")
+            else
+                build (size / 2)
+
+        build query.pageSize
+
+    let readPage (store: Store) context fileLength session (query: ConversationQuery) =
         result {
             let! cursor = query.cursor |> traverseOption decodeCursor
+            let after = defaultArg query.after 0L
 
-            let snapshot =
-                cursor |> Option.map _.snapshot |> Option.defaultValue view.historyPosition
-
-            do! check (snapshot <= view.historyPosition) "History upper boundary is outside the Session history."
+            let validScope cursor =
+                cursor.session = session && cursor.after = after && cursor.query = query.query
 
             do!
                 check
-                    (snapshot >= view.pathPosition)
-                    "Conversation path changed; refresh the Session before reading history."
+                    (query.pageSize >= 1 && query.pageSize <= 32)
+                    (ProblemCode.InvalidRequest, "Conversation page size is invalid.")
 
-            do! check (query.query |> Option.forall (fun text -> text.Length <= 256)) "Conversation search is too long."
+            do!
+                check
+                    (query.query |> Option.forall (fun text -> text.Length <= 256))
+                    (ProblemCode.InvalidRequest, "Conversation search is too long.")
 
-            let chain =
-                view.chain
-                |> List.filter (fun stored ->
-                    stored.sequence <= snapshot
-                    && (query.after |> Option.forall (fun after -> stored.sequence > after)))
-                |> Array.ofList
+            do!
+                check
+                    (cursor |> Option.forall validScope)
+                    (ProblemCode.Refused, "Conversation path changed; refresh the Session before reading history.")
 
-            let textMatch (stored: StoredMessage) =
-                match query.query with
-                | None -> true
-                | Some text ->
-                    searchable stored
-                    |> List.exists (fun value -> value.Contains(text, StringComparison.OrdinalIgnoreCase))
-
-            let selected =
-                chain
-                |> Array.mapi (fun index stored ->
-                    if textMatch stored then
-                        match stored.message.body with
-                        | MessageBody.Result(callId, _) when query.query.IsSome ->
-                            (issuer chain index callId |> Option.toList) @ [ stored ]
-                        | _ -> [ stored ]
-                    else
-                        [])
-                |> List.concat
-                |> List.distinctBy _.message.id
-                |> Array.ofList
-
-            let ending =
-                match cursor, query.around with
-                | Some cursor, _ -> min cursor.before selected.Length
-                | None, Some around ->
-                    match
-                        selected
-                        |> Array.tryFindIndex (fun stored -> messageText stored.message.id = around.value)
-                    with
-                    | Some index -> min selected.Length (index + 1 + query.pageSize / 2)
-                    | None -> selected.Length
-                | None, None -> selected.Length
-
-            let tasksOf (messages: StoredMessage list) =
-                let calls =
-                    messages
-                    |> List.collect (fun stored ->
-                        match stored.message.body with
-                        | MessageBody.Assistant turn -> turn.calls |> List.map (fun call -> stored.message.id, call.id)
-                        | _ -> [])
-                    |> Set.ofList
-
-                let started =
-                    messages
-                    |> List.choose (fun stored ->
-                        match stored.message.body with
-                        | MessageBody.Result(_, TaskReply.Started(id, _)) -> Some id
-                        | _ -> None)
-                    |> Set.ofList
-
-                view.tasks
-                |> List.filter (fun task -> started.Contains task.id || calls.Contains(task.turn, task.callId))
-                |> List.map (taskRecord context)
-
-            let rec build size =
-                let start = max 0 (ending - size)
-                let messages = selected[start .. ending - 1] |> List.ofArray
-
-                let candidate =
-                    { snapshot = Some snapshot
-                      messages = messages |> List.map (messageRecord context fileLength)
-                      tasks = tasksOf messages
-                      cursor =
-                        if start > 0 then
-                            Some(encodeCursor { snapshot = snapshot; before = start })
-                        else
-                            None }
-
-                let candidateFits = fits candidate
-
-                if candidateFits || size <= 1 then
-                    candidate, candidateFits
-                else
-                    build (size / 2)
-
-            let built, builtFits = build query.pageSize
-            do! check builtFits "Conversation record cannot fit within the notification limit."
-            return built
+            return!
+                store.ReadConversation(
+                    session,
+                    after,
+                    cursor |> Option.map _.position,
+                    query.around |> Option.map (fun record -> MessageId record.value),
+                    query.pageSize,
+                    query.query |> Option.map matchesSearch,
+                    projectPage context fileLength session query
+                )
+                |> Result.mapError (fun reason -> ProblemCode.Refused, reason)
+                |> Result.bind id
         }
 
     let recordKey (record: RecordId) =

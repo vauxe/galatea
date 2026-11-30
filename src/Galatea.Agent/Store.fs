@@ -24,7 +24,6 @@ type Store
     let historySlots = new SemaphoreSlim(2, 2)
     let mutable activeHistoryQueries = 0
     let mutable queuedHistoryReaders = 0
-    let deleting = HashSet<SessionId>()
 
     static let connect directory mode =
         new SqliteConnection(
@@ -49,6 +48,22 @@ type Store
 
     let write body =
         transact writeGate writeConnection false body
+
+    let hasQueuedIn transaction (SessionId id) requiringStep =
+        query
+            transaction
+            """SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
+               AND (@requiringStep = 0 OR kind <> 'harness') LIMIT 1;"""
+            [ "@session", box id; "@requiringStep", box requiringStep ]
+            ignore
+        |> List.isEmpty
+        |> not
+
+    let validateBinding (current: Session) (next: Settings) =
+        if current.workspaceWrite && next.directory <> current.settings.directory then
+            Error "A writable child Session is bound to its original workdir."
+        else
+            Ok next
 
     member internal _.ActiveHistoryQueries = Volatile.Read(&activeHistoryQueries)
 
@@ -194,17 +209,29 @@ type Store
             ?selector: string,
             ?budget: int64
         ) =
-        write (fun transaction -> createSession deleting transaction settings parent title now id selector false budget)
+        write (fun transaction -> createSession transaction settings parent title now id selector false budget)
 
     member internal _.CreateAgentSession(settings, parent, origin, prompt, now, workspaceWrite) =
         write (fun transaction ->
-            createSession deleting transaction settings (Some parent) None now None None workspaceWrite None
+            createSession transaction settings (Some parent) None now None None workspaceWrite None
             |> Result.map (fun child ->
                 queueFromAgent transaction child.id origin parent prompt now |> ignore
                 child))
 
     member _.Session(id) =
         read (fun transaction -> sessionIn transaction id)
+
+    member internal _.ChargingSessions(id) =
+        read (fun transaction ->
+            sessionIn transaction id
+            |> Option.map (fun current ->
+                let root =
+                    if current.root = current.id then
+                        current
+                    else
+                        (sessionIn transaction current.root).Value
+
+                current, root))
 
     member _.Sessions() = read sessionsIn
 
@@ -284,28 +311,27 @@ type Store
             | None -> Error "The Session does not exist."
             | Some current when current.closed -> Error "The Session is closed."
             | Some current ->
-                let next = change current.settings
+                change current.settings
+                |> validateBinding current
+                |> Result.bind (fun next ->
+                    if
+                        next.directory <> current.settings.directory
+                        && (unfinishedTasksIn transaction session
+                            |> List.exists (fun task ->
+                                match task.state with
+                                | TaskState.WaitingForPermission _
+                                | TaskState.Approved -> true
+                                | _ -> false))
+                    then
+                        Error "Resolve the open permission prompts before changing the working directory."
+                    else
+                        execute
+                            transaction
+                            "UPDATE sessions SET settings = @settings WHERE id = @id;"
+                            [ "@settings", box (Json.write next); "@id", box id ]
+                        |> ignore
 
-                if current.workspaceWrite && next.directory <> current.settings.directory then
-                    Error "A writable child Session is bound to its original workdir."
-                elif
-                    next.directory <> current.settings.directory
-                    && (unfinishedTasksIn transaction session
-                        |> List.exists (fun task ->
-                            match task.state with
-                            | TaskState.WaitingForPermission _
-                            | TaskState.Approved -> true
-                            | _ -> false))
-                then
-                    Error "Resolve the open permission prompts before changing the working directory."
-                else
-                    execute
-                        transaction
-                        "UPDATE sessions SET settings = @settings WHERE id = @id;"
-                        [ "@settings", box (Json.write next); "@id", box id ]
-                    |> ignore
-
-                    Ok())
+                        Ok()))
 
     member internal _.CloseSessions(sessions, ?rewind: SessionId * MessageId option * MessageId list) =
         write (fun transaction ->
@@ -398,7 +424,54 @@ type Store
                 match byClientId transaction session request.id with
                 | Some(existing, digest) when digest = Some request.digest -> Ok existing
                 | Some _ -> Error "This request ID was already used for different content."
-                | None -> Ok(queueMessage transaction session 1L client None body now))
+                | None ->
+                    let (SessionId id) = session
+
+                    let full =
+                        query transaction """SELECT count(*) FROM
+                               (SELECT 1 FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1
+                                AND client_id IS NOT NULL LIMIT 64);""" [ "@session", box id ] (fun reader ->
+                            reader.GetInt64 0 = 64L)
+                        |> List.exactlyOne
+
+                    if full then
+                        Error "Too many queued inputs for this Session; wait for the current turn or interrupt it."
+                    else
+                        Ok(queueMessage transaction session 1L client None body now))
+
+    member internal _.QueueWhenIdle(SessionId id as session, body, now, client: ClientRequest, binding, budget, busy) =
+        write (fun transaction ->
+            match byClientId transaction session client.id with
+            | Some(existing, digest) when digest = Some client.digest -> Ok(existing, None)
+            | Some _ -> Error "This request ID was already used for different content."
+            | None ->
+                match sessionIn transaction session with
+                | None -> Error "The Session does not exist."
+                | Some current when current.closed -> Error "The Session is closed."
+                | Some _ when
+                    busy
+                    || hasQueuedIn transaction session false
+                    || hasUnfinishedIn transaction session
+                    ->
+                    Error "The Session is busy."
+                | Some current ->
+                    let settings =
+                        match binding with
+                        | None -> Ok current.settings
+                        | Some change -> change current.settings |> Result.bind (validateBinding current)
+
+                    settings
+                    |> Result.map (fun next ->
+                        if next <> current.settings || budget <> None then
+                            execute
+                                transaction
+                                "UPDATE sessions SET settings = @settings, budget = COALESCE(@budget, budget) WHERE id = @id;"
+                                [ "@settings", box (Json.write next)
+                                  "@budget", optional budget
+                                  "@id", box id ]
+                            |> ignore
+
+                        queueMessage transaction session 1L (Some client) None body now, Some(current, next)))
 
     // An unmounted channel receipt cannot attach as ordinary input, including after restart.
     member internal _.QueueIsolated(session, parts, now) =
@@ -478,16 +551,8 @@ type Store
                 setHead transaction session last.message dirty
                 attached)
 
-    member internal _.HasQueued(SessionId id, ?requiringStep: bool) =
-        read (fun transaction ->
-            query
-                transaction
-                """SELECT 1 FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1
-                   AND (@requiringStep = 0 OR kind <> 'harness') LIMIT 1;"""
-                [ "@session", box id; "@requiringStep", box (defaultArg requiringStep false) ]
-                ignore
-            |> List.isEmpty
-            |> not)
+    member internal _.HasQueued(id, ?requiringStep: bool) =
+        read (fun transaction -> hasQueuedIn transaction id (defaultArg requiringStep false))
 
     member internal _.HasObservedMessages(SessionId id) =
         read (fun transaction ->
@@ -517,14 +582,7 @@ type Store
 
     /// Whether an attached message is on the Session's active head-to-root path.
     member _.IsOnBranch(SessionId session, MessageId message) : bool =
-        read (fun transaction ->
-            query
-                transaction
-                (branch + " SELECT 1 FROM branch WHERE id = @message LIMIT 1;")
-                (("@message", box message) :: branchParameters (SessionId session) None true true)
-                ignore
-            |> List.isEmpty
-            |> not)
+        read (fun transaction -> isOnBranch transaction (SessionId session) None true (MessageId message))
 
     /// Reads one visible record and, when requested, the results of its specific call.
     member _.ReadRecord(SessionId sid as session, MessageId id, ?callId: string) =
@@ -587,6 +645,21 @@ type Store
         read (fun transaction ->
             sessionIn transaction id
             |> Option.map (fun session -> session, logIn transaction id, tasksIn transaction id))
+
+    member _.ReadConversation(id, after, position, around, pageSize, select, project) =
+        read (fun transaction ->
+            match sessionIn transaction id with
+            | None -> Error "Session is unavailable."
+            | Some session when
+                (position |> Option.exists (validPosition transaction session after >> not))
+                || (after > 0L && not (visibleAt transaction id after))
+                ->
+                Error "Conversation path changed; refresh the Session before reading history."
+            | Some session ->
+                let window =
+                    conversationWindow transaction session after position around pageSize select
+
+                Ok(project window (pageTasks transaction id)))
 
     member internal _.RewindInputs(SessionId id as session, head) =
         read (fun transaction ->
@@ -786,62 +859,61 @@ type Store
         read (fun transaction -> tasksIn transaction session)
 
     member internal _.DeleteRows(SessionId id) =
-        lock writeGate (fun () ->
-            let deleted =
-                write (fun transaction ->
-                    let removed =
-                        query transaction """WITH RECURSIVE tree(id, depth) AS (
-                                   SELECT id, 0 FROM sessions WHERE id = @id
-                                   UNION ALL SELECT s.id, t.depth + 1 FROM sessions s JOIN tree t ON s.parent_id = t.id)
-                               SELECT id FROM tree ORDER BY depth DESC;""" [ "@id", box id ] (fun reader ->
-                            reader.GetString 0)
+        write (fun transaction ->
+            let removed =
+                query transaction """WITH RECURSIVE tree(id, depth) AS (
+                           SELECT id, 0 FROM sessions WHERE id = @id
+                           UNION ALL SELECT s.id, t.depth + 1 FROM sessions s JOIN tree t ON s.parent_id = t.id)
+                       SELECT id FROM tree ORDER BY depth DESC;""" [ "@id", box id ] (fun reader -> reader.GetString 0)
 
-                    let json = Json.write removed
+            let json = Json.write removed
 
-                    execute
-                        transaction
-                        """DELETE FROM messages_fts WHERE rowid IN
-                           (SELECT seq FROM messages WHERE session_id IN (SELECT value FROM json_each(@ids)));"""
-                        [ "@ids", box json ]
-                    |> ignore
+            execute
+                transaction
+                """DELETE FROM messages_fts WHERE rowid IN
+                   (SELECT seq FROM messages WHERE session_id IN (SELECT value FROM json_each(@ids)));"""
+                [ "@ids", box json ]
+            |> ignore
 
-                    for table in [ "tasks"; "messages" ] do
-                        execute
-                            transaction
-                            $"DELETE FROM %s{table} WHERE session_id IN (SELECT value FROM json_each(@ids));"
-                            [ "@ids", box json ]
-                        |> ignore
+            for table in [ "tasks"; "messages" ] do
+                execute
+                    transaction
+                    $"DELETE FROM %s{table} WHERE session_id IN (SELECT value FROM json_each(@ids));"
+                    [ "@ids", box json ]
+                |> ignore
 
-                    for child in removed do
-                        execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
-                        |> ignore
+            for child in removed do
+                execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
+                |> ignore
 
-                    List.rev removed |> List.map SessionId)
-
-            for id in deleted do
-                deleting.Add id |> ignore
-
-            deleted)
+            List.rev removed |> List.map SessionId)
 
     member internal this.DeleteDirectories(ids) =
-        try
-            for id in ids do
+        let failures =
+            ids
+            |> List.choose (fun id ->
                 let path = this.SessionDirectory id
 
                 try
                     Directory.Delete(path, true)
-                with :? DirectoryNotFoundException when not (Directory.Exists path) ->
-                    ()
-        finally
-            lock writeGate (fun () ->
-                for id in ids do
-                    deleting.Remove id |> ignore)
+                    None
+                with
+                | :? DirectoryNotFoundException when not (Directory.Exists path || File.Exists path) -> None
+                | :? IOException
+                | :? UnauthorizedAccessException as failure -> Some failure)
+
+        match failures with
+        | [] -> Ok()
+        | first :: _ -> Error first
 
     /// Deletes a Session, its descendants, and their files.
     member internal this.Delete(id) =
-        let deleted = this.DeleteRows id
-        this.DeleteDirectories deleted
-        deleted
+        lock writeGate (fun () ->
+            let ids = id :: (this.Descendants id |> List.map _.id)
+
+            match this.DeleteDirectories ids with
+            | Ok() -> this.DeleteRows id
+            | Error failure -> raise failure)
 
     interface IDisposable with
         member _.Dispose() =

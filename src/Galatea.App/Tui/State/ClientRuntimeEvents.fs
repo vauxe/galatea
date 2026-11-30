@@ -114,9 +114,16 @@ module internal ClientRuntimeEvents =
                     match request.request, request.context with
                     | Request.Message _, _
                     | Request.Answer _, _
+                    | Request.Channel(_, ChannelRequest.Post _), _
                     | Request.Control(_, ControlRequest.Fork _), _
                     | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ -> true
                     | _ -> false)
+                |> Map.map (fun _ pending ->
+                    match pending.request with
+                    | Request.Channel(_, ChannelRequest.Post _) ->
+                        { pending with
+                            context = RequestContext.UnconfirmedChannelPost }
+                    | _ -> pending)
 
             let next =
                 { state with
@@ -146,22 +153,36 @@ module internal ClientRuntimeEvents =
                             FeedbackOwner.Connection
                             (string<int64> (state.feedback.sequence + 1L))
                             None
-                            (if pendingMessages.IsEmpty then
+                            (if
+                                 pendingMessages.IsEmpty
+                                 && not (
+                                     retained
+                                     |> Map.exists (fun _ pending ->
+                                         pending.context = RequestContext.UnconfirmedChannelPost)
+                                 )
+                             then
                                  "Connection dropped. " + reason
                              else
                                  "Connection dropped before confirmation. Check or retry your message.")
                             (state.pending
                              |> Map.fold
                                  (fun feedback id pending ->
-                                     if pending.current && pending.context = RequestContext.SessionMetadata then
+                                     match pending.request, pending.context with
+                                     | Request.Channel(_, ChannelRequest.Post _), _ ->
+                                         ClientFeedback.report
+                                             (requestOwner pending)
+                                             id
+                                             (Some pending.target)
+                                             "Connection dropped before the channel post was confirmed."
+                                             feedback
+                                     | _, RequestContext.SessionMetadata when pending.current ->
                                          ClientFeedback.report
                                              (requestOwner pending)
                                              id
                                              (Some pending.target)
                                              "Connection dropped while loading chat details."
                                              feedback
-                                     else
-                                         feedback)
+                                     | _ -> feedback)
                                  state.feedback) }
 
             let views =
@@ -222,7 +243,7 @@ module internal ClientRuntimeEvents =
                             else
                                 panel.notice
                         request = panel.request |> Option.filter retained.ContainsKey })
-                (ClientChannels.disconnected state.pending next),
+                (ClientChannels.disconnected next),
             []
 
     let onReconnected (state: ClientSnapshot) =

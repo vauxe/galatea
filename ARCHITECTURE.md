@@ -58,7 +58,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
 |   - agent/agent.sqlite (WAL, split R/W conns, schema v1):                   |
 |       sessions, messages, tasks, trigram search index                       |
-|   - agent/channels.sqlite (WAL, schema v1):                                 |
+|   - agent/channels.sqlite (WAL, schema v2):                                 |
 |       channels, members, messages, bindings                                |
 |   - agent/sessions/<id>/: attachments, saved results, task output files     |
 +=============================================================================+

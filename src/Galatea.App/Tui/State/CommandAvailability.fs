@@ -15,7 +15,6 @@ module CommandAvailability =
         | PanelKind.Close
         | PanelKind.Rename
         | PanelKind.Rewind
-        | PanelKind.PromptHistory
         | PanelKind.Search
         | PanelKind.ModelPicker -> true
         | _ -> false

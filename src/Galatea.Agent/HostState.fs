@@ -1,5 +1,11 @@
 namespace Galatea.Agent
 
+open System.Threading.Tasks
+
+type internal RootCharges =
+    { active: int
+      released: TaskCompletionSource<unit> }
+
 /// What happened to a task that a step was waiting for.
 type internal TaskSlot =
     | WaitingInline

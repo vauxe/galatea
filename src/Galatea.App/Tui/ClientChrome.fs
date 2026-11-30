@@ -309,7 +309,7 @@ module ClientChrome =
         | StatusRole.Attention -> palette.Attention
         | StatusRole.Error -> palette.Error
 
-    /// Active or retained child Sessions belonging to the selected Session, ordered deterministically.
+    /// Active direct children, ordered deterministically.
     let childSessions (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
 
@@ -318,7 +318,9 @@ module ClientChrome =
             state.sessions
             |> Map.toList
             |> List.map snd
-            |> List.filter (fun s -> s.parent = Some currentId && s.state <> SessionRunState.Closed)
+            |> List.filter (fun s ->
+                s.parent = Some currentId
+                && (s.state = SessionRunState.Running || s.state = SessionRunState.Waiting))
             |> List.sortBy (fun s -> s.selector, s.session)
         | None -> []
 
@@ -338,10 +340,15 @@ module ClientChrome =
         let folder, branch = workspaceParts columns state
         folder :: Option.toList branch |> List.filter ((<>) "") |> String.concat " · "
 
+    let permissionStyle (palette: TerminalPalette) mode =
+        match mode with
+        | SessionPermissionMode.Auto -> "auto", palette.Accent
+        | SessionPermissionMode.Ask -> "ask", palette.SecondaryAccent
+        | SessionPermissionMode.Plan -> "plan", palette.Attention
+        | SessionPermissionMode.Bypass -> "bypass", palette.Error
+
     let permissionLabel state =
-        match ClientState.permissionMode None state with
-        | SessionPermissionMode.Bypass -> "bypass permissions"
-        | mode -> mode.key
+        (ClientState.permissionMode None state).key
 
     let newLinesLabel (reader: TranscriptState) =
         sprintf "↓ %d new lines · End" reader.LinesBelow
@@ -472,10 +479,7 @@ module ClientChrome =
             | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
             | _ -> None
 
-        let activeChildren =
-            childSessions state
-            |> List.filter (fun child -> child.state = SessionRunState.Running || child.state = SessionRunState.Waiting)
-            |> List.length
+        let activeChildren = childSessions state |> List.length
 
         let title =
             session
@@ -485,9 +489,7 @@ module ClientChrome =
             |> Option.map (abbreviate 16)
 
         let badgeParts =
-            [ if ClientState.permissionMode None state = SessionPermissionMode.Plan then
-                  StatusRole.Attention, "Plan · read-only"
-              if not state.connected then
+            [ if not state.connected then
                   StatusRole.Attention, "Offline"
               if
                   ClientState.hasQuestions state

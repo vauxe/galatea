@@ -1413,11 +1413,13 @@ let private unitTests =
                   (Response.matches catalog (Notification.Settings("r", SettingsFixtures.defaults)))
                   "defaults cannot satisfy catalog reads"
 
-          testCase "/cd opens the draft directory directly and restores the composer on cancel and confirm"
+          testCase
+              "the footer folder action opens the draft directory directly and restores the composer on cancel and confirm"
           <| fun _ ->
               let initial = ClientState.create (Path.GetTempPath()) "main"
-              let slash, _ = act (ClientAction.TypeComposerText "/cd") initial
-              let opened, effects = act ClientAction.ComposerEnter slash
+
+              let opened, effects =
+                  act (ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir)) initial
 
               let id =
                   match effects with
@@ -1870,4 +1872,200 @@ let private unitTests =
                   (corrected.feedback.conditions.ContainsKey problem)
                   "correcting an unchanged value clears validation" ]
 
-let tests = testList "client settings" [ unitTests; integrationTests ]
+let private existingTests = [ unitTests; integrationTests ]
+
+
+module private Presentation =
+
+    open System
+    open System.Collections.Generic
+    open System.IO
+    open Expecto
+    open Galatea.App
+    open Galatea.Protocol
+    open Galatea.Terminal
+    open Galatea.Tui
+
+    open Galatea.App.ClientViewTestFixture
+
+    let tests =
+        testList
+            "configured model catalog/unit"
+            [ testCase "catalog only exports configured model IDs verbatim"
+              <| fun () ->
+                  let root =
+                      Path.Combine(Path.GetTempPath(), "galatea-m1-" + Guid.NewGuid().ToString("N"))
+
+                  Directory.CreateDirectory root |> ignore
+
+                  try
+                      File.WriteAllText(
+                          Path.Combine(root, "config.json"),
+                          """{"providers":{"official":{"kind":"openai","key_env":"OPENAI_API_KEY"},"gateway":{"kind":"openai-compat","key_env":"GATEWAY_KEY","base_url":"https://example.invalid/v1"},"subscription":{"kind":"chatgpt"}},"model":{"provider":"gateway","model":"Vendor/Keep-MY-ID"},"classifier_model":{"provider":"official","model":"Custom-Review","max_tokens":1024}}"""
+                      )
+
+                      let loaded = Config.load root |> Result.defaultWith failtest
+
+                      let settings =
+                          ClientSettings.State(root, loaded).Get None |> Result.defaultWith failtest
+
+                      Expect.equal
+                          settings.provider_models
+                          (Map.ofList
+                              [ "official", [ "Custom-Review" ]
+                                "gateway", [ "Vendor/Keep-MY-ID" ]
+                                "subscription", [] ])
+                          "no inferred OpenAI or internal catalog slugs"
+
+                      Expect.equal
+                          (Set.ofList settings.model_choices)
+                          (set [ "Vendor/Keep-MY-ID"; "Custom-Review" ])
+                          "global choices derive from the same explicit bindings"
+                  finally
+                      Directory.Delete(root, true) ]
+
+
+module private PanelInteraction =
+
+    open System
+    open System.Collections.Generic
+    open Expecto
+    open Galatea.Protocol
+    open Galatea.Terminal
+    open Galatea.Tui
+    open Galatea.TestSupport
+
+    open Galatea.App.ClientPanelTestFixture
+
+    let tests =
+        testList
+            "config interaction/unit"
+            [ testCase "Alt+P and Escape return to the Config filter editor"
+              <| fun () ->
+                  let state = initial () |> openPanel PanelKind.Settings
+                  let filtered = state |> routeFocused "/" |> fst |> typeFocused "mod" |> fst
+                  let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                  Expect.equal filtered.focusOrigin.key (Some filter) "slash enters the filter"
+
+                  let covered, _ = routeFocused "Alt+P" filtered
+                  Expect.equal covered.panel.Value.name PanelKind.ModelPicker "global shortcut covers Config"
+                  let returned, _ = routeFocused "Esc" covered
+                  Expect.equal returned.panel.Value.scope state.panel.Value.scope "Escape returns to the same Config"
+                  Expect.equal returned.focusOrigin.key (Some filter) "filter regains focus"
+                  let typed, _ = typeFocused "el" returned
+
+                  Expect.equal
+                      (ClientState.pageText PanelField.SettingsFilter "" typed)
+                      "model"
+                      "typing appends in the editor"
+
+                  let list = typed |> routeFocused "Down" |> fst
+                  let picker, _ = routeFocused "Enter" list
+
+                  Expect.equal picker.panel.Value.name PanelKind.ModelPicker "the filtered Model row opens its subpage"
+
+                  let returned, _ = routeFocused "Esc" picker
+
+                  Expect.equal
+                      returned.focusOrigin.key
+                      (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                      "the subpage returns to the current tab's list"
+              testCase "scrolled Config clicks resolve the exact visible row and action"
+              <| fun () ->
+                  let key =
+                      { panel = PanelKind.Settings
+                        slot = PanelListSlot.SettingsFields }
+
+                  let field = PanelField.Session SettingField.ReasoningEffort
+
+                  let select field =
+                      ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(key, field))
+
+                  let state = initial () |> openPanel PanelKind.Settings |> apply (select field.key)
+                  let terminal = state.interaction.terminal
+
+                  let state =
+                      { state with
+                          interaction =
+                              { state.interaction with
+                                  terminal =
+                                      { terminal with
+                                          View = terminal.View.WithScroll(state.panel.Value.listViewKey key.slot, 1) } } }
+
+                  let actions = ResizeArray<ClientAction>()
+                  let screen, tree = frame 110 24 actions.Add state
+                  let list = find key.terminalKey tree
+
+                  match list.Element.Node with
+                  | ListBox spec ->
+                      let view = UiPrepare.update state.interaction.terminal.View tree
+                      let offset = view.ListIndexAt(key.terminalKey, spec, 0)
+                      Expect.isGreaterThan offset 0 "the displayed list is scrolled"
+
+                      let indexOf label =
+                          spec.Items
+                          |> List.findIndex (fun row -> row.TrimStart().StartsWith(label, StringComparison.Ordinal))
+
+                      let index = indexOf "Reasoning effort"
+                      let row = spec.Items[index]
+                      let start, _ = Option.get spec.ValueColumns[index]
+                      let previous = list.Bounds.X + 2 + TextWidth.measure (row.Substring(0, start))
+                      let following = list.Bounds.X + 2 + TextWidth.measure row - 1
+                      let tools = PanelField.Session SettingField.Tools
+                      let instructions = PanelField.SettingsRow SettingsRowId.SessionInstructions
+
+                      for label, index, column, expected in
+                          [ "Reasoning effort",
+                            index,
+                            previous,
+                            [ select field.key; ClientAction.StepSetting(field, -1) ]
+                            "Reasoning effort",
+                            index,
+                            previous + 2,
+                            [ select field.key; select field.key; ClientAction.OpenSettingChoice field ]
+                            "Reasoning effort",
+                            index,
+                            following,
+                            [ select field.key; ClientAction.StepSetting(field, 1) ]
+                            "Allowed tools",
+                            indexOf "Allowed tools",
+                            list.Bounds.X + 2,
+                            [ select tools.key; select tools.key; ClientAction.BrowseTools ]
+                            "Instructions", indexOf "Instructions", list.Bounds.X + 2, [ select instructions.key ] ] do
+                          let y = list.Bounds.Y + index - offset
+                          Expect.isTrue (list.Clip.Contains(column, y)) "the click falls inside the visible list"
+                          Expect.stringContains (screen.Split('\n')[y]) label "the clicked row is on screen"
+                          actions.Clear()
+                          Expect.equal (clickAt column y tree state) key.terminalKey "the Config list owns the hit"
+
+                          Expect.equal
+                              (actions |> Seq.collect actionsOnly |> List.ofSeq)
+                              expected
+                              "the displayed hit zone dispatches exactly the expected actions"
+                  | _ -> failtest "Settings renders the choice list"
+              testCase "Config detail choice arrows stay clickable at twenty columns"
+              <| fun () ->
+                  let state =
+                      initial ()
+                      |> openPanel PanelKind.Settings
+                      |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                      |> apply (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider None)))
+
+                  let field = DetailFieldId.Provider ProviderField.Kind
+                  let _, tree = frame 20 40 ignore state
+
+                  for direction in [ -1; 1 ] do
+                      let key =
+                          inPanel PanelKind.SettingsDetail (PanelButton.StepChoice(field, direction))
+
+                      let arrow = find key tree
+                      Expect.equal arrow.Clip.Width 3 "the full arrow remains visible"
+
+                      match clickActions 20 key state with
+                      | [ ClientAction.UpdatePanel(_, PanelAction.SetFieldText(PanelField.Detail actual, _)) ] ->
+                          Expect.equal actual field "the arrow cycles the provider kind"
+                      | actions -> failtestf "Expected an arrow action, got %A" actions ]
+
+
+let tests =
+    testList "client settings" (existingTests @ [ Presentation.tests; PanelInteraction.tests ])

@@ -90,38 +90,6 @@ module internal AgentRequests =
             return settings, binding, (profile |> Option.bind _.display_name)
         }
 
-    let private target (service: AgentService) (request: Galatea.Protocol.Message) =
-        match request.target with
-        | MessageTarget.Session id -> service.Resolve id
-        | MessageTarget.Selector(selector, setup) ->
-            result {
-                let existing session =
-                    check
-                        ({ setup with workdir = None } = SessionSetup.empty)
-                        "Session creation options are accepted only with a new root selector."
-                    |> Result.map (fun () -> session)
-
-                let id = Selectors.session selector
-
-                match service.Store.Session id with
-                | Some session -> return! existing session
-                | None ->
-                    let! settings, binding, title = prepareSession service setup
-
-                    let create, _ =
-                        service.PrepareRootSession(
-                            settings,
-                            binding,
-                            id,
-                            selector,
-                            title,
-                            existing,
-                            ?budget = setup.max_budget
-                        )
-
-                    return! create ()
-            }
-
     let private prepareMember (service: AgentService) spec =
         let validate = CollaborationChecks.handle "$.handle"
 
@@ -228,6 +196,14 @@ module internal AgentRequests =
         | MessageTarget.Selector(_, { max_budget = Some budget }) -> stringValue (string<int64> budget)
         | _ -> ()
 
+        if request.require_idle = Some true then
+            stringValue "require_idle"
+
+            match request.idle_overrides with
+            | Some overrides when overrides.binding.IsSome || overrides.max_budget.IsSome ->
+                stringValue (HostJson.serialize overrides)
+            | _ -> ()
+
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
     /// The Session a message names, without checking whether it may receive input.
@@ -236,33 +212,174 @@ module internal AgentRequests =
         | MessageTarget.Session id -> service.Resolve id |> Result.toOption |> Option.map _.id
         | MessageTarget.Selector(selector, _) -> Some(Selectors.session selector)
 
+    let private prepareBinding (service: AgentService) (session: Session) (change: BindingRequest) =
+        result {
+            let! directory = change.workdir |> traverseOption existingDirectory
+
+            let! applyBinding =
+                Controls.bind
+                    (service.ToolCatalog
+                        { session with
+                            settings =
+                                { session.settings with
+                                    mode = PermissionMode.Auto } }
+                     |> Map.keys
+                     |> Set.ofSeq)
+                    change
+                    directory
+
+            let! provider =
+                change.provider
+                |> traverseOption (fun name ->
+                    service.Configuration.Reload() |> Result.map (fun config -> config, name))
+
+            let apply current =
+                let updated = applyBinding current
+
+                match provider with
+                | None -> Ok updated
+                | Some(config, name) ->
+                    Config.sessionModel current
+                    |> Result.bind (fun profile ->
+                        Config.selectProvider config profile name change.model change.reasoning_effort)
+                    |> Result.map (fun model ->
+                        { updated with
+                            providerProfile = Config.snapshotModel (Some model)
+                            model = model.model
+                            effort = model.reasoningEffort })
+
+            return directory, apply
+        }
+
     let private admit (service: AgentService) (request: Galatea.Protocol.Message) (client: ClientRequest) =
         result {
-            let! session = target service request
-            do! usable session
+            do!
+                check
+                    (Encoding.UTF8.GetByteCount request.text <= int ClientLimits.maxMessageUtf8Bytes)
+                    "Message text exceeds the message limit."
 
             do!
                 check
-                    (Text.Encoding.UTF8.GetByteCount request.text
-                     <= int ClientLimits.maxMessageUtf8Bytes)
-                    "Message text exceeds the message limit."
+                    (not (String.IsNullOrEmpty request.text) || not request.attachments.IsEmpty)
+                    "A message needs text or an attachment."
 
-            let workdir = session.settings.directory
+            let existing session =
+                result {
+                    do! usable session
+
+                    let! binding =
+                        request.idle_overrides
+                        |> Option.bind _.binding
+                        |> traverseOption (prepareBinding service session)
+
+                    let workdir =
+                        binding |> Option.bind fst |> Option.defaultValue session.settings.directory
+
+                    return workdir, Option.map snd binding, None, (fun () -> Ok session)
+                }
+
+            let! workdir, binding, newRoot, create =
+                match request.target with
+                | MessageTarget.Session id -> service.Resolve id |> Result.bind existing
+                | MessageTarget.Selector(selector, setup) ->
+                    let id = Selectors.session selector
+
+                    match service.Store.Session id with
+                    | Some session ->
+                        check
+                            ({ setup with workdir = None } = SessionSetup.empty)
+                            "Session creation options are accepted only with a new root selector."
+                        |> Result.bind (fun () -> existing session)
+                    | None when request.idle_overrides.IsSome -> Error "Idle overrides require an existing Session."
+                    | None ->
+                        prepareSession service setup
+                        |> Result.map (fun (settings, binding, title) ->
+                            let create () =
+                                let create, _ =
+                                    service.PrepareRootSession(
+                                        settings,
+                                        binding,
+                                        id,
+                                        selector,
+                                        title,
+                                        (fun _ ->
+                                            Error
+                                                "Session creation options are accepted only with a new root selector."),
+                                        publishImmediately = false,
+                                        ?budget = setup.max_budget
+                                    )
+
+                                create ()
+
+                            settings.directory, None, Some id, create)
+
             let! attached = BackendFiles.read workdir request.attachments
             let! plans = BackendContent.plan attached
-            let files = BackendFiles.save (service.Store.SessionDirectory session.id) plans
-            let! parts = BackendContent.messageParts request.text files
+            let! session = create ()
+            let owned = ResizeArray<string>()
+            let mutable committed = false
 
-            let! stored = service.SendInput(session.id, parts, client, request.context_only)
+            let rollback () =
+                let failure = BackendFiles.discard owned
+
+                try
+                    newRoot |> Option.iter service.DiscardNewRootSession
+                    failure
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException as error -> Some error
+
+            let mutable rollbackFailure = None
+
+            let sent =
+                try
+                    try
+                        let files =
+                            BackendFiles.save (service.Store.SessionDirectory session.id) owned plans
+
+                        BackendContent.messageParts request.text files
+                        |> Result.bind (fun parts ->
+                            service.SendInput(
+                                session.id,
+                                parts,
+                                client,
+                                request.context_only,
+                                request.require_idle = Some true,
+                                binding,
+                                request.idle_overrides |> Option.bind _.max_budget
+                            ))
+                        |> Result.map (fun stored ->
+                            committed <- true
+                            stored)
+                    with
+                    | :? IOException
+                    | :? UnauthorizedAccessException as error -> Error error.Message
+                finally
+                    if not committed then
+                        rollbackFailure <- rollback ()
+
+            let! stored =
+                sent
+                |> Result.mapError (fun reason ->
+                    match rollbackFailure with
+                    | None -> reason
+                    | Some error -> reason + " Attachment cleanup failed: " + error.Message)
 
             service.PublishSession session.id
-
             return accepted request.id session.id (BackendProjection.messageText stored.message.id) stored.sequence
         }
 
     /// Redelivery is decided before any state check, so an accepted request keeps its receipt
     /// after the Session closes or its selection settles.
     let private message (service: AgentService) (request: Galatea.Protocol.Message) =
+        let request =
+            { request with
+                idle_overrides =
+                    request.idle_overrides
+                    |> Option.map (fun overrides ->
+                        { overrides with
+                            binding = overrides.binding |> Option.filter ((<>) BindingRequest.empty) }) }
+
         let digest = requestDigest request
 
         match
@@ -340,49 +457,12 @@ module internal AgentRequests =
                 let! created = fork service view.session selector kept
                 return acknowledge created
             | ControlAction.Budget budget ->
-                service.Store.UpdateSession(session.id, fun s -> { s with budget = budget })
-                |> ignore
-
+                agent.SetBudget(session.id, budget)
                 return acknowledge session
             | ControlAction.Bind change ->
                 do! usable session
-                let! directory = change.workdir |> traverseOption existingDirectory
-
-                let! applyBinding =
-                    Controls.bind
-                        (service.ToolCatalog
-                            { session with
-                                settings =
-                                    { session.settings with
-                                        mode = PermissionMode.Auto } }
-                         |> Map.keys
-                         |> Set.ofSeq)
-                        change
-                        directory
-
-                let! provider =
-                    change.provider
-                    |> traverseOption (fun name ->
-                        service.Configuration.Reload() |> Result.map (fun config -> config, name))
-
-                do!
-                    agent.Bind(
-                        session.id,
-                        fun current ->
-                            let updated = applyBinding current
-
-                            match provider with
-                            | None -> Ok updated
-                            | Some(config, name) ->
-                                Config.sessionModel current
-                                |> Result.bind (fun profile ->
-                                    Config.selectProvider config profile name change.model change.reasoning_effort)
-                                |> Result.map (fun model ->
-                                    { updated with
-                                        providerProfile = Config.snapshotModel (Some model)
-                                        model = model.model
-                                        effort = model.reasoningEffort })
-                    )
+                let! _, apply = prepareBinding service session change
+                do! agent.Bind(session.id, apply)
 
                 return acknowledge session
         }
@@ -418,31 +498,52 @@ module internal AgentRequests =
         }
 
     let private sessions (service: AgentService) id (query: SessionsQuery) =
-        (match query.session_id with
-         | Some id -> service.ObserveSession(SessionId id) |> Option.toList
-         | None -> service.Snapshots(includeClosed = query.include_ended))
-        |> Listing.page query
-        |> Result.map (fun page -> Notification.Sessions(id, page))
+        let rows =
+            match query.session_id with
+            | Some id -> service.ObserveSession(SessionId id) |> Option.toList
+            | None -> service.Snapshots(includeClosed = query.include_ended)
 
-    let private history (service: AgentService) (request: HistoryRead) =
+        match Listing.page query rows with
+        | Ok page -> Notification.Sessions(id, page)
+        | Error reason ->
+            Notification.Problem
+                { id = Some id
+                  session = query.session_id
+                  code = ProblemCode.InvalidRequest
+                  text = reason }
+
+    let private history (service: AgentService) id (request: HistoryRead) =
         result {
             let! session = service.Resolve request.session
+
+            let reply value = Notification.History(id, value)
 
             match request.view with
             | HistoryReadView.RequestPreview offset ->
                 return!
                     service.RequestPreview(session.id, offset)
-                    |> Result.map HistoryReply.RequestPreview
+                    |> Result.map (HistoryReply.RequestPreview >> reply)
             | HistoryReadView.Context ->
                 return!
                     service.ContextBreakdown session.id
-                    |> Result.map (BackendProjection.contextBreakdown >> HistoryReply.Context)
+                    |> Result.map (BackendProjection.contextBreakdown >> HistoryReply.Context >> reply)
             | HistoryReadView.Conversation query ->
-                let! view = service.Observe session.id
-
-                return!
-                    BackendProjection.page service.Context (service.FileLength session.id) view query
-                    |> Result.map HistoryReply.Conversation
+                match
+                    BackendProjection.readPage
+                        service.Store
+                        service.Context
+                        (service.FileLength session.id)
+                        session.id
+                        query
+                with
+                | Ok page -> return reply (HistoryReply.Conversation page)
+                | Error(code, reason) ->
+                    return
+                        Notification.Problem
+                            { id = Some id
+                              session = Some(text session.id)
+                              code = code
+                              text = reason }
             | HistoryReadView.RecordText(record, field, range) ->
                 let message, call = BackendProjection.recordKey record
 
@@ -509,10 +610,13 @@ module internal AgentRequests =
                                 bytes.Length
                     }
 
-                return! Result.map HistoryReply.RecordText slice
+                return! Result.map (HistoryReply.RecordText >> reply) slice
             | HistoryReadView.InputDraft record ->
                 let stored = service.Store.ReadRecord(session.id, MessageId record.value)
-                return! BackendProjection.inputDraft stored record |> Result.map HistoryReply.InputDraft
+
+                return!
+                    BackendProjection.inputDraft stored record
+                    |> Result.map (HistoryReply.InputDraft >> reply)
         }
 
     let private handleSync (service: AgentService) request (cancellation: CancellationToken) =
@@ -520,14 +624,15 @@ module internal AgentRequests =
             cancellation.ThrowIfCancellationRequested()
 
             match request with
-            | Request.Message request -> return! service.ChangeSession(fun () -> message service request)
+            | Request.Message request ->
+                return! service.ChangeSession((fun () -> message service request), exclusive = true)
             | Request.Answer(id, session, question, reply) ->
                 return! service.ChangeSession(fun () -> answer service id session question reply)
             | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ | ControlRequest.Fork _ as request)) ->
                 return! service.ChangeSession((fun () -> control service id request), exclusive = true)
             | Request.Control(id, request) -> return! service.ChangeSession(fun () -> control service id request)
             | Request.Rename(id, request) -> return! service.ChangeSession(fun () -> rename service id request)
-            | Request.Sessions(id, query) -> return! sessions service id query
+            | Request.Sessions(id, query) -> return service.ChangeSession(fun () -> sessions service id query)
             | Request.Subscribe(id, target) ->
                 return Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text))
             | Request.Profile(id, request) ->
@@ -541,18 +646,18 @@ module internal AgentRequests =
                     | _ -> false
 
                 let! reply =
-                    service.ChangeSession((fun () -> service.ChannelRequest(request, prepareMember service)), exclusive)
+                    service.ChangeSession(
+                        (fun () -> service.ChannelRequest(id, request, prepareMember service)),
+                        exclusive
+                    )
 
                 return Notification.Channel(id, reply)
             | Request.HostStatus id ->
-                let! status = service.HostStatus cancellation
+                let! status = service.ChangeSession(fun () -> service.HostStatus cancellation)
                 return Notification.HostStatus(id, status)
             | Request.Btw _
             | Request.DeleteSession _ -> return invalidOp "This request uses the asynchronous handler."
-            | Request.ReadHistory(id, request) ->
-                return!
-                    history service request
-                    |> Result.map (fun reply -> Notification.History(id, reply))
+            | Request.ReadHistory(id, request) -> return! service.ChangeSession(fun () -> history service id request)
             | Request.Settings(id, SettingsRequest.Capabilities query) ->
                 let! page =
                     match query.session_id with
@@ -591,6 +696,10 @@ module internal AgentRequests =
                     | DeleteSessionError.ActiveSubtree ->
                         ProblemCode.ActiveSubtree,
                         "The Session or a descendant is still open or active. Stop it first or pass --force."
+                    | DeleteSessionError.StorageFailure reason ->
+                        ProblemCode.Unavailable,
+                        "Session storage cleanup failed. Retry deletion after fixing the storage error. "
+                        + reason
                     | DeleteSessionError.Stopping ->
                         ProblemCode.Unavailable, "The Session is still stopping. Retry deletion once its work exits."
 

@@ -49,7 +49,6 @@ type internal HostQueries(ports: HostQueriesPorts) =
     let freezeInstructions = ports.freezeInstructions
     let compact = ports.compact
     let append = ports.append
-    let addSpend id usage = store.AddSpend(id, usage)
 
     member _.SideQuestion(id: SessionId, question: string, cancellation: CancellationToken) =
         let run (current: Session) view assemble path (token: CancellationTokenSource) =
@@ -58,15 +57,10 @@ type internal HostQueries(ports: HostQueriesPorts) =
                     try
                         token.Token.ThrowIfCancellationRequested()
 
-                        return!
-                            HostModel.sideQuestion
-                                config
-                                current
-                                question
-                                view
-                                (assemble path)
-                                (addSpend id)
-                                token.Token
+                        let charge invoke =
+                            runtime.ChargeTurn(store, id, token.Token, invoke)
+
+                        return! HostModel.sideQuestion charge config current question view (assemble path) token.Token
                     with :? OperationCanceledException when token.IsCancellationRequested ->
                         return Error "The side question was cancelled or timed out."
                 finally

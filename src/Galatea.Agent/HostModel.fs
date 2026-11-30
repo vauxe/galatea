@@ -5,12 +5,19 @@ open System.Threading
 open System.Threading.Tasks
 
 module internal HostModel =
-    let private streamWith (config: HostConfig) (current: Session) emit request (cancellation: CancellationToken) =
+    let private streamWith
+        charge
+        (config: HostConfig)
+        (current: Session)
+        emit
+        request
+        (cancellation: CancellationToken)
+        =
         let model = config.model current.settings
 
         let rec attempt number (delays: TimeSpan list) =
             task {
-                let! result = model.stream request emit cancellation
+                let! result = charge (fun () -> model.stream request emit cancellation)
 
                 match result, delays with
                 | Error error, delay :: rest ->
@@ -25,11 +32,11 @@ module internal HostModel =
 
         attempt 1 config.retryDelays
 
-    let stream (config: HostConfig) (current: Session) after request cancellation =
+    let stream charge (config: HostConfig) (current: Session) after request cancellation =
         let emit reasoning text =
             config.publish (Event.Delta(current.id, after, reasoning, text))
 
-        streamWith config current emit request cancellation
+        streamWith charge config current emit request cancellation
 
     let compactionPrompt (config: HostConfig) (current: Session) text =
         { id = MessageId "compact"
@@ -55,13 +62,12 @@ module internal HostModel =
         |> Option.map (fun text -> prompt + "\n\nSummary focus: " + text)
         |> Option.defaultValue prompt
 
-    let summarize config current focus prefixRequest summaryInput plan recordUsage (cancellation: CancellationToken) =
+    let summarize charge config current focus prefixRequest summaryInput plan (cancellation: CancellationToken) =
         let attempt request =
             task {
                 cancellation.ThrowIfCancellationRequested()
-                let! result = streamWith config current (fun _ _ -> ()) request cancellation
+                let! result = streamWith charge config current (fun _ _ -> ()) request cancellation
 
-                result |> Result.iter (fun turn -> recordUsage turn.usage)
                 cancellation.ThrowIfCancellationRequested()
                 return result
             }
@@ -107,12 +113,12 @@ module internal HostModel =
             }
 
     let sideQuestion
+        charge
         (config: HostConfig)
         (current: Session)
         question
         view
         request
-        recordUsage
         (cancellation: CancellationToken)
         =
         task {
@@ -139,12 +145,12 @@ module internal HostModel =
             then
                 return Error "The side question exceeds the Session context window."
             else
-                let! reply = (config.model current.settings).stream request (fun _ _ -> ()) cancellation
+                let! reply =
+                    charge (fun () -> (config.model current.settings).stream request (fun _ _ -> ()) cancellation)
 
                 match reply with
                 | Error error -> return Error error.message
                 | Ok turn ->
-                    recordUsage turn.usage
                     cancellation.ThrowIfCancellationRequested()
                     let text = Loop.textOf turn.parts
 

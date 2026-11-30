@@ -31,21 +31,28 @@ module internal TransportFailure =
 
 /// HTTP streaming for every dialect. Each SSE payload is parsed once and passed to the consumer.
 module internal ProviderHttpStream =
+    let responseHeadersTimeout = TimeSpan.FromSeconds 120.
+    let bodyInactivityTimeout = TimeSpan.FromSeconds 60.
+
     /// Error bodies are diagnostics; they share the per-event bound and a failed read leaves them empty.
-    let private failureDetails maxBytes (content: HttpContent) cancellation =
+    let private failureDetails inactivity maxBytes (content: HttpContent) cancellation =
         task {
             try
-                return! HttpBody.readUtf8 maxBytes content cancellation
+                return! HttpBody.readUtf8With (Some inactivity) maxBytes content cancellation
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
             | :? HttpRequestException
             | :? IOException
             | :? InvalidDataException
-            | :? TaskCanceledException -> return ""
+            | :? TimeoutException
+            | :? OperationCanceledException -> return ""
         }
 
     let private send
+        (client: HttpClient)
+        headerTimeout
+        inactivity
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
@@ -82,18 +89,23 @@ module internal ProviderHttpStream =
             | Some failure -> return Error failure
             | None ->
                 let! response =
-                    ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+                    HttpBody.withDeadline (Some headerTimeout) cancellation (fun token ->
+                        client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token))
 
                 if response.IsSuccessStatusCode then
                     return Ok response
                 else
                     use failed = response
-                    let! details = failureDetails model.maxEventBytes failed.Content cancellation
+                    let! details = failureDetails inactivity model.maxEventBytes failed.Content cancellation
                     return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
         }
 
     /// Posts `body` and passes each parsed event to `onEvent` until it stops or the stream ends.
-    let read
+    let readWith
+        client
+        (clock: TimeProvider)
+        headerTimeout
+        inactivity
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
@@ -102,10 +114,11 @@ module internal ProviderHttpStream =
         (cancellation: CancellationToken)
         : Task<Result<unit, Fault>> =
         task {
+            let inactivity = inactivity, clock
             let mutable submitted = false
 
             try
-                match! send model url headers body cancellation with
+                match! send client (headerTimeout, clock) inactivity model url headers body cancellation with
                 | Error failure -> return Error failure
                 | Ok response ->
                     submitted <- true
@@ -128,11 +141,14 @@ module internal ProviderHttpStream =
 
                     match response.Content.Headers.ContentType |> Option.ofObj with
                     | Some contentType when contentType.MediaType = "application/json" ->
-                        let! complete = HttpBody.readUtf8 model.maxResponseBytes response.Content cancellation
+                        let! complete =
+                            HttpBody.readUtf8With (Some inactivity) model.maxResponseBytes response.Content cancellation
+
                         onData complete |> ignore
                     | _ ->
                         do!
-                            HttpBody.readSseEvents
+                            HttpBody.readSseEventsWith
+                                (Some inactivity)
                                 model.maxEventBytes
                                 model.maxResponseBytes
                                 response.Content
@@ -146,5 +162,18 @@ module internal ProviderHttpStream =
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
-            | TransportFailure.Recognized reason when submitted -> return Error { reason with submitted = true }
+            | TransportFailure.Recognized reason -> return Error { reason with submitted = submitted }
         }
+
+    let read model url headers body onEvent cancellation =
+        readWith
+            ProviderClient.http
+            TimeProvider.System
+            responseHeadersTimeout
+            bodyInactivityTimeout
+            model
+            url
+            headers
+            body
+            onEvent
+            cancellation

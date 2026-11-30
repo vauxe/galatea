@@ -4,7 +4,7 @@ This page records compatibility baselines, known limits, and verification bounda
 
 ## Compatibility
 
-- `agent.sqlite` and `channels.sqlite` use SQLite `user_version` 1 as the pre-release baseline; older development stores require a fresh `GALATEA_HOME`.
+- `agent.sqlite` uses SQLite `user_version` 1 and `channels.sqlite` uses `user_version` 2 (v1 channel stores migrate automatically at startup); older development stores require a fresh `GALATEA_HOME`.
 - Legacy inline provider configurations must be converted to named `providers` entries.
 - The unpublished client protocol is unversioned; host and terminal client ship together and decode JSON strictly.
 

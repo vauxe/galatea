@@ -203,6 +203,8 @@ module internal HostTools =
         (store: Store)
         (config: HostConfig)
         (classifier: Classifier option)
+        (acquire: CancellationToken -> Task<Result<IDisposable, string>>)
+        (track: Task -> unit)
         depth
         (current: Session)
         (call: ToolCall)
@@ -279,21 +281,45 @@ module internal HostTools =
                                   call = call
                                   subject = subject }
 
+                            let token = timeout.Token
+
                             let! verdict =
                                 task {
                                     try
-                                        let judged = classify request timeout.Token
+                                        match! acquire token with
+                                        | Error reason -> return Error reason
+                                        | Ok lease ->
+                                            let judged =
+                                                task {
+                                                    use _lease = lease
+                                                    token.ThrowIfCancellationRequested()
 
-                                        judged.ContinueWith(
-                                            (fun (failed: Task<_>) -> failed.Exception |> ignore),
-                                            TaskContinuationOptions.OnlyOnFaulted
-                                        )
-                                        |> ignore
+                                                    let! verdict =
+                                                        task {
+                                                            try
+                                                                return! classify request token
+                                                            // boundary: Classifier failures require a human decision.
+                                                            with failure ->
+                                                                return Error failure.Message
+                                                        }
 
-                                        return! judged.WaitAsync timeout.Token
-                                    // boundary: Classifier failures require a human decision.
-                                    with failure ->
-                                        return Error failure.Message
+                                                    verdict
+                                                    |> Result.iter (fun (_, usage) -> store.AddSpend(current.id, usage))
+
+                                                    return verdict
+                                                }
+
+                                            track judged
+
+                                            judged.ContinueWith(
+                                                (fun (failed: Task<_>) -> failed.Exception |> ignore),
+                                                TaskContinuationOptions.OnlyOnFaulted
+                                            )
+                                            |> ignore
+
+                                            return! judged.WaitAsync token
+                                    with :? OperationCanceledException when token.IsCancellationRequested ->
+                                        return Error "The classifier was cancelled or timed out."
                                 }
 
                             return Loop.classified verdict

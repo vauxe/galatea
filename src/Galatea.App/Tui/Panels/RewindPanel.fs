@@ -8,26 +8,15 @@ open PanelControls
 
 module internal RewindPanel =
     let rewindScrub (state: ClientSnapshot) : (string * Set<string>) option =
-        match state.panel with
-        | Some panel when panel.name = PanelKind.Rewind ->
-            let selectedInput =
-                match ClientState.pendingRewind state with
-                | Some(_, draft) -> Some draft.input
-                | None -> ClientState.rewindSelection panel state
+        match ClientState.rewindTarget state with
+        | Some targetId ->
+            let ordered = ConversationItems.ordered (ClientState.conversation state)
 
-            match selectedInput with
-            | None -> None
-            | Some inputId ->
-                let ordered = ConversationItems.ordered (ClientState.conversation state)
-
-                ordered
-                |> List.tryFindIndex (fun item -> (item.record |> Option.map _.value) = Some inputId)
-                |> Option.map (fun targetIdx ->
-                    let targetId = ordered[targetIdx].id
-
-                    let ghosted = ordered |> List.skip (targetIdx + 1) |> List.map _.id |> Set.ofList
-
-                    targetId, ghosted)
+            ordered
+            |> List.tryFindIndex (fun item -> item.id = targetId)
+            |> Option.map (fun targetIdx ->
+                let ghosted = ordered |> List.skip (targetIdx + 1) |> List.map _.id |> Set.ofList
+                targetId, ghosted)
         | _ -> None
 
     let view (frame: PanelRenderFrame) =

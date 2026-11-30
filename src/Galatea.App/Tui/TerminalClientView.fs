@@ -109,17 +109,21 @@ module internal TerminalClientView =
 
             dispatch (ClientAction.SetEditor(ClientState.composerKey snapshot, value))
 
-        let prompt = if shell then "! " else "❯ "
+        let searching = snapshot.interaction.historySearch.IsSome
+
+        let prompt =
+            if searching then "⌕ "
+            elif shell then "! "
+            else "❯ "
 
         let promptColor =
-            if shell then
+            if searching then
+                palette.Accent
+            elif shell then
                 palette.Attention
             else
-                match ClientState.permissionMode None snapshot with
-                | SessionPermissionMode.Auto -> palette.Accent
-                | SessionPermissionMode.Ask -> palette.SecondaryAccent
-                | SessionPermissionMode.Plan -> palette.Attention
-                | SessionPermissionMode.Bypass -> palette.Error
+                ClientChrome.permissionStyle palette (ClientState.permissionMode None snapshot)
+                |> snd
 
         let configureComposer (bindings: Bindings) =
             TerminalKeys.configureEditing
@@ -155,11 +159,11 @@ module internal TerminalClientView =
                     dispatch ClientAction.CyclePermissionMode)
 
             if not (ClientState.omniPaletteVisible snapshot) then
-                bindAction bindings KeyActionId.PromptHistory (fun () ->
-                    dispatch (ClientAction.OpenPanel PanelKind.PromptHistory))
+                bindAction bindings KeyActionId.PromptHistory (fun () -> dispatch ClientAction.SearchPromptHistory)
 
             if
                 editor.Length = 0
+                && not searching
                 && not shell
                 && snapshot.panel.IsNone
                 && not (ClientState.omniPaletteVisible snapshot)
@@ -207,8 +211,11 @@ module internal TerminalClientView =
                     else
                         TextAttributes.None
                 )
+              ShowPlaceholderWhenFocused = searching
               Placeholder =
-                if shell then
+                if searching then
+                    "Search history…"
+                elif shell then
                     "Enter a shell command"
                 else if not snapshot.connected then
                     "Offline · reconnect to send"
@@ -478,6 +485,9 @@ module internal TerminalClientView =
                 [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
             elif frameOmni.IsSome then
                 [ Ui.layer screen ]
+            elif snapshot.interaction.historySearch.IsSome then
+                [ Ui.layer screen
+                  Ui.layer (InlineTray.history inputs.palette cardSurface columns layout.workRows snapshot dispatch) ]
             else
                 match (if lines >= 6 then frameSlashCompletion else None) with
                 | Some slashComp ->

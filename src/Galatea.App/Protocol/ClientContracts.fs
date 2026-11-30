@@ -303,6 +303,14 @@ module BindingRequest =
           tools = None
           permission_mode = None }
 
+    let internal validate change =
+        RequestChecks.modelOptions change.provider change.model (Option.flatten change.reasoning_effort)
+
+[<WireContract("")>]
+type IdleOverrides =
+    { binding: BindingRequest option
+      max_budget: int64 option }
+
 [<RequireQualifiedAccess; WireContract("control", "kind", "id")>]
 type ControlRequest =
     | Cancel of session: string
@@ -323,8 +331,7 @@ module ControlRequest =
             | ControlRequest.Compact(_, focus) ->
                 let! _ = traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
                 ()
-            | ControlRequest.Bind(_, change) ->
-                do! RequestChecks.modelOptions change.provider change.model (Option.flatten change.reasoning_effort)
+            | ControlRequest.Bind(_, change) -> do! BindingRequest.validate change
             | _ -> ()
 
             return request

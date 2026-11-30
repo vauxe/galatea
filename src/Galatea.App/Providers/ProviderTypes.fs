@@ -13,6 +13,13 @@ type ProviderDialect =
     | Messages
 
 module internal ProviderDialect =
+    let key =
+        function
+        | ProviderDialect.Responses -> "responses"
+        | ProviderDialect.Messages -> "messages"
+        | ProviderDialect.Chat -> "chat"
+
+
     let path =
         function
         | ProviderDialect.Responses -> "/responses"

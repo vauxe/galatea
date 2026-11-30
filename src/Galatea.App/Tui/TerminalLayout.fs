@@ -23,7 +23,6 @@ module TerminalLayout =
         | PanelKind.ChoicePicker
         | PanelKind.BackdropDim
         | PanelKind.Btw
-        | PanelKind.PromptHistory
         | PanelKind.Question
         | PanelKind.Rewind
         | PanelKind.Rename

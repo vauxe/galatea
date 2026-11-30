@@ -419,6 +419,7 @@ module internal SettingsPanel =
                             OnChange = change
                             Prompt = "⌕ "
                             PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                            ShowPlaceholderWhenFocused = false
                             Placeholder = ""
                             Wrap = false
                             Multiline = false

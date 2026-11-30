@@ -56,749 +56,880 @@ let private openAvatar field state =
 
 let private initial () = ClientState.create directory "main"
 
-let tests =
-    testList
-        "Settings path picker"
-        [ testList
-              "unit"
-              [ testCase "local completion stops enumerating at the visit bound before sorting"
-                <| fun () ->
-                    let mutable visits = 0
+let private existingTests =
+    [ testList
+          "unit"
+          [ testCase "local completion stops enumerating at the visit bound before sorting"
+            <| fun () ->
+                let mutable visits = 0
 
-                    let entries _ =
-                        seq {
-                            for index in 5_000..-1..0 do
-                                visits <- visits + 1
+                let entries _ =
+                    seq {
+                        for index in 5_000..-1..0 do
+                            visits <- visits + 1
 
-                                if visits > 5_000 then
-                                    failtest "enumeration exceeded the visit budget"
+                            if visits > 5_000 then
+                                failtest "enumeration exceeded the visit budget"
 
-                                yield Path.Combine(directory, $"file-{index:D5}")
-                        }
+                            yield Path.Combine(directory, $"file-{index:D5}")
+                    }
 
-                    let found = LocalPaths.findUnder entries directory "file" CancellationToken.None
-                    Expect.equal visits 5_000 "enumeration is bounded before sorting"
-                    Expect.equal found.Length 50 "result limit is preserved"
-                    Expect.equal found.Head "file-00001" "bounded entries are sorted deterministically"
-                testCase "expand and collapse inline, drill, preserve history and clear forward history on a new visit"
-                <| fun () ->
-                    let assets = entry directory "assets" PathEntryKind.Directory false
-                    let sub = entry assets.path "sub" PathEntryKind.Directory false
-                    let sibling = entry directory "other" PathEntryKind.Directory false
-                    let root = listing directory [ assets; sibling ]
-                    let children = listing assets.path [ sub ]
-                    let opened = openAvatar model (initial ()) |> reply (Ok root) |> fst
+                let found = LocalPaths.findUnder entries directory "file" CancellationToken.None
+                Expect.equal visits 5_000 "enumeration is bounded before sorting"
+                Expect.equal found.Length 50 "result limit is preserved"
+                Expect.equal found.Head "file-00001" "bounded entries are sorted deterministically"
+            testCase "expand and collapse inline, drill, preserve history and clear forward history on a new visit"
+            <| fun () ->
+                let assets = entry directory "assets" PathEntryKind.Directory false
+                let sub = entry assets.path "sub" PathEntryKind.Directory false
+                let sibling = entry directory "other" PathEntryKind.Directory false
+                let root = listing directory [ assets; sibling ]
+                let children = listing assets.path [ sub ]
+                let opened = openAvatar model (initial ()) |> reply (Ok root) |> fst
 
-                    Expect.equal
-                        (PathPicker.tree "" (stateOf opened) |> List.head)
-                        PathTreeItem.Parent
-                        "parent leads the tree"
+                Expect.equal
+                    (PathPicker.tree "" (stateOf opened) |> List.head)
+                    PathTreeItem.Parent
+                    "parent leads the tree"
 
-                    Expect.equal
-                        (opened.panel.Value.listSelections.TryFind PathPicker.listKey)
-                        (Some assets.path)
-                        "a populated directory initially selects its first real entry"
+                Expect.equal
+                    (opened.panel.Value.listSelections.TryFind PathPicker.listKey)
+                    (Some assets.path)
+                    "a populated directory initially selects its first real entry"
 
-                    let expanded =
-                        browse (PathPickerAction.Expand assets.path) opened
-                        |> reply (Ok children)
-                        |> fst
+                let expanded =
+                    browse (PathPickerAction.Expand assets.path) opened
+                    |> reply (Ok children)
+                    |> fst
 
-                    let picker = stateOf expanded
-                    let rows = PathPicker.rows "sub" picker
+                let picker = stateOf expanded
+                let rows = PathPicker.rows "sub" picker
 
-                    Expect.equal (rows |> List.map _.entry) [ assets; sub ] "filter retains the visible ancestor"
-                    Expect.equal picker.root.Value.directory directory "inline expansion retains the root"
-                    Expect.isEmpty picker.back "expansion does not add history"
+                Expect.equal (rows |> List.map _.entry) [ assets; sub ] "filter retains the visible ancestor"
+                Expect.equal picker.root.Value.directory directory "inline expansion retains the root"
+                Expect.isEmpty picker.back "expansion does not add history"
 
-                    let collapsed, effects = browse (PathPickerAction.Collapse assets.path) expanded
-                    Expect.isEmpty effects "collapse is local"
-                    Expect.isEmpty (stateOf collapsed).expanded "collapse removes the subtree"
+                let collapsed, effects = browse (PathPickerAction.Collapse assets.path) expanded
+                Expect.isEmpty effects "collapse is local"
+                Expect.isEmpty (stateOf collapsed).expanded "collapse removes the subtree"
 
-                    let child =
-                        browse (PathPickerAction.Activate assets.path) collapsed
-                        |> reply (Ok children)
-                        |> fst
+                let child =
+                    browse (PathPickerAction.Activate assets.path) collapsed
+                    |> reply (Ok children)
+                    |> fst
 
-                    Expect.equal (stateOf child).root.Value.directory assets.path "drill changes root"
-                    let back = browse PathPickerAction.Back child |> reply (Ok root) |> fst
-                    let next = browse PathPickerAction.Forward back |> reply (Ok children) |> fst
-                    Expect.equal (stateOf next).root.Value.directory assets.path "Forward revisits the child"
+                Expect.equal (stateOf child).root.Value.directory assets.path "drill changes root"
+                let back = browse PathPickerAction.Back child |> reply (Ok root) |> fst
+                let next = browse PathPickerAction.Forward back |> reply (Ok children) |> fst
+                Expect.equal (stateOf next).root.Value.directory assets.path "Forward revisits the child"
 
-                    let parent = browse PathPickerAction.Parent next |> reply (Ok root) |> fst
+                let parent = browse PathPickerAction.Parent next |> reply (Ok root) |> fst
 
-                    Expect.equal
-                        (parent.panel.Value.listSelections.TryFind PathPicker.listKey)
-                        (Some assets.path)
-                        "Parent highlights the folder just left"
+                Expect.equal
+                    (parent.panel.Value.listSelections.TryFind PathPicker.listKey)
+                    (Some assets.path)
+                    "Parent highlights the folder just left"
 
-                    let backInChild = browse PathPickerAction.Back parent |> reply (Ok children) |> fst
+                let backInChild = browse PathPickerAction.Back parent |> reply (Ok children) |> fst
 
-                    let openedSub =
-                        browse (PathPickerAction.Activate sub.path) backInChild
-                        |> reply (Ok(listing sub.path []))
-                        |> fst
+                let openedSub =
+                    browse (PathPickerAction.Activate sub.path) backInChild
+                    |> reply (Ok(listing sub.path []))
+                    |> fst
 
-                    Expect.isEmpty (stateOf openedSub).forward "a new visit discards forward history"
+                Expect.isEmpty (stateOf openedSub).forward "a new visit discards forward history"
 
-                    let home = browse PathPickerAction.Home openedSub
+                let home = browse PathPickerAction.Home openedSub
 
-                    Expect.equal
-                        (read (snd home) |> snd)
-                        PathPickerRead.Home
-                        "Home uses the asynchronous filesystem owner"
+                Expect.equal (read (snd home) |> snd) PathPickerRead.Home "Home uses the asynchronous filesystem owner"
 
-                testCase "filter, dotfile override, file extension toggle, direct paths and stale replies"
-                <| fun () ->
-                    let hidden = entry directory ".secret.pmx" PathEntryKind.File true
-                    let valid = entry directory "avatar.PMX" PathEntryKind.File false
-                    let other = entry directory "image.png" PathEntryKind.File false
-                    let link = entry directory "loop" PathEntryKind.LinkedDirectory false
-                    let root = listing directory [ link; hidden; valid; other ]
-                    let pending, effects = openAvatar model (initial ())
-                    let id, _ = read effects
+            testCase "filter, dotfile override, file extension toggle, direct paths and stale replies"
+            <| fun () ->
+                let hidden = entry directory ".secret.pmx" PathEntryKind.File true
+                let valid = entry directory "avatar.PMX" PathEntryKind.File false
+                let other = entry directory "image.png" PathEntryKind.File false
+                let link = entry directory "loop" PathEntryKind.LinkedDirectory false
+                let root = listing directory [ link; hidden; valid; other ]
+                let pending, effects = openAvatar model (initial ())
+                let id, _ = read effects
 
-                    let ignored, sent =
-                        ClientTransition.update 0L (ClientEvent.PathPickerRead("obsolete", Ok root)) pending
+                let ignored, sent =
+                    ClientTransition.update 0L (ClientEvent.PathPickerRead("obsolete", Ok root)) pending
 
-                    Expect.isNone (stateOf ignored).root "stale result cannot change the root"
-                    Expect.isEmpty sent "stale result emits no effects"
+                Expect.isNone (stateOf ignored).root "stale result cannot change the root"
+                Expect.isEmpty sent "stale result emits no effects"
 
-                    let opened =
-                        ClientTransition.update 0L (ClientEvent.PathPickerRead(id, Ok root)) pending
-                        |> fst
+                let opened =
+                    ClientTransition.update 0L (ClientEvent.PathPickerRead(id, Ok root)) pending
+                    |> fst
 
-                    let rows filter state =
-                        PathPicker.rows filter (stateOf state) |> List.map _.entry
+                let rows filter state =
+                    PathPicker.rows filter (stateOf state) |> List.map _.entry
 
-                    Expect.equal (rows "" opened) [ link; valid ] "default file and dotfile filters"
-                    Expect.equal (rows ".sec" opened) [ hidden ] "dot prefix reveals dotfiles"
-                    Expect.equal (rows "AVATAR" opened) [ valid ] "filter ignores case"
+                Expect.equal (rows "" opened) [ link; valid ] "default file and dotfile filters"
+                Expect.equal (rows ".sec" opened) [ hidden ] "dot prefix reveals dotfiles"
+                Expect.equal (rows "AVATAR" opened) [ valid ] "filter ignores case"
 
-                    Expect.equal
-                        (browse (PathPickerAction.Expand link.path) opened |> snd)
-                        []
-                        "directory links cannot expand inline"
+                Expect.equal
+                    (browse (PathPickerAction.Expand link.path) opened |> snd)
+                    []
+                    "directory links cannot expand inline"
 
-                    let toggled =
-                        browse PathPickerAction.ToggleHidden opened
-                        |> fst
-                        |> browse PathPickerAction.ToggleAllFiles
-                        |> fst
+                let toggled =
+                    browse PathPickerAction.ToggleHidden opened
+                    |> fst
+                    |> browse PathPickerAction.ToggleAllFiles
+                    |> fst
 
-                    Expect.equal (rows "" toggled) [ link; hidden; valid; other ] "both toggles reveal extra rows"
+                Expect.equal (rows "" toggled) [ link; hidden; valid; other ] "both toggles reveal extra rows"
 
-                    let rejected, noSave = browse (PathPickerAction.Activate other.path) toggled
-                    Expect.isSome rejected.panel.Value.notice "incompatible file has an explanation"
-                    Expect.isEmpty noSave "incompatible file cannot save"
+                let rejected, noSave = browse (PathPickerAction.Activate other.path) toggled
+                Expect.isSome rejected.panel.Value.notice "incompatible file has an explanation"
+                Expect.isEmpty noSave "incompatible file cannot save"
 
-                    let direct = input "~/character.pmx" opened |> browse PathPickerAction.SubmitInput
+                let direct = input "~/character.pmx" opened |> browse PathPickerAction.SubmitInput
 
-                    Expect.equal
-                        (snd direct |> read |> snd)
-                        (PathPickerRead.Resolve("~/character.pmx", PathPickerKind.File [ ".pmx" ]))
-                        "tilde paths go to the filesystem owner"
+                Expect.equal
+                    (snd direct |> read |> snd)
+                    (PathPickerRead.Resolve("~/character.pmx", PathPickerKind.File [ ".pmx" ]))
+                    "tilde paths go to the filesystem owner"
 
-                    let afterError = direct |> reply (Error "Unreadable folder.") |> fst
-                    Expect.equal (stateOf afterError).root.Value.directory directory "failed path preserves the listing"
+                let afterError = direct |> reply (Error "Unreadable folder.") |> fst
+                Expect.equal (stateOf afterError).root.Value.directory directory "failed path preserves the listing"
 
-                    Expect.equal
-                        afterError.panel.Value.notice
-                        (Some "Unreadable folder.")
-                        "read failure shown in picker"
+                Expect.equal afterError.panel.Value.notice (Some "Unreadable folder.") "read failure shown in picker"
 
-                    let cleared, _ = act ClientAction.Escape (fst direct)
-                    Expect.equal cleared.panel.Value.name PanelKind.PathPicker "first Escape clears path input"
-                    Expect.isNone (stateOf cleared).reading "clearing cancels the pending path jump"
-                    let cancelled, _ = act ClientAction.Escape cleared
-                    Expect.equal cancelled.panel.Value.name PanelKind.Settings "Esc restores originating tab"
+                let cleared, _ = act ClientAction.Escape (fst direct)
+                Expect.equal cleared.panel.Value.name PanelKind.PathPicker "first Escape clears path input"
+                Expect.isNone (stateOf cleared).reading "clearing cancels the pending path jump"
+                let cancelled, _ = act ClientAction.Escape cleared
+                Expect.equal cancelled.panel.Value.name PanelKind.Settings "Esc restores originating tab"
 
-                    let stale, effects =
-                        direct
-                        |> snd
-                        |> read
-                        |> fst
-                        |> fun id ->
-                            ClientTransition.update
-                                0L
-                                (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected valid.path)))
-                                cancelled
-
-                    Expect.isEmpty effects "reply after dismissal cannot save"
-                    Expect.isNone stale.preferencesPending "reply after dismissal leaves saved preferences alone"
-
-                testCase "provider path confirmations preserve the draft and save with its Config version"
-                <| fun () ->
-                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
-
-                    let id =
-                        match effects with
-                        | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] -> id
-                        | _ -> failtestf "Expected Config read, got %A" effects
-
-                    let config =
+                let stale, effects =
+                    direct
+                    |> snd
+                    |> read
+                    |> fst
+                    |> fun id ->
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
-                            opened
-                        |> fst
+                            (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected valid.path)))
+                            cancelled
 
-                    let field = PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile)
+                Expect.isEmpty effects "reply after dismissal cannot save"
+                Expect.isNone stale.preferencesPending "reply after dismissal leaves saved preferences alone"
 
-                    let editing =
-                        act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider(Some "openai")))) config
-                        |> fst
-                        |> act (
-                            ClientAction.UpdatePanel(
-                                PanelOwner.Active,
-                                PanelAction.SetFieldText(
-                                    PanelField.Detail(DetailFieldId.Provider ProviderField.Kind),
-                                    "chatgpt"
-                                )
+            testCase "provider path confirmations preserve the draft and save with its Config version"
+            <| fun () ->
+                let opened, effects = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
+
+                let id =
+                    match effects with
+                    | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] -> id
+                    | _ -> failtestf "Expected Config read, got %A" effects
+
+                let config =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
+                        opened
+                    |> fst
+
+                let field = PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile)
+
+                let editing =
+                    act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider(Some "openai")))) config
+                    |> fst
+                    |> act (
+                        ClientAction.UpdatePanel(
+                            PanelOwner.Active,
+                            PanelAction.SetFieldText(
+                                PanelField.Detail(DetailFieldId.Provider ProviderField.Kind),
+                                "chatgpt"
                             )
                         )
-                        |> fst
+                    )
+                    |> fst
 
-                    let path = Path.Combine(directory, "credentials.json")
+                let path = Path.Combine(directory, "credentials.json")
 
-                    let select =
-                        act (ClientAction.BrowseSetting field) editing
-                        |> reply (Ok(listing directory []))
-                        |> fst
-                        |> input path
-                        |> browse PathPickerAction.SubmitInput
+                let select =
+                    act (ClientAction.BrowseSetting field) editing
+                    |> reply (Ok(listing directory []))
+                    |> fst
+                    |> input path
+                    |> browse PathPickerAction.SubmitInput
 
-                    let cleared, _ = act ClientAction.Escape (fst select)
-                    let cancelled, _ = act ClientAction.Escape cleared
+                let cleared, _ = act ClientAction.Escape (fst select)
+                let cancelled, _ = act ClientAction.Escape cleared
 
+                Expect.equal
+                    cancelled.panel.Value.name
+                    PanelKind.SettingsDetail
+                    "cancellation restores the provider form"
+
+                Expect.equal
+                    (DetailForms.read cancelled.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
+                    ""
+                    "cancellation preserves the original draft"
+
+                let confirmed, effects = select |> reply (Ok(PathPickerReadResult.Selected path))
+
+                Expect.equal
+                    confirmed.panel.Value.name
+                    PanelKind.SettingsDetail
+                    "confirmation returns to the provider form"
+
+                Expect.isEmpty effects "browsing only edits the draft"
+
+                Expect.equal
+                    (DetailForms.read confirmed.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
+                    path
+                    "chosen path fills the form"
+
+                let _, saves = act (ClientAction.Detail DetailAction.Save) confirmed
+
+                match saves with
+                | [ ClientEffect.Send(Request.Settings(_,
+                                                       SettingsRequest.Update(version,
+                                                                              [ ConfigurationSection.Providers(Some providers) ]))) ] ->
+                    Expect.equal version SettingsFixtures.defaults.version "save uses the form's Config version"
+                    Expect.equal providers["openai"].auth_file (Some path) "confirmed path is saved"
+                | _ -> failtestf "Expected versioned provider save, got %A" saves
+
+            testCase "folder previews filter without confirming and folder confirmation applies to the owning setting"
+            <| fun () ->
+                let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
+                let workdir = PanelField.Session SettingField.Workdir
+                let folder = Path.Combine(directory, "workspace")
+
+                let opened =
+                    let entries =
+                        [ entry folder "assets" PathEntryKind.Directory false
+                          entry folder "model.pmx" PathEntryKind.File false ]
+
+                    act (ClientAction.BrowseSetting workdir) config
+                    |> reply (Ok(listing folder entries))
+                    |> fst
+
+                let names query =
+                    PathPicker.rows query (stateOf opened) |> List.map (fun row -> row.entry.name)
+
+                Expect.equal (names "") [ "assets"; "model.pmx" ] "folder fields show files as previews"
+                Expect.equal (names "PMX") [ "model.pmx" ] "filter matches preview files"
+                Expect.equal (names "asset") [ "assets" ] "filter matches folders"
+
+                let preview, effects =
+                    browse (PathPickerAction.Activate(Path.Combine(folder, "model.pmx"))) opened
+
+                Expect.isEmpty effects "a preview cannot select a file"
+
+                Expect.isTrue
+                    (preview.panel.Value.notice
+                     |> Option.exists (fun text -> text.Contains("Select this folder")))
+                    "preview activation explains folder confirmation"
+
+                Expect.isEmpty (browse PathPickerAction.Clear opened |> snd) "working directory cannot be cleared"
+
+                let selected, _ =
+                    browse PathPickerAction.SelectFolder opened
+                    |> reply (Ok(PathPickerReadResult.Selected folder))
+
+                Expect.equal
+                    (ClientState.conversation selected).workdir
+                    folder
+                    "working directory goes through Session binding"
+
+                Expect.equal selected.panel.Value.name PanelKind.Settings "confirmation returns to Config"
+
+                Expect.equal
+                    (selected.panel.Value.listSelections.TryFind
+                        { panel = PanelKind.Settings
+                          slot = PanelListSlot.SettingsFields })
+                    (Some workdir.key)
+                    "confirmation returns to the same row"
+
+            testCase "Model picker clears the configured avatar before its directory loads"
+            <| fun () ->
+                for field, kind in
+                    [ PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile), PathPickerKind.File [ ".json" ]
+                      model, PathPickerKind.File [ ".pmx" ] ] do
                     Expect.equal
-                        cancelled.panel.Value.name
-                        PanelKind.SettingsDetail
-                        "cancellation restores the provider form"
+                        (PathPickerTarget.tryCreate field |> Option.map _.kind)
+                        (Some kind)
+                        "other targets are typed"
 
-                    Expect.equal
-                        (DetailForms.read cancelled.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
-                        ""
-                        "cancellation preserves the original draft"
+                Expect.isNone
+                    (PathPickerTarget.tryCreate (PanelField.Avatar AvatarSettingField.Display))
+                    "the display choice has no picker"
 
-                    let confirmed, effects = select |> reply (Ok(PathPickerReadResult.Selected path))
+                let path = Path.Combine(directory, "avatar.pmx")
 
-                    Expect.equal
-                        confirmed.panel.Value.name
-                        PanelKind.SettingsDetail
-                        "confirmation returns to the provider form"
+                let configured, effects =
+                    openAvatar model (initial ()) |> reply (Ok(PathPickerReadResult.Selected path))
 
-                    Expect.isEmpty effects "browsing only edits the draft"
-
-                    Expect.equal
-                        (DetailForms.read confirmed.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
-                        path
-                        "chosen path fills the form"
-
-                    let _, saves = act (ClientAction.Detail DetailAction.Save) confirmed
-
-                    match saves with
-                    | [ ClientEffect.Send(Request.Settings(_,
-                                                           SettingsRequest.Update(version,
-                                                                                  [ ConfigurationSection.Providers(Some providers) ]))) ] ->
-                        Expect.equal version SettingsFixtures.defaults.version "save uses the form's Config version"
-                        Expect.equal providers["openai"].auth_file (Some path) "confirmed path is saved"
-                    | _ -> failtestf "Expected versioned provider save, got %A" saves
-
-                testCase
-                    "folder previews filter without confirming and folder confirmation applies to the owning setting"
-                <| fun () ->
-                    let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
-                    let workdir = PanelField.Session SettingField.Workdir
-                    let folder = Path.Combine(directory, "workspace")
-
-                    let opened =
-                        let entries =
-                            [ entry folder "assets" PathEntryKind.Directory false
-                              entry folder "model.pmx" PathEntryKind.File false ]
-
-                        act (ClientAction.BrowseSetting workdir) config
-                        |> reply (Ok(listing folder entries))
-                        |> fst
-
-                    let names query =
-                        PathPicker.rows query (stateOf opened) |> List.map (fun row -> row.entry.name)
-
-                    Expect.equal (names "") [ "assets"; "model.pmx" ] "folder fields show files as previews"
-                    Expect.equal (names "PMX") [ "model.pmx" ] "filter matches preview files"
-                    Expect.equal (names "asset") [ "assets" ] "filter matches folders"
-
-                    let preview, effects =
-                        browse (PathPickerAction.Activate(Path.Combine(folder, "model.pmx"))) opened
-
-                    Expect.isEmpty effects "a preview cannot select a file"
-
-                    Expect.isTrue
-                        (preview.panel.Value.notice
-                         |> Option.exists (fun text -> text.Contains("Select this folder")))
-                        "preview activation explains folder confirmation"
-
-                    Expect.isEmpty (browse PathPickerAction.Clear opened |> snd) "working directory cannot be cleared"
-
-                    let selected, _ =
-                        browse PathPickerAction.SelectFolder opened
-                        |> reply (Ok(PathPickerReadResult.Selected folder))
-
-                    Expect.equal
-                        (ClientState.conversation selected).workdir
-                        folder
-                        "working directory goes through Session binding"
-
-                    Expect.equal selected.panel.Value.name PanelKind.Settings "confirmation returns to Config"
-
-                    Expect.equal
-                        (selected.panel.Value.listSelections.TryFind
-                            { panel = PanelKind.Settings
-                              slot = PanelListSlot.SettingsFields })
-                        (Some workdir.key)
-                        "confirmation returns to the same row"
-
-                testCase "Model picker clears the configured avatar before its directory loads"
-                <| fun () ->
-                    for field, kind in
-                        [ PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile),
-                          PathPickerKind.File [ ".json" ]
-                          model, PathPickerKind.File [ ".pmx" ] ] do
-                        Expect.equal
-                            (PathPickerTarget.tryCreate field |> Option.map _.kind)
-                            (Some kind)
-                            "other targets are typed"
-
-                    Expect.isNone
-                        (PathPickerTarget.tryCreate (PanelField.Avatar AvatarSettingField.Display))
-                        "the display choice has no picker"
-
-                    let path = Path.Combine(directory, "avatar.pmx")
-
-                    let configured, effects =
-                        openAvatar model (initial ()) |> reply (Ok(PathPickerReadResult.Selected path))
-
-                    let id =
-                        match effects with
-                        | [ ClientEffect.SavePreferences(id, _) ] -> id
-                        | _ -> failtest "Expected a preference save"
-
-                    let configured =
-                        ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) configured
-                        |> fst
-
-                    let reading, _ = openAvatar model configured
-                    let cleared, effects = browse PathPickerAction.Clear reading
-
+                let id =
                     match effects with
-                    | [ ClientEffect.SavePreferences(_, prefs) ] ->
-                        Expect.isNone prefs.avatar "Clear disables the avatar"
+                    | [ ClientEffect.SavePreferences(id, _) ] -> id
+                    | _ -> failtest "Expected a preference save"
+
+                let configured =
+                    ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) configured
+                    |> fst
+
+                let reading, _ = openAvatar model configured
+                let cleared, effects = browse PathPickerAction.Clear reading
+
+                match effects with
+                | [ ClientEffect.SavePreferences(_, prefs) ] ->
+                    Expect.isNone prefs.avatar "Clear disables the avatar"
+
+                    Expect.equal
+                        (cleared.panel |> Option.map _.name)
+                        (Some PanelKind.Settings)
+                        "Clear returns to Config"
+                | _ -> failtest "Expected clearing Model to save"
+
+            testCase "empty directories retain a parent row and a root without rows can regain tree focus"
+            <| fun () ->
+                let child = entry directory "empty" PathEntryKind.Directory false
+                let populated = Ok(listing directory [ child ])
+                let empty = Ok(listing child.path [])
+                let root = Path.GetPathRoot directory |> nonNull
+                let ready = openAvatar model (initial ()) |> reply populated |> fst
+
+                let emptyState =
+                    browse (PathPickerAction.Activate child.path) ready |> reply empty |> fst
+
+                let picker = stateOf emptyState
+                Expect.equal (PathPicker.tree "" picker) [ PathTreeItem.Parent ] "empty folders offer ../"
+                Expect.isEmpty (PathPicker.tree "nomatch" picker) "a name filter hides the parent shortcut"
+
+                Expect.equal
+                    (emptyState.panel.Value.listSelections.TryFind PathPicker.listKey)
+                    (Some(PathPicker.treeKey PathTreeItem.Parent))
+                    "the parent row is initially selected when there are no real entries"
+
+                let parent = browse PathPickerAction.Parent emptyState
+
+                Expect.equal
+                    (read (snd parent) |> snd)
+                    (PathPickerRead.List directory)
+                    "parent requests the containing directory"
+
+                let atRoot = openAvatar model (initial ()) |> reply (Ok(listing root [])) |> fst
+                Expect.isEmpty (PathPicker.tree "" (stateOf atRoot)) "filesystem roots have no parent row"
+
+                let filter = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
+
+                let focused =
+                    ClientTransition.commitTerminal
+                        { atRoot.interaction.terminal with
+                            FocusedKey = filter
+                            FocusedRegion = FocusRegion.Panel.key }
+                        atRoot
+
+                let next = browse PathPickerAction.Home focused |> reply populated |> fst
+                Expect.equal next.focusOrigin.key (Some PathPicker.listKey.terminalKey) "focus returns to the tree"
+
+                let busy, _ = browse PathPickerAction.Home emptyState
+                let covered = ClientPanels.cover busy |> ClientPanels.pop
+                Expect.isNone (stateOf covered).reading "returning to a covered picker releases the canceled read"
+
+            testCase "folder and Model actions stay on one row at compact and standard widths"
+            <| fun () ->
+                let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
+                let workdir = PanelField.Session SettingField.Workdir
+
+                let options =
+                    AvatarSettingFields.defaultsForModel (Path.Combine(directory, "avatar.pmx"))
+
+                let configured =
+                    { initial () with
+                        preferences =
+                            { ClientPreferences.defaults with
+                                avatar = Some options } }
+
+                let geometry width (state: ClientSnapshot) buttons =
+                    let panel = state.panel |> Option.get
+
+                    let bounds =
+                        { X = 0
+                          Y = 0
+                          Width = width
+                          Height = 22 }
+
+                    let view =
+                        TerminalPanels.render
+                            ignore
+                            (TerminalTheme.createForBackground None)
+                            None
+                            state
+                            panel
+                            width
+                            bounds.Height
+
+                    let layout = UiLayout.arrange UiViewState.Empty "" view bounds bounds
+
+                    [ for button in buttons do
+                          let key = PanelControlKey.button PanelKind.PathPicker button
+
+                          let control =
+                              UiLayout.tryFind (fun node -> node.Element.Key = key) layout |> Option.get
+
+                          Expect.equal control.Clip control.Bounds "action fits inside the drawer"
+                          Expect.isGreaterThan control.Bounds.Width 0 "action remains reachable"
+                          yield control.Bounds ]
+
+                for opened, buttons in
+                    [ act (ClientAction.BrowseSetting workdir) config,
+                      [ PanelButton.PathHome; PanelButton.PathSelectFolder; PanelButton.PathHidden ]
+                      openAvatar model configured,
+                      [ PanelButton.PathHome
+                        PanelButton.PathClear
+                        PanelButton.PathHidden
+                        PanelButton.PathAllFiles ] ] do
+                    let loaded, _ = opened |> reply (Ok(listing directory []))
+
+                    for width in [ 36; 76 ] do
+                        let loading = geometry width (fst opened) buttons
+                        let ready = geometry width loaded buttons
+                        Expect.equal (loading |> List.map _.Y |> Set.ofList |> Set.count) 1 "one action bar"
+                        Expect.equal ready loading "loading and enabled controls have the same bounds" ]
+      testList
+          "integration"
+          [ testCase "directory reads honor starting paths, bounds, links and direct entry"
+            <| fun () ->
+                let root = Directory.CreateTempSubdirectory("galatea-picker-")
+
+                try
+                    let assets =
+                        Directory.CreateDirectory(Path.Combine(root.FullName, "assets")).FullName
+
+                    let model = Path.Combine(assets, "model.pmx")
+                    let kind = PathPickerKind.File [ ".pmx" ]
+                    File.WriteAllText(model, "")
+
+                    let read command =
+                        PathPickerIO.read command CancellationToken.None
+
+                    match read (PathPickerRead.Start(kind, model, root.FullName)) with
+                    | Ok(PathPickerReadResult.Directory(listing, Some highlight)) ->
+                        Expect.equal listing.directory assets "existing model starts in its parent"
+                        Expect.equal highlight model "existing model highlighted"
+                    | result -> failtestf "Unexpected initial browse result %A" result
+
+                    match read (PathPickerRead.Start(PathPickerKind.Folder, "", root.FullName)) with
+                    | Ok(PathPickerReadResult.Directory(listing, None)) ->
+                        Expect.equal listing.directory root.FullName "unset paths start in the working directory"
+                    | result -> failtestf "Unexpected unset path result %A" result
+
+                    Expect.equal
+                        (read (PathPickerRead.Resolve(model, kind)))
+                        (Ok(PathPickerReadResult.Selected model))
+                        "direct file entry resolves to a typed selection"
+
+                    match read (PathPickerRead.Resolve(model, PathPickerKind.Folder)) with
+                    | Error _ -> ()
+                    | result -> failtestf "Folder target resolved a file %A" result
+
+                    match read (PathPickerRead.List(Path.Combine(assets, "absent"))) with
+                    | Error _ -> ()
+                    | result -> failtestf "Missing directory succeeded %A" result
+
+                    if OperatingSystem.IsLinux() then
+                        Directory.CreateSymbolicLink(Path.Combine(assets, "loop"), assets) |> ignore
+                        let dangling = Path.Combine(assets, "dangling.pmx")
+                        let unreadable = Path.Combine(assets, "unreadable.pmx")
+                        let validLink = Path.Combine(assets, "valid.pmx")
+                        File.CreateSymbolicLink(dangling, "missing.pmx") |> ignore
+                        File.CreateSymbolicLink(unreadable, "unreadable.pmx") |> ignore
+                        File.CreateSymbolicLink(validLink, "model.pmx") |> ignore
+
+                        match read (PathPickerRead.List assets) with
+                        | Ok(PathPickerReadResult.Directory(listing, _)) ->
+                            Expect.equal
+                                listing.entries.Head.kind
+                                PathEntryKind.LinkedDirectory
+                                "links are marked and sorted before files"
+
+                            Expect.equal
+                                (listing.entries |> List.map _.name)
+                                [ "loop"; "model.pmx"; "valid.pmx" ]
+                                "dangling links and an I/O failure on one entry leave other rows intact"
+                        | result -> failtestf "Unexpected symlink browse result %A" result
+
+                        for path in [ dangling; unreadable ] do
+                            match read (PathPickerRead.Resolve(path, kind)) with
+                            | Error _ -> ()
+                            | result -> failtestf "Invalid link resolved to a selection %A" result
 
                         Expect.equal
-                            (cleared.panel |> Option.map _.name)
-                            (Some PanelKind.Settings)
-                            "Clear returns to Config"
-                    | _ -> failtest "Expected clearing Model to save"
+                            (read (PathPickerRead.Resolve(validLink, kind)))
+                            (Ok(PathPickerReadResult.Selected validLink))
+                            "a live file link is selectable"
+                    else
+                        let mixedCase = Path.Combine(assets, "MODEL.PMX")
 
-                testCase "empty directories retain a parent row and a root without rows can regain tree focus"
+                        match read (PathPickerRead.Start(kind, mixedCase, root.FullName)) with
+                        | Ok(PathPickerReadResult.Directory(listing, Some highlighted)) ->
+                            Expect.equal (listing.entries |> List.map _.path) [ model ] "no alternate-case duplicate"
+
+                            Expect.equal highlighted model "highlight uses the enumerated path"
+                        | result -> failtestf "Mixed-case path did not highlight the model %A" result
+
+                    let crowded =
+                        Directory.CreateDirectory(Path.Combine(root.FullName, "crowded")).FullName
+
+                    for index in 0 .. PathPicker.maximumEntries do
+                        File.WriteAllText(Path.Combine(crowded, string<int> index + ".txt"), "")
+
+                    match read (PathPickerRead.List crowded) with
+                    | Ok(PathPickerReadResult.Directory(listing, _)) ->
+                        Expect.isTrue listing.truncated "oversize listing is marked"
+                        Expect.equal listing.entries.Length PathPicker.maximumEntries "read stays bounded"
+                    | result -> failtestf "Unexpected bounded listing %A" result
+                finally
+                    root.Delete true
+
+            testSequenced (
+                testCase "home shorthands normalize a trailing separator before Parent navigation"
                 <| fun () ->
-                    let child = entry directory "empty" PathEntryKind.Directory false
-                    let populated = Ok(listing directory [ child ])
-                    let empty = Ok(listing child.path [])
-                    let root = Path.GetPathRoot directory |> nonNull
-                    let ready = openAvatar model (initial ()) |> reply populated |> fst
-
-                    let emptyState =
-                        browse (PathPickerAction.Activate child.path) ready |> reply empty |> fst
-
-                    let picker = stateOf emptyState
-                    Expect.equal (PathPicker.tree "" picker) [ PathTreeItem.Parent ] "empty folders offer ../"
-                    Expect.isEmpty (PathPicker.tree "nomatch" picker) "a name filter hides the parent shortcut"
-
-                    Expect.equal
-                        (emptyState.panel.Value.listSelections.TryFind PathPicker.listKey)
-                        (Some(PathPicker.treeKey PathTreeItem.Parent))
-                        "the parent row is initially selected when there are no real entries"
-
-                    let parent = browse PathPickerAction.Parent emptyState
-
-                    Expect.equal
-                        (read (snd parent) |> snd)
-                        (PathPickerRead.List directory)
-                        "parent requests the containing directory"
-
-                    let atRoot = openAvatar model (initial ()) |> reply (Ok(listing root [])) |> fst
-                    Expect.isEmpty (PathPicker.tree "" (stateOf atRoot)) "filesystem roots have no parent row"
-
-                    let filter = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
-
-                    let focused =
-                        ClientTransition.commitTerminal
-                            { atRoot.interaction.terminal with
-                                FocusedKey = filter
-                                FocusedRegion = FocusRegion.Panel.key }
-                            atRoot
-
-                    let next = browse PathPickerAction.Home focused |> reply populated |> fst
-                    Expect.equal next.focusOrigin.key (Some PathPicker.listKey.terminalKey) "focus returns to the tree"
-
-                    let busy, _ = browse PathPickerAction.Home emptyState
-                    let covered = ClientPanels.cover busy |> ClientPanels.pop
-                    Expect.isNone (stateOf covered).reading "returning to a covered picker releases the canceled read"
-
-                testCase "folder and Model actions stay on one row at compact and standard widths"
-                <| fun () ->
-                    let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
-                    let workdir = PanelField.Session SettingField.Workdir
-
-                    let options =
-                        AvatarSettingFields.defaultsForModel (Path.Combine(directory, "avatar.pmx"))
-
-                    let configured =
-                        { initial () with
-                            preferences =
-                                { ClientPreferences.defaults with
-                                    avatar = Some options } }
-
-                    let geometry width (state: ClientSnapshot) buttons =
-                        let panel = state.panel |> Option.get
-
-                        let bounds =
-                            { X = 0
-                              Y = 0
-                              Width = width
-                              Height = 22 }
-
-                        let view =
-                            TerminalPanels.render
-                                ignore
-                                (TerminalTheme.createForBackground None)
-                                None
-                                state
-                                panel
-                                width
-                                bounds.Height
-
-                        let layout = UiLayout.arrange UiViewState.Empty "" view bounds bounds
-
-                        [ for button in buttons do
-                              let key = PanelControlKey.button PanelKind.PathPicker button
-
-                              let control =
-                                  UiLayout.tryFind (fun node -> node.Element.Key = key) layout |> Option.get
-
-                              Expect.equal control.Clip control.Bounds "action fits inside the drawer"
-                              Expect.isGreaterThan control.Bounds.Width 0 "action remains reachable"
-                              yield control.Bounds ]
-
-                    for opened, buttons in
-                        [ act (ClientAction.BrowseSetting workdir) config,
-                          [ PanelButton.PathHome; PanelButton.PathSelectFolder; PanelButton.PathHidden ]
-                          openAvatar model configured,
-                          [ PanelButton.PathHome
-                            PanelButton.PathClear
-                            PanelButton.PathHidden
-                            PanelButton.PathAllFiles ] ] do
-                        let loaded, _ = opened |> reply (Ok(listing directory []))
-
-                        for width in [ 36; 76 ] do
-                            let loading = geometry width (fst opened) buttons
-                            let ready = geometry width loaded buttons
-                            Expect.equal (loading |> List.map _.Y |> Set.ofList |> Set.count) 1 "one action bar"
-                            Expect.equal ready loading "loading and enabled controls have the same bounds" ]
-          testList
-              "integration"
-              [ testCase "directory reads honor starting paths, bounds, links and direct entry"
-                <| fun () ->
-                    let root = Directory.CreateTempSubdirectory("galatea-picker-")
+                    let root = Directory.CreateTempSubdirectory("galatea-picker-home-")
+                    let saved = Environment.GetEnvironmentVariable "HOME"
 
                     try
-                        let assets =
-                            Directory.CreateDirectory(Path.Combine(root.FullName, "assets")).FullName
-
-                        let model = Path.Combine(assets, "model.pmx")
-                        let kind = PathPickerKind.File [ ".pmx" ]
-                        File.WriteAllText(model, "")
-
-                        let read command =
-                            PathPickerIO.read command CancellationToken.None
-
-                        match read (PathPickerRead.Start(kind, model, root.FullName)) with
-                        | Ok(PathPickerReadResult.Directory(listing, Some highlight)) ->
-                            Expect.equal listing.directory assets "existing model starts in its parent"
-                            Expect.equal highlight model "existing model highlighted"
-                        | result -> failtestf "Unexpected initial browse result %A" result
-
-                        match read (PathPickerRead.Start(PathPickerKind.Folder, "", root.FullName)) with
-                        | Ok(PathPickerReadResult.Directory(listing, None)) ->
-                            Expect.equal listing.directory root.FullName "unset paths start in the working directory"
-                        | result -> failtestf "Unexpected unset path result %A" result
+                        let home = Directory.CreateDirectory(Path.Combine(root.FullName, "home")).FullName
+                        Environment.SetEnvironmentVariable("HOME", home + "/")
 
                         Expect.equal
-                            (read (PathPickerRead.Resolve(model, kind)))
-                            (Ok(PathPickerReadResult.Selected model))
-                            "direct file entry resolves to a typed selection"
+                            (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
+                            (home + "/")
+                            "fixture sets HOME with a trailing separator"
 
-                        match read (PathPickerRead.Resolve(model, PathPickerKind.Folder)) with
-                        | Error _ -> ()
-                        | result -> failtestf "Folder target resolved a file %A" result
-
-                        match read (PathPickerRead.List(Path.Combine(assets, "absent"))) with
-                        | Error _ -> ()
-                        | result -> failtestf "Missing directory succeeded %A" result
-
-                        if OperatingSystem.IsLinux() then
-                            Directory.CreateSymbolicLink(Path.Combine(assets, "loop"), assets) |> ignore
-                            let dangling = Path.Combine(assets, "dangling.pmx")
-                            let unreadable = Path.Combine(assets, "unreadable.pmx")
-                            let validLink = Path.Combine(assets, "valid.pmx")
-                            File.CreateSymbolicLink(dangling, "missing.pmx") |> ignore
-                            File.CreateSymbolicLink(unreadable, "unreadable.pmx") |> ignore
-                            File.CreateSymbolicLink(validLink, "model.pmx") |> ignore
-
-                            match read (PathPickerRead.List assets) with
+                        for request in
+                            [ PathPickerRead.Home
+                              for input in [ "~"; "~/" ] do
+                                  PathPickerRead.Resolve(input, PathPickerKind.Folder) ] do
+                            match PathPickerIO.read request CancellationToken.None with
                             | Ok(PathPickerReadResult.Directory(listing, _)) ->
-                                Expect.equal
-                                    listing.entries.Head.kind
-                                    PathEntryKind.LinkedDirectory
-                                    "links are marked and sorted before files"
+                                Expect.equal listing.directory home "all home spellings normalize to the same path"
 
                                 Expect.equal
-                                    (listing.entries |> List.map _.name)
-                                    [ "loop"; "model.pmx"; "valid.pmx" ]
-                                    "dangling links and an I/O failure on one entry leave other rows intact"
-                            | result -> failtestf "Unexpected symlink browse result %A" result
-
-                            for path in [ dangling; unreadable ] do
-                                match read (PathPickerRead.Resolve(path, kind)) with
-                                | Error _ -> ()
-                                | result -> failtestf "Invalid link resolved to a selection %A" result
-
-                            Expect.equal
-                                (read (PathPickerRead.Resolve(validLink, kind)))
-                                (Ok(PathPickerReadResult.Selected validLink))
-                                "a live file link is selectable"
-                        else
-                            let mixedCase = Path.Combine(assets, "MODEL.PMX")
-
-                            match read (PathPickerRead.Start(kind, mixedCase, root.FullName)) with
-                            | Ok(PathPickerReadResult.Directory(listing, Some highlighted)) ->
-                                Expect.equal
-                                    (listing.entries |> List.map _.path)
-                                    [ model ]
-                                    "no alternate-case duplicate"
-
-                                Expect.equal highlighted model "highlight uses the enumerated path"
-                            | result -> failtestf "Mixed-case path did not highlight the model %A" result
-
-                        let crowded =
-                            Directory.CreateDirectory(Path.Combine(root.FullName, "crowded")).FullName
-
-                        for index in 0 .. PathPicker.maximumEntries do
-                            File.WriteAllText(Path.Combine(crowded, string<int> index + ".txt"), "")
-
-                        match read (PathPickerRead.List crowded) with
-                        | Ok(PathPickerReadResult.Directory(listing, _)) ->
-                            Expect.isTrue listing.truncated "oversize listing is marked"
-                            Expect.equal listing.entries.Length PathPicker.maximumEntries "read stays bounded"
-                        | result -> failtestf "Unexpected bounded listing %A" result
+                                    (Path.GetDirectoryName listing.directory)
+                                    root.FullName
+                                    "Parent leaves the home directory"
+                            | result -> failtestf "Could not read home %A" result
                     finally
+                        Environment.SetEnvironmentVariable("HOME", saved)
                         root.Delete true
+            )
 
-                testSequenced (
-                    testCase "home shorthands normalize a trailing separator before Parent navigation"
-                    <| fun () ->
-                        let root = Directory.CreateTempSubdirectory("galatea-picker-home-")
-                        let saved = Environment.GetEnvironmentVariable "HOME"
+            testCaseTask "independent sheets retain focus between Filter and settings rows"
+            <| fun () ->
+                task {
+                    use peer = new Galatea.App.ClientConnectionFixture()
+                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                    let presentation = TestPresentation(width = 80, height = 24)
 
-                        try
-                            let home = Directory.CreateDirectory(Path.Combine(root.FullName, "home")).FullName
-                            Environment.SetEnvironmentVariable("HOME", home + "/")
+                    let shown value =
+                        presentation.WaitFor(value, lifetime.Token)
 
-                            Expect.equal
-                                (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
-                                (home + "/")
-                                "fixture sets HOME with a trailing separator"
+                    let key kind =
+                        PanelControlKey.list kind PanelListSlot.SettingsFields
 
-                            for request in
-                                [ PathPickerRead.Home
-                                  for input in [ "~"; "~/" ] do
-                                      PathPickerRead.Resolve(input, PathPickerKind.Folder) ] do
-                                match PathPickerIO.read request CancellationToken.None with
-                                | Ok(PathPickerReadResult.Directory(listing, _)) ->
-                                    Expect.equal listing.directory home "all home spellings normalize to the same path"
+                    let running =
+                        TerminalClient.runWith
+                            presentation.Device
+                            presentation.Attach
+                            (fun _ -> Ok())
+                            directory
+                            "main"
+                            peer.Connection
+                            lifetime.Token
 
-                                    Expect.equal
-                                        (Path.GetDirectoryName listing.directory)
-                                        root.FullName
-                                        "Parent leaves the home directory"
-                                | result -> failtestf "Could not read home %A" result
-                        finally
-                            Environment.SetEnvironmentVariable("HOME", saved)
-                            root.Delete true
-                )
+                    do!
+                        Galatea.TestSupport.withAsyncCleanup
+                            (fun () ->
+                                task {
+                                    do! shown "❯ "
+                                    presentation.Push "/Status\r"
+                                    do! shown "◇ Status"
 
-                testCaseTask "independent sheets retain focus between Filter and settings rows"
-                <| fun () ->
-                    task {
-                        use peer = new Galatea.App.ClientConnectionFixture()
-                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                        let presentation = TestPresentation(width = 80, height = 24)
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            PanelControlKey.scroll PanelKind.Status PanelScroll.Content,
+                                            lifetime.Token
+                                        )
 
-                        let shown value =
-                            presentation.WaitFor(value, lifetime.Token)
+                                    presentation.Push "\u001b[C"
+                                    do! shown "◇ Status"
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForAbsent("◇ Status", lifetime.Token)
+                                    presentation.Push "/context\r"
+                                    do! shown "◇ Context"
 
-                        let key kind =
-                            PanelControlKey.list kind PanelListSlot.SettingsFields
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            PanelControlKey.scroll PanelKind.Context PanelScroll.Content,
+                                            lifetime.Token
+                                        )
 
-                        let running =
-                            TerminalClient.runWith
-                                presentation.Device
-                                presentation.Attach
-                                (fun _ -> Ok())
-                                directory
-                                "main"
-                                peer.Connection
-                                lifetime.Token
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForAbsent("◇ Context", lifetime.Token)
+                                    presentation.Push "/config\r"
 
-                        do!
-                            Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        do! shown "❯ "
-                                        presentation.Push "/Status\r"
-                                        do! shown "◇ Status"
+                                    let mutable loaded = false
 
-                                        do!
-                                            presentation.WaitForFocusedMetric(
-                                                PanelControlKey.scroll PanelKind.Status PanelScroll.Content,
-                                                lifetime.Token
-                                            )
+                                    while not loaded do
+                                        let! request = peer.ReadRequest lifetime.Token
 
-                                        presentation.Push "\u001b[C"
-                                        do! shown "◇ Status"
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForAbsent("◇ Status", lifetime.Token)
-                                        presentation.Push "/context\r"
-                                        do! shown "◇ Context"
+                                        match request with
+                                        | Request.Settings(id, SettingsRequest.Get directory) ->
+                                            do!
+                                                peer.Notify(
+                                                    Notification.Settings(id, SettingsFixtures.defaults),
+                                                    lifetime.Token
+                                                )
 
-                                        do!
-                                            presentation.WaitForFocusedMetric(
-                                                PanelControlKey.scroll PanelKind.Context PanelScroll.Content,
-                                                lifetime.Token
-                                            )
+                                            loaded <- directory.IsNone
+                                        | _ -> ()
 
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForAbsent("◇ Context", lifetime.Token)
-                                        presentation.Push "/config\r"
+                                    do! shown "openai / echo"
+                                    do! shown "◇ Config"
+                                    let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                                    do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                    presentation.Push "/"
+                                    do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
+                                    presentation.Push "\u001b[B"
+                                    do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                    let settingsList = key PanelKind.Settings
+                                    presentation.Push "/workdir\u001b[B"
+                                    do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
+                                    do! shown "Working directory"
+                                    presentation.Push "\r"
+                                    do! shown "Choose Working directory"
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
 
-                                        let mutable loaded = false
+                                    Expect.stringStarts
+                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        "Working directory"
+                                        "cancel returns to the same row"
 
-                                        while not loaded do
-                                            let! request = peer.ReadRequest lifetime.Token
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
+                                    presentation.Push "/Providers\u001b[B\r"
 
-                                            match request with
-                                            | Request.Settings(id, SettingsRequest.Get directory) ->
-                                                do!
-                                                    peer.Notify(
-                                                        Notification.Settings(id, SettingsFixtures.defaults),
-                                                        lifetime.Token
-                                                    )
+                                    let providers = PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
 
-                                                loaded <- directory.IsNone
-                                            | _ -> ()
+                                    do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
+                                    do! shown "+ Add provider"
+                                    let! listBounds = presentation.WaitForBounds(providers, lifetime.Token)
+                                    let x, y = listBounds.X + 1, listBounds.Y + 1
+                                    presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
 
-                                        do! shown "openai / echo"
-                                        do! shown "◇ Config"
-                                        let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        presentation.Push "/"
-                                        do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
-                                        presentation.Push "\u001b[B"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        let settingsList = key PanelKind.Settings
-                                        presentation.Push "/workdir\u001b[B"
-                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
-                                        do! shown "Working directory"
-                                        presentation.Push "\r"
-                                        do! shown "Choose Working directory"
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
+                                    Expect.stringStarts
+                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        "openai"
+                                        "clicking a heading keeps the configured provider selected"
 
-                                        Expect.stringStarts
-                                            (presentation.FocusedListItem |> Option.defaultValue "")
-                                            "Working directory"
-                                            "cancel returns to the same row"
+                                    presentation.Push "\u001b[B"
 
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
-                                        presentation.Push "/Providers\u001b[B\r"
+                                    let! moved =
+                                        Galatea.TestSupport.TestWait.Until(
+                                            (fun () ->
+                                                presentation.FocusedListItem
+                                                |> Option.exists (fun row ->
+                                                    row.StartsWith("Anthropic", StringComparison.Ordinal))),
+                                            TimeSpan.FromSeconds 3.
+                                        )
 
-                                        let providers =
-                                            PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
+                                    Expect.isTrue moved "Down skips the separator and preset heading"
 
-                                        do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
-                                        do! shown "+ Add provider"
-                                        let! listBounds = presentation.WaitForBounds(providers, lifetime.Token)
-                                        let x, y = listBounds.X + 1, listBounds.Y + 1
-                                        presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                                    presentation.Push "\r"
 
-                                        Expect.stringStarts
-                                            (presentation.FocusedListItem |> Option.defaultValue "")
-                                            "openai"
-                                            "clicking a heading keeps the configured provider selected"
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            "settings-detail:entry:detail:provider:name",
+                                            lifetime.Token
+                                        )
 
-                                        presentation.Push "\u001b[B"
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
 
-                                        let! moved =
-                                            Galatea.TestSupport.TestWait.Until(
-                                                (fun () ->
-                                                    presentation.FocusedListItem
-                                                    |> Option.exists (fun row ->
-                                                        row.StartsWith("Anthropic", StringComparison.Ordinal))),
-                                                TimeSpan.FromSeconds 3.
-                                            )
+                                    Expect.stringStarts
+                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        "Anthropic"
+                                        "Escape returns from the direct provider form"
 
-                                        Expect.isTrue moved "Down skips the separator and preset heading"
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
 
-                                        presentation.Push "\r"
+                                    Expect.stringStarts
+                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        "Providers"
+                                        "Escape returns from the collection to its Config row"
 
-                                        do!
-                                            presentation.WaitForFocusedMetric(
-                                                "settings-detail:entry:detail:provider:name",
-                                                lifetime.Token
-                                            )
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
+                                    presentation.Push "\u001b"
+                                    do! presentation.WaitForFocusedRegion("composer", lifetime.Token)
+                                    presentation.Push "\u0010Avatar\r"
 
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
+                                    do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
+                                    do! shown "Avatar model"
+                                    presentation.Push "\r"
+                                    do! shown "Choose Model"
+                                })
+                            (fun () ->
+                                task {
+                                    lifetime.Cancel()
+                                    do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                })
+                } ] ]
 
-                                        Expect.stringStarts
-                                            (presentation.FocusedListItem |> Option.defaultValue "")
-                                            "Anthropic"
-                                            "Escape returns from the direct provider form"
 
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
+module private PanelInteraction =
 
-                                        Expect.stringStarts
-                                            (presentation.FocusedListItem |> Option.defaultValue "")
-                                            "Providers"
-                                            "Escape returns from the collection to its Config row"
+    open System
+    open System.Collections.Generic
+    open Expecto
+    open Galatea.Protocol
+    open Galatea.Terminal
+    open Galatea.Tui
+    open Galatea.TestSupport
 
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
-                                        presentation.Push "\u001b"
-                                        do! presentation.WaitForFocusedRegion("composer", lifetime.Token)
-                                        presentation.Push "\u0010Avatar\r"
+    open Galatea.App.ClientPanelTestFixture
 
-                                        do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
-                                        do! shown "Avatar model"
-                                        presentation.Push "\r"
-                                        do! shown "Choose Model"
-                                    })
-                                (fun () ->
-                                    task {
-                                        lifetime.Cancel()
-                                        do! running.WaitAsync(TimeSpan.FromSeconds 5.)
-                                    })
-                    } ] ]
+    let tests =
+        testList
+            "path picker gestures/unit"
+            [ for normal, typed in
+                  [ for normal in [ false; true ] do
+                        for typed in [ ""; "src"; "/other" ] -> normal, typed ] do
+                  testCase (
+                      sprintf
+                          "PathPicker filter Escape preserves delayed directory read normal=%b query=%A"
+                          normal
+                          typed
+                  )
+                  <| fun () ->
+                      let loading, effects =
+                          if normal then
+                              picker () |> act (ClientAction.PathPicker PathPickerAction.Home)
+                          else
+                              initial ()
+                              |> act (ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir))
+
+                      let id =
+                          effects
+                          |> List.pick (function
+                              | ClientEffect.ReadPathPicker(id, _) -> Some id
+                              | _ -> None)
+
+                      let cleared =
+                          loading
+                          |> routeFocused "/"
+                          |> fst
+                          |> typeFocused typed
+                          |> fst
+                          |> routeFocused "Esc"
+                          |> fst
+
+                      let picker =
+                          match cleared.panel.Value.state with
+                          | PanelState.PathPicker picker -> picker
+                          | _ -> failtest "picker expected"
+
+                      Expect.isSome picker.reading "filter clear keeps initial I/O"
+
+                      let listing =
+                          { directory = "/project"
+                            entries =
+                              [ { path = "/project/src"
+                                  name = "src"
+                                  kind = PathEntryKind.Directory
+                                  hidden = false } ]
+                            truncated = false }
+
+                      let loaded, _ =
+                          ClientTransition.update
+                              0L
+                              (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Directory(listing, None))))
+                              cleared
+
+                      let picker =
+                          match loaded.panel.Value.state with
+                          | PanelState.PathPicker picker -> picker
+                          | _ -> failtest "picker expected"
+
+                      Expect.equal picker.root (Some listing) "delayed listing populates root and entries"
+                      Expect.isNone picker.reading "read completes"
+                      let screen, tree = frame 110 40 ignore loaded
+                      Expect.stringContains screen "src/" "directory entries render"
+
+                      match
+                          (find (PanelControlKey.button PanelKind.PathPicker PanelButton.PathSelectFolder) tree)
+                              .Element.Node
+                      with
+                      | Button _ -> ()
+                      | _ -> failtest "folder selection must be enabled after loading"
+              testCase "PathPicker Escape cancels an explicit path submission before its late selection"
+              <| fun () ->
+                  let filtering = picker () |> routeFocused "/" |> fst |> typeFocused "/chosen" |> fst
+                  let submitted, effects = routeFocused "Enter" filtering
+
+                  let id =
+                      effects
+                      |> List.pick (function
+                          | ClientEffect.ReadPathPicker(id, _) -> Some id
+                          | _ -> None)
+
+                  let cleared = routeFocused "Esc" submitted |> fst
+
+                  let picker =
+                      match cleared.panel.Value.state with
+                      | PanelState.PathPicker picker -> picker
+                      | _ -> failtest "picker expected"
+
+                  Expect.isNone picker.reading "Escape cancels the explicit path submission"
+
+                  let replied, effects =
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
+                          cleared
+
+                  Expect.equal replied.panel cleared.panel "late path selection is ignored"
+                  Expect.isEmpty effects "cancelled path cannot apply a working directory"
+              testCase "path filter submit returns to tree and absolute path resolves asynchronously"
+              <| fun () ->
+                  let state = picker () |> apply (ClientAction.FocusPanelFilter PanelField.PathFilter)
+
+                  let filtered, effects =
+                      invoke
+                          "Enter"
+                          (PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter)
+                          (state |> set PanelField.PathFilter "src")
+
+                  Expect.isEmpty effects "filter does not read disk"
+                  Expect.equal filtered.focusOrigin.key (Some(main PanelKind.PathPicker)) "returns to tree"
+
+                  let _, effects =
+                      invoke
+                          "Enter"
+                          (PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter)
+                          (state |> set PanelField.PathFilter "~/src")
+
+                  Expect.isTrue
+                      (effects
+                       |> List.exists (function
+                           | ClientEffect.ReadPathPicker(_, PathPickerRead.Resolve("~/src", PathPickerKind.Folder)) ->
+                               true
+                           | _ -> false))
+                      "path jump retained" ]
+
+
+let tests =
+    testList "Settings path picker" (existingTests @ [ PanelInteraction.tests ])

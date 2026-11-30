@@ -131,6 +131,14 @@ let private clickText (presentation: TestPresentation) (label: string) =
     let line = row + 1
     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
 
+let private clickKey (presentation: TestPresentation) key =
+    let bounds =
+        presentation.Bounds key
+        |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
+
+    let column, line = bounds.X + 1, bounds.Y + 1
+    presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
+
 let private withClientAtWithSettings startupSettings workdir (preferences: ClientPreferences option) check =
     task {
         use peer = new ClientConnectionFixture()
@@ -310,6 +318,101 @@ let tests =
                             | other -> failtestf "Expected a new Session message, got %A" other
                         })
 
+                testCaseTask "permission glyph and datum stay consistent for all modes in the terminal"
+                <| fun () ->
+                    withClient (fun presentation _ writer _ _ cancellation ->
+                        task {
+                            let session =
+                                match sessionNotice "modes" "main" (Some "Mode test") SessionRunState.Idle 0 with
+                                | Notification.Session snapshot -> snapshot
+                                | _ -> failtest "Expected Session fixture."
+
+                            let mutable colors = []
+
+                            for mode, label in
+                                [ SessionPermissionMode.Auto, "auto"
+                                  SessionPermissionMode.Ask, "ask"
+                                  SessionPermissionMode.Plan, "plan"
+                                  SessionPermissionMode.Bypass, "bypass" ] do
+                                do!
+                                    send
+                                        writer
+                                        (Notification.Session
+                                            { session with
+                                                binding =
+                                                    { session.binding with
+                                                        permission_mode = mode } })
+                                        cancellation
+
+                                do!
+                                    eventually presentation cancellation "permission label" (fun () ->
+                                        let rows = presentation.Screen.Split('\n')
+
+                                        presentation.Bounds "footer.supporting"
+                                        |> Option.exists (fun bounds -> rows[bounds.Y].Contains label))
+
+                                let rows = presentation.Screen.Split('\n')
+                                let datum = presentation.Bounds "footer.supporting" |> Option.get
+                                let editor = presentation.Bounds "composer:editor" |> Option.get
+                                let horizon = presentation.Bounds "composer:horizon" |> Option.get
+                                let labelX = rows[datum.Y].IndexOf(label, StringComparison.Ordinal)
+                                let modeColor = (presentation.Cell(labelX, datum.Y) |> Option.get).Foreground
+                                let promptColor = (presentation.Cell(editor.X, editor.Y) |> Option.get).Foreground
+                                Expect.equal modeColor promptColor "prompt and label share a semantic color"
+                                colors <- modeColor :: colors
+                                Expect.isFalse (rows[horizon.Y].Contains "Plan · read-only") "Plan badge stays absent"
+
+                            Expect.equal
+                                (List.distinct colors |> List.length)
+                                4
+                                "each permission mode has a distinct color"
+                        })
+
+                testCaseTask "active delegated preview leaves the strip when the child settles"
+                <| fun () ->
+                    withClient (fun presentation _ writer _ _ cancellation ->
+                        task {
+                            let root =
+                                match sessionNotice "root" "main" (Some "Root") SessionRunState.Idle 0 with
+                                | Notification.Session snapshot -> snapshot
+                                | _ -> failtest "Expected Session fixture."
+
+                            let child =
+                                { root with
+                                    session = "worker"
+                                    selector = "worker"
+                                    parent = Some root.session
+                                    title = None
+                                    preview = "Audit delegates now"
+                                    state = SessionRunState.Running }
+
+                            do! send writer (Notification.Session root) cancellation
+
+                            for runState in [ SessionRunState.Running; SessionRunState.Waiting ] do
+                                do! send writer (Notification.Session { child with state = runState }) cancellation
+                                let! bounds = presentation.WaitForBounds("strip.child:worker", cancellation)
+                                let rows = presentation.Screen.Split('\n')
+
+                                Expect.stringContains
+                                    rows[bounds.Y]
+                                    "Audit delegates"
+                                    "delegated prompt preview is rendered"
+
+                                Expect.isFalse (rows[bounds.Y].Contains "New session") "no empty-title fallback"
+
+                            do!
+                                send
+                                    writer
+                                    (Notification.Session
+                                        { child with
+                                            state = SessionRunState.Idle })
+                                    cancellation
+
+                            do!
+                                eventually presentation cancellation "idle worker leaves the strip" (fun () ->
+                                    (presentation.Bounds "strip.child:worker").IsNone)
+                        })
+
                 testCaseTask "Shift+Tab cycles Session mode and navigates the Alt+P picker"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
@@ -343,7 +446,7 @@ let tests =
                                                     permission_mode = SessionPermissionMode.Plan } })
                                     cancellation
 
-                            do! presentation.WaitFor("Plan · read-only", cancellation) |> waitUnit
+                            do! presentation.WaitFor("plan", cancellation) |> waitUnit
                             presentation.Push("\u001bp")
 
                             let! model = read reader cancellation
@@ -386,22 +489,12 @@ let tests =
                             do! presentation.WaitFor("review newest", cancellation) |> waitUnit
                             presentation.Push("unfinished\u0012")
 
-                            do!
-                                presentation.WaitForFocusedMetric(
-                                    "prompt-history:entry:prompt-history-query",
-                                    cancellation
-                                )
-
-                            do! presentation.WaitFor("↑↓ select · Enter use", cancellation) |> waitUnit
-
-                            Expect.isFalse
-                                (presentation.ScreenContains "Filter history…")
-                                "the focused query stays blank until typing"
-
-                            let! sheet = presentation.WaitForBounds("compact.dock", cancellation)
-                            let! editor = presentation.WaitForBounds(ComposerControl.Editor.key, cancellation)
-                            Expect.equal sheet.Bottom (editor.Y - 1) "history is anchored above the composer rule"
-                            Expect.isLessThanOrEqual sheet.Height 12 "history uses a Compact Dock"
+                            do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
+                            do! presentation.WaitFor("Search history…", cancellation) |> waitUnit
+                            let! tray = presentation.WaitForBounds("history.tray", cancellation)
+                            let! horizon = presentation.WaitForBounds("composer:horizon", cancellation)
+                            Expect.equal tray.Bottom horizon.Y "tray is anchored above the composer"
+                            Expect.isLessThanOrEqual tray.Height 6 "history tray is capped"
 
                             presentation.Push("REVIEW")
 
@@ -410,29 +503,19 @@ let tests =
                                     presentation.FocusedEditor = Some("REVIEW", 6))
 
                             do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
-                            presentation.Push("\u001b[B")
+                            presentation.Push("\u0012")
                             do! presentation.WaitFor("❯ review older", cancellation) |> waitUnit
-                            presentation.Push("\t\u001b[A")
+                            presentation.Push("\u001b[B")
                             do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
-                            presentation.Push("\u001b")
-
-                            do! presentation.WaitFor("Filter history…", cancellation) |> waitUnit
-
                             presentation.Push("\u001b")
                             do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
 
-                            Expect.equal
-                                presentation.FocusedEditor
-                                (Some("unfinished", 10))
-                                "cancel retains the previous draft"
+                            do!
+                                eventually presentation cancellation "cancel restores draft" (fun () ->
+                                    presentation.FocusedEditor = Some("unfinished", 10))
 
                             presentation.Push("\u0012")
-
-                            do!
-                                presentation.WaitForFocusedMetric(
-                                    "prompt-history:entry:prompt-history-query",
-                                    cancellation
-                                )
+                            do! presentation.WaitFor("Search history…", cancellation) |> waitUnit
 
                             presentation.Push("older\r")
 
@@ -446,10 +529,21 @@ let tests =
                                         |> Option.exists (fun node -> node.MetricName = "composer:editor")
                                         && presentation.FocusedEditor = Some("review older", 12))
 
+                            presentation.Push("\u0012newest")
+                            do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
+                            let! tray = presentation.WaitForBounds("history.tray", cancellation)
+                            let column, row = tray.X + 4, tray.Y + 1
+                            presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column row column row)
+
+                            do!
+                                eventually presentation cancellation "click loads a history match" (fun () ->
+                                    presentation.FocusedEditor = Some("review newest", 13)
+                                    && (presentation.Bounds "history.tray").IsNone)
+
                             do! expectNoUserRequest reader writer cancellation
                         })
 
-                testCaseTask "/cd opens and closes the local folder picker from the composer"
+                testCaseTask "the footer folder opens and closes the local folder picker"
                 <| fun () ->
                     task {
                         let workspace = Directory.CreateTempSubdirectory("galatea-wave2-cd-")
@@ -460,13 +554,13 @@ let tests =
                             do!
                                 withClientAt workspace.FullName None (fun presentation _ _ _ _ cancellation ->
                                     task {
-                                        presentation.Push("/cd\r")
+                                        clickKey presentation "footer.workdir"
                                         do! presentation.WaitFor("Select this folder", cancellation) |> waitUnit
                                         do! presentation.WaitFor("child", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
                                         do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
 
-                                        presentation.Push("/cd\r")
+                                        clickKey presentation "footer.workdir"
                                         do! presentation.WaitForFocusedMetric("path-picker:list", cancellation)
                                         presentation.Push("\r")
                                         do! presentation.WaitFor(destination.FullName, cancellation) |> waitUnit
@@ -1149,10 +1243,10 @@ let tests =
                                             directory.Foreground.HasValue
                                             "permission mode uses the supporting row color"
 
-                                        Expect.notEqual
+                                        Expect.equal
                                             directory.Foreground
                                             model.Foreground
-                                            "supporting row color differs from the model accent"
+                                            "Auto permission mode uses the same accent as the model"
 
                                         Expect.isTrue
                                             divider.Foreground.HasValue
@@ -2220,6 +2314,7 @@ let tests =
 
                                     presentation.Push "\u001b"
                                     do! presentation.WaitForAbsent("[Esc Clear filter]", cancellation)
+                                    do! presentation.WaitFor("Working directory", cancellation)
                                     presentation.Push "\u001b"
                                     do! presentation.WaitForFocusedRegion("composer", cancellation)
 
@@ -2241,6 +2336,152 @@ let tests =
 
                                 })
                     }
+                testCaseTask "rewind scrubs a tall transcript with keys and clicks and cancels back to live follow"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            let session =
+                                match sessionNotice "scrub" "main" (Some "Scrub check") SessionRunState.Idle [] with
+                                | Notification.Session snapshot ->
+                                    Notification.Session { snapshot with head = Some "a8" }
+                                | other -> failtestf "Expected Session fixture, got %A" other
+
+                            do! send writer session cancellation
+
+                            let! initialRead = read reader cancellation
+
+                            let messages =
+                                [ for index in 2L .. 8L do
+                                      let input = sprintf "u%d" index
+                                      let parent = Some(sprintf "a%d" (index - 1L))
+
+                                      yield
+                                          HistoryResponseFixtures.user
+                                              "scrub"
+                                              input
+                                              parent
+                                              (index * 2L)
+                                              (sprintf "Scrub prompt %02d" index)
+
+                                      yield
+                                          HistoryResponseFixtures.assistant
+                                              "scrub"
+                                              (sprintf "a%d" index)
+                                              (Some input)
+                                              (index * 2L + 1L)
+                                              (sprintf "Scrub answer %02d\nsecond line\nthird line" index)
+                                              [] ]
+
+                            match initialRead with
+                            | HistoryRequest(id, _) ->
+                                do!
+                                    send
+                                        writer
+                                        (Notification.History(
+                                            id,
+                                            HistoryResponseFixtures.page messages [] (Some "older")
+                                        ))
+                                        cancellation
+                            | other -> failtestf "Expected history, got %A" other
+
+                            do! presentation.WaitFor("Scrub answer 08", cancellation)
+                            let! full = presentation.WaitForBounds("conversation", cancellation)
+                            presentation.Push "/rewind\r"
+                            do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+
+                            do!
+                                eventually
+                                    presentation
+                                    cancellation
+                                    "the committed docked conversation bounds"
+                                    (fun () ->
+                                        presentation.Bounds "conversation"
+                                        |> Option.exists (fun bounds -> bounds.Height < full.Height))
+
+                            let! docked = presentation.WaitForBounds("conversation", cancellation)
+
+                            Expect.isLessThan
+                                docked.Height
+                                full.Height
+                                "opening the dock shrinks the real conversation canvas"
+
+                            let promptVisible label =
+                                task {
+                                    let! bounds = presentation.WaitForBounds("conversation", cancellation)
+
+                                    do!
+                                        eventually
+                                            presentation
+                                            cancellation
+                                            (label + " visible above the dock")
+                                            (fun () ->
+                                                presentation.Screen.Split('\n')
+                                                |> Array.skip bounds.Y
+                                                |> Array.truncate bounds.Height
+                                                |> Array.exists (fun row ->
+                                                    row.Contains(label, StringComparison.Ordinal)))
+                                }
+
+                            do! promptVisible "Scrub prompt 08"
+                            presentation.Push "\u001b[A"
+                            do! presentation.WaitFor("1 subsequent turn(s)", cancellation)
+                            do! promptVisible "Scrub prompt 07"
+                            presentation.Push "\u001b[B"
+                            do! presentation.WaitFor("0 subsequent turn(s)", cancellation)
+                            do! promptVisible "Scrub prompt 08"
+                            presentation.Push "l"
+                            let! olderRead = read reader cancellation
+
+                            match olderRead with
+                            | HistoryRequest(id, body) ->
+                                Expect.equal (ClientJson.text "cursor" body) "older" "Older loads the preceding page"
+                                let older = HistoryResponseFixtures.user "scrub" "u1" None 1L "Scrub oldest prompt"
+
+                                do!
+                                    send
+                                        writer
+                                        (Notification.History(id, HistoryResponseFixtures.page [ older ] [] None))
+                                        cancellation
+                            | other -> failtestf "Expected Older history, got %A" other
+
+                            do! presentation.WaitForAbsent("l older", cancellation)
+                            do! promptVisible "Scrub prompt 08"
+
+                            for _ in 1..7 do
+                                presentation.Push "\u001b[A"
+
+                            do! presentation.WaitFor("7 subsequent turn(s)", cancellation)
+                            do! promptVisible "Scrub oldest prompt"
+                            presentation.Push "\u001b"
+                            do! presentation.WaitForNoBounds("rewind:list", cancellation)
+                            do! presentation.WaitFor("Scrub answer 08", cancellation)
+                            presentation.Push "\u001b"
+                            do! presentation.WaitFor("Esc Esc rewind", cancellation)
+                            presentation.Push "\u001b"
+                            do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+                            do! promptVisible "Scrub prompt 08"
+
+                            let! listBounds = presentation.WaitForBounds("rewind:list", cancellation)
+                            let rows = presentation.Screen.Split('\n')
+
+                            let row =
+                                [ listBounds.Y .. listBounds.Y + listBounds.Height - 1 ]
+                                |> List.find (fun y -> rows[y].Contains("Scrub prompt 07", StringComparison.Ordinal))
+
+                            let x, y = listBounds.X + 2, row + 1
+                            presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                            let! draftRead = read reader cancellation
+
+                            match draftRead with
+                            | Request.ReadHistory(_, { view = HistoryReadView.InputDraft draft }) ->
+                                Expect.equal draft.value "u7" "click selects and prepares the clicked prompt"
+                            | other -> failtestf "Expected clicked prompt draft, got %A" other
+
+                            do! promptVisible "Scrub prompt 07"
+                            presentation.Push "\u001b"
+                            do! presentation.WaitForNoBounds("rewind:list", cancellation)
+                            do! presentation.WaitFor("Scrub answer 08", cancellation)
+                        })
                 testCaseTask "in-place rewind keeps timeline visible and can fork before the selected prompt"
                 <| fun () ->
                     task {

@@ -386,7 +386,12 @@ module internal UiDraw =
                     elif row.Start = row.Finish && (index = 0 || rows[index - 1].Finish < row.Start) then
                         painter.MarkBlankLine y
 
-            if not isFocused && text = "" && spec.Placeholder <> "" && columns > 1 then
+            if
+                (not isFocused || spec.ShowPlaceholderWhenFocused)
+                && text = ""
+                && spec.Placeholder <> ""
+                && columns > 1
+            then
                 let struct (finish, _) = fittingPrefix spec.Placeholder columns
                 let hint = spec.Placeholder.Substring(0, finish)
 

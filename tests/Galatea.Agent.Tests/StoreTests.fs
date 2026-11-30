@@ -187,7 +187,7 @@ let private storageRegressions =
               Expect.equal (store.Log root.id) before "invalid rewind did not detach queued input"
               Expect.equal (store.Session root.id |> Option.bind _.head) (Some attached) "the original head is intact")
 
-      testCase "a rolled back deletion leaves the subtree files present"
+      testCase "a rolled back row deletion leaves closed rows available to retry after file cleanup"
       <| fun () ->
           withDirectory (fun directory ->
               use store = Store.Open directory
@@ -217,25 +217,18 @@ let private storageRegressions =
                   Expect.isSome (store.Session session.id) "every row survived the rollback"
                   Expect.equal (bodies (store.Path session.id)) [ user "keep" ] "each transcript is intact"
 
-                  Expect.isTrue
-                      (File.Exists(Path.Combine(store.SessionDirectory session.id, "keep.txt")))
-                      "each file survived the rollback"
+                  Expect.isFalse (Directory.Exists(store.SessionDirectory session.id)) "directories were removed first"
 
               command.CommandText <- "DROP TRIGGER refuse_delete;"
               command.ExecuteNonQuery() |> ignore
 
-              let deleted = store.DeleteRows root.id
+              let deleted = store.Delete root.id
               Expect.equal deleted [ root.id; child.id; leaf.id ] "descendant rows can be removed with foreign keys on"
               Expect.isNone (store.Session leaf.id) "the row deletion has committed"
-              Expect.isTrue (Directory.Exists(store.SessionDirectory leaf.id)) "file cleanup is independent"
 
-              Expect.isError
-                  (store.CreateSession(settings, None, None, now, root.id))
-                  "IDs remain reserved during cleanup"
-
-              created store (settings, None, None, now, None) |> ignore
-              store.DeleteDirectories deleted
-              Expect.isFalse (Directory.Exists(store.SessionDirectory leaf.id)) "files are then removed")
+              Expect.isFalse
+                  (Directory.Exists(store.SessionDirectory leaf.id))
+                  "already absent directories are accepted")
 
       testCase "a failed root or child spend update rolls back both charges"
       <| fun () ->
@@ -368,10 +361,241 @@ let private storageRegressions =
                   [ "body_text" ]
                   "full-text index columns") ]
 
+let private admissionAndPagingTests =
+    [ testCase "the ordinary client queue cap preserves receipts and exempts internal and isolated inputs"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let session = created store (settings, None, None, now, None)
+
+              let enqueue id digest =
+                  store.Queue(session.id, user id, now, { id = id; digest = digest })
+
+              let first = enqueue "first" "same" |> Result.defaultWith failtest
+
+              for i in 2..64 do
+                  Expect.isOk (enqueue (string<int> i) "same") "each request through 64 is accepted"
+
+              match enqueue "overflow" "same" with
+              | Error reason -> Expect.stringContains reason "Too many queued inputs" "clear refusal"
+              | Ok _ -> failtest "the 65th client input was accepted"
+
+              Expect.equal (enqueue "first" "same") (Ok first) "redelivery gets the original receipt"
+
+              Expect.equal
+                  (enqueue "first" "different")
+                  (Error "This request ID was already used for different content.")
+                  "digest conflict wins"
+
+              for source in [ Source.Task(TaskId "task"); Source.Agent(SessionId "child") ] do
+                  Expect.isOk
+                      (store.Queue(session.id, MessageBody.Input(source, [ Part.Text "report" ]), now))
+                      "internal reports are exempt"
+
+              store.QueueIsolated(session.id, [ Part.Text "isolated" ], now) |> ignore
+              Expect.hasLength (store.AttachQueued session.id) 66 "ordinary input is attached independently"
+              Expect.isOk (enqueue "overflow" "same") "attachment frees capacity")
+
+      testCase "delegated child previews follow their prompt through queue, completion, rewind, and legacy storage"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let root = created store (settings, None, None, now, None)
+              let rootInput = store.Append(root.id, user "root prompt", now)
+
+              let delegateTo (parent: Session) origin prompt =
+                  store.CreateAgentSession(settings, parent.id, origin, prompt, now, false)
+                  |> Result.defaultWith failtest
+
+              let preview (session: Session) =
+                  store.ObserveSummaries()
+                  |> List.find (fun summary -> summary.session.id = session.id)
+                  |> _.firstUserParts
+
+              let child = delegateTo root rootInput.message.id "delegated prompt"
+              let expected = Some [ Part.Text "delegated prompt" ]
+              Expect.equal (preview child) expected "queued delegation is visible"
+              let prompt = store.AttachQueued child.id |> List.exactlyOne
+              let reply = store.Append(child.id, assistant [], now)
+              Expect.equal (preview child) expected "completion keeps the prompt"
+              let grandchild = delegateTo child reply.message.id "grandchild prompt"
+
+              store.Append(
+                  child.id,
+                  MessageBody.Input(Source.Agent grandchild.id, [ Part.Text "grandchild reply" ]),
+                  now
+              )
+              |> ignore
+
+              Expect.equal (preview child) expected "grandchild report cannot overwrite the preview"
+              store.MoveHead(child.id, Some prompt.message.id)
+              Expect.equal (preview child) expected "rewind restores the prompt preview"
+
+              let db = Path.Combine(directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+              connection.Open()
+              use command = connection.CreateCommand()
+
+              command.CommandText <-
+                  "UPDATE sessions SET first_user_id = NULL WHERE parent_id IS NOT NULL; UPDATE messages SET first_user_id = NULL WHERE kind = 'agent';"
+
+              command.ExecuteNonQuery() |> ignore
+              Expect.equal (preview child) expected "legacy attached delegation is discovered on its active branch"
+
+              store.QueueFromAgent(child.id, rootInput.message.id, root.id, "follow-up", now)
+              |> ignore
+
+              store.AttachQueued child.id |> ignore
+              Expect.equal (preview child) expected "a new follow-up cannot supersede a legacy prompt"
+              Expect.equal (preview root) (Some [ Part.Text "root prompt" ]) "root preview is unchanged")
+
+      testCase "conversation paging reads a bounded window and only page tasks"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let session = created store (settings, None, None, now, None)
+              let old = issueTask store session.id (call "old") TaskState.Pending
+
+              for _ in 1..1000 do
+                  store.Append(session.id, user "older", now) |> ignore
+
+              let recent = issueTask store session.id (call "recent") TaskState.Pending
+
+              let queued =
+                  store.Queue(session.id, user "queued", now) |> Result.defaultWith failtest
+
+              store.QueueIsolated(session.id, [ Part.Text "isolated" ], now) |> ignore
+              invalidateBody directory old.turn
+              let db = Path.Combine(directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+              connection.Open()
+              use command = connection.CreateCommand()
+              command.CommandText <- "UPDATE tasks SET state = 'invalid JSON' WHERE id = @id;"
+              let (TaskId oldId) = old.id
+              command.Parameters.AddWithValue("@id", oldId) |> ignore
+              command.ExecuteNonQuery() |> ignore
+
+              let window, referenced =
+                  store.ReadConversation(
+                      session.id,
+                      0L,
+                      None,
+                      None,
+                      2,
+                      None,
+                      fun window tasks -> window, tasks (List.take 2 window.newestFirst)
+                  )
+                  |> Result.defaultWith failtest
+
+              Expect.hasLength window.newestFirst 3 "page plus one lookahead"
+
+              Expect.equal
+                  (window.newestFirst |> List.take 2 |> List.map _.message.id)
+                  [ queued.message.id; recent.turn ]
+                  "queued is newest, isolated is absent"
+
+              Expect.equal (referenced |> List.map _.id) [ recent.id ] "only the referenced task was decoded")
+
+      testCase "hidden isolated inputs cannot advance the conversation snapshot"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let session = created store (settings, None, None, now, None)
+              let first = store.Append(session.id, user "visible", now)
+
+              let isolated = store.QueueIsolated(session.id, [ Part.Text "isolated" ], now)
+
+              let read after =
+                  store.ReadConversation(session.id, after, None, None, 1, None, fun window _ -> window)
+                  |> Result.defaultWith failtest
+
+              let page = read 0L
+              Expect.equal page.watermark first.sequence "hidden input does not advance the snapshot"
+              Expect.equal (page.newestFirst |> List.map _.message.id) [ first.message.id ] "only visible input"
+              store.AttachQueued(session.id, isolated = isolated.message.id) |> ignore
+              let incremental = read page.watermark
+
+              Expect.equal
+                  (incremental.newestFirst |> List.map _.message.id)
+                  [ isolated.message.id ]
+                  "attachment is delivered after the previous snapshot"
+
+              store.MoveHead(session.id, Some first.message.id)
+              Expect.equal (read 0L).watermark first.sequence "rewound arrivals do not advance the snapshot"
+              store.MoveHead(session.id, None)
+              Expect.equal (read 0L).watermark 0L "an empty branch has no visible arrival"
+
+              let queued =
+                  store.Queue(session.id, user "ordinary queue", now)
+                  |> Result.defaultWith failtest
+
+              Expect.equal (read 0L).watermark queued.sequence "ordinary queued input advances the snapshot"
+              store.Append(session.id, user "abandoned", now) |> ignore
+              store.MoveHead(session.id, None)
+              Expect.equal (read 0L).watermark queued.sequence "fallback includes ordinary queued input")
+
+      testCase "conversation paging crosses attached messages with out-of-order sequences"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let session = created store (settings, None, None, now, None)
+              let baseMessage = store.Append(session.id, user "base", now)
+
+              let queued =
+                  store.Queue(session.id, user "queued early", now) |> Result.defaultWith failtest
+
+              let streamed = store.Append(session.id, assistant [], now)
+              store.AttachQueued session.id |> ignore
+
+              let current =
+                  store.Queue(session.id, user "queued late", now) |> Result.defaultWith failtest
+
+              let read after position =
+                  store.ReadConversation(session.id, after, position, None, 3, None, fun window _ -> window)
+                  |> Result.defaultWith failtest
+
+              let page = read 0L None
+
+              Expect.equal
+                  (page.newestFirst |> List.map _.message.id)
+                  [ current.message.id
+                    queued.message.id
+                    streamed.message.id
+                    baseMessage.message.id ]
+                  "queued and attached segments keep their own order"
+
+              let after = read queued.sequence None
+
+              Expect.equal
+                  (after.newestFirst |> List.map _.message.id)
+                  [ current.message.id; streamed.message.id ]
+                  "a nonmatching sequence does not stop attached traversal"
+
+              let position =
+                  { tip = page.tip
+                    watermark = page.watermark
+                    before =
+                      { message = current.message.id
+                        segment = ConversationSegment.Queued } }
+
+              let older = read 0L (Some position)
+
+              Expect.equal
+                  (older.newestFirst |> List.map _.message.id)
+                  [ queued.message.id; streamed.message.id; baseMessage.message.id ]
+                  "queued boundary leads into the attached segment"
+
+              store.AttachQueued session.id |> ignore
+
+              Expect.isError
+                  (store.ReadConversation(session.id, 0L, Some position, None, 3, None, fun window _ -> window))
+                  "a queued boundary cannot continue after attachment") ]
+
 let tests =
     testList
         "store"
-        [ testList "regressions/integration" storageRegressions
+        [ testList "admission and pagination/integration" admissionAndPagingTests
+          testList "regressions/integration" storageRegressions
           testList
               "integration"
               [ testCase "targeted record reads preserve visibility and load only the named call's outcome"

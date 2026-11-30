@@ -3215,10 +3215,143 @@ let private retirementTests =
                     "tool finished on its original adapter"
         }
 
+let private rootBudgetTests =
+    [ for budgetedAtStart, setWhileRunning, expected in [ true, false, 120L; false, false, 240L; false, true, 120L ] do
+          let title =
+              if budgetedAtStart then
+                  "an exhausted root budget stops a waiting child before its provider call"
+              elif setWhileRunning then
+                  "setting a root budget fences subsequent child provider admissions"
+              else
+                  "unbudgeted siblings reach the provider concurrently"
+
+          testCaseTask title
+          <| fun () ->
+              task {
+                  use f = fixture id
+                  let root = createdIn f (settings PermissionMode.Ask)
+
+                  let setBudget () = f.host.SetBudget(root.id, Some 100L)
+
+                  if budgetedAtStart then
+                      setBudget ()
+
+                  let first = childOf f root
+                  let second = childOf f root
+
+                  let entered =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let alsoEntered =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let reply =
+                      { turn "finished" [] with
+                          usage = { Usage.zero with input = 120L } }
+
+                  f.model.ReplyAsync(fun _ token ->
+                      task {
+                          entered.SetResult()
+                          do! f.release.Task.WaitAsync token
+                          return reply
+                      })
+
+                  f.model.ReplyAsync(fun _ _ ->
+                      alsoEntered.SetResult()
+                      Task.FromResult reply)
+
+                  send f first.id "first"
+                  do! entered.Task.WaitAsync within
+
+                  if setWhileRunning then
+                      setBudget ()
+
+                  send f second.id "second"
+
+                  try
+                      if expected = 240L then
+                          do! alsoEntered.Task.WaitAsync within
+                      else
+                          do! eventually (fun () -> (f.store.Head second.id).IsSome) "the sibling attached input"
+                  finally
+                      f.release.TrySetResult() |> ignore
+
+                  do! settle f
+                  Expect.equal (Usage.spent (f.store.Session root.id).Value.spent) expected "root accounting"
+
+                  let childRequests =
+                      f.model.Requests
+                      |> List.filter (fun request ->
+                          request.messages
+                          |> List.exists (fun message -> message.session = first.id || message.session = second.id))
+
+                  Expect.hasLength childRequests (if expected = 120L then 1 else 2) "child provider admissions"
+
+                  if expected = 120L then
+                      match (f.store.Head second.id).Value.body with
+                      | MessageBody.Notice reason ->
+                          Expect.stringContains reason "budget is spent" "the sibling stops visibly"
+                      | other -> failtestf "expected a budget notice, got %A" other
+              }
+
+      testCaseTask "a timed out classifier holds the root budget until its physical usage is recorded"
+      <| fun () ->
+          task {
+              let started =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let physical =
+                  TaskCompletionSource<Result<Verdict * Usage, string>>(
+                      TaskCreationOptions.RunContinuationsAsynchronously
+                  )
+
+              use f =
+                  fixture (fun config ->
+                      { config with
+                          classifier =
+                              Some(fun _ _ ->
+                                  started.TrySetResult() |> ignore
+                                  physical.Task)
+                          classifierTimeout = TimeSpan.FromMilliseconds 100. })
+
+              let root = createdIn f (settings PermissionMode.Auto)
+              f.host.SetBudget(root.id, Some 200L)
+              let child = childOf f root
+              f.model.Reply(fun _ -> turn "" [ call "guarded" "run" "make" ])
+              send f root.id "build"
+
+              try
+                  do! started.Task.WaitAsync within
+
+                  do!
+                      eventually
+                          (fun () ->
+                              f.store.Tasks root.id
+                              |> List.exists (fun task -> TaskState.isWaiting task.state))
+                          "the logical classifier timeout opens human approval"
+
+                  send f child.id "next charge"
+                  do! eventually (fun () -> (f.store.Head child.id).IsSome) "the child attached its input"
+                  Expect.hasLength f.model.Requests 1 "the classifier still owns the root admission"
+              finally
+                  physical.TrySetResult(Ok(Verdict.Allow, { Usage.zero with input = 120L }))
+                  |> ignore
+
+              do! settle f
+              Expect.hasLength f.model.Requests 1 "late physical usage exhausted the root before the child could call"
+              Expect.equal (Usage.spent (f.store.Session root.id).Value.spent) 230L "late usage is recorded once"
+
+              Expect.isTrue
+                  ((f.store.Tasks root.id)
+                   |> List.exists (fun task -> TaskState.isWaiting task.state))
+                  "late verdict leaves the human prompt in place"
+          } ]
+
 let tests =
     testList
         "host"
-        [ testList "cache and hooks/unit" (compactionTests @ hookTests)
+        [ testList "shared root budget/unit" rootBudgetTests
+          testList "cache and hooks/unit" (compactionTests @ hookTests)
           testList "lifecycle/e2e" (inlineDeadlineTest :: lifecycleRegressions)
           testList "tool retirement/integration" [ retirementTests ]
           testList "compaction/e2e" compactionFallbackTests
@@ -3901,14 +4034,18 @@ let tests =
                 testCaseTask "a fault or classifier deadline leaves the call parked for the user"
                 <| fun () ->
                     task {
-                        for classify in
-                            [ (fun (_: ClassifyRequest) (_: CancellationToken) ->
-                                  Task.FromException<Result<Verdict * Usage, string>>(IOException "classifier failed"))
-                              (fun _ _ ->
-                                  TaskCompletionSource<Result<Verdict * Usage, string>>(
-                                      TaskCreationOptions.RunContinuationsAsynchronously
-                                  )
-                                      .Task) ] do
+                        for faults in [ true; false ] do
+                            let slow =
+                                TaskCompletionSource<Result<Verdict * Usage, string>>(
+                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            let classify (_: ClassifyRequest) (_: CancellationToken) =
+                                if faults then
+                                    Task.FromException<Result<Verdict * Usage, string>>(IOException "classifier failed")
+                                else
+                                    slow.Task
+
                             use f =
                                 fixture (fun config ->
                                     { config with
@@ -3918,16 +4055,21 @@ let tests =
                             let session = createdIn f (settings PermissionMode.Auto)
                             f.model.Reply(fun _ -> turn "" [ call "guarded" "run" "make" ])
                             send f session.id "build"
+
+                            try
+                                do!
+                                    eventually
+                                        (fun () ->
+                                            f.store.Tasks session.id
+                                            |> List.exists (fun task ->
+                                                task.state = TaskState.WaitingForPermission session.settings.directory))
+                                        "the user receives the call before physical classifier completion"
+
+                                Expect.equal f.model.Requests.Length 1 "the model stays parked"
+                            finally
+                                slow.TrySetResult(Error "classifier finished") |> ignore
+
                             do! settle f
-
-                            let pending = List.exactlyOne (f.store.Tasks session.id)
-
-                            Expect.equal
-                                pending.state
-                                (TaskState.WaitingForPermission session.settings.directory)
-                                "the user receives the call"
-
-                            Expect.equal f.model.Requests.Length 1 "the model stays parked"
                     }
 
                 testCaseTask "an interrupt stops the model step and keeps later input queued"
@@ -4659,7 +4801,7 @@ let tests =
                                 root.id,
                                 false,
                                 finalizeDeletion =
-                                    (fun remove ->
+                                    (fun _ remove ->
                                         childOf f root |> ignore
                                         remove ())
                             )
@@ -5247,6 +5389,8 @@ let tests =
                                     f.store
                                     f.config
                                     (Some classifier)
+                                    (fun _ -> failtest "no charge expected")
+                                    ignore
                                     (fun () -> 0)
                                     current
                                     (call "new" "run" "pwd")
@@ -5295,6 +5439,8 @@ let tests =
                                             f.store
                                             f.config
                                             (Some classifier)
+                                            (fun _ -> failtest "no charge expected")
+                                            ignore
                                             (fun () -> 1)
                                             child
                                             call

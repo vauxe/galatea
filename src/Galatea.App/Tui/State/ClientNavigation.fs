@@ -144,7 +144,6 @@ module ClientNavigation =
             | Some question -> Some(PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer question.id))
             | None -> Some(PanelControlKey.scroll PanelKind.Question PanelScroll.Content)
         | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
-        | PanelKind.PromptHistory -> Some(PanelControlKey.entry PanelKind.PromptHistory PanelField.PromptHistoryQuery)
         | PanelKind.Sessions -> Some(PanelControlKey.list PanelKind.Sessions PanelListSlot.Main)
         | PanelKind.PathPicker -> Some PathPicker.listKey.terminalKey
         | PanelKind.Tools -> Some toolsListKey

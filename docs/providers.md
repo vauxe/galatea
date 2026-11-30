@@ -19,7 +19,7 @@ The streaming callback takes `(isReasoning: bool) (text: string)`. `ModelRequest
 |---|---|
 | `calls` | Each call has a provider ID, tool name, and one JSON object of arguments (empty string means `{}`). Duplicate IDs in one turn, invalid JSON, or truncated trailing calls are rejected. |
 | `reasoning` | Visible display text from reasoning summaries, `thinking` blocks, or `reasoning_content`. Never contains opaque replay data. |
-| `native` | Provider kind, model name, and opaque dialect replay data (Responses output items, Messages content blocks including signed/redacted thinking, or Chat Completions reasoning). Replayed only to the same provider kind and model; unreadable payloads are ignored. |
+| `native` | Provider kind, model name, dialect, non-secret request scope digest, and opaque dialect replay data (Responses output items, Messages content blocks including signed/redacted thinking, or Chat Completions reasoning). Replayed only when kind, effective model, dialect, and scope (configured provider name, effective request URL, and credential identity—random per-process HMAC for API keys, or canonical registration path plus OAuth issuer, client ID, and verified subject for ChatGPT) all match; missing, unreadable, or mismatched payloads fall back to neutral rendering. |
 | `usage` | `input` counts all input tokens (with `cacheRead` and `cacheWrite` as subsets); `output` counts generated tokens. Unreported fields default to zero. |
 | `stop` | `Natural`, `ToolUse`, `OutputLimit`, `ContextLimit`, or `Other` carrying the provider's raw stop reason. |
 
@@ -27,7 +27,7 @@ The streaming callback takes `(isReasoning: bool) (text: string)`. `ModelRequest
 
 `ProviderError` carries a `kind`, bounded diagnostic message, whether generation may have `started`, and an optional provider `retryAfter` delay.
 
-`started` becomes `true` once the adapter observes any generation progress (emitted text or reasoning, output item or content block events, or tool calls), receives a terminal provider failure after generation has begun, or hits a transport or I/O failure while reading the response stream after HTTP 2xx headers (except `ContextLimit`, which is always `started = false`). Transport or I/O failures before HTTP 2xx headers, and explicit stream error events received before any generation progress, leave `started = false` so the host may retry them.
+`started` becomes `true` once the adapter observes any generation progress (emitted text or reasoning, output item or content block events, or tool calls), receives a terminal provider failure after generation has begun, or hits a transport or I/O failure while reading the response stream after HTTP 2xx headers (except `ContextLimit`, which is always `started = false`). Transport or I/O failures before HTTP 2xx headers, and explicit stream error events received before any generation progress, leave `started = false` so the host may retry them. Provider HTTP calls enforce a 10-second connect timeout, a 120-second deadline to response headers, and a 60-second read-inactivity deadline across SSE, JSON, and diagnostic bodies (reset on every received chunk or heartbeat); internal deadline expiries map to `Unavailable` (`started = false` before 2xx headers, `started = true` after 2xx headers), while stalled non-2xx diagnostic bodies preserve HTTP status classification.
 
 | kind | classification |
 |---|---|

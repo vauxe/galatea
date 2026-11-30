@@ -135,7 +135,260 @@ let tests =
         "client history state"
         [ testList
               "unit"
-              [ testCase "a streamed assistant retains the long body while its committed text is read in UTF-8 slices"
+              [ testCase "visual-row history recall replaces drafts once and preserves undo"
+                <| fun () ->
+                    let state =
+                        seeded "main" "session"
+                        |> receive (Notification.Message(HistoryResponseFixtures.user "session" "old" None 1L "older"))
+                        |> receive (
+                            Notification.Message(HistoryResponseFixtures.user "session" "new" (Some "old") 2L "newest")
+                        )
+
+                    let set (editor: Galatea.Terminal.TextEditor) state =
+                        apply (ClientAction.SetEditor(ClientState.composerKey state, editor)) state
+                        |> fst
+
+                    let vertical delta width state =
+                        apply (ClientAction.ComposerVertical(delta, width)) state |> fst
+
+                    let draft = (Galatea.Terminal.TextEditor "typed draft").MoveDocumentEnd()
+                    let typed = set draft state
+                    let recalled = vertical -1 80 typed
+
+                    Expect.equal
+                        (ClientState.composerEditor recalled).Text
+                        "newest"
+                        "one Up at any first-row column recalls"
+
+                    Expect.equal ((ClientState.composerEditor recalled).Undo()).Text draft.Text "recall is undoable"
+                    let older = vertical -1 80 recalled
+                    Expect.equal (ClientState.composerEditor older).Text "older" "Up recalls older"
+                    let newer = vertical 1 80 older
+                    Expect.equal (ClientState.composerEditor newer).Text "newest" "Down recalls newer"
+
+                    Expect.equal
+                        (vertical 1 80 newer |> ClientState.composerEditor).Text
+                        ""
+                        "Down past newest returns empty"
+
+                    let wrapped =
+                        set ((Galatea.Terminal.TextEditor "abcdefghijk").MoveDocumentEnd()) state
+
+                    let moved = vertical -1 5 wrapped
+                    Expect.equal (ClientState.composerEditor moved).Text "abcdefghijk" "interior wrapped row keeps text"
+                    Expect.equal (ClientState.composerEditor moved).Cursor 6 "cursor moves one visual row"
+
+                    let firstRow =
+                        set ((Galatea.Terminal.TextEditor "abcdefghijk").SetCursor(3, false)) state
+
+                    Expect.equal
+                        (vertical -1 5 firstRow |> ClientState.composerEditor).Text
+                        "newest"
+                        "first wrapped row recalls"
+
+                    let selected = set ((Galatea.Terminal.TextEditor "draft").SelectAll()) state
+
+                    Expect.equal
+                        (vertical -1 80 selected |> ClientState.composerEditor).Text
+                        "draft"
+                        "selection prevents recall"
+
+                testCase "inline history search is chronological, editable, cancellable and undoable"
+                <| fun () ->
+                    let state =
+                        seeded "main" "session"
+                        |> receive (
+                            Notification.Message(HistoryResponseFixtures.user "session" "old" None 1L "review older")
+                        )
+                        |> receive (
+                            Notification.Message(
+                                HistoryResponseFixtures.user "session" "new" (Some "old") 2L "review newest"
+                            )
+                        )
+
+                    let draft = (Galatea.Terminal.TextEditor "unfinished").SetCursor(3, true)
+
+                    let state =
+                        apply (ClientAction.SetEditor(ClientState.composerKey state, draft)) state
+                        |> fst
+
+                    let search = apply ClientAction.SearchPromptHistory state |> fst
+                    Expect.isNone search.panel "search reuses the composer"
+                    Expect.equal (ClientState.composerEditor search).Text "" "query starts empty"
+
+                    Expect.equal
+                        (ClientState.promptHistory search)
+                        [| "review older"; "review newest" |]
+                        "oldest at top"
+
+                    Expect.equal
+                        (ClientState.selectedPrompt search (ClientState.promptHistory search))
+                        1
+                        "newest selected"
+
+                    let older = apply ClientAction.SearchPromptHistory search |> fst
+
+                    Expect.equal
+                        (ClientState.selectedPrompt older (ClientState.promptHistory older))
+                        0
+                        "Ctrl+R moves older"
+
+                    let filtered = apply (ClientAction.TypeComposerText "newest") older |> fst
+
+                    Expect.equal
+                        filtered.interaction.historySearch.Value.selected
+                        (Some "review newest")
+                        "query falls back to newest match"
+
+                    let accepted = apply ClientAction.ComposerEnter filtered |> fst
+                    Expect.isNone accepted.interaction.historySearch "Enter closes search"
+                    Expect.equal (ClientState.composerEditor accepted).Text "review newest" "Enter loads the selection"
+
+                    Expect.equal
+                        ((ClientState.composerEditor accepted).Undo()).Text
+                        "unfinished"
+                        "accept is one edit over draft"
+
+                    for cancel in [ ClientAction.Escape; ClientAction.HandleInterrupt ] do
+                        let cancelled, effects = apply cancel filtered
+
+                        Expect.isTrue
+                            (obj.ReferenceEquals(ClientState.composerEditor cancelled, draft))
+                            "cancel restores exact editor"
+
+                        Expect.isEmpty effects "cancel never interrupts work"
+
+                    let literal = apply (ClientAction.TypeComposerText "!") search |> fst
+                    let literal = apply (ClientAction.TypeComposerText "@") literal |> fst
+                    let literal = apply (ClientAction.PasteComposerText "/?") literal |> fst
+                    Expect.equal (ClientState.composerEditor literal).Text "!@/?" "special prefixes stay literal"
+                    Expect.isFalse (ClientState.shellMode literal) "query never enters shell"
+                    Expect.isNone literal.panel "query never opens references"
+                    let opened = apply (ClientAction.OpenPanel PanelKind.Settings) filtered |> fst
+                    Expect.isNone opened.interaction.historySearch "opening a panel cancels search"
+                    Expect.isTrue (obj.ReferenceEquals(ClientState.composerEditor opened, draft)) "panel restores draft"
+                    let switched = apply (ClientAction.NewSession "next") filtered |> fst
+                    Expect.isNone switched.interaction.historySearch "session switch cancels search"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(switched.interaction.editor (EditorKey.composer "main" false), draft))
+                        "source editor restored"
+
+                testCase "expanded tools read arguments output and diff independently including late results"
+                <| fun () ->
+                    let initial =
+                        { seeded "main" "session" with
+                            connected = true }
+
+                    let call =
+                        { HistoryResponseFixtures.call "tool" "custom" "arg preview" with
+                            arguments_complete = false }
+
+                    let assistant =
+                        HistoryResponseFixtures.assistant "session" "turn" None 1L "" [ call ]
+
+                    let initial = receive (Notification.Message assistant) initial
+                    let expanded, effects = apply (ClientAction.ToggleDetails "call:turn/tool") initial
+                    let arguments = recordReads effects |> List.exactlyOne
+                    let _, _, field, _ = arguments
+                    Expect.equal field RecordField.Arguments "reads incomplete arguments even before output"
+                    let exactArgs = "{\"command\":\"full command\"}"
+
+                    let loaded, _ =
+                        sliced arguments exactArgs (int64 (System.Text.Encoding.UTF8.GetByteCount exactArgs)) expanded
+
+                    let outcome =
+                        { HistoryResponseFixtures.outcome OutcomeKind.Returned "output preview" with
+                            complete = false
+                            diff =
+                                Some
+                                    { text = "patch preview"
+                                      complete = false } }
+
+                    let finished =
+                        HistoryResponseFixtures.finished "session" "result" (Some "turn") 2L "tool" outcome
+
+                    let loading, effects = packet (Notification.Message finished) loaded
+                    let reads = recordReads effects
+
+                    Expect.equal
+                        (reads |> List.map (fun (_, _, field, _) -> field) |> Set.ofList)
+                        (Set.ofList [ RecordField.Text; RecordField.Diff ])
+                        "late result reads both missing fields"
+
+                    let textRead = reads |> List.find (fun (_, _, field, _) -> field = RecordField.Text)
+                    let output = "full output"
+                    let loadedOutput, _ = sliced textRead output (int64 output.Length) loading
+                    let item = loadedOutput.conversations["main"].items["call:turn/tool"]
+
+                    Expect.equal
+                        (ClientItem.fieldAvailability RecordField.Arguments item)
+                        (Some ContentAvailability.Exact)
+                        "arguments remain exact"
+
+                    Expect.equal
+                        (ClientItem.fieldAvailability RecordField.Text item)
+                        (Some ContentAvailability.Exact)
+                        "output is exact"
+
+                    Expect.equal
+                        (ClientItem.fieldAvailability RecordField.Diff item)
+                        (Some ContentAvailability.Chunked)
+                        "diff remains incomplete"
+
+                    let diffRead = reads |> List.find (fun (_, _, field, _) -> field = RecordField.Diff)
+                    let patch = "--- old\n+++ new\n-old\n+new\n"
+                    let completed, _ = sliced diffRead patch (int64 patch.Length) loadedOutput
+
+                    let entry =
+                        (completed.interaction.reader completed.readerKey).Entry("call:turn/tool").Value
+
+                    let argsAt, outputAt, diffAt =
+                        entry.text.IndexOf("full command"), entry.text.IndexOf(output), entry.text.IndexOf("--- old")
+
+                    Expect.isTrue
+                        (argsAt >= 0 && outputAt > argsAt && diffAt > outputAt)
+                        "expanded content is arguments then output then diff"
+
+                    for field, expected in
+                        [ RecordField.Arguments, exactArgs
+                          RecordField.Text, output
+                          RecordField.Diff, patch ] do
+                        let _, effects =
+                            apply (ClientAction.CopyItem("call:turn/tool", CopyContent.Record field)) completed
+
+                        Expect.equal effects [ ClientEffect.Copy("main", expected) ] "copy preserves exact bytes"
+
+                testCase "a refused historical cursor reloads the conversation without a stale boundary"
+                <| fun () ->
+                    let state =
+                        seeded "main" "session"
+                        |> historyPage (observationEntries "old" "a" 10L "reasoning" "old branch") (Some "older")
+
+                    let pending, effects = apply (ClientAction.LoadHistory(Some "older", None)) state
+                    let request, _ = sentHistory effects
+
+                    let refreshed, effects =
+                        packet
+                            (Notification.Problem
+                                { id = Some request
+                                  session = Some "session"
+                                  code = ProblemCode.Refused
+                                  text = "Conversation path changed; refresh the Session before reading history." })
+                            pending
+
+                    let query =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.ReadHistory(_, { view = HistoryReadView.Conversation query })) ->
+                                Some query
+                            | _ -> None)
+
+                    Expect.isNone query.cursor "fresh cursor"
+                    Expect.isNone query.after "fresh snapshot"
+                    Expect.isNone (refreshed.records.TryFind "session") "abandoned records are cleared"
+
+                testCase "a streamed assistant retains the long body while its committed text is read in UTF-8 slices"
                 <| fun () ->
                     let prefix = String.replicate 5_461 "界"
                     let tail = "🤝 finished"

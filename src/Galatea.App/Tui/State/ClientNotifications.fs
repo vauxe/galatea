@@ -449,11 +449,24 @@ module internal ClientNotifications =
                             ))
                         next
 
+                let matches (panel: ClientPanel) =
+                    pending.panelScope = Some panel.scope
+                    && panel.owner = pending.target
+                    && panel.name = PanelKind.Rewind
+
+                let next =
+                    { next with
+                        coveredPanels = next.coveredPanels |> List.filter (fst >> matches >> not) }
+                    |> ClientPanels.evictClosedReaders
+
                 if next.selected = pending.target && active then
                     { next with
                         interaction =
                             { next.interaction with
                                 focusIntent = FocusIntent.Composer } }
+                    |> ClientPanels.update (fun panel ->
+                        { panel with
+                            state = PanelState.Rewind None })
                     |> ClientPanels.showConversation
                 else
                     next
@@ -649,6 +662,22 @@ module internal ClientNotifications =
                         next,
                     []
                 | None -> next, []
+            | Request.ReadHistory(_,
+                                  { session = session
+                                    view = HistoryReadView.Conversation query }) when
+                request.operation = ClientOperation.History
+                && problem.code = ProblemCode.Refused
+                && (query.cursor.IsSome || query.after.IsSome)
+                && currentHistory request.target problemId request.request initialState
+                ->
+                { resetSessionHistory request.target next with
+                    records = next.records.Remove session }
+                |> requestHistory
+                    false
+                    request.target
+                    None
+                    { ConversationQuery.empty with
+                        pageSize = 32 }
             | _ when
                 request.operation = ClientOperation.History
                 && (match request.request with

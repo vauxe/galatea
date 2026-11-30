@@ -43,9 +43,20 @@ module internal StoreSessions =
 
     let previewColumn =
         """(SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce(
+                CASE WHEN sessions.parent_id IS NOT NULL AND
+                          (sessions.first_user_id IS NULL OR
+                           EXISTS (SELECT 1 FROM messages WHERE id = sessions.first_user_id AND parent_id IS NOT NULL))
+                     THEN (WITH RECURSIVE branch(id, parent_id, kind, origin_id, depth) AS (
+                             SELECT id, parent_id, kind, origin_id, 0 FROM messages WHERE id = sessions.head_id
+                             UNION ALL
+                             SELECT m.id, m.parent_id, m.kind, m.origin_id, b.depth + 1
+                             FROM branch b JOIN messages m ON m.id = b.parent_id)
+                           SELECT id FROM branch WHERE kind = 'user' OR (kind = 'agent' AND origin_id IS NOT NULL)
+                           ORDER BY depth DESC LIMIT 1) END,
                 sessions.first_user_id,
                 (SELECT id FROM messages WHERE session_id = sessions.id AND queued > 0 AND queued = 1
-                 AND kind = 'user' ORDER BY seq LIMIT 1)))"""
+                 AND (kind = 'user' OR (sessions.parent_id IS NOT NULL AND kind = 'agent' AND origin_id IS NOT NULL))
+                 ORDER BY seq LIMIT 1)))"""
 
     let readSummaryRow (reader: SqliteDataReader) =
         readSession reader, ofUnix (reader.GetInt64 12), (text reader 13 |> Option.map Json.read<Part list>)
@@ -56,18 +67,7 @@ module internal StoreSessions =
           lastActivityAt = lastActivityAt
           unfinishedTasks = unfinishedTasks }
 
-    let createSession
-        (deleting: System.Collections.Generic.HashSet<SessionId>)
-        transaction
-        settings
-        parent
-        title
-        now
-        chosenId
-        selector
-        workspaceWrite
-        budget
-        =
+    let createSession transaction settings parent title now chosenId selector workspaceWrite budget =
         let root =
             match parent with
             | None -> Ok None
@@ -87,10 +87,7 @@ module internal StoreSessions =
                 || chosen.StartsWith(".", StringComparison.Ordinal)
                 ->
                 Error "A Session ID must be a plain file name."
-            | Some(SessionId chosen) when
-                deleting.Contains(SessionId chosen)
-                || (sessionIn transaction (SessionId chosen)).IsSome
-                ->
+            | Some(SessionId chosen) when (sessionIn transaction (SessionId chosen)).IsSome ->
                 Error "A Session with that ID already exists."
             | Some(SessionId chosen) -> Ok chosen
 

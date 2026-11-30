@@ -1,6 +1,7 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Globalization
 open System.Security.Cryptography
 open System.Text
 open Galatea.Protocol
@@ -314,22 +315,35 @@ module internal Listing =
     let page (query: SessionsQuery) (rows: SessionRow list) =
         result {
             let pageSize = defaultArg query.page_size 30
+            let culture = CultureInfo.InvariantCulture
 
-            let! offset =
-                match query.cursor with
-                | None -> Ok 0
-                | Some cursor ->
-                    match Int32.TryParse cursor with
-                    | true, value when value >= 0 -> Ok value
+            let key row =
+                row.priority, -row.lastActivity, row.snapshot.session
+
+            let parseCursor (cursor: string) =
+                match cursor.Split(':', 3) with
+                | [| priority; activity; session |] ->
+                    match
+                        Int64.TryParse(priority, NumberStyles.None, culture),
+                        Int64.TryParse(activity, NumberStyles.AllowLeadingSign, culture)
+                    with
+                    | (true, priority), (true, activity) when
+                        activity <> Int64.MinValue
+                        && Result.isOk (RequestChecks.identity "Session cursor" session)
+                        ->
+                        Ok(priority, -activity, session)
                     | _ -> Error "Session cursor is invalid."
+                | _ -> Error "Session cursor is invalid."
 
-            let ordered =
+            let! after = traverseOption parseCursor query.cursor
+
+            let found =
                 rows
-                |> List.filter (matches query)
-                |> List.sortBy (fun row -> row.priority, -row.lastActivity, row.snapshot.session)
+                |> List.filter (fun row -> matches query row && Option.forall (fun cursor -> key row > cursor) after)
+                |> List.sortBy key
+                |> List.truncate (pageSize + 1)
 
-            let page =
-                ordered |> List.skip (min offset ordered.Length) |> List.truncate pageSize
+            let page = List.truncate pageSize found
 
             return
                 { entries =
@@ -340,8 +354,16 @@ module internal Listing =
                           priority = row.priority
                           last_activity = row.lastActivity })
                   cursor =
-                    if offset + page.Length < ordered.Length then
-                        Some(string<int> (offset + page.Length))
+                    if found.Length > pageSize then
+                        let last = List.last page
+
+                        Some(
+                            last.priority.ToString(culture)
+                            + ":"
+                            + last.lastActivity.ToString(culture)
+                            + ":"
+                            + last.snapshot.session
+                        )
                     else
                         None }
         }

@@ -2,7 +2,10 @@ namespace Galatea.App.Providers
 
 open Galatea.App.Common
 open System
+open System.Buffers.Binary
 open System.Collections.Generic
+open System.Security.Cryptography
+open System.Text
 open System.IO
 open System.Text.Json
 open System.Threading
@@ -110,8 +113,6 @@ type internal RegistrationSources
     let sources = Dictionary<string, ChatGptAuth.Source>(StringComparer.Ordinal)
 
     member _.Get(path: string) =
-        let path = Path.GetFullPath path
-
         lock gate (fun () ->
             match sources.TryGetValue path with
             | true, value -> Ok value
@@ -124,31 +125,66 @@ type internal RegistrationSources
                     Ok value)
 
 module ProviderScope =
-    let internal createWithSources
+    let private processKey = RandomNumberGenerator.GetBytes 32
+
+    let private hashScope (fields: string list) =
+        use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
+        let length = Array.zeroCreate<byte> 4
+
+        for field in fields do
+            let bytes = Encoding.UTF8.GetBytes field
+            BinaryPrimitives.WriteInt32LittleEndian(length.AsSpan(), bytes.Length)
+            hash.AppendData length
+            hash.AppendData bytes
+
+        Convert.ToHexStringLower(hash.GetHashAndReset())
+
+    let internal createWithTransport
+        transport
         (configuration: ProviderConfiguration)
         (files: SessionId -> FileRef -> byte array)
         (sources: RegistrationSources)
         =
-        let authorize (cancellation: CancellationToken) : Task<Result<(string * string) list, ProviderError>> =
+        let authorize
+            (cancellation: CancellationToken)
+            : Task<Result<(string * string) list * string list, ProviderError>> =
             match configuration.auth with
             | ProviderAuth.ChatGptAuthFile path ->
+                let path = Path.GetFullPath path
+
                 match sources.Get path with
                 | Error error -> Task.FromResult(Error error)
                 | Ok source ->
                     task {
                         let! headers = source.authorize cancellation
-                        return headers |> Result.mapError (fun (error, _) -> { error with started = false })
+
+                        return
+                            headers
+                            |> Result.map (fun headers ->
+                                headers,
+                                [ "chatgpt-registration"
+                                  path
+                                  ChatGptOAuth.issuer
+                                  source.clientId
+                                  source.subject ])
+                            |> Result.mapError (fun (error, _) -> { error with started = false })
                     }
             | ProviderAuth.ApiKeyEnv name ->
                 match Environment.GetEnvironmentVariable name with
                 | NonNull key when not (String.IsNullOrWhiteSpace key) ->
-                    Task.FromResult(Ok(Credentials.apiKeyHeaders configuration.kind key))
+                    let identity =
+                        HMACSHA256.HashData(processKey, Encoding.UTF8.GetBytes key)
+                        |> Convert.ToHexStringLower
+
+                    Task.FromResult(
+                        Ok(Credentials.apiKeyHeaders configuration.kind key, [ "api-key-env"; name; identity ])
+                    )
                 | _ -> Task.FromResult(Error(Credentials.missingKey name))
 
         /// The imperative shell of one request: credentials, image files, transport, and delta delivery.
         let native
             dialect
-            model
+            settings
             (request: ModelRequest)
             (onDelta: bool -> string -> unit)
             (cancellation: CancellationToken)
@@ -157,7 +193,7 @@ module ProviderScope =
                 // Owned by this request: the decoder state the transport's events advance.
                 let state = ref (Exchange.initial dialect)
 
-                let onEvent event =
+                let onEvent model event =
                     match Exchange.step model state.Value event with
                     | Ok(next, deltas) ->
                         state.Value <- next
@@ -178,7 +214,21 @@ module ProviderScope =
 
                     match! authorize cancellation with
                     | Error error -> return Error error
-                    | Ok headers ->
+                    | Ok(headers, identity) ->
+                        let url = RequestModel.endpoint configuration (ProviderDialect.path dialect)
+
+                        let scope =
+                            hashScope (
+                                [ "galatea-native-v1"
+                                  configuration.kind.key
+                                  ProviderDialect.key dialect
+                                  RequestModel.effectiveModel configuration settings
+                                  configuration.provider
+                                  url ]
+                                @ identity
+                            )
+
+                        let model = RequestModel.resolve configuration settings scope
                         let images = ImageFiles.load files request
 
                         let render =
@@ -188,13 +238,7 @@ module ProviderScope =
                             | ProviderDialect.Chat -> ChatDialect.render
 
                         let! transported =
-                            ProviderHttpStream.read
-                                model
-                                (RequestModel.endpoint model (ProviderDialect.path dialect))
-                                headers
-                                (render model images request)
-                                onEvent
-                                cancellation
+                            transport model url headers (render model images request) (onEvent model) cancellation
 
                         return
                             transported
@@ -218,11 +262,12 @@ module ProviderScope =
             (onDelta: bool -> string -> unit)
             (cancellation: CancellationToken)
             =
-            let model = RequestModel.resolve configuration settings
-
-            native (ProviderKinds.dialect configuration.kind) model request onDelta cancellation
+            native (ProviderKinds.dialect configuration.kind) settings request onDelta cancellation
 
         fun settings -> { stream = stream settings }
+
+    let internal createWithSources configuration files sources =
+        createWithTransport ProviderHttpStream.read configuration files sources
 
     let internal createWithSource configuration files createSource =
         createWithSources configuration files (RegistrationSources createSource)

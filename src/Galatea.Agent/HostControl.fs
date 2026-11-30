@@ -35,6 +35,18 @@ type internal HostControl(ports: HostControlPorts) =
 
     let deleting = HashSet<SessionId>()
 
+    let refreshBinding id (previous: Settings) (next: Settings) =
+        if next <> previous then
+            ports.runtime.Update(HostState.invalidateReportedInput id)
+
+        if
+            next.directory <> previous.directory
+            || next.tools <> previous.tools
+            || next.mode <> previous.mode
+            || next.instructions <> previous.instructions
+        then
+            ports.runtime.InstructionSnapshots.Remove id |> ignore
+
     member _.CreateSession
         (
             settings: Settings,
@@ -59,7 +71,9 @@ type internal HostControl(ports: HostControlPorts) =
                 ports.runtime.InstructionSnapshots.Remove id |> ignore
                 ports.store.DeleteRows id)
 
-        ports.store.DeleteDirectories deleted
+        match ports.store.DeleteDirectories deleted with
+        | Ok() -> ()
+        | Error failure -> raise failure
 
     member _.Send(id, parts: Part list, ?client: ClientRequest) =
         ports.runtime.Run(fun () ->
@@ -70,6 +84,33 @@ type internal HostControl(ports: HostControlPorts) =
                 if stored.queued then
                     ports.runtime.Update(HostState.resetStopBlocks id)
                     ports.wake id
+
+                stored))
+
+    member _.SendWhenIdle(id, source, parts, client, binding, budget) =
+        ports.runtime.Run(fun () ->
+            ports.requireOpen id
+            |> Result.bind (fun _ ->
+                let busy =
+                    ports.isStepping id
+                    || ports.runtime.Suspended.ContainsKey id
+                    || ports.runtime.StepPublications.ContainsKey id
+                    || ports.runtime.IsolatedInputs.ContainsKey id
+
+                ports.store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy))
+            |> Result.map (fun (stored, admitted) ->
+                admitted
+                |> Option.iter (fun (previous, next) ->
+                    refreshBinding id previous.settings next
+
+                    if budget.IsSome then
+                        ports.runtime.BudgetChanged previous.root
+
+                    match source with
+                    | Source.Harness _ -> ()
+                    | _ ->
+                        ports.runtime.Update(HostState.resetStopBlocks id)
+                        ports.wake id)
 
                 stored))
 
@@ -181,12 +222,6 @@ type internal HostControl(ports: HostControlPorts) =
                         let directoryChanged = next.directory <> current.settings.directory
                         let modeChanged = next.mode <> current.settings.mode
 
-                        let instructionsChanged =
-                            directoryChanged
-                            || next.tools <> current.settings.tools
-                            || modeChanged
-                            || next.instructions <> current.settings.instructions
-
                         let enteringPlan = modeChanged && next.mode = PermissionMode.Plan
 
                         if enteringPlan && (ports.isStepping id || ports.runtime.Suspended.ContainsKey id) then
@@ -195,12 +230,7 @@ type internal HostControl(ports: HostControlPorts) =
                             Error "Finish the waiting turn before changing the working directory."
                         else
                             ports.store.Bind(id, fun _ -> next)
-                            |> Result.map (fun () ->
-                                if next <> current.settings then
-                                    ports.runtime.Update(HostState.invalidateReportedInput id)
-
-                                if instructionsChanged then
-                                    ports.runtime.InstructionSnapshots.Remove id |> ignore)))))
+                            |> Result.map (fun () -> refreshBinding id current.settings next)))))
 
     member _.Answer(id: TaskId, allow: bool, ?beforeApprove: unit -> Result<unit, string>) =
         let answer =
@@ -302,7 +332,9 @@ type internal HostControl(ports: HostControlPorts) =
             id: SessionId,
             force: bool,
             ?finalizeDeletion:
-                (unit -> Result<SessionId list, DeleteSessionError>) -> Result<SessionId list, DeleteSessionError>
+                SessionId list
+                    -> (unit -> Result<SessionId list, DeleteSessionError>)
+                    -> Result<SessionId list, DeleteSessionError>
         ) : Task<Result<SessionId list, DeleteSessionError>> =
         let stopping =
             ports.runtime.Close(fun () ->
@@ -348,28 +380,38 @@ type internal HostControl(ports: HostControlPorts) =
                     if not idle then
                         return Error DeleteSessionError.Stopping
                     else
-                        let mutable deleted = []
+                        let marked = Set.ofList ids
 
-                        let remove () =
+                        let checkIdle () =
+                            match ports.store.Session id with
+                            | None -> Error DeleteSessionError.NotFound
+                            | Some current when
+                                ports.subtree current
+                                |> List.exists (fun child ->
+                                    not (marked.Contains child.id)
+                                    || ports.openOrActive child
+                                    || not (Seq.isEmpty (activeWork child.id)))
+                                ->
+                                Error DeleteSessionError.Stopping
+                            | Some _ -> Ok()
+
+                        let finalize action =
                             ports.runtime.Close(fun () ->
-                                ports.runtime.Run(fun () ->
-                                    match ports.store.Session id with
-                                    | None -> Error DeleteSessionError.NotFound
-                                    | Some current when
-                                        ports.subtree current
-                                        |> List.exists (fun child ->
-                                            ports.openOrActive child || not (Seq.isEmpty (activeWork child.id)))
-                                        ->
-                                        Error DeleteSessionError.Stopping
-                                    | Some _ ->
-                                        deleted <- ports.store.DeleteRows id
-                                        ports.clearClosed deleted
-                                        Ok deleted))
+                                ports.runtime.Run(fun () -> checkIdle () |> Result.map action))
 
-                        try
-                            return defaultArg finalizeDeletion (fun remove -> remove ()) remove
-                        finally
-                            ports.store.DeleteDirectories deleted
+                        match finalize (fun () -> ()) with
+                        | Error refusal -> return Error refusal
+                        | Ok _ ->
+                            match ports.store.DeleteDirectories ids with
+                            | Error failure -> return Error(DeleteSessionError.StorageFailure failure.Message)
+                            | Ok() ->
+                                let remove () =
+                                    finalize (fun () ->
+                                        let deleted = ports.store.DeleteRows id
+                                        ports.clearClosed deleted
+                                        deleted)
+
+                                return defaultArg finalizeDeletion (fun _ remove -> remove ()) ids remove
                 finally
                     ports.runtime.Close(fun () ->
                         for session in ids do

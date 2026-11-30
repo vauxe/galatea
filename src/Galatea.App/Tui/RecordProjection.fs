@@ -181,7 +181,8 @@ module RecordProjection =
             state = state
             call = Some key
             turn = Some(turnAfter entry.assistant.session entry.assistant.parent)
-            availability = Some(availability (entry.call.arguments_complete && (outcome |> Option.forall _.complete))) }
+            availability = Some(availability (outcome |> Option.forall _.complete)) }
+         |> ClientItem.setFieldAvailability RecordField.Arguments (availability entry.call.arguments_complete)
          |> ClientItem.toolIdentity (Some(ToolIdentity.ofName entry.call.name))
          |> ClientItem.arguments (Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments))
          |> ClientItem.summary (

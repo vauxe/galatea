@@ -50,21 +50,14 @@ module internal NoticePanel =
                     (button (PanelButton.CopyRecovered id) "Copy" (fun () -> dispatch (ClientAction.CopyRecovered id)))
 
             for KeyValue(id, pending) in state.pending do
-                if
-                    state.activeChannel.IsNone
-                    && pending.target = state.selected
-                    && ClientState.admissionUnknown id state
-                then
-                    match pending.request with
-                    | Request.Message _ ->
-                        if state.connected then
-                            yield
-                                (button (PanelButton.RetryAdmission id) "Retry message" (fun () ->
-                                    dispatch (ClientAction.RetryPending id)))
-                        else
-                            yield (text "Reconnect before sending this message again.")
-                            yield (button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
-                    | _ -> ()
+                if (ClientState.unconfirmedText state id pending).IsSome then
+                    if state.connected then
+                        yield
+                            (button (PanelButton.RetryAdmission id) "Retry message" (fun () ->
+                                dispatch (ClientAction.RetryPending id)))
+                    else
+                        yield (text "Reconnect before sending this message again.")
+                        yield (button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
 
             yield (renderMenuHint frame "Tab actions · Enter run · Esc close")
         }

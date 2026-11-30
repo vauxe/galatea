@@ -23,11 +23,14 @@ module internal ChannelRouting =
     let private mention =
         Regex(@"(?<![\p{L}\p{N}_@-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_-])")
 
-    let mentions text =
+    let mentionsThrough length text =
         mention.Matches(text: string)
+        |> Seq.filter (fun item -> item.Index + item.Length <= length)
         |> Seq.map (fun item -> item.Groups[1].Value.ToLowerInvariant())
         |> Seq.distinct
         |> Seq.toList
+
+    let mentions (text: string) = mentionsThrough text.Length text
 
     let sameHandle left right =
         String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
@@ -233,7 +236,7 @@ type internal ReplyAudience =
 [<RequireQualifiedAccess>]
 type internal TurnReply =
     | Pending
-    | Final of string
+    | Final of (string * string)
     | Posted
 
 [<RequireQualifiedAccess>]
@@ -295,7 +298,7 @@ module internal ChannelTurnState =
 
     let reply =
         function
-        | ChannelTurnState.Public(TurnReply.Final text) -> Some text
+        | ChannelTurnState.Public(TurnReply.Final reply) -> Some reply
         | _ -> None
 
     let needsReply =

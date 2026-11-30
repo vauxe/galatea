@@ -112,7 +112,7 @@ module internal TranscriptLayout =
                 first <- finish
                 columns <- 0
 
-            if toolOrReasoning then
+            if toolOrReasoning && not (entry.kind = Tool && entry.expanded) then
                 let mutable finish = 0
 
                 while finish < cells.Length && columns + cells[finish].width <= width do

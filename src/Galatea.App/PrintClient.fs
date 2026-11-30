@@ -215,6 +215,7 @@ module internal PrintClient =
 
     type RunOutput(format: PrintFormat, output: TextWriter) =
         let collected = StringBuilder()
+        let emitted = StringBuilder()
         let mutable streamed = false
         let mutable endedLine = true
         let mutable session = None
@@ -234,16 +235,33 @@ module internal PrintClient =
                 output.WriteLine(Protocol.encode notification)
                 output.Flush()
 
-        member _.Text(text: string) =
+        member private _.WriteText(text: string) =
             if text.Length > 0 then
-                match format with
-                | PrintFormat.Json -> collected.Append text |> ignore
-                | PrintFormat.Text ->
-                    output.Write text
-                    output.Flush()
-                    streamed <- true
-                    endedLine <- text.EndsWith('\n')
-                | PrintFormat.StreamJson -> ()
+                output.Write text
+                output.Flush()
+                streamed <- true
+                endedLine <- text.EndsWith('\n')
+
+        member this.Delta(text: string) =
+            if format = PrintFormat.Text then
+                this.WriteText text
+                emitted.Append text |> ignore
+
+        member this.Commit(text: string) =
+            match format with
+            | PrintFormat.Json ->
+                collected.Append text |> ignore
+                Ok()
+            | PrintFormat.Text ->
+                let prefix = emitted.ToString()
+                emitted.Clear() |> ignore
+
+                if text.StartsWith(prefix, StringComparison.Ordinal) then
+                    this.WriteText(text.Substring prefix.Length)
+                    Ok()
+                else
+                    Error "The streamed reply diverged from the committed reply."
+            | PrintFormat.StreamJson -> Ok()
 
         member _.Finish(outcome: Result<unit, string>) =
             match format with
@@ -299,10 +317,11 @@ module internal PrintClient =
                 Task.FromResult(Ok notification)
             | _ -> CliRequest.read connection cancellation
 
-    let private retainedText connection cancellation (output: RunOutput) session id (buffer: TurnBuffer) =
+    let private retainedText connection cancellation session id observe (buffer: TurnBuffer) =
         let record = RecordId.create id
+        let text = StringBuilder()
 
-        let rec read offset =
+        let rec read offset total =
             task {
                 let range =
                     { offset = offset
@@ -315,7 +334,7 @@ module internal PrintClient =
                           view = HistoryReadView.RecordText(record, RecordField.Text, range) }
                     )
 
-                match! CliRequest.exchangeTracked connection cancellation cancellation buffer.Add request with
+                match! CliRequest.exchangeTracked connection cancellation cancellation observe request with
                 | Error(CliRequest.ExchangeError.Disconnected _ as failure) -> return Error failure
                 | _ when buffer.Overflow ->
                     return
@@ -326,62 +345,65 @@ module internal PrintClient =
                 | Ok(Notification.History(_, HistoryReply.RecordText slice)) when
                     slice.record = record
                     && slice.field = RecordField.Text
-                    && slice.range_start = offset
+                    && ClientProtocol.matchesTextRange range total slice
                     ->
-                    output.Text slice.text
+                    text.Append slice.text |> ignore
 
                     if slice.complete then
-                        return Ok()
-                    elif slice.range_end > offset then
-                        return! read slice.range_end
+                        return Ok(text.ToString())
                     else
-                        return
-                            Error(
-                                CliRequest.ExchangeError.Refused "The host did not advance the committed reply cursor."
-                            )
-                | Ok _ -> return Error(CliRequest.ExchangeError.Refused "The host did not return the committed reply.")
+                        return! read slice.range_end (Some slice.total_bytes)
+                | Ok _ ->
+                    return Error(CliRequest.ExchangeError.Refused "The host returned an invalid committed reply range.")
                 | Error failure -> return Error failure
             }
 
-        read 0L
-
-    let private overrides connection cancellation session (options: PrintOptions) =
-        let control action =
-            task {
-                let! reply = CliRequest.send connection cancellation (Request.Control(CliRequest.id (), action))
-                return Result.map ignore reply
-            }
-
-        task {
-            let! bound =
-                if options.binding = BindingRequest.empty then
-                    Task.FromResult(Ok())
-                else
-                    control (ControlRequest.Bind(session, options.binding))
-
-            match bound, options.budget with
-            | Ok(), Some budget -> return! control (ControlRequest.Budget(session, budget))
-            | _ -> return bound
-        }
+        read 0L None
 
     let private awaitTurn
         (connection: IClientConnection)
-        cancellation
+        (cancellation: CancellationToken)
         (output: RunOutput)
         session
-        (receipt: string)
+        receipt
         (buffer: TurnBuffer)
+        setCancel
         =
         task {
             let mutable attached = false
-            let mutable streamedStep = false
+            let mutable stepDelta = false
             let mutable failure = None
             let mutable settled = false
-            let mutable needsCancel = true
-            let mutable retained = None
 
-            let observe notification =
-                if belongs session notification && not settled then
+            let commit text =
+                stepDelta <- false
+
+                match output.Commit text with
+                | Ok() -> ()
+                | Error reason ->
+                    failure <- Some reason
+                    settled <- true
+
+            let recordPending notification =
+                match notification with
+                | Notification.Session snapshot when
+                    snapshot.session = session
+                    && (snapshot.state = SessionRunState.Idle || snapshot.state = SessionRunState.Closed)
+                    ->
+                    setCancel false
+                | _ -> ()
+
+                buffer.Add notification
+
+            while not settled do
+                cancellation.ThrowIfCancellationRequested()
+
+                match! buffer.Read(connection, cancellation) with
+                | Error reason ->
+                    failure <- Some reason
+                    settled <- true
+                    setCancel false
+                | Ok notification when belongs session notification ->
                     match notification with
                     | Notification.Session snapshot ->
                         output.Tokens snapshot.tokens_charged
@@ -393,87 +415,80 @@ module internal PrintClient =
                         then
                             output.Notification notification
 
-                        match snapshot.state, snapshot.question with
-                        | SessionRunState.Waiting, question ->
-                            needsCancel <- attached
-
+                        match snapshot.state with
+                        | SessionRunState.Waiting when attached ->
                             failure <-
                                 Some(
                                     "The headless turn needs an interactive answer. "
-                                    + (question |> Option.map _.text |> Option.defaultValue "")
+                                    + (snapshot.question |> Option.map _.text |> Option.defaultValue "")
                                     + "\nUse an interactive Session to answer questions, or use --permission-mode auto, bypass, or allow rules for permission prompts."
                                 )
 
                             settled <- true
-                        | SessionRunState.Idle, _ when attached ->
+                        | SessionRunState.Idle when attached ->
+                            if stepDelta && output.ReadsText then
+                                failure <- Some "The Session settled after streaming without a committed reply."
+
                             settled <- true
-                            needsCancel <- false
-                        | SessionRunState.Closed, _ ->
+                            setCancel false
+                        | SessionRunState.Closed ->
                             failure <- Some "The Session closed during the headless turn."
                             settled <- true
-                            needsCancel <- false
+                            setCancel false
                         | _ -> ()
-                    | Notification.Message message when message.id = receipt && not message.queued ->
+                    | Notification.Message { id = id
+                                             body = MessageContent.Input(_, _, false) } when
+                        id = receipt && not attached
+                        ->
                         attached <- true
+                        setCancel true
                         output.Notification notification
                     | _ when attached ->
                         output.Notification notification
 
                         match notification with
-                        | Notification.Delta(_, _, false, text) when text.Length > 0 ->
-                            streamedStep <- true
-                            output.Text text
+                        | Notification.Delta(_, _, reasoning, text) when text.Length > 0 ->
+                            stepDelta <- true
+
+                            if not reasoning then
+                                output.Delta text
                         | Notification.Message { id = id
                                                  body = MessageContent.Assistant(content, _, _) } ->
-                            if not streamedStep && output.ReadsText then
-                                if content.complete then
-                                    for part in content.parts do
-                                        match part with
-                                        | HistoryPart.Text text
-                                        | HistoryPart.Saved(_, text, _) -> output.Text text
-                                        | HistoryPart.Image _ -> ()
-                                else
-                                    retained <- Some id
+                            stepDelta <- false
 
-                            streamedStep <- false
-                        | Notification.Message { body = MessageContent.Notice notice } -> failure <- Some notice.text
+                            if output.ReadsText then
+                                if content.complete then
+                                    content.parts
+                                    |> List.choose (function
+                                        | HistoryPart.Text text
+                                        | HistoryPart.Saved(_, text, _) -> Some text
+                                        | HistoryPart.Image _ -> None)
+                                    |> String.concat ""
+                                    |> commit
+                                else
+                                    match! retainedText connection cancellation session id recordPending buffer with
+                                    | Ok text -> commit text
+                                    | Error reason ->
+                                        failure <- Some reason.text
+                                        settled <- true
+
+                                        match reason with
+                                        | CliRequest.ExchangeError.Disconnected _ -> setCancel false
+                                        | _ -> ()
+                        | Notification.Message { body = MessageContent.Notice notice } ->
+                            stepDelta <- false
+                            failure <- Some notice.text
                         | _ -> ()
                     | _ -> ()
-
-            while not settled do
-                (cancellation: CancellationToken).ThrowIfCancellationRequested()
-
-                match! buffer.Read(connection, cancellation) with
-                | Ok notification ->
-                    observe notification
-
-                    match retained with
-                    | None -> ()
-                    | Some id ->
-                        retained <- None
-
-                        match! retainedText connection cancellation output session id buffer with
-                        | Ok() -> ()
-                        | Error reason ->
-                            failure <- Some reason.text
-                            settled <- true
-
-                            match reason with
-                            | CliRequest.ExchangeError.Disconnected _ -> needsCancel <- false
-                            | _ -> ()
-                | Error reason ->
-                    failure <- Some reason
-                    settled <- true
-                    needsCancel <- false
+                | Ok _ -> ()
 
             return
-                (match failure with
-                 | Some reason -> Error reason
-                 | None -> Ok()),
-                needsCancel
+                match failure with
+                | Some reason -> Error reason
+                | None -> Ok()
         }
 
-    let private turn (connection: IClientConnection) (output: RunOutput) cancellation session target text =
+    let private turn (connection: IClientConnection) (output: RunOutput) cancellation session target text overrides =
         task {
             let message =
                 Request.Message
@@ -481,7 +496,9 @@ module internal PrintClient =
                       target = target
                       text = text
                       attachments = []
-                      context_only = false }
+                      context_only = false
+                      require_idle = Some true
+                      idle_overrides = overrides }
 
             let buffered = TurnBuffer(session)
 
@@ -491,10 +508,10 @@ module internal PrintClient =
                     output.Notification notification
                 | _ -> buffered.Add notification
 
-            let! outcome, needsCancel =
-                task {
-                    let mutable accepted = false
+            let mutable armed = false
 
+            let! outcome =
+                task {
                     try
                         use admission = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
@@ -503,11 +520,12 @@ module internal PrintClient =
 
                         match! CliRequest.exchangeTracked connection receive.Token admission.Token buffer message with
                         | Ok(Notification.Accepted(_, _, receipt, _) as reply) when not buffered.Overflow ->
-                            accepted <- true
                             output.Notification reply
-                            return! awaitTurn connection cancellation output session receipt buffered
-                        | Ok _ ->
-                            return Error "The turn produced too much output before the host acknowledged it.", true
+
+                            return!
+                                awaitTurn connection cancellation output session receipt buffered (fun active ->
+                                    armed <- active)
+                        | Ok _ -> return Error "The turn produced too much output before the host acknowledged it."
                         | Error CliRequest.ExchangeError.Interrupted ->
                             let reason =
                                 if cancellation.IsCancellationRequested then
@@ -515,14 +533,16 @@ module internal PrintClient =
                                 else
                                     "The host did not acknowledge the turn."
 
-                            return Error reason, true
-                        | Error failure -> return Error failure.text, false
+                            return Error reason
+                        | Error failure -> return Error failure.text
                     with
-                    | :? OperationCanceledException -> return Error "The headless turn was interrupted.", accepted
-                    | :? IOException as failure -> return Error failure.Message, false
+                    | :? OperationCanceledException -> return Error "The headless turn was interrupted."
+                    | :? IOException as failure ->
+                        armed <- false
+                        return Error failure.Message
                 }
 
-            match outcome, needsCancel with
+            match outcome, armed with
             | Error reason, true ->
                 use cleanup = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                 let cancel = Request.Control(CliRequest.id (), ControlRequest.Cancel session)
@@ -572,30 +592,34 @@ module internal PrintClient =
                     output.Target(session, selector)
                     current |> Option.iter (fun snapshot -> output.Tokens snapshot.tokens_charged)
 
-                    let! configured =
+                    cancellation.ThrowIfCancellationRequested()
+
+                    let target, overrides =
                         match current with
-                        | None -> Task.FromResult(Ok())
-                        | Some _ -> overrides connection cancellation session options
+                        | Some _ ->
+                            let binding = Some options.binding |> Option.filter ((<>) BindingRequest.empty)
 
-                    match configured with
-                    | Error reason -> return Error reason
-                    | Ok() ->
-                        cancellation.ThrowIfCancellationRequested()
+                            let overrides =
+                                if binding.IsSome || options.budget.IsSome then
+                                    Some
+                                        { binding = binding
+                                          max_budget = options.budget }
+                                else
+                                    None
 
-                        let target =
-                            match current with
-                            | Some _ -> MessageTarget.Session session
-                            | None ->
-                                MessageTarget.Selector(
-                                    selector,
-                                    { SessionSetup.empty with
-                                        workdir = Some options.workdir
-                                        provider = options.binding.provider
-                                        model = options.binding.model
-                                        reasoning_effort = Option.flatten options.binding.reasoning_effort
-                                        permission_mode = options.binding.permission_mode
-                                        max_budget = options.budget }
-                                )
+                            MessageTarget.Session session, overrides
+                        | None ->
+                            MessageTarget.Selector(
+                                selector,
+                                { SessionSetup.empty with
+                                    workdir = Some options.workdir
+                                    provider = options.binding.provider
+                                    model = options.binding.model
+                                    reasoning_effort = Option.flatten options.binding.reasoning_effort
+                                    permission_mode = options.binding.permission_mode
+                                    max_budget = options.budget }
+                            ),
+                            None
 
-                        return! turn connection output cancellation session target text
+                    return! turn connection output cancellation session target text overrides
         }

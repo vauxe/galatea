@@ -33,6 +33,16 @@ module ClientTransition =
 
         let changed, effects = ClientActions.finish state changed effects
 
+        let changed =
+            if
+                changed.panel.IsSome
+                || changed.interaction.omniPalette.IsSome
+                || composerKey changed <> composerKey state
+            then
+                cancelPromptSearch changed
+            else
+                changed
+
         let changed, effects =
             match changed.panel with
             | Some panel when
@@ -179,37 +189,66 @@ module ClientTransition =
             |> Option.bind (choice (Some action))
             |> Option.map acceptSlash
             |> Option.defaultValue (state, [])
+        | ClientEvent.Act(ClientAction.Escape | ClientAction.ComposerDismiss | ClientAction.HandleInterrupt) when
+            state.interaction.historySearch.IsSome
+            ->
+            finish (fun state -> cancelPromptSearch state, [])
+        | ClientEvent.Act ClientAction.SearchPromptHistory ->
+            match state.interaction.historySearch with
+            | Some _ -> act (ClientAction.MovePromptSearch -1) state
+            | None when state.panel.IsNone && state.activeChannel.IsNone ->
+                finish (fun state ->
+                    let key = composerKey state
+                    let original = composerEditor state
+                    let next = updateEditor key (fun _ -> TextEditor()) state
+                    let selected = inputHistory (shellMode state) state |> Array.tryHead
+
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                historySearch =
+                                    Some
+                                        { key = key
+                                          original = original
+                                          selected = selected } } },
+                    [])
+            | None -> state, []
+        | ClientEvent.Act(ClientAction.MovePromptSearch delta) ->
+            finish (fun state ->
+                let prompts = promptHistory state
+                let index = max 0 (min (prompts.Length - 1) (selectedPrompt state prompts + delta))
+
+                { state with
+                    interaction =
+                        { state.interaction with
+                            historySearch =
+                                state.interaction.historySearch
+                                |> Option.map (fun search ->
+                                    { search with
+                                        selected = Array.tryItem index prompts }) } },
+                [])
+        | ClientEvent.Act ClientAction.ComposerEnter when state.interaction.historySearch.IsSome ->
+            act (ClientAction.UsePromptHistory None) state
         | ClientEvent.Act(ClientAction.UsePromptHistory target) ->
-            match state.panel with
-            | Some({ state = PanelState.PromptHistory } as panel) ->
-                let prompts = promptHistory panel state
+            match state.interaction.historySearch with
+            | Some search ->
+                let prompts = promptHistory state
 
                 let chosen =
                     match target with
                     | Some prompt -> prompts |> Array.tryFind ((=) prompt)
-                    | None -> prompts |> Array.tryItem (selectedPrompt panel prompts)
+                    | None -> prompts |> Array.tryItem (selectedPrompt state prompts)
 
                 match chosen with
                 | Some prompt ->
-                    let editor = (composerEditor state).Replace prompt
+                    let restored = cancelPromptSearch state
 
-                    let start =
-                        if prompt.StartsWith("/", StringComparison.Ordinal) then
-                            finish (dismissSlash prompt)
-                        else
-                            state, []
+                    let next, effects =
+                        act (ClientAction.SetEditor(search.key, search.original.Replace prompt)) restored
 
-                    let returned = start |> thenAct ClientAction.ClosePanel
-
-                    let returned =
-                        if referenceOpen (fst returned) then
-                            returned |> thenAct ClientAction.ClosePanel
-                        else
-                            returned
-
-                    returned |> thenAct (ClientAction.SetEditor(composerKey state, editor))
+                    dismissSlash prompt next |> fst, effects
                 | None -> state, []
-            | _ -> state, []
+            | None -> state, []
         | ClientEvent.Act ClientAction.ComposerEnter when state.panel.IsSome && not (referenceOpen state) -> state, []
         | ClientEvent.Act ClientAction.ComposerEnter when CommandSuggestions.setupEnterEligible state ->
             act (ClientAction.OpenPanel PanelKind.QuickSetup) state
@@ -355,9 +394,13 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.ComposerBackspace ->
             let editor = composerEditor state
 
-            if shellMode state && editor.Length = 0 then
+            if shellMode state && editor.Length = 0 && state.interaction.historySearch.IsNone then
                 act (ClientAction.SetShellMode false) state
-            elif editor.Length = 0 && state.activeChannel.IsNone then
+            elif
+                editor.Length = 0
+                && state.activeChannel.IsNone
+                && state.interaction.historySearch.IsNone
+            then
                 match (conversation state).attachments |> List.tryLast with
                 | Some image -> act (ClientAction.RemoveAttachment image.id) state
                 | None -> state, []
@@ -368,6 +411,7 @@ module ClientTransition =
 
             if
                 editor.Length = 0
+                && state.interaction.historySearch.IsNone
                 && state.panel.IsNone
                 && (state.activeChannel.IsSome
                     || shellMode state
@@ -401,8 +445,17 @@ module ClientTransition =
                         (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(slot, candidates[next])))
                         state
                 | _ -> state, []
-            | None when canBrowseInput (-delta) state -> finish (actBrowseInput (-delta))
-            | None -> setComposer (EditorLayout.moveVertical textColumns true delta false (composerEditor state))
+            | None when state.interaction.historySearch.IsSome -> act (ClientAction.MovePromptSearch delta) state
+            | None ->
+                let editor = composerEditor state
+                let rows = EditorLayout.rows editor.Text textColumns true
+                let row = EditorLayout.rowOf rows editor.Cursor
+                let atTopRow, atBottomRow = row = 0, row = rows.Length - 1
+
+                if (inputNavigation (-delta) atTopRow atBottomRow state).IsSome then
+                    finish (actBrowseInput (-delta) atTopRow atBottomRow)
+                else
+                    setComposer (EditorLayout.moveVertical textColumns true delta false editor)
         | ClientEvent.Act(ClientAction.TypeComposerText part) ->
             if referenceOpen state then
                 setComposer ((composerEditor state).Insert part)

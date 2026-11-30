@@ -16,6 +16,8 @@ let private message target extra : Request =
           target = target
           text = "hello"
           attachments = [ "a.txt" ]
+          require_idle = None
+          idle_overrides = None
           context_only = false }
         |> extra
     )
@@ -82,6 +84,18 @@ let private requests: (string * Request) list =
           id
       "message selector bare", message (MessageTarget.Selector("main", SessionSetup.empty)) id
       "message session", message (MessageTarget.Session "s") id
+      "idle message with overrides",
+      message (MessageTarget.Session "s") (fun message ->
+          { message with
+              require_idle = Some true
+              idle_overrides =
+                  Some
+                      { binding =
+                          Some
+                              { BindingRequest.empty with
+                                  model = Some "new-model"
+                                  reasoning_effort = Some(Some "low") }
+                        max_budget = Some 70L } })
       "context-only message", message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
       "control cancel", Request.Control("c", ControlRequest.Cancel "s")
       "btw", Request.Btw("b", "s", "why this path?")
@@ -315,6 +329,22 @@ let tests =
 
               Expect.isError (decode ",\"reasoning_effort\":3") "other types are refused"
 
+              let idle =
+                  message (MessageTarget.Session "s") (fun message ->
+                      { message with
+                          require_idle = Some true
+                          idle_overrides =
+                              Some
+                                  { binding =
+                                      Some
+                                          { BindingRequest.empty with
+                                              reasoning_effort = Some None }
+                                    max_budget = None } })
+
+              let encoded = ClientProtocol.encode idle
+              Expect.stringContains encoded "\"reasoning_effort\":null" "idle binding can explicitly clear the effort"
+              Expect.equal (Protocol.decode 4096 encoded) (Ok idle) "an explicit clear survives round-trip"
+
           testCase "wire framing counts actual UTF-8 bytes at the limit"
           <| fun () ->
               let raw = """{"kind":"message","id":"m","session":"main","text":"界🐱"}"""
@@ -351,6 +381,21 @@ let tests =
 
               refuses None "$.id is repeated" """{"kind":"quit_agent","id":"x","id":"y"}"""
               refuses None "$ must be an object" "[1]"
+
+          testCase "message idle overrides require an idle flag and a positive budget"
+          <| fun () ->
+              for field in [ ""; """"require_idle":false,""" ] do
+                  refuses
+                      (Some "m")
+                      "$.idle_overrides requires $.require_idle to be true."
+                      ("""{"kind":"message","id":"m","session_id":"s","text":"x","""
+                       + field
+                       + """"idle_overrides":{"max_budget":70}}""")
+
+              refuses
+                  (Some "m")
+                  "$.idle_overrides.max_budget must be positive."
+                  """{"kind":"message","id":"m","session_id":"s","text":"x","require_idle":true,"idle_overrides":{"max_budget":0}}"""
 
           testCase "semantic rules keep their path messages"
           <| fun () ->

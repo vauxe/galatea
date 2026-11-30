@@ -1,4 +1,4 @@
-module Galatea.App.MilestoneTwoTests
+module Galatea.App.ClientQuickSetupTests
 
 open System
 open System.Collections.Generic
@@ -10,131 +10,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
-
-let private update event state = ClientTransition.update 0L event state
-let private act action state = update (ClientEvent.Act action) state
-let private apply action state = act action state |> fst
-
-let private initial () =
-    { ClientState.create "/project" "draft" with
-        conversationDefaults = Some SettingsFixtures.unconfigured }
-
-let private openSetupWith settings state =
-    let state, effects = state |> act (ClientAction.OpenPanel PanelKind.QuickSetup)
-
-    let id =
-        effects
-        |> List.pick (function
-            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
-            | _ -> None)
-
-    update (ClientEvent.Received(Notification.Settings(id, settings))) state |> fst
-
-let private openSetup () =
-    openSetupWith SettingsFixtures.unconfigured (initial ())
-
-let private savedSetup =
-    { SettingsFixtures.defaults with
-        config =
-            (Config.parse
-                """{"providers":{"anthropic":{"kind":"anthropic","key_env":"CUSTOM_KEY"}},"model":{"provider":"anthropic","model":"claude-sonnet-4-6"}}"""
-             |> ok)
-                .document
-        saved =
-            Some
-                { SettingsFixtures.defaults.saved.Value with
-                    provider = "anthropic"
-                    kind = ProviderKind.Anthropic
-                    model = "claude-sonnet-4-6"
-                    key_env = Some "CUSTOM_KEY" }
-        provider_readiness =
-            Map.ofList
-                [ "anthropic",
-                  { credential_present = false
-                    status = "! CUSTOM_KEY not set · authentication not checked" } ] }
-
-let private saveSetup state =
-    let pending, effects = act ClientAction.SaveQuickSetup state
-
-    let id =
-        effects
-        |> List.pick (function
-            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
-            | _ -> None)
-
-    update (ClientEvent.Received(Notification.Settings(id, savedSetup))) pending
-
-let private palette = TerminalTheme.createForBackground None
-
-let private frame width height dispatch state =
-    let bounds =
-        { X = 0
-          Y = 0
-          Width = width
-          Height = height }
-
-    let element =
-        TerminalClientView.render
-            { columns = width
-              lines = height
-              palette = palette
-              pulse = 0
-              dispatch = dispatch
-
-
-
-              terminalLink = None
-              nextCompanionDisplay = fun display -> display.Next
-              nextCompanionCharacter = None
-              renderAvatar = None }
-            state
-
-    let arranged =
-        UiLayout.arrange state.interaction.terminal.View state.interaction.terminal.FocusedKey element bounds bounds
-
-    let buffer = CellBuffer(width, height)
-
-    UiDraw.draw
-        (TerminalTheme.theme palette)
-        (UiPrepare.update state.interaction.terminal.View arranged)
-        state.interaction.terminal.FocusedKey
-        (HashSet<Arranged>(HashIdentity.Reference))
-        ValueNone
-        Style.Default
-        buffer
-        arranged
-    |> ignore
-
-    ([ for row in 0 .. height - 1 -> buffer.RowText row ] |> String.concat "\n"), arranged
-
-let private find key tree =
-    UiLayout.tryFind (fun node -> node.Element.Key = key) tree
-    |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
-
-let private text text state =
-    apply (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text)) state
-
-let private edit field value state =
-    apply
-        (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetField(PanelField.Default field, TextEditor value)))
-        state
-
-let private configured (node: Arranged) =
-    let focus =
-        { new IFocusControl with
-            member _.FocusNext() = ()
-            member _.FocusPrevious() = ()
-            member _.FocusVertical _ = ()
-            member _.FocusHorizontal _ = ()
-            member _.Focus _ = () }
-
-    let bindings = Bindings(focus, node.Bounds)
-    node.Element.Configure |> List.iter (fun configure -> configure bindings)
-    bindings
+open Galatea.App.ClientQuickSetupTestFixture
 
 let rec private nextSettingsRequest (peer: Galatea.App.ClientConnectionFixture) token =
     task {
@@ -292,128 +168,13 @@ let private firstLaunchJourney () =
 
     }
 
+
 let tests =
     testList
-        "milestone two"
+        "quick setup"
         [ testList
               "unit"
-              [ testCase "Standard Sheets keep identical geometry across filter, loading, and covered details"
-                <| fun () ->
-                    for width, height in [ 40, 12; 80, 24; 126, 40; 160, 16 ] do
-                        let state =
-                            initial ()
-                            |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
-
-                        let geometry state =
-                            let _, tree = frame width height ignore state in (find "inspector.sheet" tree).Bounds
-
-                        let baseline = geometry state
-                        let _, tree = frame width height ignore state
-
-                        Expect.equal
-                            (find (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields) tree)
-                                .Bounds.Width
-                            (min 96 (width - 4))
-                            "body measure is bounded in the actual layout"
-
-                        Expect.equal (find "settings:heading" tree).Bounds.Y baseline.Y "one top rule"
-
-                        Expect.equal (find "settings:keybar" tree).Bounds.Y (baseline.Bottom - 1) "keybar is pinned"
-
-                        Expect.equal baseline.Height (TerminalLayout.sheetHeight height) "viewport determines height"
-
-                        let filtered =
-                            apply
-                                (ClientAction.UpdatePanel(
-                                    PanelOwner.Active,
-                                    PanelAction.SetField(PanelField.SettingsFilter, TextEditor "no matches")
-                                ))
-                                state
-
-                        Expect.equal (geometry filtered) baseline "empty filter stays anchored"
-
-                        let covered =
-                            ClientPanels.openPanel
-                                (PanelState.SettingsDetail(
-                                    SettingsDetail.Model false,
-                                    Some SettingsFixtures.unconfigured
-                                ))
-                                state
-
-                        Expect.equal (geometry covered) baseline "covered details share viewport height"
-
-                        let loading =
-                            ClientPanels.update (fun panel -> { panel with request = Some "pending" }) state
-
-                        Expect.equal (geometry loading) baseline "loading does not move chrome"
-
-                testCase "read-only Status and pre-turn Context expose focusable scroll targets without tabs or Back"
-                <| fun () ->
-                    for kind in [ PanelKind.Status; PanelKind.Context ] do
-                        let state = initial () |> apply (ClientAction.OpenPanel kind)
-                        let screen, tree = frame 80 24 ignore state
-                        let key = PanelControlKey.scroll kind PanelScroll.Content
-                        let targets = UiLayout.focusables tree ""
-
-                        Expect.isTrue
-                            (targets
-                             |> List.exists (fun target -> target.Key = key && target.Region = FocusRegion.Panel.key))
-                            "reading target owns panel focus"
-
-                        Expect.equal state.focusOrigin.key (Some key) "initial focus is a reading target"
-                        Expect.isFalse (screen.Contains "[Back]") "no header button"
-
-                        Expect.isFalse
-                            (screen.Contains "◂Status▸"
-                             || screen.Contains "◂Context▸"
-                             || screen.Contains "◂Config▸")
-                            "no tab deck"
-
-                        let bindings = configured (find key tree)
-
-                        bindings.TryFind(KeyPress.Of Key.Escape)
-                        |> Option.get
-                        |> fun action -> action ()
-
-                        let dismissed = apply ClientAction.Escape state
-                        Expect.isNone dismissed.panel "Esc dismisses independently"
-                        Expect.equal dismissed.focusOrigin.region FocusRegion.Composer "focus returns to composer"
-
-                testCase "all Compact Docks trap focus and block composer submission"
-                <| fun () ->
-                    for kind in
-                        [ PanelKind.Question
-                          PanelKind.Rewind
-                          PanelKind.ModelPicker
-                          PanelKind.Btw
-                          PanelKind.PromptHistory
-                          PanelKind.Rename
-                          PanelKind.Close
-                          PanelKind.Leave ] do
-                        Expect.equal (TerminalLayout.panelSurface kind) PanelSurface.DockedGate "compact taxonomy"
-
-                        let page =
-                            if kind = PanelKind.Btw then
-                                PanelState.Btw("question", None)
-                            else
-                                PanelState.tryCreate kind |> Option.get
-
-                        let state = initial () |> text "do not send" |> ClientPanels.openPanel page
-                        let _, effects = act ClientAction.ComposerEnter state
-                        Expect.isEmpty effects "dock guards composer Enter"
-                        let _, tree = frame 80 24 ignore state
-
-                        Expect.isTrue
-                            ((find (PanelControlKey.scroll kind PanelScroll.Content) tree).Element.Focusable)
-                            "scroll fallback is explicit"
-
-                        let rec scoped node =
-                            node.Element.FocusScope || List.exists scoped node.Children
-
-                        Expect.isTrue (scoped tree) "dock owns focus scope"
-
-                testCase "loading, offline and configured bindings never show the setup callout"
+              [ testCase "loading, offline and configured bindings never show the setup callout"
                 <| fun () ->
                     let empty = initial ()
                     Expect.isTrue (ClientState.modelUnconfigured empty) "confirmed empty config"
@@ -471,7 +232,6 @@ let tests =
                     Expect.isTrue
                         (ClientState.modelUnconfigured modelOnly)
                         "a model ID without a provider is not a binding"
-
                 testCase "the unconfigured landing returns blank clicks to the composer and skips Tab until editing"
                 <| fun () ->
                     let empty = initial ()
@@ -497,7 +257,6 @@ let tests =
 
                     for state in [ text "draft" empty; apply (ClientAction.SetShellMode true) empty ] do
                         Expect.isTrue (UiLayout.isFocusable (landing state).Element) "Tab can reach the landing"
-
                 testCase "empty Enter opens setup only for a connected empty private draft"
                 <| fun () ->
                     let empty = initial ()
@@ -581,7 +340,6 @@ let tests =
                         Expect.isFalse
                             (next.panel |> Option.exists (fun panel -> panel.name = PanelKind.QuickSetup))
                             "guard preserves other surfaces"
-
                 testCase "Quick Setup cycles through all five shared Provider presets and seeds DeepSeek"
                 <| fun () ->
                     let presets =
@@ -655,7 +413,6 @@ let tests =
                         Expect.equal provider.base_url preset.baseUrl "preset endpoint is saved"
                         Expect.equal provider.key_env preset.keyEnvironment "preset env reference is saved"
                     | None -> failtest "Expected a DeepSeek settings update."
-
                 testCase "Quick Setup keeps edited names and seeds only untouched dialect fields"
                 <| fun () ->
                     let state = openSetup () |> apply (ClientAction.StepSetupDialect 1)
@@ -684,7 +441,6 @@ let tests =
                         (QuickSetup.value edited.panel.Value ProviderPresets.deepSeek SettingField.Model)
                         ""
                         "compat has no inferred catalog"
-
                 testCase "Quick Setup suggests unused provider names on open and dialect changes"
                 <| fun () ->
                     let provider = SettingsFixtures.defaults.config.providers.Value["openai"]
@@ -714,7 +470,6 @@ let tests =
                         (QuickSetup.value switched.panel.Value ProviderPresets.openAi SettingField.Provider)
                         "openai-2"
                         "untouched suggestion follows the dialect"
-
                 testCase "Quick Setup refuses an existing provider without changing settings or sending a write"
                 <| fun () ->
                     let provider =
@@ -742,7 +497,6 @@ let tests =
                         refused.panel.Value.notice
                         (Some "Provider 'anthropic' already exists. Choose another name or edit it in /config.")
                         "actionable form error"
-
                 testCase "Quick Setup reseeds fields after cursor movement without text edits"
                 <| fun () ->
                     let actions = ResizeArray<ClientAction>()
@@ -779,7 +533,6 @@ let tests =
                             (QuickSetup.value switched.panel.Value ProviderPresets.openAi field)
                             expected
                             "untouched text reseeds"
-
                 testCase "Quick Setup applies the saved binding over an explicit draft override"
                 <| fun () ->
                     let draft =
@@ -799,7 +552,6 @@ let tests =
                     Expect.equal view.provider (Some "anthropic") "saved provider applies"
                     Expect.equal view.model (Some "claude-sonnet-4-6") "saved model replaces override"
                     Expect.isNone view.effort "old model effort is cleared"
-
                 testCase "Quick Setup binds an existing Session and surfaces a refused binding"
                 <| fun () ->
                     let session = QueryResponseFixtures.snapshot "existing"
@@ -849,7 +601,6 @@ let tests =
                          |> Map.exists (fun _ condition ->
                              condition.text = "Session binding refused" && not condition.dismissed))
                         "failure remains available in Alerts"
-
                 testCase "Quick Setup reports host presets and defers custom references until save"
                 <| fun () ->
                     let state = openSetup ()
@@ -876,7 +627,6 @@ let tests =
                         |> fst
 
                     Expect.equal chatgpt "Run galatea auth login, then restart host" "auth guidance"
-
                 testCase "Quick Setup submits one atomic versioned update and uses readiness in the save reply"
                 <| fun () ->
                     let state = openSetup () |> edit SettingField.KeyEnvironment "CUSTOM_KEY"
@@ -914,7 +664,6 @@ let tests =
                         (ClientState.conversation complete).model
                         (Some "claude-sonnet-4-6")
                         "draft uses chosen model"
-
                 testCase "empty model picker offers Quick Setup and its action opens the Standard Sheet"
                 <| fun () ->
                     let state =
@@ -940,183 +689,7 @@ let tests =
                     Expect.equal
                         (TerminalLayout.panelSurface opened.panel.Value.name)
                         PanelSurface.BottomSheet
-                        "setup is a Standard Sheet"
-
-                testCase "embedded rules without right tokens reach the edge without a trailing gap"
-                <| fun () ->
-                    for state in [ openSetup (); initial () |> apply (ClientAction.OpenPanel PanelKind.Context) ] do
-                        let screen, _ = frame 84 24 ignore state
-                        let rules = screen.Split('\n') |> Array.filter (fun row -> row.StartsWith("── "))
-                        Expect.isGreaterThan rules.Length 0 "embedded chrome is present"
-
-                        Expect.isTrue (rules[0].EndsWith("────")) "the heading rule reaches the right edge"
-
-                        Expect.isTrue
-                            (rules[rules.Length - 1].EndsWith("[Esc Close]"))
-                            "the keybar ends at its close target"
-
-                        Expect.isFalse
-                            ((ClientBottomPane.supporting 84 state).hints.Contains "Esc Back")
-                            "sheet owns dismissal"
-
-                testCase "Status keybar shows the focus-revealed scroll range in its first frame"
-                <| fun () ->
-                    let active: HostSessionStatus =
-                        { session = "active"
-                          selector = "active"
-                          parent = None
-                          title = None
-                          workdir = "/project"
-                          model = "test"
-                          state = SessionRunState.Idle
-                          stepping = false
-                          turn_steps = 0
-                          consecutive_tool_failures = 0
-                          tokens_charged = 0L
-                          budget_limit = None
-                          last_activity = 0L
-                          tasks = [] }
-
-                    let state = initial () |> apply (ClientAction.OpenPanel PanelKind.Status)
-
-                    let state =
-                        { state with
-                            hostStatus =
-                                Some
-                                    { QueryResponseFixtures.hostStatus with
-                                        sessions = [ active ] }
-                            interaction =
-                                { state.interaction with
-                                    terminal =
-                                        { state.interaction.terminal with
-                                            FocusedKey = PanelControlKey.list PanelKind.Status PanelListSlot.Main } } }
-
-                    let screen, tree = frame 40 12 ignore state
-                    let scroll = find (PanelControlKey.scroll PanelKind.Status PanelScroll.Content) tree
-                    let content = scroll.Children.Head
-                    let offset = scroll.Bounds.Y - content.Bounds.Y
-                    Expect.isGreaterThan offset 0 "focus reveals the lower active Session row"
-
-                    let expected =
-                        sprintf
-                            "%d–%d/%d"
-                            (offset + 1)
-                            (min content.Bounds.Height (offset + scroll.Bounds.Height))
-                            content.Bounds.Height
-
-                    let keybar = find "status:keybar" tree
-
-                    Expect.stringContains
-                        (screen.Split('\n')[keybar.Bounds.Y])
-                        expected
-                        "same-frame range uses arranged slice"
-
-                    Expect.isFalse (screen.Contains "1–10/18") "stale pre-reveal range is absent"
-
-                testCase "Context bar segments fill the window, distinguish six portions, and reserve output"
-                <| fun () ->
-                    let value =
-                        { QueryResponseFixtures.context with
-                            context_window = 200000L
-                            usable_window = 184000L
-                            reserved_output = 16000L
-                            estimated_input = 92000L
-                            system_instructions_tokens = 10000L
-                            builtin_tools_tokens = 20000L
-                            mcp_tools_tokens = 0L
-                            user_tokens = 30000L
-                            assistant_tokens = 10000L
-                            summary_and_notices_tokens = 0L
-                            tool_results_tokens = 22000L }
-
-                    let segments = ContextPanel.segments 100 value
-                    Expect.equal (List.sumBy snd segments) 100 "fills exactly one window"
-
-                    Expect.equal
-                        (List.map fst segments)
-                        [ '▓'; '█'; '▒'; '▥'; '░'; '╳' ]
-                        "categories have distinct glyphs"
-
-                    Expect.equal (segments |> List.last |> snd) 8 "reserved output is distinct from free usable space"
-
-                    let state =
-                        initial ()
-                        |> ClientConversations.change "draft" (fun view ->
-                            (view |> ConversationState.bind ("context-session")))
-                        |> ClientPanels.openPanel (PanelState.Context(Some value))
-
-                    let actions = ResizeArray<ClientAction>()
-                    let screen, tree = frame 110 32 actions.Add state
-                    Expect.stringContains screen "reserved output" "visual legend"
-                    let lines = screen.Split('\n')
-                    let breakdown = lines |> Array.findIndex (fun line -> line.Contains "Breakdown")
-                    let spend = lines |> Array.findIndex (fun line -> line.Contains "Session spend")
-                    Expect.isLessThan breakdown spend "spend follows breakdown vertically"
-                    Expect.stringContains screen "cache" "cache summary in title"
-
-                    let bindings =
-                        configured (find (PanelControlKey.scroll PanelKind.Context PanelScroll.Content) tree)
-
-                    for key in [ "c"; "t" ] do
-                        bindings.TryFind(KeyChord.tryParse key |> Option.get)
-                        |> Option.get
-                        |> fun action -> action ()
-
-                    let flattened =
-                        actions
-                        |> Seq.collect (function
-                            | ClientAction.PanelGesture(_, actions) -> actions
-                            | action -> [ action ])
-                        |> Seq.toList
-
-                    Expect.contains flattened (ClientAction.CompactContext None) "c compacts directly"
-                    Expect.contains flattened ClientAction.BrowseTools "t opens tools directly"
-
-                testCase "Status formats uptime and storage with human units"
-                <| fun () ->
-                    Expect.equal (StatusPanel.duration 760000L) "12m 40s" "uptime"
-                    Expect.equal (StatusPanel.storage 65536L) "64 KiB" "binary storage"
-                    Expect.equal (StatusPanel.storage 1258291L) "1.2 MiB" "readable fraction"
-
-                testCase "readiness wire fields are required and reject unknown or secret-shaped members"
-                <| fun () ->
-                    let snapshot =
-                        { SettingsFixtures.defaults with
-                            provider_readiness =
-                                Map.ofList
-                                    [ "openai",
-                                      { credential_present = true
-                                        status = "presence only" } ]
-                            preset_env_present = [ "OPENAI_API_KEY" ] }
-
-                    let encoded = Protocol.encode (Notification.Settings("ready", snapshot))
-
-                    Expect.equal
-                        (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes encoded)
-                        (Ok(Notification.Settings("ready", snapshot)))
-                        "wire round-trip"
-
-                    for field in [ "provider_readiness"; "preset_env_present" ] do
-                        let root = JsonNode.Parse encoded |> nonNull
-                        (nonNull root["items"]).AsObject().Remove field |> ignore
-
-                        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
-                        | Ok(Notification.Problem problem) ->
-                            Expect.equal problem.code ProblemCode.InvalidRequest "required metadata"
-                        | other -> failtestf "Expected strict rejection: %A" other
-
-                    let root = JsonNode.Parse encoded |> nonNull
-
-                    let items = nonNull root["items"]
-                    let providers = nonNull items["provider_readiness"]
-                    let readiness = nonNull providers["openai"]
-                    readiness.AsObject()["secret"] <- JsonValue.Create "forbidden"
-
-                    match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
-                    | Ok(Notification.Problem problem) ->
-                        Expect.equal problem.code ProblemCode.InvalidRequest "strict readiness contract"
-                    | other -> failtestf "Expected strict rejection: %A" other ]
-
+                        "setup is a Standard Sheet" ]
           testSequenced (
               testList
                   "integration"

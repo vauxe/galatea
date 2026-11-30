@@ -515,8 +515,7 @@ let private withClient enabled fail check =
 let tests =
     testList
         "avatar"
-        [ MilestoneFiveAvatarTests.tests
-          testList
+        [ testList
               "unit"
               [ testCase "multiplicative material morphs interpolate diffuse and texture RGB independently"
                 <| fun () ->

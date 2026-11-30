@@ -30,18 +30,51 @@ module HttpBody =
         with :? DecoderFallbackException as error ->
             raise (InvalidDataException("HTTP response is not valid UTF-8", error))
 
-    let readUtf8 (maxBytes: int) (content: HttpContent) (ct: CancellationToken) : Task<string> =
+    let internal withDeadline
+        (limit: (TimeSpan * TimeProvider) option)
+        (ct: CancellationToken)
+        (operation: CancellationToken -> Task<'T>)
+        =
+        task {
+            match limit with
+            | None -> return! operation ct
+            | Some(timeout, clock) ->
+                use elapsed = new CancellationTokenSource(timeout, clock)
+                use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, elapsed.Token)
+
+                try
+                    return! operation deadline.Token
+                with :? OperationCanceledException as failure when
+                    elapsed.IsCancellationRequested && not ct.IsCancellationRequested ->
+                    return raise (TimeoutException("The HTTP operation exceeded its deadline.", failure))
+        }
+
+    let private readChunk timeout ct (stream: Stream) (buffer: Memory<byte>) =
+        match timeout with
+        | None -> stream.ReadAsync(buffer, ct)
+        | Some _ -> ValueTask<int>(withDeadline timeout ct (fun token -> stream.ReadAsync(buffer, token).AsTask()))
+
+    let internal readUtf8With timeout (maxBytes: int) (content: HttpContent) (ct: CancellationToken) : Task<string> =
         task {
             validateLimit maxBytes
             checkDeclaredLength maxBytes content
-            use! stream = content.ReadAsStreamAsync ct
-            return! BoundedIO.readStreamWith (int64 maxBytes) (fun () -> tooLarge maxBytes) ct stream decode
+            use! stream = withDeadline timeout ct content.ReadAsStreamAsync
+
+            return!
+                BoundedIO.readStreamUsing
+                    (int64 maxBytes)
+                    (fun () -> tooLarge maxBytes)
+                    (readChunk timeout ct stream)
+                    decode
         }
+
+    let readUtf8 maxBytes content ct = readUtf8With None maxBytes content ct
 
     // Incremental SSE parsing is necessary because a valid stream may remain open after one event. `onData` returns
     // false once the caller has its terminal protocol message; the response stream is then disposed immediately.
     // `maxEventChars` bounds one pending line plus its event's data; `maxBytes` bounds the whole stream.
-    let readSseEvents
+    let internal readSseEventsWith
+        timeout
         (maxEventChars: int)
         (maxBytes: int)
         (content: HttpContent)
@@ -52,7 +85,7 @@ module HttpBody =
             validateLimit maxBytes
             validateLimit maxEventChars
             checkDeclaredLength maxBytes content
-            use! stream = content.ReadAsStreamAsync ct
+            use! stream = withDeadline timeout ct content.ReadAsStreamAsync
             let decoder = Utf8.decoder ()
             let bytes = Array.zeroCreate<byte> (min maxBytes 8192)
             let chars = Array.zeroCreate<char> (Utf8.maxCharCount bytes.Length)
@@ -136,7 +169,7 @@ module HttpBody =
                     raise (InvalidDataException("HTTP response is not valid UTF-8", error))
 
             while reading do
-                let! count = stream.ReadAsync(bytes.AsMemory(), ct)
+                let! count = readChunk timeout ct stream (bytes.AsMemory())
 
                 if count = 0 then
                     decodeChunk 0 true
@@ -147,6 +180,9 @@ module HttpBody =
                     total <- total + count
                     decodeChunk count false
         }
+
+    let readSseEvents maxEventChars maxBytes content onData ct =
+        readSseEventsWith None maxEventChars maxBytes content onData ct
 
     let readSse (maxBytes: int) (content: HttpContent) (onData: string -> bool) (ct: CancellationToken) : Task<unit> =
         readSseEvents maxBytes maxBytes content onData ct

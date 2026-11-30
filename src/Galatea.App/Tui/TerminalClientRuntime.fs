@@ -684,8 +684,9 @@ module internal TerminalClientRuntime =
                                         || (state.pending
                                             |> Map.exists (fun id pending ->
                                                 match pending.request with
-                                                | Request.Message _ -> not (ClientState.admissionUnknown id state)
-                                                | Request.Channel(_, ChannelRequest.Post _) -> true
+                                                | Request.Message _
+                                                | Request.Channel(_, ChannelRequest.Post _) ->
+                                                    not (ClientState.admissionUnknown id state)
                                                 | _ -> false)))
 
                                 let mutable pending = true

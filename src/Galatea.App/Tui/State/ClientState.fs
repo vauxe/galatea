@@ -36,7 +36,20 @@ module internal ClientState =
                 match state.drafts.TryFind id with
                 | Some(PromptDraft.Submitted _) -> false
                 | _ -> true
+            | Request.Channel(_, ChannelRequest.Post _) -> pending.context = RequestContext.UnconfirmedChannelPost
             | _ -> false)
+
+    let unconfirmedText (state: ClientSnapshot) id (pending: PendingRequest) =
+        match state.active, pending.request with
+        | ActiveSurface.Session target, Request.Message message when
+            pending.target = target && admissionUnknown id state
+            ->
+            Some message.text
+        | ActiveSurface.Channel active, Request.Channel(_, ChannelRequest.Post(channel, _, text)) when
+            active = channel && admissionUnknown id state
+            ->
+            Some text
+        | _ -> None
 
     let metadataFailure target (state: ClientSnapshot) =
         state.feedback.conditions.TryFind(operationOwner target ClientOperation.SessionMetadata)
@@ -447,6 +460,19 @@ module internal ClientState =
         |> Option.orElseWith (fun () -> List.tryLast items)
         |> Option.bind (fun item -> item.record |> Option.map _.value)
 
+    let rewindTarget (state: ClientSnapshot) =
+        match state.panel with
+        | Some panel when panel.name = PanelKind.Rewind && panel.owner = state.selected ->
+            let input =
+                match pendingRewind state with
+                | Some(_, draft) -> Some draft.input
+                | None -> rewindSelection panel state
+
+            ConversationItems.ordered (conversation state)
+            |> List.tryFind (fun item -> item.record.IsSome && (item.record |> Option.map _.value) = input)
+            |> Option.map _.id
+        | _ -> None
+
     let canBacktrack (state: ClientSnapshot) =
         let view = conversation state
 
@@ -851,52 +877,52 @@ module internal ClientState =
         |> List.distinct
         |> List.toArray
 
-    let promptHistoryList =
-        { panel = PanelKind.PromptHistory
-          slot = PanelListSlot.Main }
+    let promptHistory state =
+        let query = (composerEditor state).Text.Trim()
 
-    let promptHistory (panel: ClientPanel) state =
-        let query = (ClientEditors.pageText panel PanelField.PromptHistoryQuery "").Trim()
-
-        inputHistory (conversation state).shellMode state
+        inputHistory (shellMode state) state
+        |> Array.rev
         |> Array.filter (fun prompt -> prompt.Contains(query, StringComparison.OrdinalIgnoreCase))
 
-    let selectedPrompt (panel: ClientPanel) (prompts: string array) =
-        panel.listSelections.TryFind promptHistoryList
+    let selectedPrompt state (prompts: string array) =
+        state.interaction.historySearch
+        |> Option.bind _.selected
         |> Option.bind (fun saved -> prompts |> Array.tryFindIndex ((=) saved))
-        |> Option.defaultValue 0
+        |> Option.defaultValue (prompts.Length - 1)
 
-    let inputNavigation direction state =
-        let shell = (conversation state).shellMode
-        let key = (EditorKey.composer state.selected shell)
+    let cancelPromptSearch (state: ClientSnapshot) =
+        match state.interaction.historySearch with
+        | None -> state
+        | Some search ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        historySearch = None
+                        editors = state.interaction.editors.Add(search.key, search.original) } }
 
+    let inputNavigation direction atTopRow atBottomRow state =
+        let shell = shellMode state
+        let key = composerKey state
         let editor = state.interaction.editor key
 
         let navigation =
-            match state.interaction.historyPositions.TryFind key with
-            | Some(entries, index) when
-                not editor.HasSelection
-                && (if direction > 0 then
-                        editor.Cursor = 0
-                    else
-                        editor.Cursor = editor.Length)
-                && index >= 0
-                && index < entries.Length
-                && editor.Text = entries[index]
-                ->
-                Some(entries, index)
-            | _ when direction > 0 && editor.Length = 0 && not editor.HasSelection -> Some(inputHistory shell state, -1)
-            | _ -> None
+            if editor.HasSelection || state.activeChannel.IsSome then
+                None
+            elif (direction > 0 && atTopRow) || (direction < 0 && atBottomRow) then
+                match state.interaction.historyPositions.TryFind key with
+                | Some(entries, index) when index >= 0 && index < entries.Length && editor.Text = entries[index] ->
+                    Some(entries, index)
+                | _ when direction > 0 -> Some(inputHistory shell state, -1)
+                | _ -> None
+            else
+                None
 
         navigation
         |> Option.bind (fun (entries, index) ->
             if entries.Length = 0 then
                 None
             else
-                Some(key, entries, min (entries.Length - 1) (index + direction)))
-
-    let canBrowseInput direction (state: ClientSnapshot) =
-        state.activeChannel.IsNone && (inputNavigation direction state).IsSome
+                Some(key, entries, max -1 (min (entries.Length - 1) (index + direction))))
 
     let updateEditor (key: EditorKey) (change: TextEditor -> TextEditor) (state: ClientSnapshot) =
         let current = state.interaction.editor key
@@ -1393,7 +1419,15 @@ module internal ClientState =
             result, effects
 
     let closePanel (state: ClientSnapshot) =
-        let next = if state.panel.IsSome then ClientPanels.pop state else state
+        let restored =
+            state.panel
+            |> Option.fold (fun current panel -> ClientPanels.restoreRewindScroll panel current) state
+
+        let next =
+            if state.panel.IsSome then
+                ClientPanels.pop restored
+            else
+                restored
 
         let next, effects =
             match next.panel with

@@ -1087,6 +1087,57 @@
       ],
       "additionalProperties": false
     },
+    "IdleOverrides": {
+      "type": "object",
+      "properties": {
+        "binding": {
+          "$ref": "#/$defs/BindingRequest"
+        },
+        "max_budget": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "BindingRequest": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workdir": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ask",
+            "plan",
+            "bypass"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
     "RequestWire.Submit": {
       "type": "object",
       "properties": {
@@ -1107,6 +1158,12 @@
         },
         "context_only": {
           "type": "boolean"
+        },
+        "require_idle": {
+          "type": "boolean"
+        },
+        "idle_overrides": {
+          "$ref": "#/$defs/IdleOverrides"
         },
         "session": {
           "type": "string"
@@ -1164,7 +1221,22 @@
         "id",
         "text"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "idle_overrides"
+        ]
+      },
+      "then": {
+        "properties": {
+          "require_idle": {
+            "const": true
+          }
+        },
+        "required": [
+          "require_idle"
+        ]
+      }
     },
     "RequestWire.Subscribe": {
       "type": "object",

@@ -113,6 +113,7 @@ let tests =
                               OnChange = ignore
                               Prompt = "> "
                               PromptStyle = Style.Default
+                              ShowPlaceholderWhenFocused = false
                               Placeholder = ""
                               Wrap = true
                               Multiline = true

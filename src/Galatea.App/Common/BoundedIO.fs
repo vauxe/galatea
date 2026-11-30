@@ -52,22 +52,22 @@ module internal BoundedIO =
             return exceeded
         }
 
-    let readStreamWith maximum overflow (cancellation: CancellationToken) (stream: Stream) finish =
+    let readStreamUsing maximum overflow read finish =
         task {
             use output = new MemoryStream()
 
             let! exceeded =
-                readChunks
-                    maximum
-                    (Array.zeroCreate<byte> 8192)
-                    (fun buffer -> stream.ReadAsync(buffer, cancellation))
-                    (fun buffer count -> output.Write(buffer, 0, count))
+                readChunks maximum (Array.zeroCreate<byte> 8192) read (fun buffer count ->
+                    output.Write(buffer, 0, count))
 
             if exceeded then
                 raise (overflow ())
 
             return finish output
         }
+
+    let readStreamWith maximum overflow cancellation (stream: Stream) finish =
+        readStreamUsing maximum overflow (fun (buffer: Memory<byte>) -> stream.ReadAsync(buffer, cancellation)) finish
 
     let readStream maximum overflow cancellation stream =
         readStreamWith maximum overflow cancellation stream _.ToArray()

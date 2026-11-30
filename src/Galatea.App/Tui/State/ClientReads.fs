@@ -133,7 +133,10 @@ module internal ClientReads =
                 value.fullText.TryFind sourceField
                 |> Option.orElseWith (fun () ->
                     if
-                        ClientItem.needsTextRead value
+                        (match ClientItem.fieldAvailability sourceField value with
+                         | Some ContentAvailability.Chunked
+                         | Some ContentAvailability.ReadFailed -> true
+                         | _ -> false)
                         || (sourceField = ClientItem.textField value
                             && (value.parts
                                 |> List.exists (function
@@ -143,6 +146,8 @@ module internal ClientReads =
                         None
                     elif sourceField = ClientItem.textField value then
                         Some value.text
+                    elif sourceField = RecordField.Diff then
+                        value.diff |> Option.map _.text
                     elif sourceField = RecordField.Arguments then
                         value.arguments
                     else
@@ -201,9 +206,7 @@ module internal ClientReads =
         then
             change
                 pending.target
-                (mapItem read.source.entry (fun item ->
-                    { item with
-                        availability = Some ContentAvailability.ReadFailed }))
+                (mapItem read.source.entry (ClientItem.setFieldAvailability read.field ContentAvailability.ReadFailed))
                 state
         else
             state
@@ -265,26 +268,43 @@ module internal ClientReads =
                         |> Map.toSeq
                         |> Seq.choose (fun (_, pending) ->
                             if pending.target = target then
-                                pending.recordRead |> Option.map _.source
+                                pending.recordRead |> Option.map (fun read -> read.source, read.field)
                             else
                                 None)
                         |> Set.ofSeq
 
                     items
-                    |> Seq.choose (fun item ->
+                    |> Seq.collect (fun item ->
                         if
-                            ClientItem.hasConversationBody item
-                            && item.availability = Some ContentAvailability.Chunked
+                            item.kind = ItemKind.Tool
+                            && state.conversations[target].expanded.Contains item.id
                         then
-                            match item.retained, ClientItem.missingBodyField item with
-                            | Some source, Some field when not (loading.Contains source) ->
-                                Some
-                                    { source = source
-                                      field = field
-                                      offset = 0L }
-                            | _ -> None
+                            ClientItem.missingToolFields item
+                            |> Seq.choose (fun field ->
+                                match item.retained with
+                                | Some source when
+                                    not (loading.Contains(source, field))
+                                    && ClientItem.fieldAvailability field item = Some ContentAvailability.Chunked
+                                    ->
+                                    Some
+                                        { source = source
+                                          field = field
+                                          offset = 0L }
+                                | _ -> None)
                         else
-                            None)
+                            seq {
+                                if
+                                    ClientItem.hasConversationBody item
+                                    && item.availability = Some ContentAvailability.Chunked
+                                then
+                                    match item.retained, ClientItem.missingBodyField item with
+                                    | Some source, Some field when not (loading.Contains(source, field)) ->
+                                        yield
+                                            { source = source
+                                              field = field
+                                              offset = 0L }
+                                    | _ -> ()
+                            })
                     |> Seq.truncate (capacity - active)
                     |> Seq.fold
                         (fun (next, effects) read ->

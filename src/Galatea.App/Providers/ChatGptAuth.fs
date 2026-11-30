@@ -10,7 +10,9 @@ open ChatGptOAuth
 
 module internal ChatGptAuth =
     type Source =
-        { authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>> }
+        { clientId: string
+          subject: string
+          authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>> }
 
     type RefreshResult =
         | Refreshed of Tokens
@@ -165,6 +167,11 @@ module internal ChatGptAuth =
 
     let createSourceWith refreshFn path =
         ChatGptCredentials.tryRead path
-        |> Result.map (Option.map (fun pinned -> { authorize = authorize refreshFn path pinned }))
+        |> Result.map (
+            Option.map (fun pinned ->
+                { clientId = pinned.clientId
+                  subject = pinned.subject
+                  authorize = authorize refreshFn path pinned })
+        )
 
     let createSource path = createSourceWith refresh path

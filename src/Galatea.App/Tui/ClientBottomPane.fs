@@ -31,6 +31,14 @@ type ComposerFooter =
 module ClientBottomPane =
     let private singleLine = ClientChrome.singleLine
 
+    let private permissionLabel (state: ClientSnapshot) =
+        if state.activeChannel.IsNone && not (ClientState.shellMode state) then
+            ClientChrome.permissionLabel state
+        else
+            match ClientState.permissionMode None state with
+            | SessionPermissionMode.Bypass -> "bypass permissions"
+            | mode -> mode.key
+
     let private fitHints columns parts =
         (([], 0), parts)
         ||> List.fold (fun (fitted, used) part ->
@@ -119,8 +127,7 @@ module ClientBottomPane =
                     "Cannot send: " + singleLine reason, FooterTone.Attention, Some FooterAction.Status, false
                 | None ->
                     let context =
-                        [ ClientChrome.permissionLabel state
-                          ClientChrome.workspaceLabel columns state ]
+                        [ permissionLabel state; ClientChrome.workspaceLabel columns state ]
                         |> List.filter ((<>) "")
                         |> String.concat " · "
 
@@ -204,6 +211,14 @@ module ClientBottomPane =
     let private datumSegments (palette: TerminalPalette) columns stageAvailable (snapshot: ClientSnapshot) =
         let footer = supporting columns snapshot
 
+        let privateChat =
+            snapshot.activeChannel.IsNone && not (ClientState.shellMode snapshot)
+
+        let modeLabel, modeColor =
+            ClientChrome.permissionStyle palette (ClientState.permissionMode None snapshot)
+
+        let modeReserve = if privateChat then TextWidth.measure modeLabel + 3 else 0
+
         let left, color =
             match footer.noticeTone with
             | FooterTone.Quiet
@@ -214,13 +229,13 @@ module ClientBottomPane =
         let hints =
             if
                 footer.noticeTone <> FooterTone.Quiet
-                && TextWidth.measure (left + footer.hints) + 10 > columns
+                && TextWidth.measure (left + footer.hints) + 10 + modeReserve > columns
             then
                 []
             else
                 footer.hintParts
                 |> List.filter (fun hint -> stageAvailable || hint <> "Alt+V Hide UI")
-                |> fitHints (columns - 7)
+                |> fitHints (columns - 7 - modeReserve)
 
         let rightWidth =
             if hints.IsEmpty then
@@ -240,7 +255,9 @@ module ClientBottomPane =
 
         let context =
             if footer.workspace then
-                let mode = ClientChrome.abbreviate leftWidth (ClientChrome.permissionLabel snapshot)
+                let mode =
+                    ClientChrome.abbreviate leftWidth (if privateChat then modeLabel else permissionLabel snapshot)
+
                 let folder, branch = ClientChrome.workspaceParts columns snapshot
 
                 let folder =
@@ -257,7 +274,7 @@ module ClientBottomPane =
                           else
                               None
 
-                      yield segment color mode action
+                      yield segment (if privateChat then modeColor else color) mode action
                   if folder <> "" then
                       yield muted " · "
                       let browse = ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir)
@@ -278,6 +295,17 @@ module ClientBottomPane =
 
                           if width > 0 then
                               yield muted (" · " + ClientChrome.abbreviate width branch) ]
+            else if privateChat then
+                let mode = ClientChrome.abbreviate leftWidth modeLabel
+
+                let notice =
+                    ClientChrome.abbreviate (max 0 (leftWidth - TextWidth.measure mode - 3)) left
+
+                [ if mode <> "" then
+                      yield segment modeColor mode None
+                  if notice <> "" then
+                      yield muted " · "
+                      yield segment color notice None ]
             else
                 let left = ClientChrome.abbreviate leftWidth left
                 if left = "" then [] else [ segment color left None ]

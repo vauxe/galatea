@@ -370,7 +370,7 @@ type internal AgentService
                 | Event.MessageAppended stored ->
                     match stored.message.body with
                     | MessageBody.Input(Source.Harness "hook:stop", _) -> None
-                    | MessageBody.Input _ ->
+                    | MessageBody.Input _ when not stored.queued ->
                         Some(ChannelMemberEvent.Input(BackendProjection.messageText stored.message.id))
                     | MessageBody.Assistant turn ->
                         let text =
@@ -379,7 +379,7 @@ type internal AgentService
                             else
                                 None
 
-                        Some(ChannelMemberEvent.Assistant text)
+                        Some(ChannelMemberEvent.Assistant(BackendProjection.messageText stored.message.id, text))
                     | MessageBody.Notice _ -> Some ChannelMemberEvent.Notice
                     | _ -> None
                 | Event.Delta(_, _, false, text) -> Some(ChannelMemberEvent.Delta text)
@@ -422,7 +422,8 @@ type internal AgentService
     member _.ReadChannel(session, target, after, seqs, limit) =
         router.Read(BackendProjection.sessionText session, target, after, seqs, limit)
 
-    member _.ChannelRequest(request, prepareMember) = router.Request(request, prepareMember)
+    member _.ChannelRequest(id, request, prepareMember) =
+        router.Request(id, request, prepareMember)
 
     member _.ChannelWorkReady = router.HasReadyWork
 
@@ -614,17 +615,16 @@ type internal AgentService
         )
 
     member this.DeleteSession(target, force) =
-        let finalize remove =
+        let finalize ids remove =
             let finish () =
+                lock gate (fun () ->
+                    for id in ids do
+                        router.RemoveSession(BackendProjection.sessionText id, true))
+
                 remove ()
-                |> Result.map (fun ids ->
-                    lock gate (fun () ->
-                        publishPresentation ([], Presentation.removeSessions ids presentation)
-
-                        ids
-                        |> List.iter (fun id -> router.RemoveSession(BackendProjection.sessionText id, true)))
-
-                    ids)
+                |> Result.map (fun deleted ->
+                    lock gate (fun () -> publishPresentation ([], Presentation.removeSessions deleted presentation))
+                    deleted)
 
             this.ChangeSession(finish, exclusive = true)
 
@@ -673,9 +673,17 @@ type internal AgentService
     member _.ContextBreakdown(id) =
         agent.ContextBreakdown id |> ofOption "Session is unavailable."
 
-    member _.SendInput(id, parts, client, contextOnly) =
+    member _.SendInput(id, parts, client, contextOnly, requireIdle, binding, budget) =
         lock gate (fun () ->
-            if contextOnly then
+            if requireIdle then
+                let source =
+                    if contextOnly then
+                        Source.Harness "user-shell"
+                    else
+                        Source.User
+
+                agent.SendWhenIdle(id, source, parts, client, binding, budget)
+            elif contextOnly then
                 agent.SendContext(id, Source.Harness "user-shell", parts, client)
             else
                 agent.Send(id, parts, client))
@@ -826,8 +834,10 @@ type internal AgentService
         create, publish
 
     member _.DiscardNewRootSession id =
-        agent.DiscardNewSession id
-        channels.RemoveSession(BackendProjection.sessionText id, true) |> ignore
+        try
+            agent.DiscardNewSession id
+        finally
+            channels.RemoveSession(BackendProjection.sessionText id, true) |> ignore
 
     /// Resolves a stored ID or derives the ID of a root selector, even before creation.
     member _.SubscriptionTarget(text: string) =

@@ -479,6 +479,342 @@ let private printAdmissionTests =
                     "no Cancel was sent"
         }
 
+let private printOptions (format: PrintFormat) =
+    match CliArgs.parse (Directory.GetCurrentDirectory()) [| "-p"; "prompt" |] with
+    | Ok(CliInvocation.Print options) -> { options with format = format }
+    | _ -> failtest "expected print options"
+
+let private scriptedPrint observe handle =
+    let incoming = Channel.CreateUnbounded<Notification>()
+    let sent = ConcurrentQueue<Request>()
+
+    let emit notification =
+        incoming.Writer.TryWrite notification |> ignore
+
+    let connection =
+        { new IClientConnection with
+            member _.Read token =
+                task {
+                    let! ready = incoming.Reader.WaitToReadAsync token
+
+                    if ready then
+                        let _, notification = incoming.Reader.TryRead()
+                        observe notification
+                        return Some(Ok notification)
+                    else
+                        return None
+                }
+
+            member _.Reconnect _ =
+                Task.FromResult(Error "unexpected reconnect")
+
+            member _.Close() = Task.CompletedTask
+
+            member _.Send(request, _) =
+                sent.Enqueue request
+
+                match request with
+                | Request.Subscribe(id, _) -> emit (Notification.Subscribed(id, Some "session"))
+                | Request.Sessions(id, _) ->
+                    emit (
+                        Notification.Sessions(
+                            id,
+                            { entries =
+                                [ { snapshot = QueryResponseFixtures.snapshot "session"
+                                    activity = "idle"
+                                    priority = 2L
+                                    last_activity = 1L } ]
+                              cursor = None }
+                        )
+                    )
+                | Request.Control(id, ControlRequest.Cancel _) -> emit (Notification.Accepted(id, "session", "", 0L))
+                | _ -> handle emit request
+
+                Task.FromResult(Ok()) }
+
+    connection, sent
+
+let private printOutputTests =
+    let input =
+        Notification.Message(HistoryResponseFixtures.user "session" "input" None 1L "prompt")
+
+    let snapshot = QueryResponseFixtures.snapshot "session"
+    let idle = Notification.Session snapshot
+
+    let committed id text calls =
+        Notification.Message(HistoryResponseFixtures.assistant "session" id (Some "input") 2L text calls)
+
+    let delta text =
+        Notification.Delta("session", Some "input", false, text)
+
+    testList
+        "print committed output/unit"
+        [ for stage in [ "complete"; "missing commit"; "invalid retained range" ] do
+              testCaseTask ("JSON uses only verified commits with " + stage)
+              <| fun () ->
+                  task {
+                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                      use writer = new StringWriter()
+                      let first = "✅ verified "
+                      let chunk = String.replicate 4096 "😀"
+                      let tail = "tail"
+                      let length = int64 (Encoding.UTF8.GetByteCount(chunk + tail))
+
+                      let retained =
+                          Notification.Message
+                              { session = "session"
+                                id = "retained"
+                                parent = Some "input"
+                                sequence = 3L
+                                body =
+                                  MessageContent.Assistant(
+                                      { parts = [ HistoryPart.Text "truncated preview" ]
+                                        part_count = 1
+                                        complete = false },
+                                      None,
+                                      []
+                                  ) }
+
+                      let handle emit request =
+                          match request with
+                          | Request.Message message ->
+                              [ Notification.Accepted(message.id, "session", "input", 1L)
+                                input
+                                delta "this is corrupted and partial"
+                                committed "first" first []
+                                delta "another uncommitted delta"
+                                if stage <> "missing commit" then
+                                    retained
+                                idle ]
+                              |> List.iter emit
+                          | Request.ReadHistory(id, { view = HistoryReadView.RecordText(record, field, range) }) ->
+                              let start, ending, complete, text =
+                                  match range.offset with
+                                  | 0L -> 0L, 16_384L, false, chunk
+                                  | 16_384L ->
+                                      let start =
+                                          if stage = "invalid retained range" then
+                                              16_383L
+                                          else
+                                              16_384L
+
+                                      start, length, true, tail
+                                  | _ -> failtest "unexpected read cursor"
+
+                              Expect.equal record (RecordId.create "retained") "reads the committed assistant record"
+                              Expect.equal field RecordField.Text "reads the assistant text field"
+
+                              emit (
+                                  Notification.History(
+                                      id,
+                                      HistoryReply.RecordText
+                                          { record = record
+                                            field = field
+                                            range_start = start
+                                            range_end = ending
+                                            total_bytes = length
+                                            complete = complete
+                                            text = text }
+                                  )
+                              )
+                          | _ -> failtest "unexpected request"
+
+                      let connection, sent = scriptedPrint ignore handle
+                      let output = PrintClient.RunOutput(PrintFormat.Json, writer)
+
+                      let! result =
+                          PrintClient.run (printOptions PrintFormat.Json) "prompt" output connection deadline.Token
+
+                      output.Finish result
+                      use parsed = JsonDocument.Parse(writer.ToString())
+                      let json = parsed.RootElement
+                      let complete = stage = "complete"
+                      Expect.equal (text "status" json) (if complete then "ok" else "error") "outcome status"
+
+                      Expect.equal
+                          (text "text" json)
+                          (if complete then first + chunk + tail else first)
+                          "only complete committed text"
+
+                      Expect.isFalse
+                          (sent
+                           |> Seq.exists (function
+                               | Request.Control _ -> true
+                               | _ -> false))
+                          "settlement observed during output collection disarms cancellation"
+                  }
+
+          for stage in [ "suffix"; "divergent" ] do
+              testCaseTask ("text reconciles the live stream with a " + stage + " commit")
+              <| fun () ->
+                  task {
+                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                      use writer = new StringWriter()
+                      let prefix = "streamed ✅"
+
+                      let full =
+                          if stage = "suffix" then
+                              prefix + " plus notes"
+                          else
+                              "different reply"
+
+                      let observe =
+                          function
+                          | Notification.Message { body = MessageContent.Assistant _
+                                                   id = "commit" } ->
+                              Expect.equal (writer.ToString()) prefix "text is written before the assistant commit"
+                          | _ -> ()
+
+                      let handle emit =
+                          function
+                          | Request.Message message ->
+                              [ Notification.Accepted(message.id, "session", "input", 1L)
+                                input
+                                delta prefix
+                                Notification.Delta("session", Some "input", true, "hidden reasoning")
+                                committed "commit" full [ HistoryResponseFixtures.call "call" "probe" "{}" ]
+                                committed "next" " next step" []
+                                idle ]
+                              |> List.iter emit
+                          | _ -> failtest "unexpected request"
+
+                      let connection, _ = scriptedPrint observe handle
+                      let output = PrintClient.RunOutput(PrintFormat.Text, writer)
+
+                      let! result =
+                          PrintClient.run (printOptions PrintFormat.Text) "prompt" output connection deadline.Token
+
+                      output.Finish result
+
+                      if stage = "suffix" then
+                          Expect.isOk result "committed text extends the live prefix"
+
+                          Expect.equal
+                              (writer.ToString())
+                              (full + " next step" + Environment.NewLine)
+                              "write only the suffix and next commit"
+                      else
+                          Expect.isError result "divergence fails the turn"
+
+                          Expect.equal
+                              (writer.ToString())
+                              (prefix + Environment.NewLine)
+                              "the divergent commit is not emitted"
+                  } ]
+
+let private printCancelGatingTests =
+    testList
+        "print cancel gating/unit"
+        [ for stage in
+              [ "admission timeout"
+                "pre-ACK overflow"
+                "interrupted before attachment"
+                "interrupted after attachment" ] do
+              testCaseTask stage
+              <| fun () ->
+                  task {
+                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                      use interrupt = CancellationTokenSource.CreateLinkedTokenSource deadline.Token
+                      use writer = new StringWriter()
+                      let matching = stage = "interrupted after attachment"
+                      let mutable readingAfterReceipt = false
+
+                      let handle emit =
+                          function
+                          | Request.Message message ->
+                              Expect.equal message.require_idle (Some true) "idle admission is requested in the Message"
+
+                              Expect.equal
+                                  message.target
+                                  (MessageTarget.Session "session")
+                                  "existing Session is explicit"
+
+                              Expect.equal
+                                  message.idle_overrides
+                                  (Some
+                                      { binding =
+                                          Some
+                                              { BindingRequest.empty with
+                                                  model = Some "override" }
+                                        max_budget = Some 70L })
+                                  "binding and budget ride with the prompt"
+
+                              if stage = "pre-ACK overflow" then
+                                  let payload = String('x', ClientLimits.maxObjectUtf8Bytes / 2)
+
+                                  for _ in 1..17 do
+                                      emit (Notification.Delta("session", None, false, payload))
+
+                              if stage <> "admission timeout" then
+                                  emit (Notification.Accepted(message.id, "session", "input", 1L))
+
+                              if stage.StartsWith("interrupted", StringComparison.Ordinal) then
+                                  emit (
+                                      Notification.Message(
+                                          HistoryResponseFixtures.queuedUser "session" "input" 1L "prompt"
+                                      )
+                                  )
+
+                                  emit (
+                                      Notification.Session
+                                          { QueryResponseFixtures.snapshot "session" with
+                                              state = SessionRunState.Waiting }
+                                  )
+
+                                  if matching then
+                                      emit (
+                                          Notification.Message(
+                                              HistoryResponseFixtures.user "session" "input" None 1L "prompt"
+                                          )
+                                      )
+
+                                  emit (Notification.Delta("session", None, true, "interrupt"))
+                          | _ -> failtest "unexpected request"
+
+                      let observe =
+                          function
+                          | Notification.Delta(_, _, true, "interrupt") ->
+                              readingAfterReceipt <- true
+                              interrupt.Cancel()
+                          | _ -> ()
+
+                      let connection, sent = scriptedPrint observe handle
+
+                      let options =
+                          { printOptions PrintFormat.Json with
+                              selection = SessionSelection.Resume "session"
+                              binding =
+                                  { BindingRequest.empty with
+                                      model = Some "override" }
+                              budget = Some 70L }
+
+                      let output = PrintClient.RunOutput(PrintFormat.Json, writer)
+                      let! result = PrintClient.run options "prompt" output connection interrupt.Token
+                      Expect.isError result "the turn could not finish"
+                      Expect.isFalse deadline.IsCancellationRequested "the test deadline did not interrupt the turn"
+
+                      if stage = "admission timeout" then
+                          Expect.equal
+                              result
+                              (Error "The host did not acknowledge the turn.")
+                              "the admission deadline fired"
+
+                      if stage.StartsWith("interrupted", StringComparison.Ordinal) then
+                          Expect.isTrue readingAfterReceipt "the interrupt was delivered"
+
+                      let controls =
+                          sent
+                          |> Seq.choose (function
+                              | Request.Control(_, action) -> Some action
+                              | _ -> None)
+                          |> Seq.toList
+
+                      Expect.equal
+                          controls
+                          (if matching then [ ControlRequest.Cancel "session" ] else [])
+                          "only an attached receipt authorizes Cancel"
+                  } ]
+
 let private printProcessTests =
     testList
         "print CLI/e2e"
@@ -1737,6 +2073,8 @@ let tests =
         [ debugRequestTests
           cliTests
           testList "print admission/unit" [ printAdmissionTests ]
+          printOutputTests
+          printCancelGatingTests
           printProcessTests
           reloadProcessTests
           testList

@@ -684,6 +684,9 @@ type Host(store: Store, config: HostConfig) as this =
     member _.Send(id, parts, ?client) =
         control.Send(id, parts, ?client = client)
 
+    member _.SendWhenIdle(id, source, parts, client, binding, budget) =
+        control.SendWhenIdle(id, source, parts, client, binding, budget)
+
     member _.SendIsolated(id, parts) = control.SendIsolated(id, parts)
     member _.IsolatedInput(id) = control.IsolatedInput(id)
 
@@ -697,6 +700,11 @@ type Host(store: Store, config: HostConfig) as this =
 
     member _.SyncTools(id, change) = control.SyncTools(id, change)
     member _.Bind(id, change) = control.Bind(id, change)
+
+    member _.SetBudget(id, budget) =
+        runtime.Run(fun () ->
+            store.UpdateSession(id, fun current -> { current with budget = budget })
+            |> Option.iter (fun current -> runtime.BudgetChanged current.root))
 
     member _.Answer(id, allow, ?beforeApprove) =
         control.Answer(id, allow, ?beforeApprove = beforeApprove)

@@ -394,6 +394,7 @@ type EditSpec =
         PromptStyle: Style
         /// Shown in the placeholder style while the text is empty; never text.
         Placeholder: string
+        ShowPlaceholderWhenFocused: bool
         /// Soft-wrap long lines; otherwise scroll horizontally on one row.
         Wrap: bool
         /// Accept line breaks from Enter and paste.

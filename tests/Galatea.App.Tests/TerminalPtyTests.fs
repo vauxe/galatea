@@ -584,7 +584,13 @@ let private run setupOnly () =
                 let load = nextRequest ()
                 Expect.equal (requireText load "kind") "settings" "/setup opens Quick Setup"
                 do! Notification.Settings(requireText load "id", initial) |> Protocol.encode |> emit
-                until (fun () -> screen.Contains "◇ Quick setup") "single-screen setup"
+
+                until
+                    (fun () ->
+                        screen.Contains "◇ Quick setup"
+                        && not (screen.Contains "Checking host readiness…"))
+                    "loaded single-screen setup"
+
                 write "\u001b[C"
                 until (fun () -> screen.Contains "gpt-5.4") "public starter model"
                 write "\r"
@@ -896,7 +902,10 @@ let private run setupOnly () =
                     |> Protocol.encode
                     |> emit
 
-                until (fun () -> screen.Contains "creation refused") "creation refusal"
+                until (fun () -> screen.Contains "creation ref") "creation refusal notice"
+                clickTextButton "Details"
+                until (fun () -> screen.Contains "creation refused") "full creation refusal in Details"
+                write "\u001b"
                 shortWait ()
                 write "\r"
                 let! secondRetry = nextWorkRequest ()
@@ -1314,7 +1323,11 @@ let private runKeyboardWorkflow remoteClipboard () =
                 )
 
             write "\u0012"
-            until (fun () -> screen.Contains "↑↓ select · Enter use") "Ctrl+R opens the prompt history drawer"
+
+            until
+                (fun () -> screen.Contains "⌕ " && screen.Contains "Search history…")
+                "Ctrl+R searches in the composer"
+
             write "retained"
             until (fun () -> screen.Contains "❯ retained prompt") "the filtered prompt is selected"
             write "\r"
@@ -1514,17 +1527,60 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! send (Notification.Accepted(permissionCycleId, child.session, "control-" + permissionCycleId, 4L))
 
             untilStable
-                (fun () -> screen.Contains "Plan · read-only" && screen.Contains "demo.inspect")
+                (fun () ->
+                    screen.Contains "plan"
+                    && not (screen.Contains "Plan · read-only")
+                    && screen.Contains "demo.inspect")
                 (TimeSpan.FromMilliseconds 250.)
                 "accepted permission mode and child tool stay visible"
+
+            let mutable modeColors = []
+
+            for mode, label in
+                [ SessionPermissionMode.Auto, "auto"
+                  SessionPermissionMode.Ask, "ask"
+                  SessionPermissionMode.Bypass, "bypass"
+                  SessionPermissionMode.Plan, "plan" ] do
+                do!
+                    send (
+                        Notification.Session
+                            { child with
+                                head = Some "a1"
+                                binding =
+                                    { child.binding with
+                                        permission_mode = mode } }
+                    )
+
+                untilStable
+                    (fun () -> screen.Rows[23].Contains("── " + label + " ·", StringComparison.Ordinal))
+                    (TimeSpan.FromMilliseconds 100.)
+                    "permission label in datum"
+
+                let rows = screen.Rows
+                let composerRow = rows |> Array.findIndex isComposerRow
+                let modeX = rows[23].IndexOf(label, StringComparison.Ordinal)
+                let modeColor = (screen.Cell(modeX, 23)).Foreground
+                Expect.equal modeColor (screen.Cell(0, composerRow)).Foreground "PTY prompt and datum colors match"
+                Expect.isFalse (screen.Contains "Plan · read-only") "PTY has no duplicate Plan badge"
+                modeColors <- modeColor :: modeColors
+
+            Expect.equal (List.distinct modeColors |> List.length) 4 "PTY displays all four semantic colors"
 
             write "\t"
             settle ()
             write "\r"
 
             // Expanding a call shows its stored outcome; it needs no further read.
-            until (fun () -> screen.Contains "No output is available yet.") "ordinary tool outcome"
-            Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"
+            until
+                (fun () ->
+                    screen.Contains "No output is available yet."
+                    && screen.Contains "inspection argument marker")
+                "ordinary expansion shows the arguments and outcome"
+
+            Expect.isTrue
+                (screen.Contains "inspection argument marker")
+                "ordinary expansion includes formatted arguments"
+
             write "\t"
             settle ()
             write "\u0010message actions\r"

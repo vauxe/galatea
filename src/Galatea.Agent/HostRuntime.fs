@@ -24,6 +24,7 @@ type internal InstructionSnapshot =
 type DeleteSessionError =
     | NotFound
     | ActiveSubtree
+    | StorageFailure of string
     | Stopping
 
 [<RequireQualifiedAccess>]
@@ -56,6 +57,89 @@ type internal HostRuntime() =
     let stepPublications = Dictionary<SessionId, TaskCompletionSource<unit>>()
     let childWaiters = Dictionary<SessionId, TaskCompletionSource<Outcome>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
+    let charges = Dictionary<SessionId, RootCharges>()
+
+    let chargeSignal () =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    member _.BudgetChanged(root) =
+        lock gate (fun () ->
+            match charges.TryGetValue root with
+            | true, entry ->
+                charges[root] <-
+                    { entry with
+                        released = chargeSignal () }
+
+                entry.released.SetResult()
+            | false, _ -> ())
+
+    member _.AcquireCharge(store: Store, id, cancellation: CancellationToken) =
+        let rec acquire () =
+            task {
+                let admission =
+                    lock gate (fun () ->
+                        cancellation.ThrowIfCancellationRequested()
+
+                        match store.ChargingSessions id with
+                        | None
+                        | Some({ closed = true }, _) -> Error "The Session is closed."
+                        | Some(current, root) ->
+                            if Loop.budgetSpent current || Loop.budgetSpent root then
+                                Error "The Session budget is spent."
+                            else
+                                match charges.TryGetValue root.id with
+                                | true, running when root.budget.IsSome -> Ok(Choice2Of2 running.released.Task)
+                                | running, entry ->
+                                    charges[root.id] <-
+                                        if running then
+                                            { entry with active = entry.active + 1 }
+                                        else
+                                            { active = 1
+                                              released = chargeSignal () }
+
+                                    let release =
+                                        { new IDisposable with
+                                            member _.Dispose() =
+                                                lock gate (fun () ->
+                                                    let entry = charges[root.id]
+
+                                                    if entry.active = 1 then
+                                                        charges.Remove root.id |> ignore
+                                                        entry.released.SetResult()
+                                                    else
+                                                        charges[root.id] <- { entry with active = entry.active - 1 }) }
+
+                                    Ok(Choice1Of2 release))
+
+                match admission with
+                | Error reason -> return Error reason
+                | Ok(Choice1Of2 lease) -> return Ok lease
+                | Ok(Choice2Of2 released) ->
+                    do! released.WaitAsync cancellation
+                    return! acquire ()
+            }
+
+        acquire ()
+
+    member this.ChargeTurn
+        (store: Store, id, cancellation: CancellationToken, invoke: unit -> Task<Result<AssistantTurn, ProviderError>>)
+        =
+        task {
+            match! this.AcquireCharge(store, id, cancellation) with
+            | Error reason ->
+                return
+                    Error
+                        { kind = ProviderErrorKind.Unavailable
+                          started = true
+                          message = reason
+                          retryAfter = None }
+            | Ok lease ->
+                use _lease = lease
+                let! result = invoke ()
+                result |> Result.iter (fun turn -> store.AddSpend(id, turn.usage))
+                return result
+        }
+
 
     member _.Track(id, running: Task) =
         lock gate (fun () ->

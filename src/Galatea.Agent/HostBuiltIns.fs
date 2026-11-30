@@ -18,6 +18,9 @@ type internal HostBuiltInsPorts =
       isOpen: SessionId -> bool }
 
 module internal HostBuiltIns =
+    let private rootBudgetSpent (ports: HostBuiltInsPorts) (current: Session) =
+        ports.store.Session current.root |> Option.exists Loop.budgetSpent
+
     let private runAgent (ports: HostBuiltInsPorts) (current: Session) origin arguments =
         fun (cancellation: CancellationToken) ->
             task {
@@ -61,6 +64,8 @@ module internal HostBuiltIns =
 
                             if not (ports.isOpen current.id) then
                                 Error "The Session is closed."
+                            elif rootBudgetSpent ports current then
+                                Error "The Session budget is spent."
                             elif not (ports.store.IsOnBranch(current.id, origin)) then
                                 Error "The calling turn is no longer active."
                             elif
@@ -132,6 +137,8 @@ module internal HostBuiltIns =
                             |> Option.exists (fun parent -> parent.settings.mode = PermissionMode.Plan))
                         ->
                         Outcome.Failed "Plan mode cannot send work to a writable child Session."
+                    | Some child when child.parent = Some current.id && rootBudgetSpent ports current ->
+                        Outcome.Failed "The Session budget is spent."
                     | Some child when
                         child.parent = Some current.id
                         && not child.closed

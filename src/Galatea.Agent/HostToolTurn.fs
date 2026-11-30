@@ -26,7 +26,6 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
     let depth = ports.depth
     let isOpen = ports.isOpen
     let launch = ports.launch
-    let addSpend id usage = store.AddSpend(id, usage)
     let publish event = config.publish event
     let session = ports.session
     let publishTask = ports.publishTask
@@ -44,10 +43,18 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
         (cancellation: CancellationToken)
         =
         task {
-            let! decision, usage, reviewedTarget =
-                HostTools.decide store config classifier (fun () -> depth current) current call tool cancellation
-
-            usage |> Option.iter (addSpend current.id)
+            let! decision, _, reviewedTarget =
+                HostTools.decide
+                    store
+                    config
+                    classifier
+                    (fun token -> runtime.AcquireCharge(store, current.id, token))
+                    (fun pending -> runtime.Track(current.id, pending))
+                    (fun () -> depth current)
+                    current
+                    call
+                    tool
+                    cancellation
 
             let initial =
                 match decision with

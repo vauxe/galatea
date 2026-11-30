@@ -72,6 +72,7 @@ let tests =
                               OnChange = ignore
                               Prompt = "❯ "
                               PromptStyle = Style.Default
+                              ShowPlaceholderWhenFocused = false
                               Placeholder = "Write here"
                               Wrap = true
                               Multiline = true
@@ -257,29 +258,41 @@ let tests =
 
                 testCase "a clipped editor placeholder keeps a contiguous prefix of whole graphemes"
                 <| fun () ->
-                    let editor =
+                    let editor showFocused =
                         Ui.editor
                             { Editor = TextEditor()
                               OnChange = ignore
                               Prompt = ">"
                               PromptStyle = Style.Default
+                              ShowPlaceholderWhenFocused = showFocused
                               Placeholder = "e\u0301👍🏽Z"
                               Wrap = false
                               Multiline = false
                               MinimumRows = 1
                               MaximumRows = 1 }
+                        |> Ui.key "editor"
 
-                    Expect.equal (firstRow Theme.Plain 3 1 "" editor) ">e\u0301 " "a wide cluster cannot fit"
+                    Expect.equal (firstRow Theme.Plain 3 1 "" (editor false)) ">e\u0301 " "a wide cluster cannot fit"
 
                     Expect.equal
-                        (firstRow Theme.Plain 4 1 "" editor)
+                        (firstRow Theme.Plain 4 1 "" (editor false))
                         ">e\u0301👍🏽"
                         "the full wide cluster fits at the real input origin"
 
                     Expect.equal
-                        (firstRow Theme.Plain 5 1 "" editor)
+                        (firstRow Theme.Plain 5 1 "" (editor false))
                         ">e\u0301👍🏽Z"
                         "the next grapheme uses the reclaimed cell"
+
+                    Expect.equal
+                        (firstRow Theme.Plain 5 1 "editor" (editor false))
+                        ">    "
+                        "ordinary focused inputs hide placeholders"
+
+                    Expect.equal
+                        (firstRow Theme.Plain 5 1 "editor" (editor true))
+                        ">e\u0301👍🏽Z"
+                        "search can keep its placeholder while focused"
 
                 testCase "a long border title keeps the right border and whole graphemes"
                 <| fun () ->

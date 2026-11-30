@@ -2,8 +2,28 @@ namespace Galatea.Agent
 
 open System
 open System.IO
+open System.Collections.Generic
 open Microsoft.Data.Sqlite
 open StoreSql
+
+[<RequireQualifiedAccess>]
+type ConversationSegment =
+    | Attached
+    | Queued
+
+type ConversationAnchor =
+    { message: MessageId
+      segment: ConversationSegment }
+
+type ConversationPosition =
+    { tip: MessageId option
+      watermark: int64
+      before: ConversationAnchor }
+
+type ConversationWindow =
+    { tip: MessageId option
+      watermark: int64
+      newestFirst: StoredMessage list }
 
 module internal StoreMessages =
     let readMessage (reader: SqliteDataReader) : Message =
@@ -69,7 +89,11 @@ module internal StoreMessages =
                 """INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued,
                        kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)
                    VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @error, @body, @at,
-                       coalesce((SELECT first_user_id FROM messages WHERE id = @parent), @firstUser),
+                       coalesce((SELECT first_user_id FROM messages WHERE id = @parent),
+                           CASE WHEN @kind = 'user' OR
+                             (@kind = 'agent' AND @origin IS NOT NULL AND
+                              EXISTS (SELECT 1 FROM sessions WHERE id = @session AND parent_id IS NOT NULL))
+                           THEN @id END),
                        CASE WHEN @background IS NOT NULL THEN @id
                             ELSE (SELECT last_background_id FROM messages WHERE id = @parent) END,
                        @background) RETURNING seq;"""
@@ -81,7 +105,6 @@ module internal StoreMessages =
                   "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                   "@queued", box queued
                   "@kind", box (MessageKind.name kind)
-                  "@firstUser", optional (if kind = MessageKind.User then Some id else None)
                   "@background", optional (backgroundTaskId body)
                   "@error", box (MessageClassification.hasError body)
                   "@body", box (Json.write body)
@@ -197,7 +220,7 @@ module internal StoreMessages =
 
         appended
 
-    let branch =
+    let private branchThrough stop =
         """WITH RECURSIVE branch(id, parent_id, depth, kind, seq) AS (
             SELECT id, parent_id, 0, kind, seq FROM messages
             WHERE id = CASE WHEN @active = 1 THEN (SELECT head_id FROM sessions WHERE id = @session) ELSE @head END
@@ -205,8 +228,11 @@ module internal StoreMessages =
             UNION ALL
             SELECT m.id, m.parent_id, b.depth + 1, m.kind, m.seq
             FROM branch b JOIN messages m ON m.id = b.parent_id
-            WHERE (@through_summary = 1 OR b.kind <> 'summary') AND m.session_id = @session AND m.queued = 0
-        )"""
+            WHERE (@through_summary = 1 OR b.kind <> 'summary') AND m.session_id = @session AND m.queued = 0"""
+        + stop
+        + ")"
+
+    let branch = branchThrough ""
 
     let branchParameters (SessionId id) head throughSummary active =
         [ "@session", box id
@@ -236,3 +262,288 @@ module internal StoreMessages =
     let queueFromAgent transaction child origin parent prompt now =
         let body = MessageBody.Input(Source.Agent parent, [ Part.Text prompt ])
         queueMessage transaction child 1L None (Some origin) body now
+
+
+    let isOnBranch transaction session head active (MessageId message) =
+        query
+            transaction
+            (branch + " SELECT 1 FROM branch WHERE id = @message LIMIT 1;")
+            (("@message", box message) :: branchParameters session head true active)
+            ignore
+        |> List.isEmpty
+        |> not
+
+    let visibleAt transaction (SessionId session as id) (sequence: int64) =
+        query
+            transaction
+            "SELECT id, queued FROM messages WHERE session_id = @session AND seq = @sequence;"
+            [ "@session", box session; "@sequence", box sequence ]
+            (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1)
+        |> List.exists (function
+            | _, 1L -> true
+            | message, 0L -> isOnBranch transaction id None true message
+            | _ -> false)
+
+    let private visibleWatermark transaction (session: Session) =
+        let (SessionId id) = session.id
+
+        let latest =
+            query
+                transaction
+                "SELECT id, seq, queued FROM messages WHERE session_id = @session AND queued <> 2 ORDER BY seq DESC LIMIT 1;"
+                [ "@session", box id ]
+                (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1, reader.GetInt64 2)
+            |> List.tryHead
+
+        match latest with
+        | None -> 0L
+        | Some(message, sequence, queued) when
+            queued = 1L
+            || Some message = session.head
+            || isOnBranch transaction session.id None true message
+            ->
+            sequence
+        | Some _ ->
+            query
+                transaction
+                (branch
+                 + """ SELECT max(seq) FROM (
+                       SELECT seq FROM branch
+                       UNION ALL
+                       SELECT seq FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1
+                   );""")
+                (branchParameters session.id None true true)
+                (fun reader -> integer reader 0 |> Option.defaultValue 0L)
+            |> List.exactlyOne
+
+    let pageAnchor (stored: StoredMessage) =
+        { message = stored.message.id
+          segment =
+            if stored.queued then
+                ConversationSegment.Queued
+            else
+                ConversationSegment.Attached }
+
+    let private anchorRow transaction (SessionId session) (MessageId message) =
+        query
+            transaction
+            "SELECT parent_id, seq, queued FROM messages WHERE id = @id AND session_id = @session;"
+            [ "@id", box message; "@session", box session ]
+            (fun reader -> text reader 0 |> Option.map MessageId, reader.GetInt64 1, reader.GetInt64 2)
+        |> List.tryHead
+
+    let validPosition transaction (session: Session) after (position: ConversationPosition) =
+        let onFrozenBranch = isOnBranch transaction session.id position.tip false
+
+        let withinBounds seq =
+            seq > after && seq <= position.watermark
+
+        (position.tip |> Option.forall (isOnBranch transaction session.id None true))
+        && match position.before.segment, anchorRow transaction session.id position.before.message with
+           | ConversationSegment.Queued, Some(_, seq, 1L) -> session.head = position.tip && withinBounds seq
+           | ConversationSegment.Attached, Some(_, seq, 0L) ->
+               withinBounds seq && onFrozenBranch position.before.message
+           | _ -> false
+
+    let private pageBounds (SessionId session) after watermark =
+        [ "@session", box session; "@after", box after; "@watermark", box watermark ]
+
+    let private queuedPage transaction session after watermark take maxSequence =
+        query
+            transaction
+            $"SELECT %s{storedMessageColumns} FROM messages
+              WHERE session_id = @session AND queued > 0 AND queued = 1
+                AND seq > @after AND seq <= @watermark AND seq <= @maxSequence
+              ORDER BY seq DESC LIMIT @take;"
+            (pageBounds session after watermark
+             @ [ "@maxSequence", box maxSequence; "@take", box take ])
+            readStoredMessage
+
+    let private attachedPage transaction session after watermark take head =
+        query
+            transaction
+            (branch
+             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body, b.seq, m.queued
+                   FROM branch b CROSS JOIN messages m ON m.id = b.id
+                   WHERE b.seq > @after AND b.seq <= @watermark LIMIT @take;""")
+            (branchParameters session head true false
+             @ [ "@after", box after; "@watermark", box watermark; "@take", box take ])
+            readStoredMessage
+
+    let private centeredAnchor transaction session tip after watermark (MessageId target as id) half =
+        let withinBounds seq = seq > after && seq <= watermark
+
+        match anchorRow transaction session id with
+        | Some(_, seq, 1L) when withinBounds seq ->
+            query
+                transaction
+                """SELECT id FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1
+                   AND seq > @after AND seq >= @targetSeq AND seq <= @watermark ORDER BY seq LIMIT @take;"""
+                ([ "@targetSeq", box seq; "@take", box (half + 1) ]
+                 @ pageBounds session after watermark)
+                (fun reader ->
+                    { message = MessageId(reader.GetString 0)
+                      segment = ConversationSegment.Queued })
+            |> List.tryLast
+        | Some(_, seq, 0L) when withinBounds seq ->
+            query
+                transaction
+                (branchThrough " AND b.id <> @target"
+                 + """, ordered AS (
+                        SELECT id, 1 AS segment, depth AS position FROM branch WHERE seq > @after AND seq <= @watermark
+                        UNION ALL
+                        SELECT id, 0, -seq FROM messages
+                        WHERE session_id = @session AND queued > 0 AND queued = 1 AND seq > @after AND seq <= @watermark
+                    ), ranked AS (
+                        SELECT id, segment, row_number() OVER (ORDER BY segment, position) AS rank FROM ordered
+                    )
+                    SELECT id, segment FROM ranked
+                    WHERE rank = max(1, (SELECT rank FROM ranked WHERE id = @target) - @half);""")
+                (branchParameters session tip true false
+                 @ [ "@after", box after
+                     "@watermark", box watermark
+                     "@target", box target
+                     "@half", box half ])
+                (fun reader ->
+                    { message = MessageId(reader.GetString 0)
+                      segment =
+                        if reader.GetInt64 1 = 0L then
+                            ConversationSegment.Queued
+                        else
+                            ConversationSegment.Attached })
+            |> List.tryHead
+        | _ -> None
+
+    let private centeredSearch pageSize target (selected: StoredMessage seq) =
+        use iterator = selected.GetEnumerator()
+        let first = ResizeArray<StoredMessage>()
+        let newer = Queue<StoredMessage>()
+        let mutable center = None
+
+        while center.IsNone && iterator.MoveNext() do
+            let stored = iterator.Current
+
+            if first.Count < pageSize + 1 then
+                first.Add stored
+
+            if stored.message.id = target then
+                center <- Some stored
+            else
+                newer.Enqueue stored
+
+                if newer.Count > pageSize / 2 then
+                    newer.Dequeue() |> ignore
+
+        match center with
+        | None -> List.ofSeq first
+        | Some stored ->
+            let window = ResizeArray<StoredMessage>(newer)
+            window.Add stored
+
+            while window.Count < pageSize + 1 && iterator.MoveNext() do
+                window.Add iterator.Current
+
+            List.ofSeq window
+
+    let conversationWindow
+        transaction
+        (session: Session)
+        after
+        (position: ConversationPosition option)
+        around
+        pageSize
+        select
+        =
+        let tip, watermark =
+            match position with
+            | Some position -> position.tip, position.watermark
+            | None -> session.head, visibleWatermark transaction session
+
+        let before = position |> Option.map _.before
+
+        let read start inclusive take =
+            let queuedLimit, head =
+                match start with
+                | Some { message = id
+                         segment = ConversationSegment.Attached } ->
+                    let parent, _, _ = (anchorRow transaction session.id id).Value
+                    None, (if inclusive then Some id else parent)
+                | Some { message = id
+                         segment = ConversationSegment.Queued } ->
+                    let _, seq, _ = (anchorRow transaction session.id id).Value
+                    Some(if inclusive then seq else seq - 1L), tip
+                | None -> Some watermark, tip
+
+            let queued =
+                queuedLimit
+                |> Option.map (queuedPage transaction session.id after watermark take)
+                |> Option.defaultValue []
+
+            let attached =
+                match head with
+                | Some _ when take < 0 || queued.Length < take ->
+                    let remaining = if take < 0 then take else take - queued.Length
+                    attachedPage transaction session.id after watermark remaining head
+                | _ -> []
+
+            queued @ attached
+
+        let newestFirst =
+            match select with
+            | None ->
+                let take = pageSize + 1
+
+                match before, around with
+                | None, Some target ->
+                    let center =
+                        centeredAnchor transaction session.id tip after watermark target (pageSize / 2)
+
+                    read center true take
+                | _ -> read before false take
+            | Some filter ->
+                let batches =
+                    seq {
+                        let mutable start = None
+                        let mutable finished = false
+
+                        while not finished do
+                            let batch = read start false 32
+                            yield! batch
+                            finished <- batch.Length < 32
+                            start <- batch |> List.tryLast |> Option.map pageAnchor
+                    }
+
+                let pending = HashSet<string>(StringComparer.Ordinal)
+
+                let selected =
+                    batches
+                    |> Seq.filter (fun stored ->
+                        let matched = filter stored
+
+                        let issuing =
+                            match stored.message.body with
+                            | MessageBody.Result(callId, _) when matched ->
+                                pending.Add callId |> ignore
+                                false
+                            | MessageBody.Assistant turn ->
+                                turn.calls
+                                |> List.map (fun call -> pending.Remove call.id)
+                                |> List.contains true
+                            | _ -> false
+
+                        matched || issuing)
+
+                match before, around with
+                | Some anchor, _ ->
+                    selected
+                    |> Seq.skipWhile (fun message -> pageAnchor message <> anchor)
+                    |> Seq.pairwise
+                    |> Seq.map snd
+                    |> Seq.truncate (pageSize + 1)
+                    |> Seq.toList
+                | None, Some target -> centeredSearch pageSize target selected
+                | None, None -> selected |> Seq.truncate (pageSize + 1) |> Seq.toList
+
+        { tip = tip
+          watermark = watermark
+          newestFirst = newestFirst }

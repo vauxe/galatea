@@ -47,7 +47,6 @@ module internal TerminalPanels =
             | PanelState.Rename -> RenamePanel.view frame
             | PanelState.Sessions browser -> SessionsPanel.view frame browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
-            | PanelState.PromptHistory -> PromptHistoryPanel.view frame
             | PanelState.Settings settings -> SettingsPanel.view frame settings
             | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
             | PanelState.Channels browser -> ChannelPanels.browser frame browser
@@ -55,7 +54,7 @@ module internal TerminalPanels =
             | PanelState.Profiles names -> DetailPanels.profiles frame names
             | PanelState.ProfileDetail detail -> DetailPanels.profile frame detail
             | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
-            | PanelState.Rewind -> RewindPanel.view frame
+            | PanelState.Rewind _ -> RewindPanel.view frame
             | PanelState.Close -> ClosePanel.view frame
             | PanelState.Leave -> LeavePanel.view frame
             | PanelState.Call id -> CallPanel.view frame id

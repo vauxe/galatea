@@ -61,6 +61,32 @@ module internal StoreTasks =
             [ "@session", box id ]
             readTask
 
+    let pageTasks transaction (SessionId session) (messages: StoredMessage list) =
+        let turns, explicitIds =
+            messages
+            |> List.fold
+                (fun (turns, ids) stored ->
+                    match stored.message.body with
+                    | MessageBody.Assistant { calls = _ :: _ } ->
+                        let (MessageId id) = stored.message.id
+                        id :: turns, ids
+                    | MessageBody.Result(_, TaskReply.Started(TaskId task, _)) -> turns, task :: ids
+                    | _ -> turns, ids)
+                ([], [])
+
+        match turns, explicitIds with
+        | [], [] -> []
+        | _ ->
+            query
+                transaction
+                $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session
+                  AND (turn_id IN (SELECT value FROM json_each(@turns)) OR id IN (SELECT value FROM json_each(@tasks)))
+                  ORDER BY rowid;"
+                [ "@session", box session
+                  "@turns", box (Json.write turns)
+                  "@tasks", box (Json.write explicitIds) ]
+                readTask
+
     let unfinishedTasksIn transaction (SessionId id) =
         query
             transaction

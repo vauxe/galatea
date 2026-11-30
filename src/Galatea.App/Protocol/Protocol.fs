@@ -62,6 +62,8 @@ type Message =
       attachments: string list
       [<WireField("context_only=false")>]
       context_only: bool
+      require_idle: bool option
+      idle_overrides: IdleOverrides option
       [<WireField("")>]
       target: MessageTarget }
 
@@ -256,6 +258,19 @@ module Protocol =
                 | MessageTarget.Session session ->
                     let! _ = RequestChecks.identity "$.session_id" session
                     ()
+
+                match message.idle_overrides with
+                | Some overrides ->
+                    do! check (message.require_idle = Some true) "$.idle_overrides requires $.require_idle to be true."
+
+                    do!
+                        check
+                            (overrides.max_budget |> Option.forall (fun limit -> limit > 0L))
+                            "$.idle_overrides.max_budget must be positive."
+
+                    let! _ = traverseOption BindingRequest.validate overrides.binding
+                    ()
+                | None -> ()
 
                 return request
             | Request.Answer(_, session, question, text) ->

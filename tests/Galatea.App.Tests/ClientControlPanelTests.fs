@@ -132,1460 +132,1804 @@ let private focusEditor (presentation: TestPresentation) token key =
         return! presentation.WaitForFocusedMetric(key, token)
     }
 
-let tests =
-    testList
-        "client control panels"
-        [ testList
-              "unit"
-              [ testCase "avatar command roots show the overlay toggle and search opens Appearance on Display"
-                <| fun () ->
-                    let state = ClientState.create (Path.GetTempPath()) "main"
+let private existingTests =
+    [ testList
+          "unit"
+          [ testCase "avatar command roots show the overlay toggle and search opens Appearance on Display"
+            <| fun () ->
+                let state = ClientState.create (Path.GetTempPath()) "main"
 
-                    let options =
-                        Path.Combine(Path.GetTempPath(), "avatar.pmx")
-                        |> AvatarSettingFields.defaultsForModel
+                let options =
+                    Path.Combine(Path.GetTempPath(), "avatar.pmx")
+                    |> AvatarSettingFields.defaultsForModel
 
-                    let avatar = AvatarInteraction.create options
+                let avatar = AvatarInteraction.create options
+
+                let state =
+                    { state with
+                        preferences =
+                            { ClientPreferences.defaults with
+                                avatar = Some options }
+                        interaction =
+                            { state.interaction with
+                                avatar = Some avatar } }
+
+                let omni query snapshot =
+                    CommandSuggestions.omni
+                        { OmniPaletteState.create () with
+                            editor = TextEditor query }
+                        snapshot
+                    |> CommandCompletion.matches
+
+                let names choices =
+                    choices
+                    |> List.map (fun (choice: CommandSuggestion<ClientAction>) -> choice.name)
+
+                let slashed, _ =
+                    ClientTransition.update 0L (ClientEvent.Act(ClientAction.InsertComposerText "/")) state
+
+                let slash =
+                    CommandSuggestions.slash slashed |> Option.get |> CommandCompletion.matches
+
+                Expect.isFalse
+                    (slash |> List.exists (fun choice -> choice.name = "Hide UI"))
+                    "slash excludes quick actions"
+
+                for root in [ omni "" state ] do
+                    let overlay = root |> List.find (fun choice -> choice.name = "Hide UI")
+
+                    Expect.stringContains overlay.description "Alt+V" "omni advertises the overlay shortcut"
+
+                    Expect.equal
+                        overlay.action
+                        (ClientAction.Avatar AvatarAction.ToggleUiOverlay)
+                        "the menu routes the same action as the shortcut"
+
+                    Expect.isFalse (List.contains "Render mode" (names root)) "the root omits blind cycling"
+                    Expect.isFalse (List.contains "Avatar: Display" (names root)) "Display lives in search"
+
+                let hidden, _ =
+                    ClientTransition.update 0L (ClientEvent.Act(ClientAction.Avatar AvatarAction.ToggleUiOverlay)) state
+
+                Expect.contains (names (omni "" hidden)) "Show UI" "hidden avatar offers Show UI"
+
+                let matchDisplay = omni "Avatar: Display" state |> List.head
+                Expect.equal matchDisplay.name "Avatar: Display" "Display is discoverable in search"
+
+                let config, _ =
+                    ClientTransition.update 0L (ClientEvent.Act matchDisplay.action) state
+
+                let key =
+                    { panel = PanelKind.Settings
+                      slot = PanelListSlot.SettingsFields }
+
+                Expect.equal config.focusOrigin.key (Some key.terminalKey) "Config opens on its settings list"
+
+                Expect.equal
+                    (config.panel.Value.listSelections.TryFind key)
+                    (Some((PanelField.Avatar AvatarSettingField.Display).key))
+                    "Display is selected"
+
+            testCaseTask "Config filters the full list while editors receive digits"
+            <| fun () ->
+                task {
+                    use peer = new Galatea.App.ClientConnectionFixture()
+                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                    let token = lifetime.Token
+                    let presentation = TestPresentation(110, 32)
+
+                    let running =
+                        TerminalClient.runWith
+                            presentation.Device
+                            presentation.Attach
+                            (fun _ -> Ok())
+                            "/report"
+                            "draft"
+                            peer.Connection
+                            token
+
+                    do!
+                        withAsyncCleanup
+                            (fun () ->
+                                task {
+                                    let list = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                                    do! presentation.WaitForFocusedRegion("composer", token)
+                                    presentation.Push "/config\r"
+                                    do! presentation.WaitForFocusedMetric(list, token)
+
+                                    let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                                    presentation.Push "/1234"
+                                    do! presentation.WaitForFocusedMetric(filter, token)
+                                    do! shown presentation token "⌕ 1234 (0/"
+                                    presentation.Push "\r"
+                                    do! presentation.WaitForFocusedMetric(list, token)
+                                    do! shown presentation token "No matching items."
+
+                                    presentation.Push "4"
+                                    do! presentation.WaitForFocusedMetric(list, token)
+                                    do! shown presentation token "No matching items."
+                                    presentation.Push "\u001b"
+                                    do! absent presentation token "1234"
+
+                                    presentation.Push "/Backdrop"
+                                    do! shown presentation token "Backdrop dim"
+                                    presentation.Push "\u001b[B\r"
+                                    let number = PanelControlKey.entry PanelKind.BackdropDim PanelField.BackdropDim
+                                    do! presentation.WaitForFocusedMetric(number, token)
+                                    presentation.Push "\u001537"
+                                    do! shown presentation token "▸ 37"
+                                    do! presentation.WaitForFocusedMetric(number, token)
+                                })
+                            (fun () ->
+                                task {
+                                    lifetime.Cancel()
+                                    do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                })
+                }
+
+            testCase "Closing restored child Config returns to the composer after visiting root budget"
+            <| fun () ->
+                for close in [ ClientAction.Escape; ClientAction.ClosePanel ] do
+                    let act action state =
+                        ClientTransition.update 0L (ClientEvent.Act action) state |> fst
+
+                    let initial = ClientState.create "/report" "child-id"
+                    let root = session "root" None
+                    let child = session "child-id" (Some "root")
+
+                    let initial =
+                        { initial with
+                            connected = true
+                            sessions = Map.ofList [ root.session, root; child.session, child ]
+                            conversations =
+                                initial.conversations.Add(
+                                    child.session,
+                                    initial.conversations[child.session] |> ConversationState.bind child.session
+                                )
+                            interaction =
+                                { initial.interaction with
+                                    terminal =
+                                        { initial.interaction.terminal with
+                                            FocusedKey = "conversation"
+                                            FocusedRegion = "conversation" } } }
+
+                    let filter state =
+                        state
+                        |> act (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                PanelOwner.Active,
+                                PanelAction.SetFieldText(PanelField.SettingsFilter, "Token budget")
+                            )
+                        )
+                        |> act (ClientAction.FocusPanelList PanelListSlot.SettingsFields)
+
+                    let childConfig =
+                        initial |> act (ClientAction.OpenPanel PanelKind.Settings) |> filter
+
+                    let rootConfig =
+                        childConfig
+                        |> act (ClientAction.VisitSession("root", SessionDestination.Panel PanelKind.Settings))
+                        |> filter
+
+                    let budget =
+                        rootConfig
+                        |> act (ClientAction.Detail(DetailAction.Open SettingsDetail.TokenBudget))
+
+                    Expect.equal budget.selected "root" "the budget editor belongs to root"
+                    Expect.equal budget.panel.Value.name PanelKind.SettingsDetail "Total token limit opens"
+
+                    let back = budget |> act close
+                    Expect.equal back.panel.Value.name PanelKind.Settings "first Escape returns to root Config"
+                    let cleared = back |> act ClientAction.Escape
+                    Expect.equal (ClientState.pageText PanelField.SettingsFilter "" cleared) "" "root filter clears"
+                    let restored = cleared |> act close
+                    Expect.equal restored.selected "child-id" "third Escape restores the child session"
+                    Expect.equal restored.panel.Value.name PanelKind.Settings "child Config is restored"
+                    Expect.equal restored.focusOrigin.region FocusRegion.Panel "focus stays inside restored Config"
+
+                    Expect.isNone
+                        (FocusReturns.surface restored.interaction.focusReturns)
+                        "nested budget does not save panel focus as a surface"
+
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.SettingsFilter "" restored)
+                        "Token budget"
+                        "the child filter is retained"
+
+                    Expect.equal
+                        restored.focusOrigin.key
+                        (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                        "the restored Config list receives focus"
+
+                    let clearedChild = restored |> act ClientAction.Escape
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.SettingsFilter "" clearedChild)
+                        ""
+                        "child filter clears"
+
+                    let closed = clearedChild |> act close
+                    Expect.isNone closed.panel "fifth Escape closes child Config"
+                    Expect.isEmpty closed.coveredPanels "the panel stack is consumed"
+                    Expect.isTrue (ClientState.composerFocused closed) "typing reaches the composer"
+
+                    Expect.isNone (FocusReturns.surface closed.interaction.focusReturns) "the focus return is consumed"
+
+                    let typed = closed |> act (ClientAction.TypeComposerText "/status")
+
+                    let _, effects =
+                        ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter) typed
+
+                    Expect.isTrue
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.HostStatus _) -> true
+                             | _ -> false))
+                        "typing /status and Enter sends host_status after Config closes"
+
+            testCaseTask "child Token budget opens root Config without a child mutation"
+            <| fun () ->
+                task {
+                    let state = initial PanelKind.Settings
+                    let child = session "child" (Some "root")
 
                     let state =
                         { state with
-                            preferences =
-                                { ClientPreferences.defaults with
-                                    avatar = Some options }
-                            interaction =
-                                { state.interaction with
-                                    avatar = Some avatar } }
-
-                    let omni query snapshot =
-                        CommandSuggestions.omni
-                            { OmniPaletteState.create () with
-                                editor = TextEditor query }
-                            snapshot
-                        |> CommandCompletion.matches
-
-                    let names choices =
-                        choices
-                        |> List.map (fun (choice: CommandSuggestion<ClientAction>) -> choice.name)
-
-                    let slashed, _ =
-                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.InsertComposerText "/")) state
-
-                    let slash =
-                        CommandSuggestions.slash slashed |> Option.get |> CommandCompletion.matches
-
-                    Expect.isFalse
-                        (slash |> List.exists (fun choice -> choice.name = "Hide UI"))
-                        "slash excludes quick actions"
-
-                    for root in [ omni "" state ] do
-                        let overlay = root |> List.find (fun choice -> choice.name = "Hide UI")
-
-                        Expect.stringContains overlay.description "Alt+V" "omni advertises the overlay shortcut"
-
-                        Expect.equal
-                            overlay.action
-                            (ClientAction.Avatar AvatarAction.ToggleUiOverlay)
-                            "the menu routes the same action as the shortcut"
-
-                        Expect.isFalse (List.contains "Render mode" (names root)) "the root omits blind cycling"
-                        Expect.isFalse (List.contains "Avatar: Display" (names root)) "Display lives in search"
-
-                    let hidden, _ =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Act(ClientAction.Avatar AvatarAction.ToggleUiOverlay))
-                            state
-
-                    Expect.contains (names (omni "" hidden)) "Show UI" "hidden avatar offers Show UI"
-
-                    let matchDisplay = omni "Avatar: Display" state |> List.head
-                    Expect.equal matchDisplay.name "Avatar: Display" "Display is discoverable in search"
-
-                    let config, _ =
-                        ClientTransition.update 0L (ClientEvent.Act matchDisplay.action) state
-
-                    let key =
-                        { panel = PanelKind.Settings
-                          slot = PanelListSlot.SettingsFields }
-
-                    Expect.equal config.focusOrigin.key (Some key.terminalKey) "Config opens on its settings list"
-
-                    Expect.equal
-                        (config.panel.Value.listSelections.TryFind key)
-                        (Some((PanelField.Avatar AvatarSettingField.Display).key))
-                        "Display is selected"
-
-                testCaseTask "Config filters the full list while editors receive digits"
-                <| fun () ->
-                    task {
-                        use peer = new Galatea.App.ClientConnectionFixture()
-                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                        let token = lifetime.Token
-                        let presentation = TestPresentation(110, 32)
-
-                        let running =
-                            TerminalClient.runWith
-                                presentation.Device
-                                presentation.Attach
-                                (fun _ -> Ok())
-                                "/report"
-                                "draft"
-                                peer.Connection
-                                token
-
-                        do!
-                            withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        let list = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
-                                        do! presentation.WaitForFocusedRegion("composer", token)
-                                        presentation.Push "/config\r"
-                                        do! presentation.WaitForFocusedMetric(list, token)
-
-                                        let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
-                                        presentation.Push "/1234"
-                                        do! presentation.WaitForFocusedMetric(filter, token)
-                                        do! shown presentation token "⌕ 1234 (0/"
-                                        presentation.Push "\r"
-                                        do! presentation.WaitForFocusedMetric(list, token)
-                                        do! shown presentation token "No matching items."
-
-                                        presentation.Push "4"
-                                        do! presentation.WaitForFocusedMetric(list, token)
-                                        do! shown presentation token "No matching items."
-                                        presentation.Push "\u001b"
-                                        do! absent presentation token "1234"
-
-                                        presentation.Push "/Backdrop"
-                                        do! shown presentation token "Backdrop dim"
-                                        presentation.Push "\u001b[B\r"
-                                        let number = PanelControlKey.entry PanelKind.BackdropDim PanelField.BackdropDim
-                                        do! presentation.WaitForFocusedMetric(number, token)
-                                        presentation.Push "\u001537"
-                                        do! shown presentation token "▸ 37"
-                                        do! presentation.WaitForFocusedMetric(number, token)
-                                    })
-                                (fun () ->
-                                    task {
-                                        lifetime.Cancel()
-                                        do! running.WaitAsync(TimeSpan.FromSeconds 5.)
-                                    })
-                    }
-
-                testCase "Closing restored child Config returns to the composer after visiting root budget"
-                <| fun () ->
-                    for close in [ ClientAction.Escape; ClientAction.ClosePanel ] do
-                        let act action state =
-                            ClientTransition.update 0L (ClientEvent.Act action) state |> fst
-
-                        let initial = ClientState.create "/report" "child-id"
-                        let root = session "root" None
-                        let child = session "child-id" (Some "root")
-
-                        let initial =
-                            { initial with
-                                connected = true
-                                sessions = Map.ofList [ root.session, root; child.session, child ]
-                                conversations =
-                                    initial.conversations.Add(
-                                        child.session,
-                                        initial.conversations[child.session] |> ConversationState.bind child.session
-                                    )
-                                interaction =
-                                    { initial.interaction with
-                                        terminal =
-                                            { initial.interaction.terminal with
-                                                FocusedKey = "conversation"
-                                                FocusedRegion = "conversation" } } }
-
-                        let filter state =
-                            state
-                            |> act (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
-                            |> act (
-                                ClientAction.UpdatePanel(
-                                    PanelOwner.Active,
-                                    PanelAction.SetFieldText(PanelField.SettingsFilter, "Token budget")
-                                )
-                            )
-                            |> act (ClientAction.FocusPanelList PanelListSlot.SettingsFields)
-
-                        let childConfig =
-                            initial |> act (ClientAction.OpenPanel PanelKind.Settings) |> filter
-
-                        let rootConfig =
-                            childConfig
-                            |> act (ClientAction.VisitSession("root", SessionDestination.Panel PanelKind.Settings))
-                            |> filter
-
-                        let budget =
-                            rootConfig
-                            |> act (ClientAction.Detail(DetailAction.Open SettingsDetail.TokenBudget))
-
-                        Expect.equal budget.selected "root" "the budget editor belongs to root"
-                        Expect.equal budget.panel.Value.name PanelKind.SettingsDetail "Total token limit opens"
-
-                        let back = budget |> act close
-                        Expect.equal back.panel.Value.name PanelKind.Settings "first Escape returns to root Config"
-                        let cleared = back |> act ClientAction.Escape
-                        Expect.equal (ClientState.pageText PanelField.SettingsFilter "" cleared) "" "root filter clears"
-                        let restored = cleared |> act close
-                        Expect.equal restored.selected "child-id" "third Escape restores the child session"
-                        Expect.equal restored.panel.Value.name PanelKind.Settings "child Config is restored"
-                        Expect.equal restored.focusOrigin.region FocusRegion.Panel "focus stays inside restored Config"
-
-                        Expect.isNone
-                            (FocusReturns.surface restored.interaction.focusReturns)
-                            "nested budget does not save panel focus as a surface"
-
-
-                        Expect.equal
-                            (ClientState.pageText PanelField.SettingsFilter "" restored)
-                            "Token budget"
-                            "the child filter is retained"
-
-                        Expect.equal
-                            restored.focusOrigin.key
-                            (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
-                            "the restored Config list receives focus"
-
-                        let clearedChild = restored |> act ClientAction.Escape
-
-                        Expect.equal
-                            (ClientState.pageText PanelField.SettingsFilter "" clearedChild)
-                            ""
-                            "child filter clears"
-
-                        let closed = clearedChild |> act close
-                        Expect.isNone closed.panel "fifth Escape closes child Config"
-                        Expect.isEmpty closed.coveredPanels "the panel stack is consumed"
-                        Expect.isTrue (ClientState.composerFocused closed) "typing reaches the composer"
-
-                        Expect.isNone
-                            (FocusReturns.surface closed.interaction.focusReturns)
-                            "the focus return is consumed"
-
-                        let typed = closed |> act (ClientAction.TypeComposerText "/status")
-
-                        let _, effects =
-                            ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter) typed
-
-                        Expect.isTrue
-                            (effects
-                             |> List.exists (function
-                                 | ClientEffect.Send(Request.HostStatus _) -> true
-                                 | _ -> false))
-                            "typing /status and Enter sends host_status after Config closes"
-
-                testCaseTask "child Token budget opens root Config without a child mutation"
-                <| fun () ->
-                    task {
-                        let state = initial PanelKind.Settings
-                        let child = session "child" (Some "root")
-
-                        let state =
-                            { state with
-                                sessions = state.sessions.Add(child.session, child)
-                                conversations =
-                                    state.conversations.Add(
-                                        "draft",
-                                        ((state.conversations["draft"]) |> ConversationState.bind (child.session))
-                                    ) }
-
-                        do!
-                            inspect state (fun presentation token _ _ snapshot ->
-                                task {
-                                    do! shown presentation token "Token budget"
-                                    do! shown presentation token "1000"
-
-                                    let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
-
-                                    do! presentation.TabToMetric(key, token)
-                                    presentation.Push(String.replicate 5 "\u001b[B")
-
-                                    let! selected =
-                                        TestWait.Until(
-                                            (fun () ->
-                                                presentation.FocusedListItem
-                                                |> Option.exists (fun row ->
-                                                    row.StartsWith("Token budget", StringComparison.Ordinal))),
-                                            2000
-                                        )
-
-                                    Expect.isTrue selected "keyboard navigation reaches the child's budget row"
-                                    presentation.Push "\r"
-
-                                    let! arrived =
-                                        TestWait.Until((fun () -> (fst (snapshot ())).selected = "root"), 2000)
-
-                                    Expect.isTrue arrived "activating the budget row visits its root"
-                                    let current, effects = snapshot ()
-                                    Expect.equal current.panel.Value.name PanelKind.Settings "root Config opens"
-
-                                    Expect.isFalse
-                                        (effects
-                                         |> List.exists (function
-                                             | ClientEffect.Send(Request.Control(_, ControlRequest.Budget _)) -> true
-                                             | _ -> false))
-                                        "visiting the root sends no budget mutation"
-                                })
-                    }
-
-                testCaseTask "Tools shows the Session selection"
-                <| fun () ->
-                    task {
-                        let entry: CapabilityEntry =
-                            { name = "file.read"
-                              description = "Read a file"
-                              description_truncated = None
-                              source = "built-in"
-                              selected = true }
-
-                        let state = initial PanelKind.Tools
-
-                        let state =
-                            ClientConversations.change
-                                "draft"
-                                (fun view ->
-                                    { view with
-                                        capabilities =
-                                            Some
-                                                { query = ""
-                                                  entries = [ entry ]
-                                                  cursor = None
-                                                  sessionId = Some "root"
-                                                  baseline = DraftToolBaseline.Pending
-                                                  status = CapabilityStatus.Ready
-                                                  notice = None } })
-                                state
-
-                        do!
-                            inspect state (fun presentation token _ _ _ ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "Allowed tools"
-                                            do! shown presentation token "file.read"
-
-                                            do! shown presentation token "[✓] file.read"
-
-                                            return! shown presentation token "Read a file"
-                                        }
-                                })
-
-                    }
-
-                testCaseTask "a pending panel response does not move the controls below the title"
-                <| fun () ->
-                    task {
-                        let settled = initial PanelKind.Settings
-
-                        let pending =
-                            ClientPanels.update
-                                (fun panel ->
-                                    { panel with
-                                        request = Some "settings-get" })
-                                settled
-
-                        do!
-                            inspect pending (fun presentation token _ replace _ ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "Loading"
-
-                                            let headerRow () =
-                                                presentation.Bounds "settings:heading" |> Option.map _.Y
-
-                                            let! loadingBounds = presentation.WaitForBounds("settings:heading", token)
-
-                                            let loadingY = Some loadingBounds.Y
-                                            do! replace settled
-                                            do! absent presentation token "Loading"
-
-                                            return
-                                                Expect.equal
-                                                    (headerRow ())
-                                                    loadingY
-                                                    "the response leaves each control in place"
-                                        }
-                                })
-
-                    }
-                testCaseTask "Config focuses and filters post-creation read-only rows"
-                <| fun () ->
-                    let state = initial PanelKind.Settings
-
-                    inspect state (fun presentation token act _ snapshot ->
-                        task {
-                            for label, description in
-                                [ "Profile", "Profile used to create this chat."
-                                  "Raw prompt", "Raw prompt behavior is fixed at creation."
-                                  "Instructions", "Session instructions are fixed at creation." ] do
-                                do!
-                                    act (
-                                        ClientAction.UpdatePanel(
-                                            PanelOwner.Active,
-                                            PanelAction.SetFieldText(PanelField.SettingsFilter, description)
-                                        )
-                                    )
-
-                                do! shown presentation token label
-                                do! shown presentation token description
-                                do! shown presentation token "Read only"
-
-                                let key =
-                                    ({ panel = PanelKind.Settings
-                                       slot = PanelListSlot.SettingsFields }
-                                    : PanelListKey)
-                                        .terminalKey
+                            sessions = state.sessions.Add(child.session, child)
+                            conversations =
+                                state.conversations.Add(
+                                    "draft",
+                                    ((state.conversations["draft"]) |> ConversationState.bind (child.session))
+                                ) }
+
+                    do!
+                        inspect state (fun presentation token _ _ snapshot ->
+                            task {
+                                do! shown presentation token "Token budget"
+                                do! shown presentation token "1000"
+
+                                let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
 
                                 do! presentation.TabToMetric(key, token)
-                                presentation.Push "\r\t"
-
-                                do!
-                                    waitUntil
-                                        (TimeSpan.FromSeconds 5.)
-                                        (fun _ ->
-                                            token.ThrowIfCancellationRequested()
-
-                                            presentation.FocusedNode
-                                            |> Option.exists (fun node -> node.MetricName <> key)
-                                            |> Task.FromResult)
-                                        "Tab moves focus after Enter on the read-only row"
-
-                                let current, effects = snapshot ()
-
-                                Expect.isNone
-                                    current.panel.Value.settingField
-                                    "Enter leaves the immutable setting closed"
-
-                                Expect.isEmpty effects "read-only rows perform no write"
-                        })
-
-                testCaseTask "Draft instructions accept standard Enter and Tab to save"
-                <| fun () ->
-                    let state =
-                        ClientState.create "/work" "draft"
-                        |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
-
-                    inspect state (fun presentation token act _ snapshot ->
-                        task {
-                            do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
-
-                            let entry =
-                                PanelControlKey.entry
-                                    PanelKind.SettingsDetail
-                                    (PanelField.Detail DetailFieldId.Instructions)
-
-                            let save = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Save
-
-                            do! presentation.TabToMetric(entry, token)
-                            presentation.Push("first\rsecond")
-
-                            let! edited =
-                                TestWait.Until(
-                                    (fun () ->
-                                        ClientState.pageText
-                                            (PanelField.Detail DetailFieldId.Instructions)
-                                            ""
-                                            (fst (snapshot ())) = "first\nsecond"),
-                                    2000
-                                )
-
-                            Expect.isTrue edited "plain Enter inserts a newline"
-                            presentation.Push "\t"
-                            do! presentation.WaitForFocusedMetric(save, token)
-                            presentation.Push "\r"
-
-                            let! saved =
-                                TestWait.Until(
-                                    (fun () ->
-                                        (ClientState.conversation (fst (snapshot ()))).setup.instructions = Some
-                                            "first\nsecond"),
-                                    2000
-                                )
-
-                            Expect.isTrue saved "Enter on Save applies both lines"
-                            Expect.equal (fst (snapshot ())).panel.Value.name PanelKind.Settings "returns to Config"
-                            do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
-                            do! presentation.TabToMetric(entry, token)
-                            presentation.Push " discarded\u001b"
-
-                            let! cancelled =
-                                TestWait.Until(
-                                    (fun () -> (fst (snapshot ())).panel.Value.name = PanelKind.Settings),
-                                    2000
-                                )
-
-                            Expect.isTrue cancelled "Escape cancels the editor"
-
-                            Expect.equal
-                                (ClientState.conversation (fst (snapshot ()))).setup.instructions
-                                (Some "first\nsecond")
-                                "cancellation preserves the saved text"
-                        })
-
-                testCaseTask "detail choices render a safe default for missing or unexpected editor values"
-                <| fun () ->
-                    let start =
-                        initial PanelKind.Settings
-                        |> ClientPanels.openPanel (
-                            PanelState.SettingsDetail(SettingsDetail.Provider None, Some SettingsFixtures.defaults)
-                        )
-
-                    inspect start (fun presentation token _ replace snapshot ->
-                        task {
-                            do! shown presentation token "[‹]"
-                            do! shown presentation token "openai"
-
-                            let field = PanelField.Detail(DetailFieldId.Provider ProviderField.Kind)
-
-                            do!
-                                replace (
-                                    ClientPanelUpdate.update
-                                        PanelOwner.Active
-                                        (PanelAction.SetFieldText(field, "unexpected"))
-                                        start
-                                    |> ClientPanels.update (fun panel ->
-                                        { panel with
-                                            notice = Some "Unexpected form value." })
-                                )
-
-                            do! shown presentation token "Unexpected form value."
-
-                            let key =
-                                PanelControlKey.button
-                                    PanelKind.SettingsDetail
-                                    (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind))
-
-                            do! click presentation token key
-
-                            let! changed =
-                                TestWait.Until(
-                                    (fun () -> ClientState.pageText field "" (fst (snapshot ())) = "openai-compat"),
-                                    2000
-                                )
-
-                            Expect.isTrue changed "cycling an unknown value advances from the first choice"
-                        })
-
-                testCaseTask "Status renders host measurements and opens retained tool call details"
-                <| fun () ->
-                    let initial = initial PanelKind.Status
-
-                    let child =
-                        { session "child" (Some "root") with
-                            profile = Some "reviewer"
-                            workspace_write = Some true }
-
-                    let arguments = """{"path":"retained-arguments.txt"}"""
-
-                    let toolTask =
-                        { HistoryResponseFixtures.task "child" "one" "probe-call" "probe" TaskRunState.Running with
-                            arguments = arguments }
-
-                    let receive notification state =
-                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
-
-                    let state =
-                        { initial with
-                            sessions = initial.sessions.Add("child", child) }
-                        |> ClientConversations.change "draft" (fun view -> (view |> ConversationState.bind ("child")))
-                        |> receive (
-                            Notification.Message(
-                                HistoryResponseFixtures.assistant
-                                    "child"
-                                    "issuing-turn"
-                                    None
-                                    1L
-                                    ""
-                                    [ HistoryResponseFixtures.call "probe-call" "probe" arguments ]
-                            )
-                        )
-                        |> receive (Notification.Task toolTask)
-
-                    let opened, effects =
-                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) state
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.HostStatus id) -> Some id
-                            | _ -> None)
-
-                    let status =
-                        { instance = "fixture"
-                          pid = 14087
-                          uptime_ms = 32123L
-                          connected_clients = 4
-                          db_bytes = 123456L
-                          wal_bytes = 98765L
-                          sessions_dir_bytes = 54321L
-                          leaf_tasks_running = 1
-                          leaf_tasks_pending = 2
-                          leaf_tasks_limit = 4
-                          sessions =
-                            [ { session = "child"
-                                selector = "child"
-                                title = Some "Child"
-                                parent = Some "root"
-                                workdir = "/report"
-                                model = "fixture"
-                                state = SessionRunState.Running
-                                stepping = true
-                                turn_steps = 19
-                                consecutive_tool_failures = 3
-                                tokens_charged = 200L
-                                budget_limit = None
-                                last_activity = 0L
-                                tasks =
-                                  [ { task_id = "one"
-                                      name = "probe"
-                                      state = HostTaskState.Running
-                                      elapsed_ms = Some 110L } ] } ] }
-
-                    let state, _ =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.HostStatus(id, status))) opened
-
-                    inspectSized 110 43 state (fun presentation token _ replace snapshot ->
-                        task {
-                            for text in
-                                [ "reviewer"
-                                  "read-write"
-                                  "14087"
-                                  "32s"
-                                  "120.6 KiB"
-                                  "96.5 KiB"
-                                  "53 KiB"
-                                  "1 running"
-                                  "2 queued"
-                                  "19 turn steps"
-                                  "3 consecutive tool failures"
-                                  "110 ms" ] do
-                                do! shown presentation token text
-
-                            let offline =
-                                { state with
-                                    connected = false
-                                    sessions = state.sessions.Add("child", { child with workspace_write = None }) }
-
-                            do! replace offline
-                            do! shown presentation token "read-only"
-                            do! shown presentation token "reviewer"
-                            do! absent presentation token "14087"
-
-                            do! replace state
-
-                            do!
-                                presentation.TabToMetric(
-                                    PanelControlKey.list PanelKind.Status PanelListSlot.Main,
-                                    token
-                                )
-
-                            presentation.Push "\u001b[B\r"
-                            do! shown presentation token "retained-arguments.txt"
-                            do! shown presentation token "probe · running"
-
-                            let opened, _ = snapshot ()
-
-                            Expect.equal
-                                opened.panel.Value.state
-                                (PanelState.Call "task/one")
-                                "the task row opens its alias"
-
-                            let outcome =
-                                HistoryResponseFixtures.outcome OutcomeKind.Returned "retained tool output"
-
-                            do!
-                                replace (
-                                    receive
-                                        (Notification.Task
-                                            { toolTask with
-                                                state = TaskRunState.Done outcome })
-                                        opened
-                                )
-
-                            do! shown presentation token "retained tool output"
-                            do! shown presentation token "probe · returned"
-                        })
-
-                testCaseTask "The model list crosses provider headings with the arrow keys"
-                <| fun () ->
-                    let start = initial PanelKind.ModelPicker
-                    let snapshot = SettingsFixtures.defaults
-                    let config = snapshot.config
-
-                    let other =
-                        { config.providers.Value["openai"] with
-                            kind = "openai-compat"
-                            key_env = Some "GATEWAY_KEY" }
-
-                    let state =
-                        start
-                        |> ClientConversations.change "draft" (fun view ->
-                            (view
-                             |> ConversationState.providerChoice (BindingChoice.Inherited(Some "openai"))
-                             |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
-                        |> ClientPanels.update (
-                            ClientPanel.acceptSettings
-                                { snapshot with
-                                    config =
-                                        { config with
-                                            providers = Some(config.providers.Value.Add("remote", other)) }
-                                    provider_models =
-                                        Map.ofList [ "openai", [ "fixture" ]; "remote", [ "target-model" ] ] }
-                        )
-
-                    inspect state (fun presentation token _ _ snapshot ->
-                        task {
-                            let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
-                            do! shown presentation token "remote"
-                            do! presentation.TabToMetric(key, token)
-                            presentation.Push "\u001b[B\u001b[B\u001b[C\r"
-
-                            let binding () =
-                                snd (snapshot ())
-                                |> List.tryPick (function
-                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
-                                        Some binding
-                                    | _ -> None)
-
-                            let! submitted = TestWait.Until((fun () -> (binding ()).IsSome), 2000)
-                            Expect.isTrue submitted "Enter applies across a provider heading"
-
-                            Expect.equal
-                                (binding ()).Value
-                                { BindingRequest.empty with
-                                    provider = Some "remote"
-                                    model = Some "target-model"
-                                    reasoning_effort = Some(Some "low") }
-                                "the target provider, model, and effort travel together"
-                        })
-
-                testCaseTask "The Model command applies a listed model without changing effort"
-                <| fun () ->
-                    let catalog =
-                        { SettingsFixtures.defaults with
-                            provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
-                            model_choices = [ "fixture"; "next" ] }
-
-                    let state =
-                        initial PanelKind.Settings
-                        |> ClientPanels.showConversation
-                        |> ClientConversations.change "draft" (fun view ->
-                            (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
-                        |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
-                        |> ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter)
-                        |> fst
-                        |> ClientPanels.update (ClientPanel.acceptSettings catalog)
-
-                    Expect.equal state.panel.Value.name PanelKind.ModelPicker "/model opens the picker"
-
-                    inspect state (fun presentation token _ _ snapshot ->
-                        task {
-                            let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
-                            do! presentation.TabToMetric(key, token)
-                            presentation.Push "\u001b[B\r"
-
-                            let sent () =
-                                snd (snapshot ())
-                                |> List.tryPick (function
-                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
-                                        Some binding
-                                    | _ -> None)
-
-                            let! submitted = TestWait.Until((fun () -> (sent ()).IsSome), 2000)
-                            Expect.isTrue submitted "Enter sends a Session binding"
-
-                            Expect.equal
-                                (sent ())
-                                (Some
-                                    { BindingRequest.empty with
-                                        model = Some "next" })
-                                "only the model changes"
-                        })
-
-                testCaseTask "tool markers survive narrow layouts and CJK details wrap and scroll"
-                <| fun () ->
-                    let entry =
-                        { name = "file.read"
-                          description = "首行说明\n读取指定文件内容并保留原样。\n第三行描述。\n最后一行仍可滚动查看。"
-                          description_truncated = Some true
-                          source = "MCP (workspace-files)"
-                          selected = true }
-
-                    let state =
-                        initial PanelKind.Tools
-                        |> ClientConversations.change "draft" (fun view ->
-                            { view with
-                                capabilities =
-                                    Some
-                                        { query = ""
-                                          entries = [ entry ]
-                                          cursor = None
-                                          sessionId = Some "root"
-                                          baseline = DraftToolBaseline.Pending
-                                          status = CapabilityStatus.Ready
-                                          notice = None } })
-
-                    inspectSized 40 18 state (fun presentation token actOnLoop _ _ ->
-                        task {
-                            do! shown presentation token "[✓] file.read"
-                            do! shown presentation token "首行说明"
-
-                            for query in [ "WoRkSpAcE"; "读取指定" ] do
-                                do!
-                                    actOnLoop (
-                                        ClientAction.UpdatePanel(
-                                            PanelOwner.Active,
-                                            PanelAction.SetFieldText(PanelField.CapabilityQuery, query)
-                                        )
+                                presentation.Push(String.replicate 5 "\u001b[B")
+
+                                let! selected =
+                                    TestWait.Until(
+                                        (fun () ->
+                                            presentation.FocusedListItem
+                                            |> Option.exists (fun row ->
+                                                row.StartsWith("Token budget", StringComparison.Ordinal))),
+                                        2000
                                     )
 
-                                do! shown presentation token "[✓] file.read"
+                                Expect.isTrue selected "keyboard navigation reaches the child's budget row"
+                                presentation.Push "\r"
 
-                            do! shown presentation token "MCP · workspace-files"
-                            do! shown presentation token "1,024 UTF-8 bytes"
+                                let! arrived = TestWait.Until((fun () -> (fst (snapshot ())).selected = "root"), 2000)
 
-                            let key =
-                                PanelControlKey.scroll PanelKind.Tools (PanelScroll.ToolDetails entry.name)
+                                Expect.isTrue arrived "activating the budget row visits its root"
+                                let current, effects = snapshot ()
+                                Expect.equal current.panel.Value.name PanelKind.Settings "root Config opens"
 
-                            do! presentation.TabToMetric(key, token)
-                            presentation.Push "\u001b[6~\u001b[6~"
-                            do! shown presentation token "最后一行仍可滚动查看。"
-                        })
+                                Expect.isFalse
+                                    (effects
+                                     |> List.exists (function
+                                         | ClientEffect.Send(Request.Control(_, ControlRequest.Budget _)) -> true
+                                         | _ -> false))
+                                    "visiting the root sends no budget mutation"
+                            })
+                }
 
-                testCaseTask "Allowed tools opens the checklist and Enter and Space toggle cumulatively"
-                <| fun () ->
-                    let entry name =
-                        { name = name
-                          description = name + " description"
+            testCaseTask "Tools shows the Session selection"
+            <| fun () ->
+                task {
+                    let entry: CapabilityEntry =
+                        { name = "file.read"
+                          description = "Read a file"
                           description_truncated = None
                           source = "built-in"
-                          selected = false }
+                          selected = true }
+
+                    let state = initial PanelKind.Tools
 
                     let state =
-                        initial PanelKind.Settings
-                        |> ClientPanels.update (
-                            PanelInteraction.update (
-                                PanelAction.SelectList(
-                                    { panel = PanelKind.Settings
-                                      slot = PanelListSlot.SettingsFields },
-                                    (PanelField.Session SettingField.Tools).key
+                        ClientConversations.change
+                            "draft"
+                            (fun view ->
+                                { view with
+                                    capabilities =
+                                        Some
+                                            { query = ""
+                                              entries = [ entry ]
+                                              cursor = None
+                                              sessionId = Some "root"
+                                              baseline = DraftToolBaseline.Pending
+                                              status = CapabilityStatus.Ready
+                                              notice = None } })
+                            state
+
+                    do!
+                        inspect state (fun presentation token _ _ _ ->
+                            task {
+                                return!
+                                    task {
+                                        do! shown presentation token "Allowed tools"
+                                        do! shown presentation token "file.read"
+
+                                        do! shown presentation token "[✓] file.read"
+
+                                        return! shown presentation token "Read a file"
+                                    }
+                            })
+
+                }
+
+            testCaseTask "a pending panel response does not move the controls below the title"
+            <| fun () ->
+                task {
+                    let settled = initial PanelKind.Settings
+
+                    let pending =
+                        ClientPanels.update
+                            (fun panel ->
+                                { panel with
+                                    request = Some "settings-get" })
+                            settled
+
+                    do!
+                        inspect pending (fun presentation token _ replace _ ->
+                            task {
+                                return!
+                                    task {
+                                        do! shown presentation token "Loading"
+
+                                        let headerRow () =
+                                            presentation.Bounds "settings:heading" |> Option.map _.Y
+
+                                        let! loadingBounds = presentation.WaitForBounds("settings:heading", token)
+
+                                        let loadingY = Some loadingBounds.Y
+                                        do! replace settled
+                                        do! absent presentation token "Loading"
+
+                                        return
+                                            Expect.equal
+                                                (headerRow ())
+                                                loadingY
+                                                "the response leaves each control in place"
+                                    }
+                            })
+
+                }
+            testCaseTask "Config focuses and filters post-creation read-only rows"
+            <| fun () ->
+                let state = initial PanelKind.Settings
+
+                inspect state (fun presentation token act _ snapshot ->
+                    task {
+                        for label, description in
+                            [ "Profile", "Profile used to create this chat."
+                              "Raw prompt", "Raw prompt behavior is fixed at creation."
+                              "Instructions", "Session instructions are fixed at creation." ] do
+                            do!
+                                act (
+                                    ClientAction.UpdatePanel(
+                                        PanelOwner.Active,
+                                        PanelAction.SetFieldText(PanelField.SettingsFilter, description)
+                                    )
                                 )
-                            )
-                        )
-                        |> ClientConversations.change "draft" (fun view ->
-                            { view with
-                                capabilities =
-                                    Some
-                                        { query = ""
-                                          entries = [ entry "file.read"; entry "file.write" ]
-                                          cursor = None
-                                          sessionId = Some "root"
-                                          baseline = DraftToolBaseline.Pending
-                                          status = CapabilityStatus.Ready
-                                          notice = None } })
 
-                    inspect state (fun presentation token _ _ snapshot ->
-                        task {
-                            let settingsKey =
-                                PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
-
-                            let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
-                            do! presentation.TabToMetric(settingsKey, token)
-                            presentation.Push "\r"
-                            do! shown presentation token "◇ Allowed tools"
-                            do! shown presentation token "[✓] file.read"
-                            do! shown presentation token "/ filter"
-                            do! absent presentation token "Filter…"
-                            do! presentation.TabToMetric(toolsKey, token)
-                            presentation.Push "\r\u001b[B "
-                            do! shown presentation token "[✓] file.write"
-
-                            let bindings =
-                                snd (snapshot ())
-                                |> List.choose (function
-                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
-                                        binding.tools
-                                    | _ -> None)
-
-                            Expect.equal
-                                bindings
-                                [ []; [ "file.write" ] ]
-                                "a rapid second toggle uses the pending allowlist"
-
-                            presentation.Push "\u001b"
-                            do! shown presentation token "◇ Config"
-                            do! presentation.TabToMetric(settingsKey, token)
-                            let returned, _ = snapshot ()
-
-                            Expect.equal
-                                returned.focusOrigin.key
-                                (Some settingsKey)
-                                "focus returns to the settings list"
+                            do! shown presentation token label
+                            do! shown presentation token description
+                            do! shown presentation token "Read only"
 
                             let key =
-                                { panel = PanelKind.Settings
-                                  slot = PanelListSlot.SettingsFields }
+                                ({ panel = PanelKind.Settings
+                                   slot = PanelListSlot.SettingsFields }
+                                : PanelListKey)
+                                    .terminalKey
 
-                            Expect.equal
-                                (returned.panel.Value.listSelections.TryFind key)
-                                (Some (PanelField.Session SettingField.Tools).key)
-                                "the Allowed tools row stays selected"
-                        })
+                            do! presentation.TabToMetric(key, token)
+                            presentation.Push "\r\t"
 
-                testCase "Tools focuses loaded entries and Escape clears search before returning to the composer"
-                <| fun () ->
-                    let act action =
-                        ClientTransition.update 0L (ClientEvent.Act action)
+                            do!
+                                waitUntil
+                                    (TimeSpan.FromSeconds 5.)
+                                    (fun _ ->
+                                        token.ThrowIfCancellationRequested()
 
-                    let state = initial PanelKind.Tools |> ClientPanels.showConversation
-                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) state
-                    let tools = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
-                    Expect.equal opened.focusOrigin.key (Some tools) "list gets focus while loading"
+                                        presentation.FocusedNode
+                                        |> Option.exists (fun node -> node.MetricName <> key)
+                                        |> Task.FromResult)
+                                    "Tab moves focus after Enter on the read-only row"
 
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
-                            | _ -> None)
+                            let current, effects = snapshot ()
 
-                    let loaded, _ =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(
-                                Notification.Capabilities(
-                                    id,
-                                    { session_id = Some "root"
-                                      entries =
-                                        [ { name = "file.read"
-                                            description = "Read"
-                                            description_truncated = None
-                                            source = "built-in"
-                                            selected = true } ]
-                                      cursor = None
-                                      inherited_tools = None }
-                                )
-                            ))
-                            opened
+                            Expect.isNone current.panel.Value.settingField "Enter leaves the immutable setting closed"
 
-                    Expect.equal loaded.focusOrigin.key (Some tools) "the checklist gets focus when results arrive"
+                            Expect.isEmpty effects "read-only rows perform no write"
+                    })
 
-                    let filtered, _ =
-                        act
-                            (ClientAction.UpdatePanel(
-                                PanelOwner.Active,
-                                PanelAction.SetFieldText(PanelField.CapabilityQuery, "read")
-                            ))
-                            loaded
+            testCaseTask "Draft instructions accept standard Enter and Tab to save"
+            <| fun () ->
+                let state =
+                    ClientState.create "/work" "draft"
+                    |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
 
-                    let cleared, _ = act ClientAction.Escape filtered
-                    Expect.equal cleared.panel.Value.name PanelKind.Tools "first Escape keeps the checklist open"
-
-                    Expect.equal
-                        (ClientState.pageText PanelField.CapabilityQuery "" cleared)
-                        ""
-                        "search clears from the list"
-
-                    let closed, _ = act ClientAction.Escape cleared
-                    Expect.isNone closed.panel "second Escape closes Tools"
-                    Expect.equal closed.focusOrigin.region FocusRegion.Composer "direct Tools returns to the composer"
-
-                testCaseTask "Enter applies the catalog or custom model and saves both defaults"
-                <| fun () ->
+                inspect state (fun presentation token act _ snapshot ->
                     task {
-                        let state =
-                            initial PanelKind.ModelPicker
-                            |> ClientConversations.change "draft" (fun view ->
-                                (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
-                            |> ClientPanels.update (
-                                ClientPanel.acceptSettings
-                                    { SettingsFixtures.defaults with
-                                        provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
-                                        model_choices = [ "fixture"; "next" ] }
+                        do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
+
+                        let entry =
+                            PanelControlKey.entry
+                                PanelKind.SettingsDetail
+                                (PanelField.Detail DetailFieldId.Instructions)
+
+                        let save = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Save
+
+                        do! presentation.TabToMetric(entry, token)
+                        presentation.Push("first\rsecond")
+
+                        let! edited =
+                            TestWait.Until(
+                                (fun () ->
+                                    ClientState.pageText
+                                        (PanelField.Detail DetailFieldId.Instructions)
+                                        ""
+                                        (fst (snapshot ())) = "first\nsecond"),
+                                2000
                             )
 
-                        for model in [ "next"; "custom-id" ] do
+                        Expect.isTrue edited "plain Enter inserts a newline"
+                        presentation.Push "\t"
+                        do! presentation.WaitForFocusedMetric(save, token)
+                        presentation.Push "\r"
+
+                        let! saved =
+                            TestWait.Until(
+                                (fun () ->
+                                    (ClientState.conversation (fst (snapshot ()))).setup.instructions = Some
+                                        "first\nsecond"),
+                                2000
+                            )
+
+                        Expect.isTrue saved "Enter on Save applies both lines"
+                        Expect.equal (fst (snapshot ())).panel.Value.name PanelKind.Settings "returns to Config"
+                        do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
+                        do! presentation.TabToMetric(entry, token)
+                        presentation.Push " discarded\u001b"
+
+                        let! cancelled =
+                            TestWait.Until((fun () -> (fst (snapshot ())).panel.Value.name = PanelKind.Settings), 2000)
+
+                        Expect.isTrue cancelled "Escape cancels the editor"
+
+                        Expect.equal
+                            (ClientState.conversation (fst (snapshot ()))).setup.instructions
+                            (Some "first\nsecond")
+                            "cancellation preserves the saved text"
+                    })
+
+            testCaseTask "detail choices render a safe default for missing or unexpected editor values"
+            <| fun () ->
+                let start =
+                    initial PanelKind.Settings
+                    |> ClientPanels.openPanel (
+                        PanelState.SettingsDetail(SettingsDetail.Provider None, Some SettingsFixtures.defaults)
+                    )
+
+                inspect start (fun presentation token _ replace snapshot ->
+                    task {
+                        do! shown presentation token "[‹]"
+                        do! shown presentation token "openai"
+
+                        let field = PanelField.Detail(DetailFieldId.Provider ProviderField.Kind)
+
+                        do!
+                            replace (
+                                ClientPanelUpdate.update
+                                    PanelOwner.Active
+                                    (PanelAction.SetFieldText(field, "unexpected"))
+                                    start
+                                |> ClientPanels.update (fun panel ->
+                                    { panel with
+                                        notice = Some "Unexpected form value." })
+                            )
+
+                        do! shown presentation token "Unexpected form value."
+
+                        let key =
+                            PanelControlKey.button
+                                PanelKind.SettingsDetail
+                                (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind))
+
+                        do! click presentation token key
+
+                        let! changed =
+                            TestWait.Until(
+                                (fun () -> ClientState.pageText field "" (fst (snapshot ())) = "openai-compat"),
+                                2000
+                            )
+
+                        Expect.isTrue changed "cycling an unknown value advances from the first choice"
+                    })
+
+            testCaseTask "Status renders host measurements and opens retained tool call details"
+            <| fun () ->
+                let initial = initial PanelKind.Status
+
+                let child =
+                    { session "child" (Some "root") with
+                        profile = Some "reviewer"
+                        workspace_write = Some true }
+
+                let arguments = """{"path":"retained-arguments.txt"}"""
+
+                let toolTask =
+                    { HistoryResponseFixtures.task "child" "one" "probe-call" "probe" TaskRunState.Running with
+                        arguments = arguments }
+
+                let receive notification state =
+                    ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
+
+                let state =
+                    { initial with
+                        sessions = initial.sessions.Add("child", child) }
+                    |> ClientConversations.change "draft" (fun view -> (view |> ConversationState.bind ("child")))
+                    |> receive (
+                        Notification.Message(
+                            HistoryResponseFixtures.assistant
+                                "child"
+                                "issuing-turn"
+                                None
+                                1L
+                                ""
+                                [ HistoryResponseFixtures.call "probe-call" "probe" arguments ]
+                        )
+                    )
+                    |> receive (Notification.Task toolTask)
+
+                let opened, effects =
+                    ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) state
+
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.Send(Request.HostStatus id) -> Some id
+                        | _ -> None)
+
+                let status =
+                    { instance = "fixture"
+                      pid = 14087
+                      uptime_ms = 32123L
+                      connected_clients = 4
+                      db_bytes = 123456L
+                      wal_bytes = 98765L
+                      sessions_dir_bytes = 54321L
+                      leaf_tasks_running = 1
+                      leaf_tasks_pending = 2
+                      leaf_tasks_limit = 4
+                      sessions =
+                        [ { session = "child"
+                            selector = "child"
+                            title = Some "Child"
+                            parent = Some "root"
+                            workdir = "/report"
+                            model = "fixture"
+                            state = SessionRunState.Running
+                            stepping = true
+                            turn_steps = 19
+                            consecutive_tool_failures = 3
+                            tokens_charged = 200L
+                            budget_limit = None
+                            last_activity = 0L
+                            tasks =
+                              [ { task_id = "one"
+                                  name = "probe"
+                                  state = HostTaskState.Running
+                                  elapsed_ms = Some 110L } ] } ] }
+
+                let state, _ =
+                    ClientTransition.update 0L (ClientEvent.Received(Notification.HostStatus(id, status))) opened
+
+                inspectSized 110 43 state (fun presentation token _ replace snapshot ->
+                    task {
+                        for text in
+                            [ "reviewer"
+                              "read-write"
+                              "14087"
+                              "32s"
+                              "120.6 KiB"
+                              "96.5 KiB"
+                              "53 KiB"
+                              "1 running"
+                              "2 queued"
+                              "19 turn steps"
+                              "3 consecutive tool failures"
+                              "110 ms" ] do
+                            do! shown presentation token text
+
+                        let offline =
+                            { state with
+                                connected = false
+                                sessions = state.sessions.Add("child", { child with workspace_write = None }) }
+
+                        do! replace offline
+                        do! shown presentation token "read-only"
+                        do! shown presentation token "reviewer"
+                        do! absent presentation token "14087"
+
+                        do! replace state
+
+                        do! presentation.TabToMetric(PanelControlKey.list PanelKind.Status PanelListSlot.Main, token)
+
+                        presentation.Push "\u001b[B\r"
+                        do! shown presentation token "retained-arguments.txt"
+                        do! shown presentation token "probe · running"
+
+                        let opened, _ = snapshot ()
+
+                        Expect.equal
+                            opened.panel.Value.state
+                            (PanelState.Call "task/one")
+                            "the task row opens its alias"
+
+                        let outcome =
+                            HistoryResponseFixtures.outcome OutcomeKind.Returned "retained tool output"
+
+                        do!
+                            replace (
+                                receive
+                                    (Notification.Task
+                                        { toolTask with
+                                            state = TaskRunState.Done outcome })
+                                    opened
+                            )
+
+                        do! shown presentation token "retained tool output"
+                        do! shown presentation token "probe · returned"
+                    })
+
+            testCaseTask "The model list crosses provider headings with the arrow keys"
+            <| fun () ->
+                let start = initial PanelKind.ModelPicker
+                let snapshot = SettingsFixtures.defaults
+                let config = snapshot.config
+
+                let other =
+                    { config.providers.Value["openai"] with
+                        kind = "openai-compat"
+                        key_env = Some "GATEWAY_KEY" }
+
+                let state =
+                    start
+                    |> ClientConversations.change "draft" (fun view ->
+                        (view
+                         |> ConversationState.providerChoice (BindingChoice.Inherited(Some "openai"))
+                         |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
+                    |> ClientPanels.update (
+                        ClientPanel.acceptSettings
+                            { snapshot with
+                                config =
+                                    { config with
+                                        providers = Some(config.providers.Value.Add("remote", other)) }
+                                provider_models = Map.ofList [ "openai", [ "fixture" ]; "remote", [ "target-model" ] ] }
+                    )
+
+                inspect state (fun presentation token _ _ snapshot ->
+                    task {
+                        let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                        do! shown presentation token "remote"
+                        do! presentation.TabToMetric(key, token)
+                        presentation.Push "\u001b[B\u001b[B\u001b[C\r"
+
+                        let binding () =
+                            snd (snapshot ())
+                            |> List.tryPick (function
+                                | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                    Some binding
+                                | _ -> None)
+
+                        let! submitted = TestWait.Until((fun () -> (binding ()).IsSome), 2000)
+                        Expect.isTrue submitted "Enter applies across a provider heading"
+
+                        Expect.equal
+                            (binding ()).Value
+                            { BindingRequest.empty with
+                                provider = Some "remote"
+                                model = Some "target-model"
+                                reasoning_effort = Some(Some "low") }
+                            "the target provider, model, and effort travel together"
+                    })
+
+            testCaseTask "The Model command applies a listed model without changing effort"
+            <| fun () ->
+                let catalog =
+                    { SettingsFixtures.defaults with
+                        provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
+                        model_choices = [ "fixture"; "next" ] }
+
+                let state =
+                    initial PanelKind.Settings
+                    |> ClientPanels.showConversation
+                    |> ClientConversations.change "draft" (fun view ->
+                        (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
+                    |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
+                    |> ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter)
+                    |> fst
+                    |> ClientPanels.update (ClientPanel.acceptSettings catalog)
+
+                Expect.equal state.panel.Value.name PanelKind.ModelPicker "/model opens the picker"
+
+                inspect state (fun presentation token _ _ snapshot ->
+                    task {
+                        let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                        do! presentation.TabToMetric(key, token)
+                        presentation.Push "\u001b[B\r"
+
+                        let sent () =
+                            snd (snapshot ())
+                            |> List.tryPick (function
+                                | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                    Some binding
+                                | _ -> None)
+
+                        let! submitted = TestWait.Until((fun () -> (sent ()).IsSome), 2000)
+                        Expect.isTrue submitted "Enter sends a Session binding"
+
+                        Expect.equal
+                            (sent ())
+                            (Some
+                                { BindingRequest.empty with
+                                    model = Some "next" })
+                            "only the model changes"
+                    })
+
+            testCaseTask "tool markers survive narrow layouts and CJK details wrap and scroll"
+            <| fun () ->
+                let entry =
+                    { name = "file.read"
+                      description = "首行说明\n读取指定文件内容并保留原样。\n第三行描述。\n最后一行仍可滚动查看。"
+                      description_truncated = Some true
+                      source = "MCP (workspace-files)"
+                      selected = true }
+
+                let state =
+                    initial PanelKind.Tools
+                    |> ClientConversations.change "draft" (fun view ->
+                        { view with
+                            capabilities =
+                                Some
+                                    { query = ""
+                                      entries = [ entry ]
+                                      cursor = None
+                                      sessionId = Some "root"
+                                      baseline = DraftToolBaseline.Pending
+                                      status = CapabilityStatus.Ready
+                                      notice = None } })
+
+                inspectSized 40 18 state (fun presentation token actOnLoop _ _ ->
+                    task {
+                        do! shown presentation token "[✓] file.read"
+                        do! shown presentation token "首行说明"
+
+                        for query in [ "WoRkSpAcE"; "读取指定" ] do
                             do!
-                                inspect state (fun presentation token _ _ snapshot ->
-                                    task {
-                                        let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
-                                        do! shown presentation token "[x] Also save as default for new chats"
-                                        do! shown presentation token "1. fixture · ✓"
-                                        do! presentation.TabToMetric(key, token)
-                                        presentation.Push "\u001b[C"
-                                        do! shown presentation token "effort: low (←/→)"
-
-                                        if model = "next" then
-                                            presentation.Push "\u001b[B\r"
-                                        else
-                                            presentation.Push "\u001b[B\u001b[B\r"
-                                            do! shown presentation token "Custom model ID"
-
-                                            let custom =
-                                                PanelControlKey.entry PanelKind.ModelPicker PanelField.CustomModel
-
-                                            do! presentation.TabToMetric(custom, token)
-                                            presentation.Push "\u0001\u000bcustom-id\r"
-
-                                        let! applied = TestWait.Until((fun () -> (snd (snapshot ())).Length = 1), 2000)
-                                        Expect.isTrue applied "Enter issues the Session binding first"
-                                        let pending, effects = snapshot ()
-
-                                        let id, change =
-                                            match effects with
-                                            | [ ClientEffect.Send(Request.Control(id,
-                                                                                  ControlRequest.Bind("root", change))) ] ->
-                                                id, change
-                                            | _ -> failtestf "Expected only Bind, got %A" effects
-
-                                        Expect.equal change.model (Some model) "Session binding model"
-                                        Expect.equal change.reasoning_effort (Some(Some "low")) "Session effort"
-
-                                        let accepted, saves =
-                                            ClientTransition.update
-                                                0L
-                                                (ClientEvent.Received(Notification.Accepted(id, "root", "control", 0L)))
-                                                pending
-
-
-                                        match saves with
-                                        | [ ClientEffect.Send(Request.Settings(_,
-                                                                               SettingsRequest.Update(version, edits))) ] ->
-                                            Expect.equal
-                                                (SettingsRequest.Update(version, edits))
-                                                (SettingsFixtures.update
-                                                    SettingsFixtures.defaults
-                                                    [ ConfigurationSection.Model(
-                                                          Some
-                                                              { SettingsFixtures.defaults.config.model.Value with
-                                                                  model = model
-                                                                  reasoning_effort = Some "low" }
-                                                      ) ])
-                                                "defaults saved after acceptance"
-                                        | _ -> failtestf "Expected follow-up default save, got %A" saves
-
-                                        Expect.isNone accepted.panel "Enter closes the model picker"
-                                    })
-                    }
-
-                testCaseTask "Alerts keep recovered text with restore and copy actions"
-                <| fun () ->
-                    let initial = initial PanelKind.Notice
-
-                    let draft =
-                        { surface = ActiveSurface.Session "draft"
-                          editor = TextEditor("refused message")
-                          attachments = []
-                          admission = AdmissionState.Refused }
-
-                    let state =
-                        { initial with
-                            drafts = Map.ofList [ "request", PromptDraft.Recovered draft ] }
-
-                    inspect state (fun presentation token _ _ snapshot ->
-                        task {
-                            do! shown presentation token "refused message"
-                            do! shown presentation token "Restore to empty composer"
-                            let! _ = presentation.WaitForBounds("notice:button:copy-recovered:request", token)
-                            do! click presentation token "notice:button:restore-recovered:request"
-
-                            let! restored =
-                                TestWait.Until(
-                                    (fun () ->
-                                        snapshot ()
-                                        |> fst
-                                        |> ClientState.composerEditor
-                                        |> fun editor -> editor.Text = draft.editor.Text),
-                                    2000
+                                actOnLoop (
+                                    ClientAction.UpdatePanel(
+                                        PanelOwner.Active,
+                                        PanelAction.SetFieldText(PanelField.CapabilityQuery, query)
+                                    )
                                 )
 
-                            Expect.isTrue restored "the recovery action still restores the original message"
-                        })
+                            do! shown presentation token "[✓] file.read"
 
-                testCaseTask "Status displays diagnostics without empty rows or copy buttons"
-                <| fun () ->
-                    let state = initial PanelKind.Status
-                    let root = state.sessions["root"]
+                        do! shown presentation token "MCP · workspace-files"
+                        do! shown presentation token "1,024 UTF-8 bytes"
 
-                    let idle =
-                        { root with
-                            tokens_charged = 0L
-                            budget_limit = None
-                            binding =
-                                { root.binding with
-                                    reasoning_effort = Some "high" }
-                            context =
-                                { estimated_tokens = Some 12400L
-                                  window_tokens = 200000L } }
+                        let key =
+                            PanelControlKey.scroll PanelKind.Tools (PanelScroll.ToolDetails entry.name)
 
-                    let settings = SettingsFixtures.defaults
+                        do! presentation.TabToMetric(key, token)
+                        presentation.Push "\u001b[6~\u001b[6~"
+                        do! shown presentation token "最后一行仍可滚动查看。"
+                    })
 
-                    let defaults =
-                        { settings with
-                            saved =
+            testCaseTask "Allowed tools opens the checklist and Enter and Space toggle cumulatively"
+            <| fun () ->
+                let entry name =
+                    { name = name
+                      description = name + " description"
+                      description_truncated = None
+                      source = "built-in"
+                      selected = false }
+
+                let state =
+                    initial PanelKind.Settings
+                    |> ClientPanels.update (
+                        PanelInteraction.update (
+                            PanelAction.SelectList(
+                                { panel = PanelKind.Settings
+                                  slot = PanelListSlot.SettingsFields },
+                                (PanelField.Session SettingField.Tools).key
+                            )
+                        )
+                    )
+                    |> ClientConversations.change "draft" (fun view ->
+                        { view with
+                            capabilities =
                                 Some
-                                    { settings.saved.Value with
-                                        kind = Galatea.App.Common.ProviderKind.OpenAi
-                                        key_env = Some "TEST_KEY_ENV"
-                                        base_url = "https://example.test/v1" } }
+                                    { query = ""
+                                      entries = [ entry "file.read"; entry "file.write" ]
+                                      cursor = None
+                                      sessionId = Some "root"
+                                      baseline = DraftToolBaseline.Pending
+                                      status = CapabilityStatus.Ready
+                                      notice = None } })
 
-                    let state =
-                        { state with
-                            sessions = state.sessions.Add(root.session, idle)
-                            conversationDefaults = Some defaults }
-                        |> ClientConversations.change "draft" (fun view ->
-                            { view with
-                                gitBranchCache = Some(view.workdir, view.session, Some "topic") })
-
-                    inspect state (fun presentation token _ _ _ ->
-                        task {
-                            do! shown presentation token "12.4k / 200k tokens"
-
-                            for label, value in
-                                [ "Title", "Report"
-                                  "Session", "root"
-                                  "Directory", "/report"
-                                  "Git branch", "topic"
-                                  "Connection", "connected"
-                                  "Model", "fixture"
-                                  "Reasoning effort", "high"
-                                  "Default provider", "openai"
-                                  "API key env", "TEST_KEY_ENV"
-                                  "Base URL", "https://example.test/v1" ] do
-                                Expect.isTrue
-                                    (presentation.Screen.Split('\n')
-                                     |> Array.exists (fun row ->
-                                         row.Contains(label, StringComparison.Ordinal)
-                                         && row.Contains(value, StringComparison.Ordinal)))
-                                    ("Status displays " + label)
-
-                            for hidden in
-                                [ "Quit"
-                                  "Launch mode"
-                                  "Copy full status"
-                                  "Parent"
-                                  "Execution"
-                                  "Activity"
-                                  "Budget"
-                                  "Charged tokens"
-                                  "Running tasks"
-                                  "Blocked calls"
-                                  "Alerts"
-                                  "Reconnect" ] do
-                                Expect.isFalse (presentation.ScreenContains hidden) ("Status omits " + hidden)
-                        })
-
-                testCaseTask "Archived attention row opens a source view while Session details load"
-                <| fun () ->
+                inspect state (fun presentation token _ _ snapshot ->
                     task {
-                        let row =
-                            HostJson.serializeToElement
-                                {| session = "root"
-                                   parent = ""
-                                   selector = "root"
-                                   title = "Report"
-                                   preview = ""
-                                   state = "closed"
-                                   priority = 0
-                                   activity = "Needs resolution: check"
-                                   last_activity = 1
-                                   binding = {| workdir = "/report" |} |}
+                        let settingsKey =
+                            PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
 
-                        let state = initial PanelKind.Sessions
+                        let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                        do! presentation.TabToMetric(settingsKey, token)
+                        presentation.Push "\r"
+                        do! shown presentation token "◇ Allowed tools"
+                        do! shown presentation token "[✓] file.read"
+                        do! shown presentation token "/ filter"
+                        do! absent presentation token "Filter…"
+                        do! presentation.TabToMetric(toolsKey, token)
+                        presentation.Push "\r\u001b[B "
+                        do! shown presentation token "[✓] file.write"
 
-                        let state =
-                            { state with
-                                sessions = Map.empty
-                                panel =
-                                    Some
-                                        { state.panel.Value with
-                                            state =
-                                                PanelState.Sessions
-                                                    { SessionBrowserState.Empty with
-                                                        focusedSessionId = Some "root"
-                                                        page =
-                                                            Some(
-                                                                "",
-                                                                { entries = [ QueryResponseFixtures.entry row ]
-                                                                  cursor = None }
-                                                            ) } } }
+                        let bindings =
+                            snd (snapshot ())
+                            |> List.choose (function
+                                | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                    binding.tools
+                                | _ -> None)
 
+                        Expect.equal
+                            bindings
+                            [ []; [ "file.write" ] ]
+                            "a rapid second toggle uses the pending allowlist"
+
+                        presentation.Push "\u001b"
+                        do! shown presentation token "◇ Config"
+                        do! presentation.TabToMetric(settingsKey, token)
+                        let returned, _ = snapshot ()
+
+                        Expect.equal returned.focusOrigin.key (Some settingsKey) "focus returns to the settings list"
+
+                        let key =
+                            { panel = PanelKind.Settings
+                              slot = PanelListSlot.SettingsFields }
+
+                        Expect.equal
+                            (returned.panel.Value.listSelections.TryFind key)
+                            (Some (PanelField.Session SettingField.Tools).key)
+                            "the Allowed tools row stays selected"
+                    })
+
+            testCase "Tools focuses loaded entries and Escape clears search before returning to the composer"
+            <| fun () ->
+                let act action =
+                    ClientTransition.update 0L (ClientEvent.Act action)
+
+                let state = initial PanelKind.Tools |> ClientPanels.showConversation
+                let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) state
+                let tools = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                Expect.equal opened.focusOrigin.key (Some tools) "list gets focus while loading"
+
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
+                        | _ -> None)
+
+                let loaded, _ =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Received(
+                            Notification.Capabilities(
+                                id,
+                                { session_id = Some "root"
+                                  entries =
+                                    [ { name = "file.read"
+                                        description = "Read"
+                                        description_truncated = None
+                                        source = "built-in"
+                                        selected = true } ]
+                                  cursor = None
+                                  inherited_tools = None }
+                            )
+                        ))
+                        opened
+
+                Expect.equal loaded.focusOrigin.key (Some tools) "the checklist gets focus when results arrive"
+
+                let filtered, _ =
+                    act
+                        (ClientAction.UpdatePanel(
+                            PanelOwner.Active,
+                            PanelAction.SetFieldText(PanelField.CapabilityQuery, "read")
+                        ))
+                        loaded
+
+                let cleared, _ = act ClientAction.Escape filtered
+                Expect.equal cleared.panel.Value.name PanelKind.Tools "first Escape keeps the checklist open"
+
+                Expect.equal
+                    (ClientState.pageText PanelField.CapabilityQuery "" cleared)
+                    ""
+                    "search clears from the list"
+
+                let closed, _ = act ClientAction.Escape cleared
+                Expect.isNone closed.panel "second Escape closes Tools"
+                Expect.equal closed.focusOrigin.region FocusRegion.Composer "direct Tools returns to the composer"
+
+            testCaseTask "Enter applies the catalog or custom model and saves both defaults"
+            <| fun () ->
+                task {
+                    let state =
+                        initial PanelKind.ModelPicker
+                        |> ClientConversations.change "draft" (fun view ->
+                            (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
+                        |> ClientPanels.update (
+                            ClientPanel.acceptSettings
+                                { SettingsFixtures.defaults with
+                                    provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
+                                    model_choices = [ "fixture"; "next" ] }
+                        )
+
+                    for model in [ "next"; "custom-id" ] do
                         do!
                             inspect state (fun presentation token _ _ snapshot ->
                                 task {
-                                    return!
-                                        task {
-                                            do! presentation.TabToMetric("sessions:list", token)
-                                            presentation.Push "a"
+                                    let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                                    do! shown presentation token "[x] Also save as default for new chats"
+                                    do! shown presentation token "1. fixture · ✓"
+                                    do! presentation.TabToMetric(key, token)
+                                    presentation.Push "\u001b[C"
+                                    do! shown presentation token "effort: low (←/→)"
 
-                                            do! shown presentation token "Session details are loading"
-                                            let opened, effects = snapshot ()
+                                    if model = "next" then
+                                        presentation.Push "\u001b[B\r"
+                                    else
+                                        presentation.Push "\u001b[B\u001b[B\r"
+                                        do! shown presentation token "Custom model ID"
 
-                                            Expect.equal
-                                                opened.panel.Value.name
-                                                PanelKind.Status
-                                                "known attention leads to Status source"
+                                        let custom = PanelControlKey.entry PanelKind.ModelPicker PanelField.CustomModel
 
-                                            return
-                                                Expect.isTrue
-                                                    (effects
-                                                     |> List.exists (function
-                                                         | ClientEffect.Send(Request.Sessions(_, body)) ->
-                                                             body.session_id = Some "root"
-                                                         | _ -> false))
-                                                    "the retained Session metadata is loaded"
-                                        }
-                                })
+                                        do! presentation.TabToMetric(custom, token)
+                                        presentation.Push "\u0001\u000bcustom-id\r"
 
-                    }
+                                    let! applied = TestWait.Until((fun () -> (snd (snapshot ())).Length = 1), 2000)
+                                    Expect.isTrue applied "Enter issues the Session binding first"
+                                    let pending, effects = snapshot ()
 
+                                    let id, change =
+                                        match effects with
+                                        | [ ClientEffect.Send(Request.Control(id, ControlRequest.Bind("root", change))) ] ->
+                                            id, change
+                                        | _ -> failtestf "Expected only Bind, got %A" effects
 
-                testCaseTask "child budget is shared across Config, Status, and the horizon"
-                <| fun () ->
-                    task {
-                        let root = session "root" None
+                                    Expect.equal change.model (Some model) "Session binding model"
+                                    Expect.equal change.reasoning_effort (Some(Some "low")) "Session effort"
 
-                        let child =
-                            { session "child" (Some root.session) with
-                                budget_limit = None
-                                tokens_charged = 100L }
-
-                        let state =
-                            let opened = initial PanelKind.Settings
-
-                            { opened with
-                                sessions = opened.sessions.Add(child.session, child) }
-                            |> ClientConversations.change "draft" (fun view ->
-                                (view |> ConversationState.bind (child.session)))
-
-                        let horizon =
-                            ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 100 0 state
-                            |> List.map _.Text
-                            |> String.concat ""
-
-                        Expect.stringContains horizon "   600/  1.0k tok" "the horizon shows the inherited limit"
-
-                        do!
-                            inspect state (fun presentation token _ replace _ ->
-                                task {
-                                    do! shown presentation token "1000"
-                                    do! shown presentation token "Token budget"
-
-                                    let status =
+                                    let accepted, saves =
                                         ClientTransition.update
                                             0L
-                                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
-                                            state
-                                        |> fst
+                                            (ClientEvent.Received(Notification.Accepted(id, "root", "control", 0L)))
+                                            pending
 
-                                    do! replace status
-                                    do! shown presentation token "Child charged tokens"
-                                    do! shown presentation token "Root charged tokens"
-                                    let rows = StatusPanel.sections status |> List.collect snd |> Map.ofList
 
-                                    Expect.equal
-                                        rows["Child charged tokens"].text
-                                        "100"
-                                        "child spend has its own scope"
+                                    match saves with
+                                    | [ ClientEffect.Send(Request.Settings(_, SettingsRequest.Update(version, edits))) ] ->
+                                        Expect.equal
+                                            (SettingsRequest.Update(version, edits))
+                                            (SettingsFixtures.update
+                                                SettingsFixtures.defaults
+                                                [ ConfigurationSection.Model(
+                                                      Some
+                                                          { SettingsFixtures.defaults.config.model.Value with
+                                                              model = model
+                                                              reasoning_effort = Some "low" }
+                                                  ) ])
+                                            "defaults saved after acceptance"
+                                    | _ -> failtestf "Expected follow-up default save, got %A" saves
 
-                                    Expect.equal rows["Root charged tokens"].text "600" "root spend remains visible"
-
-                                    Expect.equal
-                                        rows["Budget"].text
-                                        "1000 tokens (400 left)"
-                                        "the root sets the shared limit"
+                                    Expect.isNone accepted.panel "Enter closes the model picker"
                                 })
-                    }
+                }
 
-                testCaseTask "rewind Enter directly requests the selected prompt"
-                <| fun () ->
+            testCaseTask "Alerts keep recovered text with restore and copy actions"
+            <| fun () ->
+                let initial = initial PanelKind.Notice
+
+                let draft =
+                    { surface = ActiveSurface.Session "draft"
+                      editor = TextEditor("refused message")
+                      attachments = []
+                      admission = AdmissionState.Refused }
+
+                let state =
+                    { initial with
+                        drafts = Map.ofList [ "request", PromptDraft.Recovered draft ] }
+
+                inspect state (fun presentation token _ _ snapshot ->
                     task {
-                        let input = "prompt"
+                        do! shown presentation token "refused message"
+                        do! shown presentation token "Restore to empty composer"
+                        let! _ = presentation.WaitForBounds("notice:button:copy-recovered:request", token)
+                        do! click presentation token "notice:button:restore-recovered:request"
 
-                        let state =
-                            initial PanelKind.Rewind
-                            |> ClientConversations.change
-                                "draft"
-                                (ConversationItems.put (
-                                    { ClientConversations.item
-                                          "input:prompt"
-                                          ItemKind.User
-                                          "You"
-                                          "Original prompt"
-                                          (ClientItemSource.Record 1L)
-                                          ItemState.Included with
-                                        record = Some(RecordId.create input) }
-                                    |> ClientItem.metadata (
-                                        Some
-                                            { ItemMetadata.empty with
-                                                starts_turn = Some true }
+                        let! restored =
+                            TestWait.Until(
+                                (fun () ->
+                                    snapshot ()
+                                    |> fst
+                                    |> ClientState.composerEditor
+                                    |> fun editor -> editor.Text = draft.editor.Text),
+                                2000
+                            )
+
+                        Expect.isTrue restored "the recovery action still restores the original message"
+                    })
+
+            testCaseTask "Status displays diagnostics without empty rows or copy buttons"
+            <| fun () ->
+                let state = initial PanelKind.Status
+                let root = state.sessions["root"]
+
+                let idle =
+                    { root with
+                        tokens_charged = 0L
+                        budget_limit = None
+                        binding =
+                            { root.binding with
+                                reasoning_effort = Some "high" }
+                        context =
+                            { estimated_tokens = Some 12400L
+                              window_tokens = 200000L } }
+
+                let settings = SettingsFixtures.defaults
+
+                let defaults =
+                    { settings with
+                        saved =
+                            Some
+                                { settings.saved.Value with
+                                    kind = Galatea.App.Common.ProviderKind.OpenAi
+                                    key_env = Some "TEST_KEY_ENV"
+                                    base_url = "https://example.test/v1" } }
+
+                let state =
+                    { state with
+                        sessions = state.sessions.Add(root.session, idle)
+                        conversationDefaults = Some defaults }
+                    |> ClientConversations.change "draft" (fun view ->
+                        { view with
+                            gitBranchCache = Some(view.workdir, view.session, Some "topic") })
+
+                inspect state (fun presentation token _ _ _ ->
+                    task {
+                        do! shown presentation token "12.4k / 200k tokens"
+
+                        for label, value in
+                            [ "Title", "Report"
+                              "Session", "root"
+                              "Directory", "/report"
+                              "Git branch", "topic"
+                              "Connection", "connected"
+                              "Model", "fixture"
+                              "Reasoning effort", "high"
+                              "Default provider", "openai"
+                              "API key env", "TEST_KEY_ENV"
+                              "Base URL", "https://example.test/v1" ] do
+                            Expect.isTrue
+                                (presentation.Screen.Split('\n')
+                                 |> Array.exists (fun row ->
+                                     row.Contains(label, StringComparison.Ordinal)
+                                     && row.Contains(value, StringComparison.Ordinal)))
+                                ("Status displays " + label)
+
+                        for hidden in
+                            [ "Quit"
+                              "Launch mode"
+                              "Copy full status"
+                              "Parent"
+                              "Execution"
+                              "Activity"
+                              "Budget"
+                              "Charged tokens"
+                              "Running tasks"
+                              "Blocked calls"
+                              "Alerts"
+                              "Reconnect" ] do
+                            Expect.isFalse (presentation.ScreenContains hidden) ("Status omits " + hidden)
+                    })
+
+            testCaseTask "Archived attention row opens a source view while Session details load"
+            <| fun () ->
+                task {
+                    let row =
+                        HostJson.serializeToElement
+                            {| session = "root"
+                               parent = ""
+                               selector = "root"
+                               title = "Report"
+                               preview = ""
+                               state = "closed"
+                               priority = 0
+                               activity = "Needs resolution: check"
+                               last_activity = 1
+                               binding = {| workdir = "/report" |} |}
+
+                    let state = initial PanelKind.Sessions
+
+                    let state =
+                        { state with
+                            sessions = Map.empty
+                            panel =
+                                Some
+                                    { state.panel.Value with
+                                        state =
+                                            PanelState.Sessions
+                                                { SessionBrowserState.Empty with
+                                                    focusedSessionId = Some "root"
+                                                    page =
+                                                        Some(
+                                                            "",
+                                                            { entries = [ QueryResponseFixtures.entry row ]
+                                                              cursor = None }
+                                                        ) } } }
+
+                    do!
+                        inspect state (fun presentation token _ _ snapshot ->
+                            task {
+                                return!
+                                    task {
+                                        do! presentation.TabToMetric("sessions:list", token)
+                                        presentation.Push "a"
+
+                                        do! shown presentation token "Session details are loading"
+                                        let opened, effects = snapshot ()
+
+                                        Expect.equal
+                                            opened.panel.Value.name
+                                            PanelKind.Status
+                                            "known attention leads to Status source"
+
+                                        return
+                                            Expect.isTrue
+                                                (effects
+                                                 |> List.exists (function
+                                                     | ClientEffect.Send(Request.Sessions(_, body)) ->
+                                                         body.session_id = Some "root"
+                                                     | _ -> false))
+                                                "the retained Session metadata is loaded"
+                                    }
+                            })
+
+                }
+
+
+            testCaseTask "child budget is shared across Config, Status, and the horizon"
+            <| fun () ->
+                task {
+                    let root = session "root" None
+
+                    let child =
+                        { session "child" (Some root.session) with
+                            budget_limit = None
+                            tokens_charged = 100L }
+
+                    let state =
+                        let opened = initial PanelKind.Settings
+
+                        { opened with
+                            sessions = opened.sessions.Add(child.session, child) }
+                        |> ClientConversations.change "draft" (fun view ->
+                            (view |> ConversationState.bind (child.session)))
+
+                    let horizon =
+                        ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 100 0 state
+                        |> List.map _.Text
+                        |> String.concat ""
+
+                    Expect.stringContains horizon "   600/  1.0k tok" "the horizon shows the inherited limit"
+
+                    do!
+                        inspect state (fun presentation token _ replace _ ->
+                            task {
+                                do! shown presentation token "1000"
+                                do! shown presentation token "Token budget"
+
+                                let status =
+                                    ClientTransition.update
+                                        0L
+                                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
+                                        state
+                                    |> fst
+
+                                do! replace status
+                                do! shown presentation token "Child charged tokens"
+                                do! shown presentation token "Root charged tokens"
+                                let rows = StatusPanel.sections status |> List.collect snd |> Map.ofList
+
+                                Expect.equal rows["Child charged tokens"].text "100" "child spend has its own scope"
+
+                                Expect.equal rows["Root charged tokens"].text "600" "root spend remains visible"
+
+                                Expect.equal
+                                    rows["Budget"].text
+                                    "1000 tokens (400 left)"
+                                    "the root sets the shared limit"
+                            })
+                }
+
+            testCaseTask "rewind Enter directly requests the selected prompt"
+            <| fun () ->
+                task {
+                    let input = "prompt"
+
+                    let state =
+                        initial PanelKind.Rewind
+                        |> ClientConversations.change
+                            "draft"
+                            (ConversationItems.put (
+                                { ClientConversations.item
+                                      "input:prompt"
+                                      ItemKind.User
+                                      "You"
+                                      "Original prompt"
+                                      (ClientItemSource.Record 1L)
+                                      ItemState.Included with
+                                    record = Some(RecordId.create input) }
+                                |> ClientItem.metadata (
+                                    Some
+                                        { ItemMetadata.empty with
+                                            starts_turn = Some true }
+                                )
+                            ))
+
+                    do!
+                        inspect state (fun terminal token _ _ snapshot ->
+                            task {
+                                do! shown terminal token "Restore a prior prompt to the composer"
+                                do! terminal.TabToMetric("rewind:list", token)
+                                terminal.Push "\r"
+
+                                let! sent =
+                                    TestWait.Until(
+                                        (fun () ->
+                                            snapshot ()
+                                            |> snd
+                                            |> List.exists (function
+                                                | ClientEffect.Send(Request.ReadHistory(_,
+                                                                                        { view = HistoryReadView.InputDraft draft })) ->
+                                                    draft.value = input
+                                                | _ -> false)),
+                                        TimeSpan.FromSeconds 3.
                                     )
-                                ))
 
-                        do!
-                            inspect state (fun terminal token _ _ snapshot ->
-                                task {
-                                    do! shown terminal token "Restore a prior prompt to the composer"
-                                    do! terminal.TabToMetric("rewind:list", token)
-                                    terminal.Push "\r"
+                                Expect.isTrue sent "Enter immediately requests the selected draft"
+                            })
+                }
 
-                                    let! sent =
-                                        TestWait.Until(
-                                            (fun () ->
-                                                snapshot ()
-                                                |> snd
-                                                |> List.exists (function
-                                                    | ClientEffect.Send(Request.ReadHistory(_,
-                                                                                            { view = HistoryReadView.InputDraft draft })) ->
-                                                        draft.value = input
-                                                    | _ -> false)),
-                                            TimeSpan.FromSeconds 3.
-                                        )
+            testCaseTask "rewind counts newer prompts from the selected prompt"
+            <| fun () ->
+                task {
+                    let state =
+                        initial PanelKind.Rewind
+                        |> ClientConversations.change "draft" (fun view ->
+                            (view, [ 1L .. 3L ])
+                            ||> List.fold (fun view index ->
+                                let id = string<int64> index
 
-                                    Expect.isTrue sent "Enter immediately requests the selected draft"
-                                })
-                    }
+                                ConversationItems.put
+                                    ({ ClientConversations.item
+                                           ("input:" + id)
+                                           ItemKind.User
+                                           "You"
+                                           ("Prompt " + id)
+                                           (ClientItemSource.Record index)
+                                           ItemState.Included with
+                                        record = Some(RecordId.create id) }
+                                     |> ClientItem.metadata (
+                                         Some
+                                             { ItemMetadata.empty with
+                                                 starts_turn = Some true }
+                                     ))
+                                    view))
 
-                testCaseTask "rewind counts newer prompts from the selected prompt"
-                <| fun () ->
-                    task {
-                        let state =
-                            initial PanelKind.Rewind
-                            |> ClientConversations.change "draft" (fun view ->
-                                (view, [ 1L .. 3L ])
-                                ||> List.fold (fun view index ->
-                                    let id = string<int64> index
+                    do!
+                        inspect state (fun presentation token _ _ _ ->
+                            task {
+                                do! shown presentation token "0 subsequent turn(s)"
+                                do! presentation.TabToMetric("rewind:list", token)
 
-                                    ConversationItems.put
-                                        ({ ClientConversations.item
-                                               ("input:" + id)
-                                               ItemKind.User
-                                               "You"
-                                               ("Prompt " + id)
-                                               (ClientItemSource.Record index)
-                                               ItemState.Included with
-                                            record = Some(RecordId.create id) }
-                                         |> ClientItem.metadata (
-                                             Some
-                                                 { ItemMetadata.empty with
-                                                     starts_turn = Some true }
-                                         ))
-                                        view))
+                                Expect.stringContains
+                                    (presentation.FocusedListItem |> Option.defaultValue "")
+                                    "Prompt 3"
+                                    "opens on the latest prompt"
 
-                        do!
-                            inspect state (fun presentation token _ _ _ ->
-                                task {
-                                    do! shown presentation token "0 subsequent turn(s)"
-                                    do! presentation.TabToMetric("rewind:list", token)
+                                let screen = presentation.Screen
 
-                                    Expect.stringContains
-                                        (presentation.FocusedListItem |> Option.defaultValue "")
-                                        "Prompt 3"
-                                        "opens on the latest prompt"
+                                Expect.isTrue
+                                    (screen.IndexOf("Prompt 1", StringComparison.Ordinal) < screen.IndexOf(
+                                        "Prompt 3",
+                                        StringComparison.Ordinal
+                                    ))
+                                    "older prompts are above newer prompts"
 
-                                    let screen = presentation.Screen
+                                presentation.Push "\u001b[A"
+                                do! shown presentation token "1 subsequent turn(s)"
+                                presentation.Push "\u001b[D"
+                                do! shown presentation token "2 subsequent turn(s)"
+                                presentation.Push "\u001b[C"
+                                do! shown presentation token "1 subsequent turn(s)"
+                                presentation.Push "\u001b[B"
+                                do! shown presentation token "0 subsequent turn(s)"
+                            })
+                }
 
-                                    Expect.isTrue
-                                        (screen.IndexOf("Prompt 1", StringComparison.Ordinal) < screen.IndexOf(
-                                            "Prompt 3",
-                                            StringComparison.Ordinal
-                                        ))
-                                        "older prompts are above newer prompts"
+            testCaseTask "unknown outcomes remain inspectable without result replacement controls"
+            <| fun () ->
+                task {
+                    let setup = initial PanelKind.Status
 
-                                    presentation.Push "\u001b[A"
-                                    do! shown presentation token "1 subsequent turn(s)"
-                                    presentation.Push "\u001b[D"
-                                    do! shown presentation token "2 subsequent turn(s)"
-                                    presentation.Push "\u001b[C"
-                                    do! shown presentation token "1 subsequent turn(s)"
-                                    presentation.Push "\u001b[B"
-                                    do! shown presentation token "0 subsequent turn(s)"
-                                })
-                    }
+                    let state =
+                        { setup with
+                            sessions =
+                                setup.sessions
+                                |> Map.change
+                                    "root"
+                                    (Option.map (fun session ->
+                                        { session with
+                                            state = SessionRunState.Waiting }))
+                            records =
+                                Map.ofList
+                                    [ "root",
+                                      SessionRecords.addTasks
+                                          [ HistoryResponseFixtures.task
+                                                "root"
+                                                "approval-call"
+                                                "approval-call"
+                                                "check"
+                                                TaskRunState.Waiting ]
+                                          SessionRecords.empty ] }
+                        |> ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenCall "task/approval-call"))
+                        |> fst
 
-                testCaseTask "unknown outcomes remain inspectable without result replacement controls"
-                <| fun () ->
-                    task {
-                        let setup = initial PanelKind.Status
+                    do!
+                        inspect state (fun presentation token _ replace _ ->
+                            task {
+                                return!
+                                    task {
+                                        do! absent presentation token "The task outcome is unknown"
+                                        do! shown presentation token TranscriptPresentation.awaitingApproval
+                                        do! absent presentation token "Resolution evidence"
+                                        do! absent presentation token "Mark failed"
 
-                        let state =
-                            { setup with
-                                sessions =
-                                    setup.sessions
-                                    |> Map.change
-                                        "root"
-                                        (Option.map (fun session ->
-                                            { session with
-                                                state = SessionRunState.Waiting }))
-                                records =
-                                    Map.ofList
-                                        [ "root",
-                                          SessionRecords.addTasks
-                                              [ HistoryResponseFixtures.task
-                                                    "root"
-                                                    "approval-call"
-                                                    "approval-call"
-                                                    "check"
-                                                    TaskRunState.Waiting ]
-                                              SessionRecords.empty ] }
-                            |> ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenCall "task/approval-call"))
-                            |> fst
+                                        let unknown =
+                                            { state with
+                                                records =
+                                                    Map.ofList
+                                                        [ "root",
+                                                          SessionRecords.addTasks
+                                                              [ HistoryResponseFixtures.task
+                                                                    "root"
+                                                                    "approval-call"
+                                                                    "approval-call"
+                                                                    "check"
+                                                                    (TaskRunState.Done(
+                                                                        HistoryResponseFixtures.outcome
+                                                                            OutcomeKind.Unknown
+                                                                            "unobserved"
+                                                                    )) ]
+                                                              SessionRecords.empty ] }
 
-                        do!
-                            inspect state (fun presentation token _ replace _ ->
-                                task {
-                                    return!
-                                        task {
-                                            do! absent presentation token "The task outcome is unknown"
-                                            do! shown presentation token TranscriptPresentation.awaitingApproval
-                                            do! absent presentation token "Resolution evidence"
-                                            do! absent presentation token "Mark failed"
+                                        do! replace unknown
+                                        do! shown presentation token "The task outcome is unknown"
 
-                                            let unknown =
-                                                { state with
-                                                    records =
-                                                        Map.ofList
-                                                            [ "root",
-                                                              SessionRecords.addTasks
-                                                                  [ HistoryResponseFixtures.task
-                                                                        "root"
-                                                                        "approval-call"
-                                                                        "approval-call"
-                                                                        "check"
-                                                                        (TaskRunState.Done(
-                                                                            HistoryResponseFixtures.outcome
-                                                                                OutcomeKind.Unknown
-                                                                                "unobserved"
-                                                                        )) ]
-                                                                  SessionRecords.empty ] }
+                                        let settled =
+                                            { state with
+                                                records =
+                                                    Map.ofList
+                                                        [ "root",
+                                                          SessionRecords.addTasks
+                                                              [ HistoryResponseFixtures.task
+                                                                    "root"
+                                                                    "approval-call"
+                                                                    "approval-call"
+                                                                    "check"
+                                                                    (TaskRunState.Done(
+                                                                        HistoryResponseFixtures.outcome
+                                                                            OutcomeKind.Returned
+                                                                            "done"
+                                                                    )) ]
+                                                              SessionRecords.empty ] }
 
-                                            do! replace unknown
-                                            do! shown presentation token "The task outcome is unknown"
+                                        do! replace settled
+                                        do! absent presentation token "The task outcome is unknown"
+                                        return! absent presentation token "Mark failed"
+                                    }
+                            })
 
-                                            let settled =
-                                                { state with
-                                                    records =
-                                                        Map.ofList
-                                                            [ "root",
-                                                              SessionRecords.addTasks
-                                                                  [ HistoryResponseFixtures.task
-                                                                        "root"
-                                                                        "approval-call"
-                                                                        "approval-call"
-                                                                        "check"
-                                                                        (TaskRunState.Done(
-                                                                            HistoryResponseFixtures.outcome
-                                                                                OutcomeKind.Returned
-                                                                                "done"
-                                                                        )) ]
-                                                                  SessionRecords.empty ] }
+                } ] ]
 
-                                            do! replace settled
-                                            do! absent presentation token "The task outcome is unknown"
-                                            return! absent presentation token "Mark failed"
-                                        }
-                                })
 
-                    } ] ]
+module private PanelInteraction =
+
+    open System
+    open System.Collections.Generic
+    open Expecto
+    open Galatea.Protocol
+    open Galatea.Terminal
+    open Galatea.Tui
+    open Galatea.TestSupport
+
+    open Galatea.App.ClientPanelTestFixture
+
+    let tests =
+        testList
+            "tools and profiles interaction/unit"
+            [ for key in [ "Space"; "Enter" ] do
+                  testCase ("Tools " + key + " toggles selected tool")
+                  <| fun () ->
+                      expectAction
+                          key
+                          (PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities)
+                          (ClientAction.ToggleTool "read")
+                          (tools ())
+              testCase "Tools r refreshes and m loads more"
+              <| fun () ->
+                  let key = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                  expectAction "r" key ClientAction.SearchCapabilities (tools ())
+                  expectAction "m" key (ClientAction.RefreshCapabilities("", Some "more")) (tools ())
+              for key, expected in
+                  [ "Enter", DetailAction.OpenProfile "reviewer"
+                    "n", DetailAction.NewProfile
+                    "s", DetailAction.StartProfileNamed("reviewer", false)
+                    "w", DetailAction.StartProfileNamed("reviewer", true)
+                    "d", DetailAction.ConfirmProfileDeleteNamed "reviewer" ] do
+                  testCase ("Profiles " + key + " acts on selected profile")
+                  <| fun () ->
+                      let state = profiles ()
+                      Expect.equal state.focusOrigin.key (Some(main PanelKind.Profiles)) "profile list first"
+                      expectAction key (main PanelKind.Profiles) (ClientAction.Detail expected) state
+                      let next, _ = invoke key (main PanelKind.Profiles) state
+
+                      match key with
+                      | "s" ->
+                          Expect.equal
+                              (ClientState.conversation next).setup.profile
+                              (Some "reviewer")
+                              "starts draft with profile"
+                      | "w" ->
+                          Expect.equal next.panel.Value.name PanelKind.PathPicker "opens folder picker"
+
+                          let picked =
+                              let picker =
+                                  match next.panel.Value.state with
+                                  | PanelState.PathPicker value -> value
+                                  | _ -> failtest "picker"
+
+                              let id, _, _ = picker.reading.Value
+
+                              ClientTransition.update
+                                  0L
+                                  (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected "/chosen")))
+                                  next
+                              |> fst
+
+                          Expect.equal
+                              (ClientState.conversation picked).setup.profile
+                              (Some "reviewer")
+                              "folder retains profile binding"
+
+                          Expect.equal (ClientState.conversation picked).workdir "/chosen" "chosen folder used"
+                      | "d" ->
+                          Expect.equal
+                              next.panel.Value.state
+                              (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete "reviewer"))
+                              "direct confirmation"
+                      | _ -> ()
+              testCase "profile delete cancellation restores its exact list or edited form"
+              <| fun () ->
+                  let listed = profiles ()
+
+                  let confirmed =
+                      listed
+                      |> apply (ClientAction.Detail(DetailAction.ConfirmProfileDeleteNamed "reviewer"))
+
+                  let cancelled = confirmed |> apply ClientAction.Escape
+
+                  Expect.equal
+                      cancelled.panel.Value.scope
+                      listed.panel.Value.scope
+                      "direct confirmation returns to list"
+
+                  let edited =
+                      listed
+                      |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
+                      |> set (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
+
+                  let confirmed =
+                      edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
+
+                  let cancelled = confirmed |> apply ClientAction.Escape
+
+                  Expect.equal
+                      cancelled.panel.Value.scope
+                      edited.panel.Value.scope
+                      "editor confirmation returns to same form"
+
+                  Expect.equal
+                      (ClientEditors.pageText
+                          cancelled.panel.Value
+                          (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName))
+                          "")
+                      "Unsaved name"
+                      "unsaved form preserved"
+
+                  for confirmed in
+                      [ confirmed
+                        listed
+                        |> apply (ClientAction.Detail(DetailAction.ConfirmProfileDeleteNamed "reviewer")) ] do
+                      let deleting, effects =
+                          act (ClientAction.Detail DetailAction.DeleteProfile) confirmed
+
+                      let id =
+                          effects
+                          |> List.pick (function
+                              | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete "reviewer")) -> Some id
+                              | _ -> None)
+
+                      let deleted =
+                          ClientTransition.update
+                              0L
+                              (ClientEvent.Received(Notification.Profile(id, ProfileReply.Deleted "reviewer")))
+                              deleting
+                          |> fst
+
+                      Expect.equal
+                          deleted.panel.Value.state
+                          (PanelState.Profiles [])
+                          "successful deletion returns to updated list"
+              testCase "Profiles keybar keeps Esc close visible at 84x24"
+              <| fun () ->
+                  let screen, _ = frame 84 24 ignore (profiles ())
+
+                  Expect.stringContains
+                      screen
+                      "↑↓ · Enter edit · n new · s start · w folder · d del · / filter"
+                      "all profile shortcuts fit on one row"
+              testCase "empty Profiles keeps initial list focus and n opens New profile"
+              <| fun () ->
+                  let state = profiles () |> panelState (PanelState.Profiles [])
+                  let screen, _ = frame 110 40 ignore state
+                  Expect.stringContains screen "No profiles saved yet." "empty state"
+
+                  let focused = resolveFocused state
+                  Expect.equal focused.focusOrigin.key (Some(main PanelKind.Profiles)) "empty list is focusable"
+                  let created, _ = routeFocused "n" state
+                  Expect.equal created.panel.Value.state (PanelState.ProfileDetail ProfileDetail.New) "n creates"
+              testCase "Profiles n stays scoped to its list target"
+              <| fun () ->
+                  let empty = profiles () |> panelState (PanelState.Profiles [])
+                  let scroll = routeFocused "Shift+Tab" empty |> fst
+
+                  Expect.equal
+                      scroll.focusOrigin.key
+                      (Some(PanelControlKey.scroll PanelKind.Profiles PanelScroll.Content))
+                      "keyboard reaches scroll body"
+
+                  let unchanged, effects = routeFocused "n" scroll
+                  Expect.equal unchanged.panel scroll.panel "scroll body has no profile shortcut"
+                  Expect.isEmpty effects "non-list n emits nothing"
+              for covered in [ false; true ] do
+                  testCase (sprintf "delayed profile delete after Escape removes matching editors covered=%b" covered)
+                  <| fun () ->
+                      let edited =
+                          profiles ()
+                          |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
+                          |> set (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName)) "Unsaved"
+
+                      let confirmation =
+                          edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
+
+                      let deleting, effects =
+                          confirmation |> routeFocused "Left" |> fst |> routeFocused "Enter"
+
+                      let id =
+                          effects
+                          |> List.pick (function
+                              | ClientEffect.Send(Request.Profile(id, ProfileRequest.Delete "reviewer")) -> Some id
+                              | _ -> None)
+
+                      let escaped = routeFocused "Esc" deleting |> fst
+
+                      Expect.equal
+                          escaped.panel.Value.state
+                          edited.panel.Value.state
+                          "Escape uncovers editor before reply"
+
+                      let waiting =
+                          if covered then
+                              escaped |> openPanel PanelKind.Notice
+                          else
+                              escaped
+
+                      let deleted, _ =
+                          ClientTransition.update
+                              0L
+                              (ClientEvent.Received(Notification.Profile(id, ProfileReply.Deleted "reviewer")))
+                              waiting
+
+                      Expect.isFalse
+                          (ClientPanels.exists
+                              (fun panel ->
+                                  panel.state = PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
+                              deleted)
+                          "no active or covered editor can recreate the profile"
+
+                      let listed =
+                          if covered then
+                              routeFocused "Esc" deleted |> fst
+                          else
+                              deleted
+
+                      Expect.equal listed.panel.Value.state (PanelState.Profiles []) "returns to cleaned list"
+                      let _, effects = routeFocused "Ctrl+S" listed
+                      Expect.isEmpty effects "Save after the late reply cannot recreate the profile"
+              testCase "delayed Tools refresh preserves active filter focus and r m remain text"
+              <| fun () ->
+                  let refreshing, effects = routeFocused "r" (tools ())
+
+                  let id =
+                      effects
+                      |> List.pick (function
+                          | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
+                          | _ -> None)
+
+                  let filtering = routeFocused "/" refreshing |> fst
+
+                  let replied, effects =
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.Received(
+                              Notification.Capabilities(
+                                  id,
+                                  { session_id = Some "root"
+                                    entries = (ClientState.conversation refreshing).capabilities.Value.entries
+                                    cursor = Some "more"
+                                    inherited_tools = None }
+                              )
+                          ))
+                          filtering
+
+                  Expect.isEmpty effects "reply only updates the checklist"
+
+                  Expect.equal
+                      replied.focusOrigin.key
+                      (Some(PanelControlKey.entry PanelKind.Tools PanelField.CapabilityQuery))
+                      "reply leaves filter focused"
+
+                  let typed, effects = typeFocused "rm" replied
+                  Expect.isEmpty effects "typing r m never refreshes or pages"
+
+                  Expect.equal
+                      (ClientEditors.pageText typed.panel.Value PanelField.CapabilityQuery "")
+                      "rm"
+                      "filter receives both letters"
+              for loading in [ false; true ] do
+                  testCase (sprintf "Profiles loading=%b routes its first n through the focused list" loading)
+                  <| fun () ->
+                      let state =
+                          if loading then
+                              initial () |> openPanel PanelKind.Profiles
+                          else
+                              profiles () |> panelState (PanelState.Profiles [])
+
+                      let focused = resolveFocused state
+                      Expect.equal focused.focusOrigin.key (Some(main PanelKind.Profiles)) "list owns initial focus"
+                      let _, tree = frame 110 40 ignore focused
+
+                      find (PanelControlKey.button PanelKind.Profiles PanelButton.NewProfile) tree
+                      |> ignore
+
+                      let created, effects = routeFocused "n" focused
+
+                      Expect.equal created.panel.Value.state (PanelState.ProfileDetail ProfileDetail.New) "n opens form"
+
+                      Expect.isEmpty effects "opening the form sends no mutation"
+
+                      if loading then
+                          let replied, _ =
+                              ClientTransition.update
+                                  0L
+                                  (ClientEvent.Received(
+                                      Notification.Profile(
+                                          state.panel.Value.request.Value,
+                                          ProfileReply.Listed [ "late" ]
+                                      )
+                                  ))
+                                  created
+
+                          Expect.equal replied.panel created.panel "late list reply preserves the new form"
+
+                          Expect.isTrue
+                              (ClientPanels.exists (fun panel -> panel.state = PanelState.Profiles [ "late" ]) replied)
+                              "covered list receives its reply"
+
+              for kind, create, field, letters, emptyNote in
+                  [ PanelKind.Profiles,
+                    (fun () -> profiles () |> panelState (PanelState.Profiles [ "reviewer"; "nswd" ])),
+                    PanelField.ProfileFilter,
+                    "nswd",
+                    "No matching profiles." ] do
+                  for activate in [ "/"; "Up" ] do
+                      for accept in [ "Enter"; "Down" ] do
+                          testCase (
+                              sprintf
+                                  "%A %s filter consumes shortcut letters and %s returns to its list"
+                                  kind
+                                  activate
+                                  accept
+                          )
+                          <| fun () ->
+                              let state = create () |> resolveFocused
+                              let screen, tree = frame 110 40 ignore state
+                              Expect.stringContains screen "2 items" "heading counts loaded entries"
+                              let row = (find (main kind) tree).Bounds.Y
+                              let filtering, effects = routeFocused activate state
+                              Expect.isEmpty effects "filter opens locally"
+
+                              Expect.equal
+                                  filtering.focusOrigin.key
+                                  (Some(PanelControlKey.entry kind field))
+                                  "filter receives focus"
+
+                              let filtered, effects = typeFocused letters filtering
+                              Expect.isEmpty effects "shortcut letters emit no requests"
+
+                              Expect.equal
+                                  filtered.panel.Value.scope
+                                  state.panel.Value.scope
+                                  "no list operation opens a form"
+
+                              Expect.equal
+                                  (ClientEditors.pageText filtered.panel.Value field "")
+                                  letters
+                                  "all letters insert text"
+
+                              let screen, tree = frame 110 40 ignore filtered
+                              Expect.stringContains screen "(1/2)" "heading counts matches"
+                              Expect.equal (find (main kind) tree).Bounds.Y row "filter does not move rows"
+                              let accepted, effects = routeFocused accept filtered
+                              Expect.isEmpty effects "local filter acceptance sends no request"
+                              Expect.equal accepted.focusOrigin.key (Some(main kind)) "returns to list"
+                              let cleared, _ = routeFocused "Esc" accepted
+
+                              Expect.equal
+                                  (ClientEditors.pageText cleared.panel.Value field "")
+                                  ""
+                                  "first Escape clears"
+
+                              Expect.equal cleared.focusOrigin.key (Some(main kind)) "clear restores list focus"
+                              Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
+
+                              let unmatched = typeFocused "unmatched" filtering |> fst
+                              let screen, _ = frame 110 40 ignore unmatched
+                              Expect.stringContains screen emptyNote "filtered empty note is specific"
+                              Expect.stringContains screen "(0/2)" "zero matches retain total" ]
+
+
+let tests =
+    testList "client control panels" (existingTests @ [ PanelInteraction.tests ])

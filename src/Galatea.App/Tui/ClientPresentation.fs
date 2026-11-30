@@ -13,7 +13,7 @@ module ClientPresentation =
     let private shellOutput =
         ClientItem.displayText "Output preview unavailable · View output."
 
-    let private toolOutput text (item: ClientItem) =
+    let private toolOutput expanded text (item: ClientItem) =
         let exactText = item.fullText.TryFind RecordField.Text
 
         let body =
@@ -28,7 +28,7 @@ module ClientPresentation =
             else
                 match exactText with
                 | Some value -> ToolPresentation.readable value
-                | None when text <> "" && item.arguments <> Some text -> ToolPresentation.readable text
+                | None when text <> "" && (expanded || item.arguments <> Some text) -> ToolPresentation.readable text
                 | None -> ""
 
         let availability =
@@ -43,8 +43,8 @@ module ClientPresentation =
     let private awaitingApproval (item: ClientItem) =
         item.metadata |> Option.exists _.awaiting_approval
 
-    let private toolText (item: ClientItem) (itemText: string) =
-        let hasOutput = itemText <> "" && item.arguments <> Some itemText
+    let private toolText expanded (item: ClientItem) (itemText: string) =
+        let hasOutput = itemText <> "" && (expanded || item.arguments <> Some itemText)
 
         let noOutput =
             match item.state with
@@ -57,16 +57,18 @@ module ClientPresentation =
 
         let result =
             if hasOutput then
-                let body = toolOutput itemText item
+                let body = toolOutput expanded itemText item
                 Some(if body = "" then noOutput else body)
             else
                 match item.state with
                 | ItemState.None
                 | ItemState.Complete
-                | ItemState.Returned -> None
+                | ItemState.Returned when not expanded -> None
                 | _ -> Some noOutput
 
-        [ if awaitingApproval item then
+        [ if expanded then
+              yield! ToolPresentation.argumentsText item |> Option.toList
+          if awaitingApproval item then
               TranscriptPresentation.awaitingApproval
           yield! Option.toList result
           yield! Option.toList (ToolPresentation.diffText item) ]
@@ -171,10 +173,19 @@ module ClientPresentation =
 
         { id = item.id
           kind = kind
-          summary = label.mapText safe
+          summary =
+            (if expanded && kind = TranscriptKind.Tool then
+                 { label with
+                     parts =
+                         label.parts
+                         |> List.filter (fun (role, _) -> role <> SubjectPart && role <> OutcomePart) }
+             else
+                 label)
+                .mapText
+                safe
           text =
             if kind = TranscriptKind.Tool then
-                toolText item itemText
+                toolText expanded item itemText
             elif kind = TranscriptKind.Shell then
                 shellOutput item
             elif not item.parts.IsEmpty then
@@ -562,6 +573,20 @@ module ClientPresentation =
                 else
                     readers
             | None -> readers
+
+        let readers =
+            match ClientState.rewindTarget state with
+            | Some id when
+                targets.Contains state.selected
+                || (previous
+                    |> Option.forall (fun old ->
+                        ClientState.rewindTarget old <> Some id
+                        || (old.panel |> Option.map _.scope) <> (state.panel |> Option.map _.scope)))
+                ->
+                let key = state.readerKey
+                let reader = readers.TryFind key |> Option.defaultWith (fun () -> TranscriptState())
+                readers.Add(key, reader.ScrollToEntry id)
+            | _ -> readers
 
         { state with
             conversations = conversations

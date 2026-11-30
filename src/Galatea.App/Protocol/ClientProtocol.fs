@@ -7,6 +7,17 @@ open Galatea.App.Common
 module ClientProtocol =
     let encode (request: Request) = HostJson.serialize request
 
+    let internal matchesTextRange (range: HistoryRange) total (slice: RecordTextSlice) =
+        slice.range_start = range.offset
+        && slice.range_end >= range.offset
+        && slice.range_end <= slice.total_bytes
+        && (total |> Option.forall ((=) slice.total_bytes))
+        && slice.range_end - range.offset <= int64 range.maximumBytes
+        && (RequestChecks.utf8Length slice.text
+            |> Option.exists (fun length -> int64 length = slice.range_end - range.offset))
+        && slice.complete = (slice.range_end = slice.total_bytes)
+        && (slice.complete || slice.range_end > range.offset)
+
     let private replyId (root: JsonElement) =
         let memberText name =
             match

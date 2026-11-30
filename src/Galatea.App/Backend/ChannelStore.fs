@@ -3,6 +3,7 @@ namespace Galatea.App.Backend
 open System
 open System.IO
 open Microsoft.Data.Sqlite
+open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.Protocol
@@ -212,6 +213,43 @@ type internal ChannelStore private (connection: SqliteConnection) =
     let messageColumns =
         "seq, id, sender_kind, sender_id, sender_handle, content, mentions, created_at"
 
+    let append
+        tx
+        channel
+        (senderKind: ChannelActorKind)
+        sender
+        handle
+        content
+        (mentions: string list)
+        (client: ClientRequest option)
+        =
+        let stamp = now ()
+        let messageId = Guid.NewGuid().ToString("N")
+
+        let message =
+            query
+                tx
+                ("INSERT INTO channel_messages(id, channel_id, sender_kind, sender_id, sender_handle, content, mentions, created_at, client_id, client_digest)
+                  VALUES (@id, @channel, @kind, @actor, @handle, @content, @mentions, @now, @client, @digest)
+                  RETURNING "
+                 + messageColumns
+                 + ";")
+                [ id channel
+                  parameter "@id" messageId
+                  parameter "@kind" senderKind.key
+                  parameter "@actor" sender
+                  parameter "@handle" handle
+                  parameter "@content" content
+                  parameter "@mentions" (HostJson.serialize mentions)
+                  parameter "@now" stamp
+                  optional "@client" (client |> Option.map _.id)
+                  optional "@digest" (client |> Option.map _.digest) ]
+                (readMessage channel)
+            |> List.exactlyOne
+
+        touch tx channel stamp
+        message
+
     member _.Get channel =
         transaction false (fun tx -> snapshot tx channel)
 
@@ -365,32 +403,36 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 [ parameter "@handle" handle; parameter "@exclude" excludeSession ]
                 (fun reader -> reader.GetString 0))
 
-    member _.Append(channel, senderKind: ChannelActorKind, sender, handle, content, mentions: string list) =
-        transaction true (fun tx ->
-            let stamp = now ()
-            let messageId = Guid.NewGuid().ToString("N")
+    member _.Append(channel, senderKind, sender, handle, content, mentions) =
+        transaction true (fun tx -> append tx channel senderKind sender handle content mentions None)
 
-            let message =
+    member _.Post
+        (channel, client: ClientRequest, content, mentions, sender: ChannelSnapshot -> Result<ChannelMember, string>)
+        =
+        transaction true (fun tx ->
+            let received =
                 query
                     tx
-                    ("INSERT INTO channel_messages(id, channel_id, sender_kind, sender_id, sender_handle, content, mentions, created_at)
-                      VALUES (@id, @channel, @kind, @actor, @handle, @content, @mentions, @now)
-                      RETURNING "
+                    ("SELECT "
                      + messageColumns
-                     + ";")
-                    [ id channel
-                      parameter "@id" messageId
-                      parameter "@kind" senderKind.key
-                      parameter "@actor" sender
-                      parameter "@handle" handle
-                      parameter "@content" content
-                      parameter "@mentions" (HostJson.serialize mentions)
-                      parameter "@now" stamp ]
-                    (readMessage channel)
-                |> List.exactlyOne
+                     + ", client_digest FROM channel_messages WHERE channel_id = @channel AND client_id = @client;")
+                    [ id channel; parameter "@client" client.id ]
+                    (fun reader -> readMessage channel reader, reader.GetString 8)
+                |> List.tryHead
 
-            touch tx channel stamp
-            message)
+            match received with
+            | Some(message, digest) when digest = client.digest -> Ok(message, None)
+            | Some _ -> Error "This request ID was already used for different content."
+            | None ->
+                result {
+                    let! row = snapshot tx channel |> ofOption "Channel is unavailable."
+                    let! human = sender row
+
+                    let message =
+                        append tx channel human.actor_kind human.actor_id human.handle content mentions (Some client)
+
+                    return message, Some(row, human)
+                })
 
     member _.Read(channel, after: int64 option, seqs: int64 list, limit: int) =
         let predicate, parameters =
@@ -518,19 +560,32 @@ type internal ChannelStore private (connection: SqliteConnection) =
                     sender_handle TEXT NOT NULL,
                     content TEXT NOT NULL,
                     mentions TEXT NOT NULL CHECK(json_valid(mentions)),
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    client_id TEXT,
+                    client_digest TEXT
                 ) STRICT;
+                CREATE UNIQUE INDEX channel_client ON channel_messages(channel_id, client_id);
                 CREATE INDEX channel_timeline ON channel_messages(channel_id, seq);
                 CREATE TABLE session_profiles (
                     session_id TEXT PRIMARY KEY,
                     profile TEXT,
                     raw_prompt INTEGER NOT NULL CHECK(raw_prompt IN (0, 1))
                 ) STRICT;
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
                 """
 
             command.ExecuteNonQuery() |> ignore
-        | 1L -> ()
+        | 1L ->
+            command.CommandText <-
+                """
+                ALTER TABLE channel_messages ADD COLUMN client_id TEXT;
+                ALTER TABLE channel_messages ADD COLUMN client_digest TEXT;
+                CREATE UNIQUE INDEX channel_client ON channel_messages(channel_id, client_id);
+                PRAGMA user_version = 2;
+                """
+
+            command.ExecuteNonQuery() |> ignore
+        | 2L -> ()
         | version -> raise (InvalidDataException("Unsupported channel store schema version " + string<int64> version))
 
         transaction.Commit()

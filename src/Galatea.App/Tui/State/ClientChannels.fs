@@ -407,29 +407,15 @@ module internal ClientChannels =
         | ChannelRequest.Post _ -> ClientDrafts.recover id AdmissionState.Refused state
         | _ -> state
 
-    let disconnected pending (state: ClientSnapshot) =
-        let next =
-            { state with
-                subscribedChannel = None
-                channels =
-                    state.channels
-                    |> Map.map (fun _ view ->
-                        { view with
-                            historyRequest = None
-                            streams = Map.empty }) }
-
-        (next, pending)
-        ||> Map.fold (fun current id pending ->
-            match pending.request with
-            | Request.Channel(_, ChannelRequest.Post(cid, _, _)) ->
-                let reason = "Connection dropped before the channel post was confirmed."
-
-                let next =
-                    { current with
-                        feedback = ClientFeedback.report (requestOwner pending) id (Some cid) reason current.feedback }
-
-                ClientDrafts.recover id AdmissionState.Unknown next
-            | _ -> current)
+    let disconnected (state: ClientSnapshot) =
+        { state with
+            subscribedChannel = None
+            channels =
+                state.channels
+                |> Map.map (fun _ view ->
+                    { view with
+                        historyRequest = None
+                        streams = Map.empty }) }
 
     let private updateLists transform state =
         ClientPanels.map
@@ -570,7 +556,8 @@ module internal ClientChannels =
                     message.channel_id
                     (mergeMessage message)
                     { completed with
-                        drafts = completed.drafts.Remove id },
+                        drafts = completed.drafts.Remove id
+                        feedback = ClientFeedback.resolve (requestOwner pending) completed.feedback },
                 []
             | _, ChannelReply.Deleted cid ->
                 let finished = delete cid completed

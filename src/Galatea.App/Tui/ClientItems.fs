@@ -272,6 +272,7 @@ type ToolItemBody =
       summary: ToolSummary option
       diff: TextPreview option
       awaitingApproval: bool
+      fieldAvailability: Map<RecordField, ContentAvailability>
       output: ToolOutput }
 
 [<RequireQualifiedAccess>]
@@ -300,6 +301,7 @@ module ClientItemBody =
                   summary = None
                   diff = None
                   awaitingApproval = false
+                  fieldAvailability = Map.ofList [ RecordField.Arguments, ContentAvailability.Exact ]
                   output = ToolOutput.Text }
         | ItemKind.Shell -> ClientItemBody.Shell(ShellMetadata.Retained None)
         | ItemKind.Context -> ClientItemBody.Context
@@ -463,6 +465,44 @@ module ClientItem =
     let needsTextRead (item: ClientItem) =
         item.availability = Some ContentAvailability.Chunked
         || item.availability = Some ContentAvailability.ReadFailed
+
+    let fieldAvailability field (item: ClientItem) =
+        if item.fullText.ContainsKey field then
+            Some ContentAvailability.Exact
+        else
+            match item.body, field with
+            | ClientItemBody.Tool tool, RecordField.Arguments -> tool.fieldAvailability.TryFind field
+            | ClientItemBody.Tool tool, RecordField.Diff ->
+                tool.fieldAvailability.TryFind field
+                |> Option.orElseWith (fun () ->
+                    item.diff
+                    |> Option.map (fun diff ->
+                        if diff.complete then
+                            ContentAvailability.Exact
+                        else
+                            ContentAvailability.Chunked))
+            | _ -> item.availability
+
+    let setFieldAvailability field value (item: ClientItem) =
+        match item.body with
+        | ClientItemBody.Tool _ when field <> textField item ->
+            mapTool
+                (fun tool ->
+                    { tool with
+                        fieldAvailability = tool.fieldAvailability.Add(field, value) })
+                item
+        | _ -> { item with availability = Some value }
+
+    let missingToolFields (item: ClientItem) =
+        [ RecordField.Arguments
+          RecordField.Text
+          if item.diff.IsSome then
+              RecordField.Diff ]
+        |> List.filter (fun field ->
+            match fieldAvailability field item with
+            | Some ContentAvailability.Chunked
+            | Some ContentAvailability.ReadFailed -> true
+            | _ -> false)
 
     let hasConversationBody (item: ClientItem) =
         item.kind = ItemKind.User || item.kind = ItemKind.Assistant

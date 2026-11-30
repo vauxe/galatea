@@ -12,6 +12,7 @@ type internal RequestModel =
     {
         configuration: ProviderConfiguration
         model: string
+        scope: string
         effort: string option
         /// Bound on one SSE event.
         maxEventBytes: int
@@ -29,27 +30,30 @@ module internal RequestModel =
         let total = int64 maxResponseBytes + tokens * bytesPerOutputToken
         maxResponseBytes, int (min (int64 Int32.MaxValue) total)
 
-    let resolve (configuration: ProviderConfiguration) (settings: Settings) =
+    let effectiveModel (configuration: ProviderConfiguration) (settings: Settings) =
+        if String.IsNullOrWhiteSpace settings.model then
+            configuration.model
+        else
+            settings.model
+
+    let resolve (configuration: ProviderConfiguration) (settings: Settings) scope =
         let eventBytes, totalBytes =
             bounds configuration.maxResponseBytes configuration.maxOutputTokens
 
         { configuration = configuration
-          model =
-            if String.IsNullOrWhiteSpace settings.model then
-                configuration.model
-            else
-                settings.model
+          model = effectiveModel configuration settings
+          scope = scope
           effort = settings.effort
           maxEventBytes = eventBytes
           maxResponseBytes = totalBytes }
 
     let kind (model: RequestModel) = model.configuration.kind
 
-    let endpoint (model: RequestModel) path =
-        let baseUrl = model.configuration.baseUrl.TrimEnd('/')
+    let endpoint (configuration: ProviderConfiguration) path =
+        let baseUrl = configuration.baseUrl.TrimEnd('/')
 
         if
-            model.configuration.kind = ProviderKind.Anthropic
+            configuration.kind = ProviderKind.Anthropic
             && baseUrl = ProviderKinds.defaultBaseUrl ProviderKind.Anthropic
         then
             baseUrl + "/v1" + path
@@ -167,6 +171,8 @@ type internal NativeData =
 type internal NativeEnvelope =
     { kind: string
       model: string
+      scope: string
+      dialect: string
       data: NativeData }
 
 module internal Native =
@@ -189,6 +195,7 @@ module internal Native =
             [ "kind", ProviderJson.text model.configuration.kind.key
               "model", ProviderJson.text model.model
               "dialect", ProviderJson.text dialect
+              "scope", ProviderJson.text model.scope
               "data", content ])
             .ToJsonString()
 
@@ -208,19 +215,26 @@ module internal Native =
         match Json.parse raw with
         | Error _ -> None
         | Ok root ->
+            let dialect = Json.peekText "dialect" root
+
             let data =
-                match Json.peekText "dialect" root, Json.field "data" root with
+                match dialect, Json.field "data" root with
                 | Some "responses", Some value -> items value |> Option.map NativeData.ResponsesItems
                 | Some "messages", Some value -> items value |> Option.map NativeData.MessagesContent
                 | Some "chat", Some value when value.ValueKind = JsonValueKind.String ->
                     value.GetString() |> Option.ofObj |> Option.map NativeData.ChatReasoning
                 | _ -> None
 
-            match Json.peekText "kind" root, Json.peekText "model" root, data with
-            | Some kind, Some model, Some data ->
+            match Json.peekText "kind" root, Json.peekText "model" root, Json.peekText "scope" root, dialect, data with
+            | Some kind, Some model, Some scope, Some dialect, Some data when
+                scope.Length = 64
+                && (scope |> Seq.forall (fun c -> Char.IsAsciiHexDigitLower c))
+                ->
                 Some
                     { kind = kind
                       model = model
+                      scope = scope
+                      dialect = dialect
                       data = data }
             | _ -> None
 
@@ -228,7 +242,11 @@ module internal Native =
     let matching (model: RequestModel) (native: string option) =
         native
         |> Option.bind decode
-        |> Option.filter (fun envelope -> envelope.kind = model.configuration.kind.key && envelope.model = model.model)
+        |> Option.filter (fun envelope ->
+            envelope.kind = model.configuration.kind.key
+            && envelope.model = model.model
+            && envelope.dialect = (model.configuration.kind |> ProviderKinds.dialect |> ProviderDialect.key)
+            && envelope.scope = model.scope)
         |> Option.map _.data
 
 /// Model-visible text shared by the dialects.

@@ -144,15 +144,29 @@ module internal BackendFiles =
         }
 
     /// Saves planned attachments under the Session directory and returns their parts.
-    let save (sessionDirectory: string) (plans: AttachmentPlan list) =
+    let save (sessionDirectory: string) (owned: ResizeArray<string>) (plans: AttachmentPlan list) =
         plans
         |> List.map (fun plan ->
             let content = BackendContent.content plan
             let relative = BackendContent.fileName (Guid.NewGuid().ToString("N")) content.name
             let path = Path.Combine(sessionDirectory, relative)
             Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
-            File.WriteAllBytes(path, content.bytes)
+            use stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write)
+            owned.Add path
+            stream.Write(content.bytes.AsSpan())
             BackendContent.part (FileRef relative) plan)
+
+    let discard (owned: ResizeArray<string>) =
+        let mutable failure = None
+
+        for path in owned do
+            try
+                File.Delete path
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException as error -> failure <- Some error
+
+        failure
 
     /// The full path of a stored Session file, refusing references that leave the Session directory.
     let resolve (sessionDirectory: string) (reference: string) =

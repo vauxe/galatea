@@ -140,9 +140,12 @@ module internal HostModelTurn =
             | Some(after, request) ->
                 cancellation.ThrowIfCancellationRequested()
 
+                let charge invoke =
+                    ports.runtime.ChargeTurn(ports.store, current.id, cancellation, invoke)
+
                 let! result =
                     task {
-                        match! HostModel.stream ports.config current after request cancellation with
+                        match! HostModel.stream charge ports.config current after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
                             let plan = (ports.contextView current.id).Compaction
                             let! compacted = ports.compact current None None request.messages plan cancellation
@@ -152,6 +155,7 @@ module internal HostModelTurn =
 
                                 return!
                                     HostModel.stream
+                                        charge
                                         ports.config
                                         current
                                         (List.tryLast path |> Option.map _.id)
@@ -169,8 +173,6 @@ module internal HostModelTurn =
 
                     return false
                 | Ok turn ->
-                    ports.store.AddSpend(current.id, turn.usage)
-
                     let assistant =
                         ports.runtime.Run(fun () ->
                             match ports.store.Session current.id with

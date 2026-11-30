@@ -99,6 +99,68 @@ module private CommandResults =
             bindings.Wheel <- Some(fun delta _ -> onMove (if delta < 0 then -1 else 1)))
 
 module internal InlineTray =
+    let history (palette: TerminalPalette) surface columns available snapshot dispatch =
+        let prompts = ClientState.promptHistory snapshot
+        let selected = ClientState.selectedPrompt snapshot prompts
+        let rows = max 1 (min available (min 6 prompts.Length))
+        let first = max 0 (selected - rows + 1)
+        let width = max 1 (min columns 88)
+
+        Ui.canvas
+            { Measure = fun _ -> rows
+              Focusable = false
+              Draw =
+                fun painter ->
+                    painter.FillAll Style.Default
+
+                    if prompts.Length = 0 then
+                        painter.Write(2, 0, "No matching prompts.", TerminalTheme.foreground palette.Muted)
+                        |> ignore
+                    else
+                        for y = 0 to rows - 1 do
+                            let index = first + y
+
+                            if index < prompts.Length then
+                                painter.Write(
+                                    0,
+                                    y,
+                                    (if index = selected then "❯ " else "  "),
+                                    TerminalTheme.foreground palette.Accent
+                                )
+                                |> ignore
+
+                                painter.Write(
+                                    2,
+                                    y,
+                                    ClientChrome.singleLine prompts[index] |> ClientChrome.abbreviate (width - 2),
+                                    TerminalTheme.foreground palette.Foreground
+                                    |> Style.withAttributes (
+                                        if index = selected then
+                                            TextAttributes.Bold
+                                        else
+                                            TextAttributes.None
+                                    )
+                                )
+                                |> ignore }
+        |> Ui.fixedHeight rows
+        |> Ui.key "history.tray"
+        |> Ui.pointerRows
+            [ for index = first to min (prompts.Length - 1) (first + rows - 1) do
+                  Some prompts[index] ]
+        |> Ui.bind (fun bindings ->
+            bindings.Click <-
+                Some(fun args ->
+                    let index = first + args.LocalRow
+
+                    if args.LocalRow >= 0 && args.LocalRow < rows && index < prompts.Length then
+                        dispatch (ClientAction.UsePromptHistory(Some prompts[index])))
+
+            bindings.Wheel <-
+                Some(fun delta _ -> dispatch (ClientAction.MovePromptSearch(if delta < 0 then -1 else 1))))
+        |> Ui.fixedWidth width
+        |> defaultArg surface id
+        |> Ui.placed 0 (max 0 (available - rows))
+
     let render (palette: TerminalPalette) surface columns available top completion onAccept onMove =
         let width = max 1 (min columns 88)
 
@@ -130,6 +192,7 @@ module internal OmniModal =
                   PromptStyle =
                     TerminalTheme.foreground palette.Accent
                     |> Style.withAttributes TextAttributes.Bold
+                  ShowPlaceholderWhenFocused = false
                   Placeholder = "Search…"
                   Wrap = false
                   Multiline = false

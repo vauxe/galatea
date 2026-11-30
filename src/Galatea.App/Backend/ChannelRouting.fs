@@ -2,6 +2,8 @@ namespace Galatea.App.Backend
 
 open System
 open System.Collections.Generic
+open System.IO
+open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -39,7 +41,7 @@ type internal PreparedChannelMember =
 [<RequireQualifiedAccess>]
 type internal ChannelMemberEvent =
     | Input of receipt: string
-    | Assistant of finalText: string option
+    | Assistant of message: string * finalText: string option
     | Notice
     | Delta of text: string
     | TaskChanged
@@ -58,6 +60,7 @@ type private ChannelTurn =
     { wake: Wake
       handle: string
       receipt: string
+      seenThrough: int64
       mutable state: ChannelTurnState }
 
 module internal ChannelTool =
@@ -384,17 +387,7 @@ type internal ChannelRouter
         if full then
             notice channel.channel_id "A member's wake queue is full. Use trigger to request a reply later."
 
-    let append (channel: ChannelSnapshot) (sender: ChannelMember) relay text =
-        let message =
-            store.Append(
-                channel.channel_id,
-                sender.actor_kind,
-                sender.actor_id,
-                sender.handle,
-                text,
-                ChannelRouting.mentions text
-            )
-
+    let publishMessage (channel: ChannelSnapshot) (sender: ChannelMember) relay (message: ChannelMessage) =
         if
             sender.actor_kind = ChannelActorKind.Session
             && sender.last_seen_seq = channel.latest_seq
@@ -409,6 +402,12 @@ type internal ChannelRouter
 
         route channel relay message (ChannelRouting.targets routing message)
         publishCurrent channel.channel_id
+
+    let append (channel: ChannelSnapshot) (sender: ChannelMember) relay text mentions =
+        let message =
+            store.Append(channel.channel_id, sender.actor_kind, sender.actor_id, sender.handle, text, mentions)
+
+        publishMessage channel sender relay message
         message
 
     let enabled (channel: ChannelSnapshot) =
@@ -425,16 +424,32 @@ type internal ChannelRouter
             | Some channel when Result.isOk (enabled channel) ->
                 let reply =
                     if ChannelTurnState.attached turn.state then
-                        (ChannelTurnState.reply turn.state)
-                        |> Option.map (UnicodeText.prefixUtf8Bytes ChannelLimits.maximumContentBytes)
-                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                        ChannelTurnState.reply turn.state
+                        |> Option.filter (snd >> String.IsNullOrWhiteSpace >> not)
                     else
                         None
 
                 let published =
                     match reply, ChannelRouting.findSession session channel with
-                    | Some text, Some sender when live session ->
-                        append channel sender turn.wake.relay text |> ignore
+                    | Some(message, text), Some sender when live session ->
+                        let prefix, suffix =
+                            if Encoding.UTF8.GetByteCount text > int ChannelLimits.maximumContentBytes then
+                                let suffix =
+                                    "\n\n[Truncated at 16 KiB; full reply in Session "
+                                    + session
+                                    + ", message "
+                                    + message
+                                    + ".]"
+
+                                let remaining =
+                                    ChannelLimits.maximumContentBytes - int64 (Encoding.UTF8.GetByteCount suffix)
+
+                                UnicodeText.prefixUtf8Bytes remaining text, suffix
+                            else
+                                text, ""
+
+                        let mentions = ChannelRouting.mentionsThrough prefix.Length text
+                        append channel sender turn.wake.relay (prefix + suffix) mentions |> ignore
                         true
                     | _ -> false
 
@@ -485,6 +500,7 @@ type internal ChannelRouter
                         { wake = wake
                           handle = member_.handle
                           receipt = receipt
+                          seenThrough = channel.latest_seq
                           state =
                             ChannelTurnState.Pending(
                                 if ChannelRouting.isCoordinator member_.handle channel then
@@ -494,7 +510,6 @@ type internal ChannelRouter
                             ) }
                     )
 
-                    store.Seen(wake.channel, session, channel.latest_seq)
                     publishCurrent wake.channel
                     true
                 | Error IsolatedSendError.Busy -> false
@@ -786,26 +801,46 @@ type internal ChannelRouter
             return ChannelReply.Muted(store.SetMuted(channel, handle, muted) |> publishSnapshot)
         }
 
-    let postChannel (channel, handle, content) =
-        result {
-            let! row = get channel
-            do! enabled row
-            do! ChannelLimits.content content
+    let postDigest (handle: string option) (content: string) =
+        use bytes = new MemoryStream()
+        use writer = new BinaryWriter(bytes, Encoding.UTF8)
+        writer.Write("channel_post")
+        writer.Write(handle.IsSome)
+        handle |> Option.iter (fun handle -> writer.Write(handle.ToUpperInvariant()))
+        writer.Write(content)
+        Convert.ToHexStringLower(SHA256.HashData(bytes.GetBuffer().AsSpan(0, int bytes.Length)))
 
-            let humans =
-                row.members
-                |> List.filter (fun member_ -> member_.actor_kind = ChannelActorKind.Human)
+    let postChannel requestId (channel, handle, content) =
+        let sender (row: ChannelSnapshot) =
+            result {
+                do! enabled row
+                do! ChannelLimits.content content
 
-            let! sender =
+                let humans =
+                    row.members
+                    |> List.filter (fun member_ -> member_.actor_kind = ChannelActorKind.Human)
+
                 match handle, humans with
-                | None, [ human ] -> Ok human
-                | None, _ -> Error "Choose a human member's handle for this post."
+                | None, [ human ] -> return human
+                | None, _ -> return! Error "Choose a human member's handle for this post."
                 | Some handle, _ ->
-                    humans
-                    |> List.tryFind (fun human -> ChannelRouting.sameHandle human.handle handle)
-                    |> ofOption "The sender must be a human channel member."
+                    return!
+                        humans
+                        |> List.tryFind (fun human -> ChannelRouting.sameHandle human.handle handle)
+                        |> ofOption "The sender must be a human channel member."
+            }
 
-            return ChannelReply.Posted(append row sender (newRelay row) content)
+        result {
+            let client =
+                { id = requestId
+                  digest = postDigest handle content }
+
+            let! message, admitted = store.Post(channel, client, content, ChannelRouting.mentions content, sender)
+
+            admitted
+            |> Option.iter (fun (row, sender) -> publishMessage row sender (newRelay row) message)
+
+            return ChannelReply.Posted message
         }
 
     let trigger (channel, handle) =
@@ -948,10 +983,14 @@ type internal ChannelRouter
 
                 match event, activeTurn settle session with
                 | ChannelMemberEvent.Input receipt, Some turn when receipt = turn.receipt ->
-                    turn.state <- ChannelTurnState.attach turn.state
+                    if not (ChannelTurnState.attached turn.state) then
+                        if ChannelTurnState.visible turn.state then
+                            store.Seen(turn.wake.channel, session, turn.seenThrough)
+
+                        turn.state <- ChannelTurnState.attach turn.state
                 | ChannelMemberEvent.Input _, Some turn -> finish session turn
-                | ChannelMemberEvent.Assistant text, Some turn when ChannelTurnState.attached turn.state ->
-                    turn.state <- ChannelTurnState.assistant text turn.state
+                | ChannelMemberEvent.Assistant(message, text), Some turn when ChannelTurnState.attached turn.state ->
+                    turn.state <- ChannelTurnState.assistant (Option.map (fun text -> message, text) text) turn.state
                 | ChannelMemberEvent.Notice, Some turn -> turn.state <- ChannelTurnState.assistant None turn.state
                 | ChannelMemberEvent.Delta text, Some turn when ChannelTurnState.streams turn.state ->
                     let text = UnicodeText.prefixUtf8Bytes ChannelLimits.maximumContentBytes text
@@ -1043,7 +1082,7 @@ type internal ChannelRouter
                             directRelays.Add(session, relay)
                             relay
 
-                let message = append channel sender relay text
+                let message = append channel sender relay text (ChannelRouting.mentions text)
 
                 turn
                 |> Option.filter (fun turn -> turn.wake.channel = channel.channel_id)
@@ -1069,7 +1108,7 @@ type internal ChannelRouter
                     | _ -> store.Read(channel.channel_id, after, defaultArg seqs [], limit)
             })
 
-    member _.Request(request, prepareMember) =
+    member _.Request(requestId, request, prepareMember) =
         match request with
         | ChannelRequest.Create(kind, title, ttl, members, coordinator) ->
             changeMembers (fun () -> createChannel kind title ttl members coordinator prepareMember)
@@ -1084,7 +1123,7 @@ type internal ChannelRouter
         | ChannelRequest.SetMuted(channel, handle, muted) ->
             requestWhileRunning (fun () -> setMuted (channel, handle, muted))
         | ChannelRequest.Post(channel, handle, content) ->
-            requestWhileRunning (fun () -> postChannel (channel, handle, content))
+            requestWhileRunning (fun () -> postChannel requestId (channel, handle, content))
         | ChannelRequest.Trigger(channel, handle) -> requestWhileRunning (fun () -> trigger (channel, handle))
         | ChannelRequest.History(channel, after, limit) ->
             requestWhileRunning (fun () -> history (channel, after, limit))

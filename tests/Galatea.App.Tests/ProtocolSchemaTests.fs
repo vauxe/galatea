@@ -70,9 +70,13 @@ let private generate () =
             schema["maxLength"] <- JsonValue.Create limit
             schema["description"] <- JsonValue.Create $"At most %d{limit} UTF-8 bytes."
             Some schema
-        | "RequestWire.Submit", "max_budget" ->
+        | ("RequestWire.Submit" | "IdleOverrides"), "max_budget" ->
             let schema = valueSchema "integer"
             schema["minimum"] <- JsonValue.Create 1
+            Some schema
+        | "BindingRequest", "reasoning_effort" ->
+            let schema = JsonObject()
+            schema["type"] <- strings [ "string"; "null" ]
             Some schema
         | "SettingsWire.Reload", "operation" ->
             let schema = valueSchema "string"
@@ -374,6 +378,19 @@ let private generate () =
             |> Array.distinctBy (fun (name, _, _) -> name)
 
         let definition = objectFields name fields None
+
+        if name = "RequestWire.Submit" then
+            let condition = JsonObject()
+            condition["required"] <- strings [ "idle_overrides" ]
+            definition["if"] <- condition
+            let requiresIdle = JsonObject()
+            let idle = JsonObject()
+            idle["const"] <- JsonValue.Create true
+            let properties = JsonObject()
+            properties["require_idle"] <- idle
+            requiresIdle["properties"] <- properties
+            requiresIdle["required"] <- strings [ "require_idle" ]
+            definition["then"] <- requiresIdle
 
         if name = "SettingsWire.Update" then
             let values =

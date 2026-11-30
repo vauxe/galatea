@@ -8,11 +8,18 @@ let private run argv =
         argv
         (testList
             "Galatea.App"
-            [ MilestoneFiveTuiTests.tests
-              MilestoneFourTests.tests
-              MilestoneThreeTests.tests
-              MilestoneTwoTests.tests
-              MilestoneOneTests.tests
+            [ ClientQuickSetupTests.tests
+              ClientPanelLayoutTests.tests
+              ClientConfigNavigationTests.tests
+              ClientConfigEditorTests.tests
+              AvatarDirectorTests.tests
+              CompanionPackTests.tests
+              PmxActingTests.tests
+              CompanionRenderingTests.tests
+              ClientAvatarStateTests.tests
+              ClientAvatarRenderingTests.tests
+              ClientAvatarControlsTests.tests
+              ClientAvatarJourneyTests.tests
               RequestValidationTests.tests
               QuestionInteractionTests.tests
               ClientChannelTests.tests

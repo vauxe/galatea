@@ -1939,6 +1939,8 @@ let tests =
                                                                     )
                                                                   text = String('中', 180000)
                                                                   attachments = []
+                                                                  require_idle = None
+                                                                  idle_overrides = None
                                                                   context_only = false }
 
                                                         let! awaited15 = client.Send(request, timeout.Token)

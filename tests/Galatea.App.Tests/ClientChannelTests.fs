@@ -194,6 +194,8 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                           target = MessageTarget.Session "private"
                           text = "Private unconfirmed text"
                           attachments = []
+                          require_idle = None
+                          idle_overrides = None
                           context_only = false }
                   current = true }
             )
@@ -392,7 +394,7 @@ let private unitTests =
                   (failed.feedback.conditions.ContainsKey(FeedbackOwner.Local("private", ClientOperation.Copy)))
                   "private Session has no clipboard failure"
 
-          testCase "failed and unconfirmed channel posts retain newer typing and protect recovery on exit"
+          testCase "a refused channel post preserves newer typing and recovers the original"
           <| fun () ->
               let opened, _ = enter (room [ human "me" ]) (baseState ())
 
@@ -400,42 +402,75 @@ let private unitTests =
                   opened |> composer "original" |> act ClientAction.ComposerEnter
 
               let id = channelRequest (ChannelRequest.Post("room", None, "original")) effects
-              let newer = composer "newer draft" submitted
+              let refused = submitted |> composer "newer draft" |> refusal id "Post refused."
+              Expect.equal (ClientState.composerEditor refused).Text "newer draft" "new typing survives"
+              let recoveryId, recovered = List.exactlyOne refused.recoveredDrafts
+
+              Expect.equal
+                  (recoveryId, recovered.surface, recovered.editor.Text, recovered.admission)
+                  (id, ActiveSurface.Channel "room", "original", AdmissionState.Refused)
+                  "recovery is scoped to the room"
+
+              for action in [ ClientAction.ComposerDelete; ClientAction.HandleInterrupt ] do
+                  let alerts, effects = refused |> composer "" |> act action
+                  Expect.isFalse (List.contains ClientEffect.Quit effects) "empty composer protects the recovery"
+                  Expect.equal (alerts.panel |> Option.map _.name) (Some PanelKind.Notice) "exit opens Alerts"
+                  let _, effects = act (ClientAction.CopyRecovered id) alerts
+                  Expect.contains effects (ClientEffect.Copy("room", "original")) "recovered post can be copied"
+                  let restored = apply (ClientAction.RestoreRecovered id) alerts
+                  Expect.equal (ClientState.composerEditor restored).Text "original" "restore the original editor"
+                  Expect.isEmpty restored.recoveredDrafts "restored draft no longer needs recovery"
+
+          testCase "an unconfirmed channel post keeps its original request for retry after reconnect"
+          <| fun () ->
+              let snapshot = room [ human "me"; human "other" ]
+              let opened, _ = enter snapshot (baseState ())
+
+              let submitted, effects =
+                  opened |> composer "original @worker" |> act ClientAction.ComposerEnter
+
+              let operation = ChannelRequest.Post("room", Some "me", "original @worker")
+              let id = channelRequest operation effects
+              let original = Request.Channel(id, operation)
 
               let disconnected, _ =
-                  ClientTransition.update 0L (ClientEvent.Disconnected "went offline") newer
+                  submitted
+                  |> composer "newer draft"
+                  |> ClientTransition.update 0L (ClientEvent.Disconnected "went offline")
 
-              for state, admission in
-                  [ refusal id "Post refused." newer, AdmissionState.Refused
-                    disconnected, AdmissionState.Unknown ] do
-                  Expect.equal (ClientState.composerEditor state).Text "newer draft" "new typing survives"
-                  let recoveryId, recovered = List.exactlyOne state.recoveredDrafts
+              Expect.equal disconnected.pending[id].request original "request stayed frozen"
+              Expect.isEmpty disconnected.recoveredDrafts "unknown delivery does not restore a draft"
+              Expect.equal (ClientState.composerEditor disconnected).Text "newer draft" "new typing survives"
+              let alerts, _ = disconnected |> composer "" |> act ClientAction.ComposerDelete
+              Expect.equal (alerts.panel |> Option.map _.name) (Some PanelKind.Notice) "exit opens Alerts"
 
-                  Expect.equal
-                      (recoveryId, recovered.surface, recovered.editor.Text, recovered.admission)
-                      (id, ActiveSurface.Channel "room", "original", admission)
-                      "recovery is scoped to the room"
+              let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
 
-                  let state = composer "" state
+              let suggestions =
+                  CommandSuggestions.omni
+                      { OmniPaletteState.create () with
+                          editor = TextEditor "retry" }
+                      reconnected
+                  |> CommandCompletion.matches
+                  |> List.map _.action
 
-                  for action in [ ClientAction.ComposerDelete; ClientAction.HandleInterrupt ] do
-                      let alerts, effects = act action state
+              Expect.contains suggestions (ClientAction.RetryPending id) "Omni offers a retry in the room"
+              let _, effects = act (ClientAction.RetryPending id) reconnected
+              Expect.equal effects [ ClientEffect.Send original ] "retry sends the same ID, handle and text"
 
-                      Expect.isFalse
-                          (List.contains ClientEffect.Quit effects)
-                          "empty composer protects the recovered draft"
+              let accepted =
+                  reconnected
+                  |> note (Notification.Channel(id, ChannelReply.Posted(post snapshot 1L None "me" "original @worker")))
 
-                      Expect.equal (alerts.panel |> Option.map _.name) (Some PanelKind.Notice) "exit opens Alerts"
-                      let _, effects = act (ClientAction.CopyRecovered id) alerts
-                      Expect.contains effects (ClientEffect.Copy("room", "original")) "recovered post can be copied"
-                      let restored = apply (ClientAction.RestoreRecovered id) alerts
+              Expect.isFalse (accepted.pending.ContainsKey id) "receipt settles the pending post"
+              Expect.isFalse (accepted.drafts.ContainsKey id) "receipt retires its submitted draft"
 
-                      Expect.equal
-                          (ClientState.composerEditor restored).Text
-                          "original"
-                          "restore brings back the original editor"
+              let refused = refusal id "Post refused." reconnected
 
-                      Expect.isEmpty restored.recoveredDrafts "restored draft no longer needs recovery"
+              Expect.equal
+                  (List.exactlyOne refused.recoveredDrafts |> snd).editor.Text
+                  "original @worker"
+                  "confirmed refusal recovers the draft"
 
           testCase "channel prompts do not inherit a private approval with the same ID"
           <| fun () ->
@@ -2679,12 +2714,268 @@ let private noticeJourney =
                           (fun () -> stopView app running)
               } ]
 
-let tests =
-    testList
-        "client channels"
-        [ unitTests
-          interactions
-          managementJourney
-          noticeJourney
-          permissionFocusJourney
-          exitJourney ]
+let private existingTests =
+    [ unitTests
+      interactions
+      managementJourney
+      noticeJourney
+      permissionFocusJourney
+      exitJourney ]
+
+
+module private PanelInteraction =
+
+    open System
+    open System.Collections.Generic
+    open Expecto
+    open Galatea.Protocol
+    open Galatea.Terminal
+    open Galatea.Tui
+    open Galatea.TestSupport
+
+    open Galatea.App.ClientPanelTestFixture
+
+    let tests =
+        testList
+            "channel gestures/unit"
+            [ for key, action in
+                  [ "Enter", ChannelAction.Open "room"
+                    "m", ChannelAction.Manage "room"
+                    "g", ChannelAction.Create ChannelKind.Group
+                    "d", ChannelAction.Create ChannelKind.Dm
+                    "l", ChannelAction.ListMore "next" ] do
+                  testCase ("Channels " + key + " dispatches distinct action")
+                  <| fun () -> expectAction key (main PanelKind.Channels) (ClientAction.Channel action) (channels ())
+              for key, action in
+                  [ "c", ChannelAction.ToggleCoordinator("worker", "worker")
+                    "m", ChannelAction.ToggleMuted("worker", "worker")
+                    "t", ChannelAction.TriggerMember("worker", "worker")
+                    "x", ChannelAction.RemoveMember("worker", "worker")
+                    "a", ChannelAction.Add ] do
+                  testCase ("member " + key + " binds only on the ListBox")
+                  <| fun () ->
+                      let state = manage ()
+                      expectAction key (main PanelKind.ChannelDetail) (ClientAction.Channel action) state
+                      let actions = ResizeArray<ClientAction>()
+                      let _, tree = frame 110 40 actions.Add state
+
+                      match (find (main PanelKind.ChannelDetail) tree).Element.Node with
+                      | ListBox _ -> ()
+                      | _ -> failtest "member list expected"
+
+                      for field in [ ChannelField.Title; ChannelField.Ttl ] do
+                          let input =
+                              PanelControlKey.entry
+                                  PanelKind.ChannelDetail
+                                  (PanelField.Detail(DetailFieldId.Channel field))
+
+                          Expect.isFalse
+                              (tryPressFocused key input tree)
+                              "letters inside scalar inputs never run member operations"
+
+                      Expect.isEmpty actions "typing triggers no member actions"
+              for create, width, height in [ false, 80, 24; true, 80, 24; false, 40, 12; true, 40, 12 ] do
+                  testCase (
+                      sprintf
+                          "channel create=%b saves with Ctrl+S and pins scalar fields and actions at %dx%d"
+                          create
+                          width
+                          height
+                  )
+                  <| fun () ->
+                      let state =
+                          if create then
+                              channels ()
+                              |> apply (ClientAction.Channel(ChannelAction.Create ChannelKind.Group))
+                          else
+                              manage ()
+
+                      let actions = ResizeArray<ClientAction>()
+                      let _, tree = frame width height actions.Add state
+
+                      let input =
+                          PanelControlKey.entry
+                              PanelKind.ChannelDetail
+                              (PanelField.Detail(DetailFieldId.Channel ChannelField.Title))
+
+                      Expect.isTrue (tryPressFocused "Ctrl+S" input tree) "direct save from text input"
+
+                      Expect.contains
+                          (actions |> Seq.toList |> List.collect actionsOnly)
+                          (ClientAction.Channel ChannelAction.Save)
+                          "save command"
+
+                      let keybar = find "channel-detail:keybar" tree
+                      Expect.isLessThan (find input tree).Bounds.Y keybar.Bounds.Y "scalar field above keybar"
+                      Expect.isGreaterThan (find input tree).Clip.Height 0 "field visible"
+              for kind in [ ChannelKind.Group; ChannelKind.Dm ] do
+                  for members in [ []; [ ChannelMemberSpec.Human "me" ] ] do
+                      testCase (
+                          sprintf "new %s with %d members puts scalar fields first at 84x24" kind.key members.Length
+                      )
+                      <| fun () ->
+                          let state =
+                              channels ()
+                              |> apply (ClientAction.Channel(ChannelAction.Create kind))
+                              |> panelState (PanelState.ChannelDetail(ChannelDetail.Create(kind, members, None)))
+
+                          let screen, tree = frame 84 24 ignore state
+
+                          let field field =
+                              find
+                                  (PanelControlKey.entry
+                                      PanelKind.ChannelDetail
+                                      (PanelField.Detail(DetailFieldId.Channel field)))
+                                  tree
+
+                          let title = field ChannelField.Title
+                          let budget = field ChannelField.Ttl
+                          let list = find (main PanelKind.ChannelDetail) tree
+                          let actions = find "channel-detail:actions" tree
+                          let keybar = find "channel-detail:keybar" tree
+
+                          Expect.equal title.Bounds.Y ((find "channel-detail:heading" tree).Bounds.Y + 1) "title first"
+
+                          Expect.equal budget.Bounds.Y (title.Bounds.Y + 1) "budget follows title"
+                          Expect.stringContains screen "Relay budget (1–128)" "complete budget label"
+                          Expect.equal list.Bounds.Y (budget.Bounds.Y + 1) "members follow scalar fields"
+                          Expect.equal list.Bounds.Height 1 "one member row without filler"
+                          Expect.isLessThan list.Bounds.Y actions.Bounds.Y "members above actions"
+                          Expect.equal actions.Bounds.Y (keybar.Bounds.Y - 1) "actions pinned above keybar"
+                          Expect.stringContains screen "Add member…" "add action visible"
+                          Expect.stringContains screen "Create channel" "create action visible"
+
+                          if members.IsEmpty then
+                              Expect.stringContains screen "No members added yet." "specific empty draft hint"
+                              Expect.isTrue list.Element.Focusable "empty members retain list focus"
+
+                          expectAction "a" (main PanelKind.ChannelDetail) (ClientAction.Channel ChannelAction.Add) state
+              testCase "draft member c/x/a use one list"
+              <| fun () ->
+                  let spec = ChannelMemberSpec.Session("worker", Some "worker")
+
+                  let state =
+                      channels ()
+                      |> fun state ->
+                          { state with
+                              sessions = state.sessions.Add("worker", QueryResponseFixtures.snapshot "worker") }
+                      |> apply (ClientAction.Channel(ChannelAction.Create ChannelKind.Group))
+                      |> panelState (PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, [ spec ], None)))
+
+                  for key, action in
+                      [ "c", ChannelAction.ToggleDraftCoordinator(0, spec)
+                        "x", ChannelAction.RemoveDraftMember(0, spec)
+                        "a", ChannelAction.Add ] do
+                      expectAction key (main PanelKind.ChannelDetail) (ClientAction.Channel action) state
+              for loading in [ false; true ] do
+                  for key, kind in [ "g", ChannelKind.Group; "d", ChannelKind.Dm ] do
+                      testCase (sprintf "Channels loading=%b routes its first %s through the focused list" loading key)
+                      <| fun () ->
+                          let state =
+                              if loading then
+                                  initial () |> openPanel PanelKind.Channels
+                              else
+                                  channelsWith []
+
+                          let focused = resolveFocused state
+
+                          Expect.equal focused.focusOrigin.key (Some(main PanelKind.Channels)) "list owns initial focus"
+
+                          let screen, tree = frame 110 40 ignore focused
+
+                          if not loading then
+                              Expect.stringContains screen "No channels yet." "unfiltered empty note"
+
+                          for kind in [ ChannelKind.Group; ChannelKind.Dm ] do
+                              find (PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel kind)) tree
+                              |> ignore
+
+                          let created, _ = routeFocused key focused
+
+                          Expect.equal
+                              created.panel.Value.state
+                              (PanelState.ChannelDetail(ChannelDetail.Create(kind, [], None)))
+                              "first key creates"
+
+                          if loading then
+                              let replied, _ =
+                                  ClientTransition.update
+                                      0L
+                                      (ClientEvent.Received(
+                                          Notification.Channel(
+                                              state.panel.Value.request.Value,
+                                              ChannelReply.Listed([ room ], None)
+                                          )
+                                      ))
+                                      created
+
+                              Expect.equal replied.panel created.panel "late list reply preserves the channel form"
+              for kind, create, field, letters, emptyNote in
+                  [ PanelKind.Channels,
+                    (fun () ->
+                        channelsWith
+                            [ room
+                              { room with
+                                  channel_id = "second"
+                                  title = "mgdl" } ]),
+                    PanelField.ChannelFilter,
+                    "mgdl",
+                    "No matching channels." ] do
+                  for activate in [ "/"; "Up" ] do
+                      for accept in [ "Enter"; "Down" ] do
+                          testCase (
+                              sprintf
+                                  "%A %s filter consumes shortcut letters and %s returns to its list"
+                                  kind
+                                  activate
+                                  accept
+                          )
+                          <| fun () ->
+                              let state = create () |> resolveFocused
+                              let screen, tree = frame 110 40 ignore state
+                              Expect.stringContains screen "2 items" "heading counts loaded entries"
+                              let row = (find (main kind) tree).Bounds.Y
+                              let filtering, effects = routeFocused activate state
+                              Expect.isEmpty effects "filter opens locally"
+
+                              Expect.equal
+                                  filtering.focusOrigin.key
+                                  (Some(PanelControlKey.entry kind field))
+                                  "filter receives focus"
+
+                              let filtered, effects = typeFocused letters filtering
+                              Expect.isEmpty effects "shortcut letters emit no requests"
+
+                              Expect.equal
+                                  filtered.panel.Value.scope
+                                  state.panel.Value.scope
+                                  "no list operation opens a form"
+
+                              Expect.equal
+                                  (ClientEditors.pageText filtered.panel.Value field "")
+                                  letters
+                                  "all letters insert text"
+
+                              let screen, tree = frame 110 40 ignore filtered
+                              Expect.stringContains screen "(1/2)" "heading counts matches"
+                              Expect.equal (find (main kind) tree).Bounds.Y row "filter does not move rows"
+                              let accepted, effects = routeFocused accept filtered
+                              Expect.isEmpty effects "local filter acceptance sends no request"
+                              Expect.equal accepted.focusOrigin.key (Some(main kind)) "returns to list"
+                              let cleared, _ = routeFocused "Esc" accepted
+
+                              Expect.equal
+                                  (ClientEditors.pageText cleared.panel.Value field "")
+                                  ""
+                                  "first Escape clears"
+
+                              Expect.equal cleared.focusOrigin.key (Some(main kind)) "clear restores list focus"
+                              Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
+
+                              let unmatched = typeFocused "unmatched" filtering |> fst
+                              let screen, _ = frame 110 40 ignore unmatched
+                              Expect.stringContains screen emptyNote "filtered empty note is specific"
+                              Expect.stringContains screen "(0/2)" "zero matches retain total" ]
+
+
+let tests = testList "client channels" (existingTests @ [ PanelInteraction.tests ])

@@ -2,6 +2,7 @@ module Galatea.App.ProviderAdapterTests
 
 open Galatea.App.Common
 open System
+open System.Collections.Generic
 open System.IO
 open System.Net
 open System.Net.Http
@@ -58,8 +59,10 @@ let private request model bodies : ModelRequest =
       tools = [ sumTool ]
       messages = bodies |> List.map message }
 
+let private fixtureScope = String('a', 64)
+
 let private resolved kind model =
-    RequestModel.resolve (configuration kind "http://provider.invalid") (settings model)
+    RequestModel.resolve (configuration kind "http://provider.invalid") (settings model) fixtureScope
 
 let private noFiles (_: SessionId) (_: FileRef) : byte array = failwith "no files in this fixture"
 
@@ -433,6 +436,7 @@ let private renderingTests =
                       (configuration ProviderKind.OpenAi "http://provider.invalid")
                       { settings "other-model" with
                           effort = Some "high" }
+                      fixtureScope
 
               let body =
                   ResponsesDialect.render model noImages (request "other-model" [ user "hi" ])
@@ -657,7 +661,7 @@ let private renderingTests =
                               { request.settings with
                                   effort = effort } }
 
-                  let model = RequestModel.resolve config request.settings
+                  let model = RequestModel.resolve config request.settings fixtureScope
                   let body = ChatDialect.render model noImages request |> parseRendered
 
                   Expect.equal (at "reasoning_effort" body |> Option.ofObj |> Option.map str) effort "Session effort"
@@ -774,7 +778,7 @@ let private decodingTests =
 
                   for data in [ "[42]"; "[false]"; "[null]"; "[[]]"; "[\"scalar\"]"; "[{} , 42]" ] do
                       let native =
-                          $"""{{"kind":"{kind.key}","model":"fixture-model","dialect":"{dialect}","data":{data}}}"""
+                          $"""{{"kind":"{kind.key}","model":"fixture-model","dialect":"{dialect}","scope":"{fixtureScope}","data":{data}}}"""
 
                       Expect.isNone (Native.decode native) "every replay item must be an object"
 
@@ -1008,6 +1012,10 @@ let private decodingTests =
 
               let encoded =
                   Native.encode model (NativeData.MessagesContent [ element """{"type":"text","text":"x"}""" ])
+
+              let malformed = (parse encoded).AsObject()
+              malformed["scope"] <- JsonValue.Create "malformed"
+              Expect.isNone (Native.matching model (Some(malformed.ToJsonString()))) "malformed scope"
 
               Expect.isSome (Native.matching model (Some encoded)) "same kind and model"
               Expect.isNone (Native.matching (resolved ProviderKind.Anthropic "other") (Some encoded)) "other model"
@@ -1813,7 +1821,9 @@ let private credentialRegressionTests =
                                       auth = ProviderAuth.ChatGptAuthFile "/tmp/fixture.json" } }
 
                       let source: ChatGptAuth.Source =
-                          { authorize = fun _ -> Task.FromResult(Ok headers) }
+                          { clientId = "client"
+                            subject = "account"
+                            authorize = fun _ -> Task.FromResult(Ok headers) }
 
                       let scope = ProviderScope.createWithSource config noFiles (fun _ -> Ok(Some source))
 
@@ -1828,9 +1838,387 @@ let private credentialRegressionTests =
                       | Ok _ -> failtest "invalid header was accepted"
               } ]
 
+type private DeadlineClock() =
+    inherit TimeProvider()
+
+    let timers =
+        System.Threading.Channels.Channel.CreateUnbounded<TimeSpan * (unit -> bool)>()
+
+    member _.Next() =
+        timers.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds 5.)
+
+    override _.CreateTimer(callback, state, due, _) =
+        let mutable stopped = 0
+
+        let stop () = Interlocked.Exchange(&stopped, 1) = 0
+
+        let expire () =
+            if stop () then
+                callback.Invoke state
+                true
+            else
+                false
+
+        timers.Writer.TryWrite(due, expire) |> ignore
+
+        { new ITimer with
+            member _.Change(_, _) = false
+          interface IDisposable with
+              member _.Dispose() = stop () |> ignore
+          interface IAsyncDisposable with
+              member _.DisposeAsync() =
+                  stop () |> ignore
+                  ValueTask() }
+
+let private deadlineClient (send: CancellationToken -> Task<HttpResponseMessage>) =
+    new HttpClient(
+        { new HttpMessageHandler() with
+            override _.SendAsync(_, cancellation) = send cancellation },
+        true
+    )
+
+let private testAdapter client clock key =
+    let config = configuration ProviderKind.OpenAi "http://provider.invalid"
+
+    let config =
+        { config with
+            definition =
+                { config.definition with
+                    auth = ProviderAuth.ApiKeyEnv key } }
+
+    ProviderScope.createWithTransport
+        (ProviderHttpStream.readWith
+            client
+            clock
+            ProviderHttpStream.responseHeadersTimeout
+            ProviderHttpStream.bodyInactivityTimeout)
+        config
+        noFiles
+        (RegistrationSources ChatGptAuth.createSource)
+        (settings "fixture-model")
+
+let private testResponse status (stream: Stream) =
+    let content = new StreamContent(stream)
+    content.Headers.ContentType <- Headers.MediaTypeHeaderValue("text/event-stream")
+    new HttpResponseMessage(status, Content = content)
+
+let private chunkStream (read: CancellationToken -> Task<string>) =
+    { new MemoryStream() with
+        override _.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) =
+            ValueTask<int>(
+                task {
+                    let! chunk = read cancellation
+                    let bytes = Encoding.UTF8.GetBytes chunk
+                    bytes.AsMemory().CopyTo buffer
+                    return bytes.Length
+                }
+            ) }
+
+let private stalledRead cancellation =
+    task {
+        do! Task.Delay(Timeout.Infinite, cancellation)
+        return ""
+    }
+
+let private deadlineTests =
+    testList
+        "provider deadlines"
+        [ testCaseTask "stalling response headers are unavailable before the request starts"
+          <| fun () ->
+              withKey (fun key ->
+                  task {
+                      let clock = DeadlineClock()
+
+                      use client =
+                          deadlineClient (fun token ->
+                              task {
+                                  let! _ = stalledRead token
+                                  return new HttpResponseMessage()
+                              })
+
+                      let running =
+                          (testAdapter client clock key).stream
+                              (request "fixture-model" [])
+                              (fun _ _ -> ())
+                              CancellationToken.None
+
+                      let! due, expire = clock.Next()
+                      Expect.equal due (TimeSpan.FromSeconds 120.) "headers deadline"
+                      Expect.isTrue (expire ()) "the pending headers deadline expired"
+                      let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                      let error = failed result
+                      Expect.equal error.kind ProviderErrorKind.Unavailable "header timeout is unavailable"
+                      Expect.isFalse error.started "header timeout can be retried"
+                  })
+
+          testCaseTask "a mid-SSE deadline yields a failure notice and releases the host step"
+          <| fun () ->
+              withKey (fun key ->
+                  Fixtures.withDirectory "mid-sse-deadline" (fun directory ->
+                      task {
+                          let clock = DeadlineClock()
+
+                          let chunks =
+                              Queue<string>([ sse [ """{"type":"response.output_text.delta","delta":"started"}""" ] ])
+
+                          use stream =
+                              chunkStream (fun token ->
+                                  if chunks.Count > 0 then
+                                      Task.FromResult(chunks.Dequeue())
+                                  else
+                                      stalledRead token)
+
+                          use client =
+                              deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+
+                          let adapter = testAdapter client clock key
+                          use store = Store.Open directory
+                          use host = new Host(store, HostConfig.defaults (fun _ -> adapter) [])
+
+                          let root =
+                              host.CreateSession(settings "fixture-model") |> Result.defaultWith failtest
+
+                          host.Send(root.id, [ Part.Text "go" ]) |> Result.defaultWith failtest |> ignore
+                          let! _, _ = clock.Next()
+                          let! _, _ = clock.Next()
+                          let! _, _ = clock.Next()
+                          let! due, expire = clock.Next()
+                          Expect.equal due (TimeSpan.FromSeconds 60.) "body inactivity deadline"
+                          Expect.isTrue (expire ()) "the pending SSE read timed out"
+
+                          let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
+                          Expect.isTrue idle "host released the step"
+                          Expect.isFalse (host.Busy()) "the host is idle"
+
+                          match (store.Head root.id).Value.body with
+                          | MessageBody.Notice reason -> Expect.stringContains reason "deadline" "failure notice"
+                          | other -> failtestf "Expected failure notice, got %A" other
+                      }))
+
+          testCaseTask "an SSE heartbeat resets the deadline and a terminal event disposes the response"
+          <| fun () ->
+              withKey (fun key ->
+                  task {
+                      let clock = DeadlineClock()
+
+                      let heartbeat =
+                          TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let terminal =
+                          TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let reads = Queue<Task<string>>([ heartbeat.Task; terminal.Task ])
+                      use stream = chunkStream (fun token -> reads.Dequeue().WaitAsync token)
+
+                      use client =
+                          deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+
+                      let running =
+                          (testAdapter client clock key).stream
+                              (request "fixture-model" [])
+                              (fun _ _ -> ())
+                              CancellationToken.None
+
+                      let! _, _ = clock.Next()
+                      let! _, _ = clock.Next()
+                      let! _, firstRead = clock.Next()
+                      heartbeat.SetResult ": heartbeat\n\n"
+                      let! due, nextRead = clock.Next()
+                      Expect.equal due (TimeSpan.FromSeconds 60.) "a new timeout for the next read"
+                      Expect.isFalse (firstRead ()) "heartbeat completed and disarmed the previous read"
+
+                      terminal.SetResult(
+                          sse [ """{"type":"response.completed","response":{"status":"completed","output":[]}}""" ]
+                      )
+
+                      let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                      ok result |> ignore
+                      Expect.isFalse (nextRead ()) "terminal event disarmed the read"
+                      Expect.isFalse stream.CanRead "terminal SSE disposes immediately"
+                  })
+
+          testCaseTask "a stalled diagnostic body preserves the 429 status and retry header"
+          <| fun () ->
+              withKey (fun key ->
+                  task {
+                      let clock = DeadlineClock()
+                      use stream = chunkStream stalledRead
+
+                      use client =
+                          deadlineClient (fun _ ->
+                              let response = testResponse HttpStatusCode.TooManyRequests stream
+
+                              response.Headers.RetryAfter <-
+                                  Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 7.)
+
+                              Task.FromResult response)
+
+                      let running =
+                          (testAdapter client clock key).stream
+                              (request "fixture-model" [])
+                              (fun _ _ -> ())
+                              CancellationToken.None
+
+                      let! _, _ = clock.Next()
+                      let! _, _ = clock.Next()
+                      let! _, expire = clock.Next()
+                      Expect.isTrue (expire ()) "diagnostic stalls"
+                      let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                      let error = failed result
+                      Expect.equal error.kind ProviderErrorKind.RateLimit "the HTTP status still applies"
+                      Expect.equal error.retryAfter (Some(TimeSpan.FromSeconds 7.)) "headers still apply"
+                      Expect.isFalse error.started "a diagnostic response did not start generation"
+                  })
+
+          testCaseTask "caller cancellation remains cancellation even when a read deadline is armed"
+          <| fun () ->
+              withKey (fun key ->
+                  task {
+                      let clock = DeadlineClock()
+                      use caller = new CancellationTokenSource()
+                      use stream = chunkStream stalledRead
+
+                      use client =
+                          deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
+
+                      let running =
+                          (testAdapter client clock key).stream
+                              (request "fixture-model" [])
+                              (fun _ _ -> ())
+                              caller.Token
+
+                      let! _, _ = clock.Next()
+                      let! _, _ = clock.Next()
+                      let! _, _ = clock.Next()
+                      caller.Cancel()
+
+                      try
+                          let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                          failtestf "Expected caller cancellation, got %A" result
+                      with :? OperationCanceledException as failure ->
+                          Expect.equal failure.CancellationToken caller.Token "cancellation belongs to the caller"
+                  }) ]
+
+let private scopeTests =
+    testCaseTask "native reasoning stays inside the authorized provider and account scope"
+    <| fun () ->
+        withKey (fun key ->
+            task {
+                let config kind =
+                    let config = configuration kind "https://provider.invalid/Case"
+
+                    let auth =
+                        if kind = ProviderKind.ChatGpt then
+                            ProviderAuth.ChatGptAuthFile "/tmp/galatea-identity.json"
+                        else
+                            ProviderAuth.ApiKeyEnv key
+
+                    { config with
+                        provider = "shared"
+                        definition = { config.definition with auth = auth } }
+
+                let send (config: ProviderConfiguration) account bearer modelRequest =
+                    task {
+                        let mutable sent = ""
+
+                        let transport _ _ _ (body: JsonObject) (event: JsonElement -> Next) _ =
+                            sent <- body.ToJsonString()
+
+                            let raw =
+                                match config.kind with
+                                | ProviderKind.OpenAi
+                                | ProviderKind.ChatGpt ->
+                                    """{"type":"response.completed","response":""" + responsesTurn + "}"
+                                | ProviderKind.Anthropic -> messagesTurn
+                                | ProviderKind.OpenAiCompat -> chatTurn
+
+                            match event (element raw) with
+                            | Next.Fail failure -> Task.FromResult(Error failure)
+                            | _ -> Task.FromResult(Ok())
+
+                        let sources =
+                            RegistrationSources(fun _ ->
+                                Ok(
+                                    Some
+                                        { clientId = "client-id"
+                                          subject = account
+                                          authorize =
+                                            fun _ -> Task.FromResult(Ok [ "Authorization", "Bearer " + bearer ]) }
+                                ))
+
+                        let adapter =
+                            ProviderScope.createWithTransport
+                                transport
+                                config
+                                noFiles
+                                sources
+                                (settings "fixture-model")
+
+                        let! response = adapter.stream modelRequest (fun _ _ -> ()) CancellationToken.None
+                        return ok response, sent
+                    }
+
+                let codes =
+                    [ ProviderKind.Anthropic, "signed"
+                      ProviderKind.OpenAi, "cipher"
+                      ProviderKind.OpenAiCompat, "marker-thought"
+                      ProviderKind.ChatGpt, "cipher" ]
+
+                for kind, marker in codes do
+                    Environment.SetEnvironmentVariable(key, "fixture-key")
+                    let config = config kind
+                    let! first, _ = send config "subject" "initial-token" (request "fixture-model" [ user "hello" ])
+                    let replay = continuation "fixture-model" first
+                    let! _, same = send config "subject" "refreshed-token" replay
+                    Expect.stringContains same marker "the same scope replays native data after authorization"
+
+                    let renamed = { config with provider = "renamed" }
+
+                    let moved =
+                        { config with
+                            definition =
+                                { config.definition with
+                                    baseUrl = "https://provider.invalid/case" } }
+
+                    let! _, differentName = send renamed "subject" "initial-token" replay
+                    let! _, differentUrl = send moved "subject" "initial-token" replay
+                    Environment.SetEnvironmentVariable(key, "replacement-key")
+                    let! _, differentAccount = send config "other-subject" "other-token" replay
+
+                    let native = (parse first.native.Value).AsObject()
+                    native.Remove "scope" |> ignore
+
+                    let legacy =
+                        continuation
+                            "fixture-model"
+                            { first with
+                                native = Some(native.ToJsonString()) }
+
+                    Environment.SetEnvironmentVariable(key, "fixture-key")
+                    let! _, legacyBody = send config "subject" "initial-token" legacy
+
+                    for body in [ differentName; differentUrl; differentAccount; legacyBody ] do
+                        Expect.isFalse (body.Contains marker) "foreign or legacy reasoning is excluded"
+                        Expect.stringContains body "Checking" "neutral replay preserves assistant text"
+
+                for fromKind, toKind in
+                    [ ProviderKind.OpenAi, ProviderKind.ChatGpt
+                      ProviderKind.ChatGpt, ProviderKind.OpenAi ] do
+                    let! turn, _ = send (config fromKind) "subject" "token" (request "fixture-model" [])
+                    let! _, foreign = send (config toKind) "subject" "token" (continuation "fixture-model" turn)
+                    Expect.isFalse (foreign.Contains "cipher") "the same model ID cannot replay across kinds"
+            })
+
 let tests =
     testList
         "provider adapters"
         [ credentialRegressionTests
-          testList "unit" [ renderingTests; decodingTests; failureTests; propertyTests ]
+          testList
+              "unit"
+              [ renderingTests
+                decodingTests
+                failureTests
+                propertyTests
+                deadlineTests
+                scopeTests ]
           testList "integration" [ httpTests ] ]

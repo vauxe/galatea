@@ -20,18 +20,11 @@ module internal CommandSuggestions =
             snapshot.pending
             |> Map.toList
             |> List.choose (fun (id, request) ->
-                match request.request with
-                | Request.Message message when
-                    snapshot.activeChannel.IsNone
-                    && request.target = snapshot.selected
-                    && ClientState.admissionUnknown id snapshot
-                    ->
-                    Some(
-                        "Retry message · " + ClientChrome.abbreviate 60 message.text,
-                        "Retry the previous submission",
-                        ClientAction.RetryPending id
-                    )
-                | _ -> None)
+                ClientState.unconfirmedText snapshot id request
+                |> Option.map (fun text ->
+                    ("Retry message · " + ClientChrome.abbreviate 60 text,
+                     "Retry the previous submission",
+                     ClientAction.RetryPending id)))
             |> List.map (
                 suggestion (
                     if snapshot.connected then
@@ -193,6 +186,7 @@ module internal CommandSuggestions =
 
         if
             ClientState.shellMode state
+            || state.interaction.historySearch.IsSome
             || ClientState.omniPaletteVisible state
             || not (ed.Text.StartsWith("/", StringComparison.Ordinal))
             || state.interaction.slashDismissed = Some ed.Text

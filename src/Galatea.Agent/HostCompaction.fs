@@ -29,16 +29,11 @@ module internal HostCompaction =
         task {
             let fullPath = ports.store.Path current.id
 
+            let charge invoke =
+                ports.runtime.ChargeTurn(ports.store, current.id, cancellation, invoke)
+
             match!
-                HostModel.summarize
-                    ports.config
-                    current
-                    focus
-                    prefixRequest
-                    summaryInput
-                    plan
-                    (fun usage -> ports.store.AddSpend(current.id, usage))
-                    cancellation
+                HostModel.summarize charge ports.config current focus prefixRequest summaryInput plan cancellation
             with
             | Ok text ->
                 cancellation.ThrowIfCancellationRequested()

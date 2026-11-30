@@ -103,6 +103,57 @@ let private png () =
 let private quote (text: string) =
     "'" + text.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'"
 
+let private diffSaveTests =
+    [ for operation in [ "edit"; "write" ] do
+          for error in
+              [ IOException("disk unavailable") :> exn
+                UnauthorizedAccessException("diff access denied") ] do
+              fileCase (operation + " succeeds when saving a large diff hits " + error.GetType().Name)
+              <| fun h ->
+                  task {
+                      let path = Path.Combine(h.directory, "file.txt")
+                      let replacement = String.replicate 800 "new line\n"
+                      File.WriteAllText(path, "before\n")
+
+                      let context =
+                          { h.context with
+                              save =
+                                  fun name _ ->
+                                      Expect.equal name "diff.patch" "full diff save"
+                                      raise error }
+
+                      let adapter, arguments =
+                          if operation = "edit" then
+                              FileTools.edit h.tracker,
+                              args
+                                  {| path = path
+                                     old_string = "before\n"
+                                     new_string = replacement |}
+                          else
+                              FileTools.write h.tracker, args {| path = path; content = replacement |}
+
+                      let! read = run (Composition.readFile h.tracker) h {| path = path |}
+                      returnedText read |> ignore
+                      let! outcome = adapter.run context arguments CancellationToken.None
+                      Expect.equal (File.ReadAllText path) replacement "workspace write committed"
+                      Expect.stringContains (returnedText outcome) "Full diff could not be saved." "success note"
+
+                      match outcome with
+                      | Outcome.Returned parts ->
+                          match
+                              parts
+                              |> List.tryPick (function
+                                  | Part.Diff(preview, None) -> Some preview
+                                  | _ -> None)
+                          with
+                          | Some preview ->
+                              Expect.isLessThanOrEqual (Encoding.UTF8.GetByteCount preview) 4096 "bounded preview"
+                              Expect.isTrue (preview.EndsWith '\n') "line-aligned preview"
+                              Expect.stringContains preview "+new line" "preview retains edits"
+                          | None -> failtest "the preview was omitted"
+                      | other -> failtestf "expected successful file write, got %A" other
+                  } ]
+
 let private atomicWriteTests =
     [ fileCase "atomic write prepares its temporary file before acquiring the commit gate"
       <| fun h ->
@@ -3008,6 +3059,7 @@ let tests =
               "unit"
               (propertyTests
                @ atomicWriteTests
+               @ diffSaveTests
                @ readTests
                @ editTests
                @ fileTrackingTests

@@ -183,7 +183,7 @@ module FileTools =
         | Ok parts -> Outcome.Returned parts
         | Error reason -> Outcome.Failed reason
 
-    let private diff (context: ToolContext) path before after =
+    let private diff (context: ToolContext) failureNote path before after =
         let displayPath =
             Path.GetRelativePath(context.directory, path).Replace(Path.DirectorySeparatorChar, '/')
 
@@ -191,13 +191,22 @@ module FileTools =
         let bytes = Encoding.UTF8.GetBytes patch
 
         if bytes.Length <= 4_096 then
-            Part.Diff(patch, None)
+            [ Part.Diff(patch, None) ]
         else
-            let saved = context.save "diff.patch" bytes
             let prefix = UnicodeText.prefixUtf8Bytes 4_096L patch
             let last = prefix.LastIndexOf '\n'
             let preview = if last < 0 then prefix else prefix.Substring(0, last + 1)
-            Part.Diff(preview, Some saved)
+
+            let saved =
+                try
+                    Some(context.save "diff.patch" bytes)
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> None
+
+            [ Part.Diff(preview, saved)
+              if saved.IsNone then
+                  Part.Text failureNote ]
 
     let private adapter name description schema kind target run : ToolAdapter =
         { spec =
@@ -433,9 +442,11 @@ module FileTools =
                         cancellation.ThrowIfCancellationRequested()
                         do! writeAtomic context tracker path bytes cancellation
 
-                        let patch = diff context path current.text edited
+                        let patch =
+                            diff context "Edit applied. Full diff could not be saved." path current.text edited
+
                         let noun = if count = 1 then "occurrence" else "occurrences"
-                        return [ Part.Text $"Edited %s{path}: replaced %d{count} %s{noun}."; patch ]
+                        return Part.Text $"Edited %s{path}: replaced %d{count} %s{noun}." :: patch
                     }
 
                 return path, edit
@@ -508,10 +519,13 @@ module FileTools =
                         do! writeAtomic context tracker path bytes cancellation
 
                         let patch =
-                            before |> Option.map (fun text -> diff context path text request.content)
+                            before
+                            |> Option.map (fun text ->
+                                diff context "File written. Full diff could not be saved." path text request.content)
+                            |> Option.defaultValue []
 
                         let verb = if existed then "Overwrote" else "Created"
-                        return Part.Text $"%s{verb} %s{path} (%d{bytes.Length} bytes)." :: Option.toList patch
+                        return Part.Text $"%s{verb} %s{path} (%d{bytes.Length} bytes)." :: patch
                     }
 
                 return path, write

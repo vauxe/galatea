@@ -294,7 +294,9 @@ module internal TranscriptSummaryLayout =
         let width = max 0 width
 
         let specs =
-            if parts |> List.exists (fun part -> part.role = ActionPart) then
+            if entry.kind = Tool && entry.expanded then
+                parts |> List.map (fun part -> part, elements part) |> joinParts
+            elif parts |> List.exists (fun part -> part.role = ActionPart) then
                 fitTool width marker parts
             elif entry.kind = Tool || entry.kind = Reasoning then
                 let budget = width - TextWidth.measure marker

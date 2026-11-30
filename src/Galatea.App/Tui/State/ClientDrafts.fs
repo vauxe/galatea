@@ -274,6 +274,8 @@ module internal ClientDrafts =
                         )
                   text = text
                   attachments = if contextOnly then [] else List.map _.path view.attachments
+                  require_idle = None
+                  idle_overrides = None
                   context_only = contextOnly }
 
             let label =
@@ -417,6 +419,7 @@ module internal ClientDrafts =
         | Some pending when state.connected ->
             match pending.request with
             | Request.Message _
+            | Request.Channel(_, ChannelRequest.Post _)
             | Request.Answer _ ->
                 { state with
                     feedback =

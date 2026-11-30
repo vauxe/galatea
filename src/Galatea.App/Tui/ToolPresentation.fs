@@ -194,6 +194,12 @@ module ToolPresentation =
             else
                 patch)
 
+    let argumentsText (item: ClientItem) =
+        item.fullText.TryFind RecordField.Arguments
+        |> Option.orElse item.arguments
+        |> Option.filter (fun text -> text.Trim() <> "" && text.Trim() <> "{}")
+        |> Option.map readable
+
     let detailText (item: ClientItem) =
         let arguments =
             item.fullText.TryFind RecordField.Arguments
@@ -206,7 +212,7 @@ module ToolPresentation =
         [ "## Arguments"
           arguments
 
-          if output <> "" && item.arguments <> Some output then
+          if output <> "" then
               match item.state with
               | ItemState.Failed
               | ItemState.Refused

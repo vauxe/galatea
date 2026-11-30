@@ -23,6 +23,14 @@ type private TranscriptSelection =
 type private TranscriptAnchor =
     | SourceRow of TranscriptPosition
     | UserDividerRow of entryId: string * opening: bool
+    | EntryGapRow of entryId: string
+    | EntryStartRow of entryId: string
+
+type TranscriptScrollState =
+    private
+        { anchor: TranscriptAnchor option
+          top: int
+          follow: bool }
 
 /// A reading bookmark retains the same selection contract as a live view.
 type TranscriptBookmark =
@@ -178,13 +186,26 @@ module private TranscriptSnapshot =
         else
             let row = snapshot.rows[top]
 
-            if row.style = UserDivider then
+            if
+                row.IsEmpty
+                && row.sourceStart < 0
+                && top = (entryRows snapshot row.entryId).Offset
+            then
+                Some(EntryGapRow row.entryId)
+            elif row.style = UserDivider then
                 Some(UserDividerRow(row.entryId, top = userStart (entryRows snapshot row.entryId)))
             else
                 Some(SourceRow(rowPosition row))
 
     let private findAnchor snapshot =
         function
+        | EntryGapRow id ->
+            let rows = entryRows snapshot id
+            if rows.Count = 0 then None else Some rows.Offset
+        | EntryStartRow id ->
+            entryRows snapshot id
+            |> Seq.tryFindIndex (fun row -> not (row.IsEmpty && row.sourceStart < 0))
+            |> Option.map (fun index -> (entryRows snapshot id).Offset + index)
         | SourceRow position -> findRow snapshot position
         | UserDividerRow(id, opening) ->
             let rows = entryRows snapshot id
@@ -200,7 +221,8 @@ module private TranscriptSnapshot =
             let width = snapshot.width
             let cache = Dictionary<string, CachedTranscriptEntry>(snapshot.entries.Length)
 
-            let oldAnchor = rowAnchor snapshot snapshot.top |> Option.orElse snapshot.anchor
+            let oldAnchor =
+                snapshot.anchor |> Option.orElseWith (fun () -> rowAnchor snapshot snapshot.top)
 
             let ordered = snapshot.entries |> List.toArray
 
@@ -558,6 +580,30 @@ module private TranscriptSnapshot =
           horizontal = snapshot.horizontal
           keyboardSelecting = snapshot.keyboardSelecting }
 
+    let scrollState snapshot : TranscriptScrollState =
+        { anchor = rowAnchor snapshot snapshot.top
+          top = snapshot.top
+          follow = snapshot.follow }
+
+    let restoreScroll (saved: TranscriptScrollState) snapshot =
+        let snapshot = relayout snapshot
+        let last = latestTop snapshot.rows snapshot.height
+
+        let top =
+            if saved.follow then
+                last
+            else
+                saved.anchor
+                |> Option.bind (findAnchor snapshot)
+                |> Option.defaultValue saved.top
+                |> max 0
+                |> min last
+
+        { snapshot with
+            follow = saved.follow
+            anchor = saved.anchor
+            top = top }
+
     let restoreBookmark (saved: TranscriptBookmark) snapshot =
         let snapshot = relayout snapshot
         let lookup = findEntry snapshot
@@ -636,11 +682,17 @@ module private TranscriptSnapshot =
         let positioned =
             if heightChanged && not sized.layoutDirty then
                 let last = latestTop sized.rows lines
-                let top = if sized.follow then last else min sized.top last
 
-                { sized with
-                    top = top
-                    anchor = rowAnchor sized top }
+                let top =
+                    if sized.follow then
+                        last
+                    else
+                        sized.anchor
+                        |> Option.bind (findAnchor sized)
+                        |> Option.defaultValue sized.top
+                        |> min last
+
+                { sized with top = top }
             else
                 relayout sized
 
@@ -684,6 +736,18 @@ module private TranscriptSnapshot =
                 anchor = rowAnchor snapshot top
                 cursor = Some(rowPosition snapshot.rows[index]) }
             |> keepCursorInHorizontalView
+
+    let scrollToEntry entryId snapshot =
+        let snapshot = relayout snapshot
+        let anchor = EntryStartRow entryId
+
+        match findAnchor snapshot anchor with
+        | None -> snapshot
+        | Some index ->
+            { snapshot with
+                top = min index (latestTop snapshot.rows snapshot.height)
+                follow = false
+                anchor = Some anchor }
 
     let previousUser snapshot =
         if snapshot.follow then
@@ -1421,6 +1485,12 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
 
     member this.Bookmark() = TranscriptSnapshot.bookmark this.Read
 
+    member this.ScrollState() =
+        TranscriptSnapshot.scrollState this.Read
+
+    member this.RestoreScroll(saved) =
+        this.Change(TranscriptSnapshot.restoreScroll saved)
+
     member this.LinkAt(column, line) =
         TranscriptSnapshot.linkAt column line this.Read
 
@@ -1468,6 +1538,9 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
 
     member this.Reveal(entryId) =
         this.Change(TranscriptSnapshot.reveal entryId)
+
+    member this.ScrollToEntry(entryId) =
+        this.Change(TranscriptSnapshot.scrollToEntry entryId)
 
     member internal this.PreviousUser =
         TranscriptSnapshot.previousUser this.Read |> Option.map fst
