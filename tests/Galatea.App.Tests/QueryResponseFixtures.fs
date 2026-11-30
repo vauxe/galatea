@@ -20,6 +20,7 @@ let snapshot session : SessionSnapshot =
           workdir = TestPaths.absolutePath "/project"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = session
       profile = None

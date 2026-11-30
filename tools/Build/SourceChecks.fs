@@ -9,7 +9,7 @@ open FSharp.Compiler.Text
 // Parse production F# sources with the pinned SDK parser and enforce structural invariants:
 // 1. Catch-all handlers either rethrow unconditionally or carry a colocated `// boundary: <reason>` comment.
 // 2. Subsystem directories declare their assigned namespace and only reference allowed layers (`ARCHITECTURE.md`).
-// 3. InvalidOperationException handlers guard process termination races.
+// 3. InvalidOperationException handlers guard process termination races or JSON property-name decoding.
 
 let rec private catchesEverything =
     function
@@ -227,6 +227,16 @@ let private guardedProcessExit tryBody guard =
                 && killsProcess receiver branch
             | _ -> false
         | body -> killsProcess receiver body)
+
+let private guardedJsonPropertyName relative tryBody guard handler =
+    relative = "src/Galatea.Agent/Loop.fs"
+    && Option.isNone guard
+    && match withoutParens tryBody, withoutParens handler with
+       | SynExpr.App(funcExpr = SynExpr.Ident some; argExpr = name), SynExpr.Ident none ->
+           some.idText = "ValueSome"
+           && none.idText = "ValueNone"
+           && memberReceiver "Name" name = Some [ "property" ]
+       | _ -> false
 
 let rec private checkAttributes checkIds (attributes: SynAttributes) =
     for group in attributes do
@@ -506,9 +516,15 @@ let checkSource (relative: string) (source: string) =
                                     failures.Add(
                                         $"{relative}:{clauseRange.StartLine}: catch-all handler must rethrow or have a colocated '// boundary: <reason>' comment."
                                     )
-                            elif catchesInvalidOperation pattern && not (guardedProcessExit tryBody guard) then
+                            elif
+                                catchesInvalidOperation pattern
+                                && not (
+                                    guardedProcessExit tryBody guard
+                                    || guardedJsonPropertyName relative tryBody guard body
+                                )
+                            then
                                 failures.Add(
-                                    $"{relative}:{clauseRange.StartLine}: InvalidOperationException may only guard a process Kill with HasExited on the same process."
+                                    $"{relative}:{clauseRange.StartLine}: InvalidOperationException may only guard a process Kill with HasExited on the same process or JSON property-name decoding in ToolArguments."
                                 )
                     | SynExpr.TypeApp(typeArgs = args) -> List.iter (checkType checkIds) args
                     | SynExpr.New(targetType = name) -> checkType checkIds name

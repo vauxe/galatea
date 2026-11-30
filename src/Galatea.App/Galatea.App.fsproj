@@ -142,10 +142,11 @@
     <Compile Include="Tui/State/ClientActions.fs" />
     <Compile Include="Tui/State/ClientNavigation.fs" />
     <Compile Include="Tui/State/CommandAvailability.fs" />
-    <Compile Include="Tui/State/ClientComposer.fs" />
     <Compile Include="Tui/ConversationView.fs" />
     <Compile Include="Tui/ClientEffects.fs" />
     <Compile Include="Tui/ClientChrome.fs" />
+    <Compile Include="Tui/State/CommandSuggestions.fs" />
+    <Compile Include="Tui/State/ClientComposer.fs" />
     <Compile Include="Tui/ClientBottomPane.fs" />
     <Compile Include="Tui/ToolPresentation.fs" />
     <Compile Include="Tui/Panels/PanelContracts.fs" />
@@ -166,7 +167,6 @@
     <Compile Include="Tui/Panels/ModelPickerPanel.fs" />
     <Compile Include="Tui/Panels/TerminalPanels.fs" />
     <Compile Include="Tui/ClientPresentation.fs" />
-    <Compile Include="Tui/State/CommandSuggestions.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
     <Compile Include="Tui/AvatarView.fs" />
     <Compile Include="Tui/CompanionView.fs" />

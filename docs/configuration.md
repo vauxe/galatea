@@ -305,7 +305,7 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The Session store uses SQLite WAL schema version 1 and the channel store uses schema version 2 (migrating v1 channel stores automatically at startup; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
+The Session store uses SQLite WAL schema version 2 and the channel store uses schema version 2 (migrating v1 Session and channel stores automatically at startup; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.
@@ -323,7 +323,7 @@ Summary of fixed code limits (each owning document defines exact behavior):
 | bound | value | owner |
 |---|---|---|
 | concurrent leaf tasks per host | 16 (built-ins exempt) | [Agent core](agent.md#host-configuration) |
-| child agent nesting depth | 3 | [Agent core](agent.md#delegation) |
+| child agent nesting depth | 1 | [Agent core](agent.md#delegation) |
 | inline tool result | 30,000 chars (saved with 2,000-char preview) | [Agent core](agent.md#loop) |
 | provider SSE event | 4,194,304 UTF-16 code units | [Providers](providers.md#response-limits) |
 | provider response body | 4 MiB + 512 B per output token | [Providers](providers.md#response-limits) |

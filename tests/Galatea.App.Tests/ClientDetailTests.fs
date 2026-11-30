@@ -96,6 +96,7 @@ let private session id parent root state =
       head = None
       state = state
       stepping = false
+      todos = None
       question = None
       binding =
         { provider = Some "openai"

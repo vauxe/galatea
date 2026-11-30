@@ -7,13 +7,14 @@ module internal Recovery =
 
     let internal interruptionFor (task: TaskRecord) =
         if task.name = BuiltInTool.Agent then
-            "The host stopped before this child agent finished. Its final answer is unknown. Use session_history to query messages and tasks by the child session_id, then either resume it with agent_send or start a new agent."
+            "The host stopped before this child agent finished. Its final answer is unknown. Use session_query to query messages and tasks by the child session_id, then either resume it with agent_send or start a new agent."
         else
             interrupted
 
     let private reconcile interruption (tasks: TaskRecord list) (path: Message list) =
         let outcome (task: TaskRecord) =
             match task.state with
+            | _ when task.name = BuiltInTool.Todo -> Outcome.Cancelled
             | TaskState.Running -> Outcome.Unknown(interruption task)
             | TaskState.Pending
             | TaskState.Approved
@@ -72,6 +73,13 @@ module internal Recovery =
             tasks
             |> List.choose (fun task ->
                 match task.state with
+                | TaskState.Done result when
+                    task.name = BuiltInTool.Todo
+                    && result <> Outcome.Cancelled
+                    && Some task.turn = turnId
+                    && not (paired.Contains task.callId)
+                    ->
+                    Some(task.id, Outcome.Cancelled)
                 | TaskState.Done _ -> None
                 | _ -> Some(task.id, outcome task))
           results =
@@ -80,6 +88,7 @@ module internal Recovery =
             |> List.map (fun call ->
                 let reply =
                     match Map.tryFind (call.id, call.name, call.arguments) issuedTasks with
+                    | _ when call.name = BuiltInTool.Todo -> TaskReply.Finished Outcome.Cancelled
                     | Some task when reported.Contains task.id -> TaskReply.Started(task.id, task.output)
                     | Some task -> TaskReply.Finished(outcome task)
                     | None -> TaskReply.Finished Outcome.Cancelled

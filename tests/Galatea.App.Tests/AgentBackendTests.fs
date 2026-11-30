@@ -105,7 +105,8 @@ let private observe state (view: SessionView) =
                 | MessageBody.Input(Source.User, parts) -> Some parts
                 | _ -> None)
           lastActivityAt = view.session.createdAt
-          unfinishedTasks = view.tasks }
+          unfinishedTasks = view.tasks
+          todos = None }
       activePath = activePath view
       state = state
       stepping = false }
@@ -1610,10 +1611,173 @@ let private backend = backendWith id
 let private withBackend (model: FakeModel) body =
     Fixtures.withDirectory "agent-backend" (fun directory -> backend directory model body)
 
+let private todoJourney =
+    testCaseTask "todo live projection follows compaction, fork, rewind, clear and reconnect"
+    <| fun () ->
+        Fixtures.withDirectory "todo-journey" (fun directory ->
+            task {
+                let model = FakeModel()
+
+                let a: TodoItemSnapshot list =
+                    [ { title = "Store state"
+                        status = "done" }
+                      { title = "Show progress"
+                        status = "in_progress" } ]
+
+                let b: TodoItemSnapshot list =
+                    [ { title = "Verify restart"
+                        status = "pending" } ]
+
+                let update id (items: TodoItemSnapshot list) =
+                    model.Reply(
+                        "",
+                        [ { id = id
+                            name = "todo"
+                            arguments = Json.write {| items = items |} } ]
+                    )
+
+                    model.Reply("saved", [])
+
+                let snapshot (client: Client) session after predicate =
+                    client.WaitFor(
+                        (function
+                        | Notification.Session s when
+                            s.session = session && s.state = SessionRunState.Idle && predicate s
+                            ->
+                            Some s
+                        | _ -> None),
+                        "idle checklist snapshot",
+                        after = after
+                    )
+
+                let assertOmitted row =
+                    let wire = Protocol.encode (Notification.Session row)
+
+                    Expect.isFalse
+                        (wire.Contains(Json.write "todos", StringComparison.Ordinal))
+                        "empty checklist is omitted on the wire"
+
+                let mutable ids = None
+
+                do!
+                    backend directory model (fun client workdir ->
+                        task {
+                            let! _ = client.Subscribe(Some "main")
+                            update "first-todo" a
+                            let! first = client.Ask(message "start-todo" "main" workdir "start")
+                            let session, _, _ = acceptedOf first
+                            let! firstSnapshot = snapshot client session 0 (fun s -> s.todos = Some a)
+
+                            Expect.contains
+                                firstSnapshot.binding.tools
+                                "todo"
+                                "new Sessions select the built-in by default"
+
+                            Expect.exists
+                                model.Requests.Head.tools
+                                (fun tool -> tool.name = "todo")
+                                "todo is offered in the first request"
+
+                            Expect.stringContains
+                                model.Requests.Head.instructions
+                                "Use `todo` for the current phase of work with 3–12 concrete steps"
+                                "the tool's instructions are offered"
+
+                            let after = client.Received.Length
+                            update "next-todo" b
+                            let! later = client.Ask(toSession "update-todo" session "continue")
+                            let _, before, _ = acceptedOf later
+                            let! _ = snapshot client session after (fun s -> s.todos = Some b)
+
+                            let after = client.Received.Length
+                            model.Reply("continuation", [])
+
+                            let! compacted =
+                                client.Ask(Request.Control("compact-todo", ControlRequest.Compact(session, None)))
+
+                            acceptedOf compacted |> ignore
+
+                            let! result =
+                                client.WaitFor(
+                                    (function
+                                    | Notification.Message { session = owner
+                                                             sequence = sequence
+                                                             body = MessageContent.Summary summary } when
+                                        owner = session
+                                        ->
+                                        Some(sequence, summary.text)
+                                    | _ -> None),
+                                    "stored summary",
+                                    after = after
+                                )
+
+                            Expect.stringContains (snd result) "Current todo list:" "summary retains the checklist"
+                            let! compactSnapshot = client.Idle(session, fst result)
+                            Expect.equal compactSnapshot.todos (Some b) "first idle snapshot after compaction"
+
+                            let after = client.Received.Length
+
+                            let! forked =
+                                client.Ask(
+                                    Request.Control("fork-todo", ControlRequest.Fork(session, "checklist-copy", None))
+                                )
+
+                            let fork, _, _ = acceptedOf forked
+                            let! _ = snapshot client fork after (fun s -> s.todos = Some b)
+                            let! history = historyOf client "fork-history" fork
+
+                            let todo =
+                                history
+                                |> List.find (fun item ->
+                                    item.call
+                                    |> Option.exists (fun id -> id.EndsWith("/next-todo", StringComparison.Ordinal)))
+
+                            Expect.equal
+                                (todo.summary |> Option.bind _.outcome)
+                                (Some "0/1 · Verify restart")
+                                "the copied result provides the transcript summary"
+
+                            Expect.equal todo.text "Todo list updated." "expanded result keeps its confirmation"
+
+                            let after = client.Received.Length
+
+                            let! rewound =
+                                client.Ask(Request.Control("rewind-todo", ControlRequest.Rewind(session, before)))
+
+                            acceptedOf rewound |> ignore
+                            let! _ = snapshot client session after (fun s -> s.todos = Some a)
+
+                            let after = client.Received.Length
+                            update "clear-todo" []
+                            let! cleared = client.Ask(toSession "clear" session "clear it")
+                            let _, _, sequence = acceptedOf cleared
+                            let! idle = client.Idle(session, sequence + 1L)
+                            Expect.isNone idle.todos "client sees the clear"
+                            assertOmitted idle
+                            let! _ = snapshot client session after (fun row -> row.todos.IsNone)
+                            ids <- Some(session, fork)
+                        })
+
+                let session, fork = ids.Value
+                let restarted = FakeModel()
+
+                do!
+                    backend directory restarted (fun client _ ->
+                        task {
+                            let! source = snapshot client session 0 (fun _ -> true)
+                            let! copy = snapshot client fork 0 (fun _ -> true)
+                            assertOmitted source
+                            Expect.equal copy.todos (Some b) "reconnect handshake includes the forked checklist"
+                            Expect.notEqual source.instance "fixture" "snapshots are from a real restarted host"
+                            Expect.isEmpty restarted.Requests "the restart did not rerun any tool"
+                        })
+            })
+
 let private e2eTests =
     testList
         "agent backend/e2e"
-        [ testCaseTask "two summaries and a fork retain the latest exchange and original named Skill loads"
+        [ todoJourney
+          testCaseTask "two summaries and a fork retain the latest exchange and original named Skill loads"
           <| fun () ->
               let model = FakeModel()
 
@@ -1732,7 +1896,7 @@ let private e2eTests =
                                     "original dynamic content"
                                     "older distinct Skill"
                                     "results/output.txt"
-                                    "large: Use session_history"
+                                    "large: Use session_query"
                                     "json_extract(m.body, '$.Result[0]') = 'oversized'"
                                     "sessions.head_id through messages.parent_id" ] do
                                   Expect.stringContains text retained "retained content or durable pointer"
@@ -2937,6 +3101,8 @@ let private e2eTests =
                           Expect.isNone catalog.session_id "draft response stays sessionless"
                           let entries = catalog.entries |> List.map _.name
                           Expect.contains entries "ask_user" "core tools are present"
+                          Expect.contains entries "agent" "root drafts can delegate"
+                          Expect.contains entries "agent_send" "root drafts can message children"
                           Expect.contains entries "files_lookup" "mounted tools are present"
                           Expect.contains entries "skill" "the Skill loader is present"
 
@@ -3050,6 +3216,90 @@ let private e2eTests =
                           Expect.equal builtin.source "Galatea" "built-in source"
                           Expect.isTrue builtin.selected "initial binding includes built-ins"
                       | other -> failtestf "expected tools, got %A" other
+                  })
+
+          testCaseTask "capabilities and bindings enforce the delegation depth limit"
+          <| fun () ->
+              Fixtures.withDirectory "delegation-catalog" (fun directory ->
+                  task {
+                      Galatea.App.Common.AgentDirectory.initialize directory
+                      let workdir = Directory.CreateDirectory(Path.Combine(directory, "work")).FullName
+                      let delegation = [ BuiltInTool.Agent; BuiltInTool.AgentSend ]
+
+                      // Include delegation in the persisted child selection to exercise the active catalog check.
+                      let selected =
+                          { settings with
+                              directory = workdir
+                              tools = Set.ofList (BuiltInTool.Todo :: delegation) }
+
+                      let root, child =
+                          use store = Store.Open(Config.storeDirectory directory)
+
+                          let create parent =
+                              store.CreateSession(selected, parent, None, at) |> Result.defaultWith failtest
+
+                          let root = create None
+                          let child = create (Some root.id)
+                          let text (SessionId id) = id
+                          text root.id, text child.id
+
+                      do!
+                          backend directory (FakeModel()) (fun client _ ->
+                              task {
+                                  let capabilities id session =
+                                      task {
+                                          match!
+                                              client.Ask(
+                                                  Request.Settings(
+                                                      id,
+                                                      SettingsRequest.Capabilities
+                                                          { session_id = Some session
+                                                            profile = None
+                                                            query = ""
+                                                            cursor = None
+                                                            page_size = 30 }
+                                                  )
+                                              )
+                                          with
+                                          | Notification.Capabilities(_, page) -> return page.entries
+                                          | other -> return failtestf "Expected capabilities, got %A" other
+                                      }
+
+                                  let bind id session tools =
+                                      client.Ask(
+                                          Request.Control(
+                                              id,
+                                              ControlRequest.Bind(
+                                                  session,
+                                                  { BindingRequest.empty with
+                                                      tools = Some tools }
+                                              )
+                                          )
+                                      )
+
+                                  let! childTools = capabilities "child-tools" child
+                                  let names = childTools |> List.map _.name
+                                  Expect.contains names BuiltInTool.Todo "child catalog retains other built-ins"
+
+                                  for name in delegation do
+                                      Expect.isFalse (List.contains name names) $"child catalog excludes {name}"
+                                      let! refused = bind ("child-" + name) child [ name ]
+
+                                      Expect.stringContains
+                                          (problemOf refused)
+                                          ("Unknown tool: " + name)
+                                          "binding refuses unavailable tool"
+
+                                  let! accepted = bind "root-bind" root delegation
+                                  acceptedOf accepted |> ignore
+                                  let! rootTools = capabilities "root-tools" root
+                                  let selected = rootTools |> List.filter _.selected |> List.map _.name
+
+                                  Expect.sequenceEqual
+                                      selected
+                                      delegation
+                                      "root accepts and selects both delegation tools"
+                              })
                   })
 
           testCaseTask "a command waits for approval and the answer runs it"
@@ -3663,7 +3913,7 @@ let private e2eTests =
                       let request = model.Requests.Head
 
                       Expect.isTrue
-                          (request.tools |> List.exists (fun spec -> spec.name = "session_history"))
+                          (request.tools |> List.exists (fun spec -> spec.name = "session_query"))
                           "the Session offers session history"
 
                       Expect.stringContains request.instructions workdir "Session-specific instructions"
@@ -3722,7 +3972,7 @@ let private e2eTests =
 
                       Expect.stringContains
                           summary.text
-                          "Query earlier messages with session_history SQL, including rows before this summary."
+                          "Query earlier messages with session_query SQL, including rows before this summary."
                           "the history hint is visible"
 
                       let! after = client.Idle(session, sequence)
@@ -3823,7 +4073,7 @@ let private e2eTests =
 let private delegationTests =
     testList
         "delegation/e2e"
-        [ testCaseTask "explicit child workspace writes stay inside the copy across nested agents and follow-up"
+        [ testCaseTask "explicit child workspace writes stay inside the copy across follow-up"
           <| fun () ->
               Fixtures.withDirectory "delegation" (fun root ->
                   task {
@@ -3864,7 +4114,11 @@ let private delegationTests =
                           Expect.equal (List.contains "edit" names) writable "edit authority follows workdir"
                           Expect.equal (List.contains "write" names) writable "write authority follows workdir"
                           Expect.contains names "read" "children keep read"
-                          Expect.isFalse (List.contains "mcp_probe" names) "children do not inherit MCP"
+                          Expect.contains names "web_fetch" "children keep web fetch"
+
+                          for name in [ "agent"; "agent_send"; "mcp_probe"; "channel_send"; "channel_read" ] do
+                              Expect.isFalse (List.contains name names) $"{name} is unavailable to children"
+
                           let spec = request.tools |> List.find (fun tool -> tool.name = "shell")
                           Expect.isFalse (spec.schema.Contains("\"network\"")) "child shell schema excludes network"
 
@@ -3904,7 +4158,7 @@ let private delegationTests =
                                             toolCall "mcp" "mcp_probe" {| payload = "no" |}
                                             toolCall
                                                 "history"
-                                                "session_history"
+                                                "session_query"
                                                 {| sql = "SELECT id FROM sessions WHERE parent_id = $session_id" |}
                                             toolCall "nested" "agent" {| prompt = "inspect" |} ]
                                       | MessageBody.Input(Source.Agent _, [ Part.Text "inspect" ]) ->
@@ -3981,7 +4235,7 @@ let private delegationTests =
                                                           with
                                                           | Notification.HostStatus(_, status) ->
                                                               let idle =
-                                                                  status.sessions.Length = 4
+                                                                  status.sessions.Length = 3
                                                                   && status.sessions
                                                                      |> List.forall (fun s ->
                                                                          s.state = SessionRunState.Idle)
@@ -4001,14 +4255,6 @@ let private delegationTests =
                                               status.sessions
                                               |> List.find (fun s ->
                                                   s.parent = Some root && s.workdir = canonicalCopy)
-
-                                          let nested =
-                                              status.sessions |> List.find (fun s -> s.parent = Some writer.session)
-
-                                          Expect.equal
-                                              nested.workdir
-                                              canonicalCopy
-                                              "nested reader shares the writer's directory"
 
                                           Expect.isGreaterThan
                                               (status.sessions
@@ -4072,7 +4318,7 @@ let private delegationTests =
 
                       use store = Store.Open(Config.storeDirectory data)
                       let sessions = store.Sessions()
-                      Expect.hasLength sessions 4 "invalid paths created no Sessions"
+                      Expect.hasLength sessions 3 "only the valid root delegations created Sessions"
                       let tasks = sessions |> List.collect (fun s -> store.Tasks s.id)
 
                       let state call =
@@ -4083,7 +4329,7 @@ let private delegationTests =
                           | TaskState.Done(Outcome.Failed reason) -> Expect.stringContains reason "workdir" path
                           | state -> failtestf "Expected invalid workdir failure for %s, got %A" path state
 
-                      for call in [ "denied-write"; "parent-write"; "symlink-write"; "network"; "mcp" ] do
+                      for call in [ "denied-write"; "parent-write"; "symlink-write"; "network"; "mcp"; "nested" ] do
                           match state call with
                           | TaskState.Done(Outcome.Denied _) -> ()
                           | state -> failtestf "Expected denial for %s, got %A" call state
@@ -4544,7 +4790,27 @@ let private instructionTests =
 
     testList
         "workspace instructions/unit"
-        [ testCase "loads worktree instructions from the nearest Git root in order"
+        [ testCase "write and todo instructions work with either tool selected alone"
+          <| fun () ->
+              Fixtures.withDirectorySync "tool-instructions" (fun root ->
+                  let data = Path.Combine(root, "data")
+
+                  let build tool =
+                      AgentInstructions.build data root (Set.singleton tool) None None
+
+                  let write = build "write"
+                  Expect.stringContains write "temporary scratch" "write retains scratch-file guidance"
+                  Expect.stringContains write "MEMORY.md" "write retains memory guidance"
+                  Expect.isFalse (write.Contains("`todo`", StringComparison.Ordinal)) "write does not refer to todo"
+
+                  let todo = build BuiltInTool.Todo
+                  Expect.stringContains todo "Use `todo`" "todo retains checklist guidance"
+
+                  Expect.isFalse
+                      (todo.Contains("scratch file", StringComparison.Ordinal))
+                      "todo does not ask for a scratch file")
+
+          testCase "loads worktree instructions from the nearest Git root in order"
           <| fun () ->
               Fixtures.withDirectorySync "workspace-instructions-" (fun root ->
                   let outer = Directory.CreateDirectory(Path.Combine(root, "outer")).FullName

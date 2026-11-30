@@ -105,7 +105,7 @@ let tests =
                   for guardedBody in [ body; body.Replace(call, $"if not child.HasExited then {call}") ] do
                       let result = checkFixture (appFixture "Common") "App.Common" guardedBody
                       Expect.isEmpty result.Failures $"the guard allows {call} on the same process"
-          testCase "InvalidOperationException catches require Kill and a guard on the same process"
+          testCase "InvalidOperationException catches remain scoped to recoverable operations"
           <| fun () ->
               let path = appFixture "Common"
 
@@ -121,8 +121,25 @@ let tests =
 
                   Expect.equal
                       result.Failures
-                      [| $"{path}:4: InvalidOperationException may only guard a process Kill with HasExited on the same process." |]
+                      [| $"{path}:4: InvalidOperationException may only guard a process Kill with HasExited on the same process or JSON property-name decoding in ToolArguments." |]
                       "report the invalid catch at its source line"
+          testCase "the tool argument boundary can catch a JSON property-name decoding failure"
+          <| fun () ->
+              let path = "src/Galatea.Agent/Loop.fs"
+
+              let body operation =
+                  $"let read (property: System.Text.Json.JsonProperty) =\n    try {operation}\n    with :? System.InvalidOperationException -> ValueNone"
+
+              let read = body "ValueSome property.Name"
+              Expect.isEmpty (checkFixture path "Agent" read).Failures "allow only the property name access"
+
+              Expect.hasLength
+                  (checkFixture "src/Galatea.Agent/Fixture.fs" "Agent" read).Failures
+                  1
+                  "other files do not get the exception"
+
+              let broad = body "decode property; ValueSome property.Name"
+              Expect.hasLength (checkFixture path "Agent" broad).Failures 1 "decoder bugs still propagate"
           testCase "SQL names stored JSON members through StorePath"
           <| fun _ ->
               let offenders =

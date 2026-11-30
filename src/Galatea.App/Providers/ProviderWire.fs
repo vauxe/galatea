@@ -316,6 +316,7 @@ module internal Presentation =
         parts
         |> List.choose (function
             | Part.Text value -> Some value
+            | Part.TodoList items -> Some(TodoItem.confirmation items)
             | Part.Saved(file, preview) -> Some(saved file preview)
             | Part.Image(file, _) -> Some(imageNote file "image output")
             | Part.Diff _ -> None)
@@ -336,6 +337,7 @@ module internal Blocks =
         |> List.choose (function
             | Part.Diff _ -> None
             | Part.Text value -> Some(Block.Text value)
+            | Part.TodoList items -> Some(Block.Text(TodoItem.confirmation items))
             | Part.Saved(file, preview) -> Some(Block.Text(Presentation.saved file preview))
             | Part.Image(file, mediaType) when not (Presentation.isImageType mediaType) ->
                 Some(Block.Text(Presentation.imageNote file $"omitted; media type %s{mediaType} cannot be presented"))
@@ -406,6 +408,7 @@ module internal Blocks =
                 | Part.Image _
                 | Part.Text _
                 | Part.Saved _
+                | Part.TodoList _
                 | Part.Diff _ -> None)
 
         request.messages

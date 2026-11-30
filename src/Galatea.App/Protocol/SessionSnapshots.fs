@@ -55,6 +55,42 @@ module internal QuestionSnapshot =
 
     let isApproval (question: QuestionSnapshot) = question.kind = QuestionKind.Approval
 
+type TodoItemSnapshot = { title: string; status: string }
+
+module internal TodoItemSnapshot =
+    let summary (items: TodoItemSnapshot list) =
+        let withStatus status =
+            items |> List.filter (fun item -> item.status = status)
+
+        let doneCount = (withStatus "done").Length
+        let total = items.Length
+        let progress = $"%d{doneCount}/%d{total}"
+
+        match withStatus "in_progress", withStatus "pending" with
+        | active :: rest, _ ->
+            let counts =
+                if rest.IsEmpty then
+                    progress
+                else
+                    progress + $" · %d{rest.Length + 1} active"
+
+            "▸", counts, Some active.title
+        | [], pending :: _ -> "○", progress, Some pending.title
+        | [], [] when doneCount = total -> "✓", progress + " done", None
+        | [], [] ->
+            let failed = (withStatus "failed").Length
+            let skipped = (withStatus "skipped").Length
+
+            let counts =
+                [ progress
+                  if failed > 0 then
+                      $"%d{failed} failed"
+                  if skipped > 0 then
+                      $"%d{skipped} skipped" ]
+                |> String.concat " · "
+
+            (if failed > 0 then "✗" else "–"), counts, None
+
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.
 type SessionSnapshot =
@@ -73,6 +109,7 @@ type SessionSnapshot =
         state: SessionRunState
         stepping: bool
         question: QuestionSnapshot option
+        todos: TodoItemSnapshot list option
         binding: BindingSnapshot
         budget_limit: int64 option
         tokens_charged: int64

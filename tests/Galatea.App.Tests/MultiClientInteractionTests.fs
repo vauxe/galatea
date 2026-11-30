@@ -206,6 +206,7 @@ let tests =
                                           workdir = Path.GetTempPath()
                                           tools = []
                                           permission_mode = SessionPermissionMode.Ask }
+                                      todos = None
                                       question = None
                                       root = "shared-session"
                                       profile = None

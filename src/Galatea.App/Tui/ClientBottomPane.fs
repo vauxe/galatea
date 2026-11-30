@@ -366,6 +366,63 @@ module ClientBottomPane =
                               |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> dispatch action))
                           | None -> label ]
 
+    let private todoStrip (palette: TerminalPalette) columns rows session items dispatch =
+        let glyph, counts, title = TodoItemSnapshot.summary items
+
+        let label prefix title =
+            match title with
+            | Some title when TextWidth.measure prefix + 3 < columns ->
+                prefix
+                + " · "
+                + ClientChrome.abbreviate (columns - TextWidth.measure prefix - 3) title
+            | _ -> ClientChrome.abbreviate columns prefix
+
+        let color =
+            match glyph with
+            | "▸" -> palette.Accent
+            | "✗" -> palette.Error
+            | _ -> palette.Muted
+
+        let scrollKey = "composer:todo-items:" + session
+
+        Ui.vertical
+            [ Ui.inlineButton (TerminalTheme.foreground color) (label (glyph + " " + counts) title) (fun () ->
+                  dispatch (ClientAction.ToggleTodo session))
+              |> Ui.key ComposerControl.Todo.key
+              |> Ui.fillWidth
+              |> Ui.fixedHeight 1
+              |> Ui.bind TerminalKeys.configureControl
+              if rows > 1 then
+                  let list =
+                      [ for item in items do
+                            let mark, color =
+                                match item.status with
+                                | "in_progress" -> "▸", palette.Accent
+                                | "done" -> "✓", palette.Muted
+                                | "skipped" -> "–", palette.Muted
+                                | "failed" -> "✗", palette.Error
+                                | _ -> "○", palette.Foreground
+
+                            let prefix = "  " + mark + " "
+
+                            let title =
+                                ClientChrome.abbreviate (max 0 (columns - TextWidth.measure prefix)) item.title
+
+                            Ui.spans Clip [ [ Ui.span (prefix + title) (TerminalTheme.foreground color) ] ]
+                            |> Ui.fixedHeight 1 ]
+                      |> Ui.vertical
+
+                  if items.Length >= rows then
+                      list
+                      |> Ui.scroll
+                      |> Ui.key scrollKey
+                      |> Ui.focusable
+                      |> Ui.fixedHeight (rows - 1)
+                  else
+                      list ]
+        |> Ui.fixedHeight rows
+        |> Ui.inRegion FocusRegion.Composer
+
     let render
         (palette: TerminalPalette)
         columns
@@ -536,7 +593,16 @@ module ClientBottomPane =
             Ui.vertical
                 [ content |> Ui.fillHeight
                   Ui.vertical
-                      [ if layout.composerGapRows > 0 then
+                      [ if layout.todoRows > 0 then
+                            for session in ClientState.selectedSession snapshot |> Option.toList do
+                                todoStrip
+                                    palette
+                                    columns
+                                    layout.todoRows
+                                    session.session
+                                    (ClientComposer.todos snapshot)
+                                    dispatch
+                        if layout.composerGapRows > 0 then
                             horizon |> Ui.inRegion FocusRegion.Composer
                         if layout.attachmentRows > 0 then
                             ClientComposer.attachments columns snapshot
@@ -626,6 +692,7 @@ module ClientBottomPane =
                       layout.composerRows
                       + layout.composerGapRows
                       + layout.attachmentRows
+                      + layout.todoRows
                       + layout.supportingRows
                   )
                   |> composerSurface

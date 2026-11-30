@@ -11,13 +11,14 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `read` | `Read` | 30 s | `path` (absolute, workspace-relative, or Session file like `tasks/<id>.out`), optional `offset` and `limit`. Strict UTF-8 text up to 20 MiB (default 2,000 numbered lines, 2,000 chars/line), or PNG/JPEG/GIF/WebP images up to 20 MiB prepared and saved as Session files. |
 | `edit` | `Edit` | 30 s | `path`, `old_string`, `new_string`, optional `replace_all`. Strict UTF-8 up to 20 MiB; `old_string` must match once unless `replace_all` is true. |
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or atomically replaces a file. |
-| `web_fetch` | `Read` | 30 s | Root-only HTTP or HTTPS GET with `url` and optional `max_chars` (1,000–100,000, default 30,000). See [Web fetch](#web-fetch). |
+| `web_fetch` | `Read` | 30 s | HTTP or HTTPS GET with `url` and optional `max_chars` (1,000–100,000, default 30,000), available to root and child Sessions. See [Web fetch](#web-fetch). |
 | `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, root-only `network`, and root-only `unsandboxed` (when `permissions.allow_unsandboxed` is `true`). See [Shell](#shell). |
 | `skill` | `Harness` | 30 s | Optional `name`. Lists available Skills or loads one Skill's instructions. |
 | `mcp__<prefix>__<server_tool>` | `External` | 30 s | Mounted MCP server tool. See [MCP](#mcp). |
 | `agent` | `Agent` | none | Spawns a child Session in the background. See [Delegation](agent.md#delegation). |
 | `agent_send`, `task_stop` | `Agent`, `Harness` | 10 s | Sends follow-up input to a child or stops a task. See [Delegation](agent.md#delegation). |
-| `session_history` | `Harness` | 10 s | Read-only SQL over `sessions`, `messages`, `messages_fts` and `tasks` with `$session_id`, `$workdir`, `contains_ci` and `REGEXP`. Each query gets 2 s and returns up to 200 rows within 30,000 characters by default. See [SQL examples](agent.md#session-history). |
+| `todo` | `Harness` | inline | Replaces the Session's active checklist (`items`: 0–12 `{title, status}` entries). Runs inline in-process. See [Todo checklist](agent.md#todo-checklist). |
+| `session_query` | `Harness` | 10 s | Read-only SQL over `sessions`, `messages`, `messages_fts` and `tasks` with `$session_id`, `$workdir`, `contains_ci` and `REGEXP`. Each query gets 2 s and returns up to 200 rows within 30,000 characters by default. See [SQL examples](agent.md#session-query). |
 | `channel_send` | `Harness` | 3 s | Posts a message to a channel or DM. See [Channel messages](#channel-messages). |
 | `channel_read` | `Harness` | 3 s | Reads channel history. See [Channel messages](#channel-messages). |
 | `ask_user` | `Harness` | none | Opens a user prompt with `question` and up to 6 `options`. See [Questions](agent.md#questions). |
@@ -131,7 +132,7 @@ The optional avatar runs in a helper process under the client account, owning PM
 |---|---|
 | `read`, `edit`, `write` | Backend account permissions, gated by permission mode and rules |
 | `shell` | OS workspace-write or read-only sandbox by default. Roots may request network access inside the sandbox, or `unsandboxed: true` under the backend account when `permissions.allow_unsandboxed` is `true`. |
-| `web_fetch` | Root-only GET to validated public IP addresses with URL permission rules |
+| `web_fetch` | GET to validated public IP addresses with URL permission rules (root and child Sessions) |
 | lifecycle hooks | User-configured commands under the backend account (unsandboxed) |
 | stdio MCP | Configured server command under the backend account (unsandboxed) |
 | HTTP MCP | Configured endpoint, TLS, and host egress policy |

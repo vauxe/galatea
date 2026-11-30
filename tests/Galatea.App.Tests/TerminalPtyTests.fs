@@ -1282,6 +1282,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                       workdir = workspace
                       tools = []
                       permission_mode = SessionPermissionMode.Ask }
+                  todos = None
                   question = None
                   root = "workflow-session"
                   profile = None
@@ -1314,6 +1315,42 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! send (HistoryResponseFixtures.reply "workflow-session" "reply-call" 2L "reply selection marker")
 
             until (fun () -> screen.Contains "reply selection marker") "visible reply"
+
+            let checklist =
+                [ { title = "Check terminal"
+                    status = "in_progress" }
+                  { title = "Verify 中文 truncation"
+                    status = "pending" } ]
+
+            do!
+                send (
+                    Notification.Session
+                        { snapshot with
+                            head = Some "reply-call"
+                            todos = Some checklist }
+                )
+
+            until (fun () -> screen.Contains "▸ 0/2 · Check terminal") "collapsed todo"
+            write "checklist draft"
+            until (fun () -> screen.Contains "checklist draft") "draft with todo"
+            clickTextButton 0 "▸ 0/2 · Check terminal"
+            until (fun () -> screen.Contains "○ Verify 中文 truncation") "todo expanded by mouse"
+            write "\r"
+            until (fun () -> not (screen.Contains "○ Verify 中文 truncation")) "todo collapsed by Enter"
+            Expect.isTrue (screen.Contains "checklist draft") "toggle preserves the draft"
+
+            do!
+                send (
+                    Notification.Session
+                        { snapshot with
+                            head = Some "reply-call" }
+                )
+
+            until (fun () -> not (screen.Contains "▸ 0/2 · Check terminal")) "clear removes the todo strip"
+            clickTextButton 0 "checklist draft"
+            write "\u0005\u0015"
+            until (fun () -> not (screen.Contains "checklist draft")) "draft can still be edited"
+            settle ()
 
             do!
                 send (

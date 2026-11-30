@@ -600,7 +600,7 @@ module Permissions =
         | PermissionMode.Plan, _, Target.Command((CommandScope.NetworkSandbox | CommandScope.Unsandboxed), _) ->
             Decision.Deny "Plan mode keeps shell commands offline and read-only."
         | PermissionMode.Plan, ToolKind.External, _ -> Decision.Ask
-        | PermissionMode.Bypass, _, _ -> Decision.Allow
+        | PermissionMode.Bypass, _, _ when subject.tool <> BuiltInTool.Todo -> Decision.Allow
         | _ when subject.tool <> BuiltInTool.AskUser && any rules.ask -> Decision.Ask
         | _ when allowed rules.allow -> Decision.Allow
         | _ -> modeDefault mode scope subject

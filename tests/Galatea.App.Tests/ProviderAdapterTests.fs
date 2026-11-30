@@ -203,7 +203,7 @@ let private renderingTests =
                           let session =
                               host.CreateSession
                                   { settings "fixture-model" with
-                                      tools = Set.singleton "session_history" }
+                                      tools = Set.singleton "session_query" }
                               |> Result.defaultWith failtest
 
                           let append body =
@@ -428,6 +428,54 @@ let private renderingTests =
               Expect.stringContains started "tasks/t9.out" "started result names the output file"
               Expect.stringContains started "notification" "started result promises a notification"
               Expect.equal (str (at "10.output" input)) "Failed: boom" "failed result"
+
+          testCase "todo tool is strict and projects only its short result in both provider dialects"
+          <| fun () ->
+              let tool = Host.BuiltInTools |> List.find (fun tool -> tool.name = "todo")
+
+              let call =
+                  { id = "call_todo"
+                    name = "todo"
+                    arguments = """{"items":[]}""" }
+
+              let assistant =
+                  MessageBody.Assistant
+                      { emptyTurn "fixture-model" with
+                          calls = [ call ]
+                          stop = StopReason.ToolUse }
+
+              let todo =
+                  [ { title = "private checklist title"
+                      status = TodoStatus.InProgress } ]
+
+              for kind, render in
+                  [ ProviderKind.OpenAi, ResponsesDialect.render
+                    ProviderKind.Anthropic, MessagesDialect.render ] do
+                  let model = resolved kind "fixture-model"
+
+                  let requestWith part =
+                      { request
+                            "fixture-model"
+                            [ user "plan"
+                              assistant
+                              MessageBody.Result(call.id, TaskReply.Finished(Outcome.Returned [ part ])) ] with
+                          tools = [ tool ] }
+
+                  for items, confirmation in [ todo, "Todo list updated."; [], "Todo list cleared." ] do
+                      let body =
+                          render model noImages (requestWith (Part.TodoList items)) |> parseRendered
+
+                      let plain =
+                          render model noImages (requestWith (Part.Text confirmation)) |> parseRendered
+
+                      Expect.isTrue ((nonNull (at "tools.0.strict" body)).GetValue<bool>()) "native strict schema"
+
+                      Expect.equal
+                          (body.ToJsonString())
+                          (plain.ToJsonString())
+                          "the typed result renders as confirmation"
+
+                      Expect.stringContains (body.ToJsonString()) confirmation "confirmation is sent to the model"
 
           testCase "Responses settings select model and effort, and tools are strict when eligible"
           <| fun () ->

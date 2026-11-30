@@ -441,6 +441,25 @@ let tests =
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
 
+          testCase "session checklist is optional and has typed item records"
+          <| fun () ->
+              use document = JsonDocument.Parse(generate ())
+              let definitions = document.RootElement.GetProperty "$defs"
+              let session = definitions.GetProperty "SessionSnapshot"
+              let todos = session.GetProperty("properties").GetProperty("todos")
+              Expect.equal (todos.GetProperty("type").GetString()) "array" "list shape"
+
+              Expect.equal
+                  (todos.GetProperty("items").GetProperty("$ref").GetString())
+                  "#/$defs/TodoItemSnapshot"
+                  "item contract"
+
+              let fields =
+                  session.GetProperty("required").EnumerateArray()
+                  |> Seq.map (fun value -> nonNull (value.GetString()))
+
+              Expect.isFalse (Seq.contains "todos" fields) "checklist may be omitted"
+
           testCase "side question session identity uses the shared constraint"
           <| fun () ->
               use document = JsonDocument.Parse(generate ())

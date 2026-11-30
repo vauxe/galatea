@@ -10,6 +10,7 @@ open Expecto
 open Galatea.TestSupport
 open Galatea.App.TestPaths
 open Galatea.Protocol
+open Galatea.App.Transport
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
 open Galatea.App.ClientPresentationFixture
@@ -50,6 +51,7 @@ let private snapshot id state =
           workdir = (absolutePath "/project")
           tools = []
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = id
       profile = None
@@ -562,6 +564,74 @@ let private existingTests =
                     Expect.isError
                         (Galatea.App.Backend.Listing.page { query with cursor = Some cursor } rows)
                         ("reject malformed cursor " + cursor)
+
+            testCase "host splits a count-bounded page of escaped todos by reply bytes"
+            <| fun () ->
+                let todos =
+                    List.replicate
+                        12
+                        { title = String('<', 200)
+                          status = "pending" }
+
+                let ids = [ for index in 1..100 -> $"session-%03d{index}" ]
+
+                let row id : Galatea.App.Backend.SessionRow =
+                    { snapshot =
+                        { snapshot id SessionRunState.Idle with
+                            todos = Some todos }
+                      activity = "Idle"
+                      priority = 2L
+                      lastActivity = 1L
+                      closed = false }
+
+                let rows = ids |> List.map row |> List.rev
+
+                let query =
+                    { SessionsQuery.empty with
+                        page_size = Some 100 }
+
+                let read cursor =
+                    let page =
+                        Galatea.App.Backend.Listing.page { query with cursor = cursor } rows
+                        |> Result.defaultWith failtest
+
+                    Expect.isNonEmpty page.entries "every cursor makes progress"
+
+                    Expect.isLessThanOrEqual
+                        (HostJson.serializeToUtf8Bytes page).Length
+                        ClientLimits.maxReplyUtf8Bytes
+                        "page fits the reply budget"
+
+                    use document =
+                        JsonDocument.Parse(NotificationLine.encode (Notification.Sessions("req", page)))
+
+                    Expect.equal (document.RootElement.GetProperty("kind").GetString()) "sessions" "wire reply kind"
+                    page
+
+                let first = read None
+                Expect.isSome first.cursor "byte truncation emits a cursor even when all rows fit the count limit"
+
+                let rec remaining (page: SessionPage) seen =
+                    let next = page.entries |> List.map _.snapshot.session
+                    let seen = seen @ next
+
+                    match page.cursor with
+                    | Some cursor when seen.Length < ids.Length -> remaining (read (Some cursor)) seen
+                    | Some _ -> failtest "pagination continued beyond the expected row count"
+                    | None -> seen
+
+                Expect.sequenceEqual (remaining first []) ids "all Sessions appear once in keyset order"
+
+                let next = (read first.cursor).entries.Head
+
+                let larger =
+                    { entries = first.entries @ [ next ]
+                      cursor = Some $"2:1:{next.snapshot.session}" }
+
+                Expect.isGreaterThan
+                    (HostJson.serializeToUtf8Bytes larger).Length
+                    ClientLimits.maxReplyUtf8Bytes
+                    "one more row would exceed the budget"
 
             testCase "pagination intent is preserved until a correlated response arrives"
             <| fun () ->

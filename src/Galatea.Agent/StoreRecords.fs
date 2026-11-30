@@ -38,7 +38,18 @@ type SessionSummaryRecord =
     { session: Session
       firstUserParts: Part list option
       lastActivityAt: DateTimeOffset
-      unfinishedTasks: TaskRecord list }
+      unfinishedTasks: TaskRecord list
+      todos: TodoItem list option }
+
+module internal StoredTodo =
+    let ofBody =
+        function
+        | MessageBody.Result(_, TaskReply.Finished(Outcome.Returned parts)) ->
+            parts
+            |> List.tryPick (function
+                | Part.TodoList items -> Some items
+                | _ -> None)
+        | _ -> None
 
 [<RequireQualifiedAccess>]
 type MessageKind =

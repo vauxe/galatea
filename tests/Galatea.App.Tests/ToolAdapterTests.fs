@@ -1344,13 +1344,13 @@ let private optionalToolTests =
 
                   Expect.equal
                       (tools.childTools |> List.map _.spec.name)
-                      [ "read"; "shell"; "skill" ]
-                      "read-only child tools stay offline"
+                      [ "read"; "web_fetch"; "shell"; "skill" ]
+                      "read-only child tools include web fetch"
 
                   Expect.equal
                       (tools.writableChildTools |> List.map _.spec.name)
-                      [ "read"; "edit"; "write"; "shell"; "skill" ]
-                      "writable child tools stay offline"
+                      [ "read"; "edit"; "write"; "web_fetch"; "shell"; "skill" ]
+                      "writable child tools include web fetch"
           } ]
 
 let private shellRun (h: Harness) (value: obj) cancellation =

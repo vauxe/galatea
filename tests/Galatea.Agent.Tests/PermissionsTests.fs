@@ -588,15 +588,15 @@ let tests =
 
                 testCase "session history allows all modes and honors ask and deny rules"
                 <| fun () ->
-                    let history = subject "session_history" ToolKind.Harness Target.Nothing
+                    let history = subject "session_query" ToolKind.Harness Target.Nothing
 
                     let ask =
                         { Permissions.empty with
-                            ask = [ rule "session_history" ] }
+                            ask = [ rule "session_query" ] }
 
                     let deny =
                         { ask with
-                            deny = [ rule "session_history" ] }
+                            deny = [ rule "session_query" ] }
 
                     for mode in modes do
                         let decide rules =
@@ -612,7 +612,7 @@ let tests =
                                  Decision.Ask)
                             "ask applies outside Bypass"
 
-                        Expect.equal (decide deny) (Decision.Deny "A deny rule blocks session_history.") "deny wins"
+                        Expect.equal (decide deny) (Decision.Deny "A deny rule blocks session_query.") "deny wins"
 
                 testCase "many overlapping stars finish for matching and failing inputs"
                 <| fun () ->

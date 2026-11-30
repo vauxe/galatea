@@ -186,9 +186,16 @@ module RecordProjection =
          |> ClientItem.toolIdentity (Some(ToolIdentity.ofName entry.call.name))
          |> ClientItem.arguments (Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments))
          |> ClientItem.summary (
-             entry.task
-             |> Option.map _.summary
-             |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
+             match entry.reply, outcome |> Option.bind _.summary with
+             | Some(_, ToolReply.Finished _), Some text ->
+                 Some
+                     { action = entry.call.name
+                       subject = entry.call.subject
+                       outcome = Some text }
+             | _ ->
+                 entry.task
+                 |> Option.map _.summary
+                 |> Option.orElseWith (fun () -> Some(summary entry.call.name entry.call.subject outcome))
          )
          |> ClientItem.diff (outcome |> Option.bind _.diff)
          |> ClientItem.metadata (

@@ -105,8 +105,8 @@ module internal ToolSet =
 
             { tools = List.map decorate tools
               planTools = readers @ [ web; offline ] @ skills @ external
-              childTools = readers @ [ offline ] @ skills
-              writableChildTools = files @ [ writable ] @ skills }
+              childTools = readers @ [ web; offline ] @ skills
+              writableChildTools = files @ [ web; writable ] @ skills }
 
         let validate next =
             (next.snapshot.tools |> List.map _.spec) @ Host.BuiltInTools

@@ -8,6 +8,7 @@ module internal SummaryRetention =
         parts
         |> List.choose (function
             | Part.Text text -> Some text
+            | Part.TodoList items -> Some(TodoItem.confirmation items)
             | Part.Image(FileRef path, media) -> Some $"[Image %s{media}: %s{path}]"
             | Part.Saved(FileRef path, preview) -> Some $"[Saved text: %s{path}] %s{preview}"
             | Part.Diff _ -> None)
@@ -68,11 +69,24 @@ module internal SummaryRetention =
 
         (if hasUser then exchange else []), List.ofSeq retained
 
-    let compose retainedResult heading readPage head summary capacity cancellation =
+    let compose retainedResult heading readPage head summary todos capacity cancellation =
+        let checklist =
+            match todos with
+            | None -> ""
+            | Some items ->
+                let json =
+                    items
+                    |> List.map (fun (item: TodoItem) ->
+                        {| title = item.title
+                           status = TodoStatus.key item.status |})
+                    |> Json.write
+
+                "\n\nCurrent todo list:\n" + json
+
         let exchange, retained = collect retainedResult readPage head cancellation
 
         let history =
-            "\n\nQuery earlier messages with session_history SQL, including rows before this summary."
+            "\n\nQuery earlier messages with session_query SQL, including rows before this summary."
 
         let entries =
             [ match exchange with
@@ -81,7 +95,7 @@ module internal SummaryRetention =
                   yield "\n\nNewest completed exchange:", "", ""
 
                   for role, text in passages do
-                      yield "\n" + role, text, "[Passage omitted. Query messages with session_history.]"
+                      yield "\n" + role, text, "[Passage omitted. Query messages with session_query.]"
 
               if not retained.IsEmpty then
                   yield "\n\n" + heading, "", ""
@@ -98,7 +112,7 @@ module internal SummaryRetention =
                       | Some path -> $"Saved at %s{path}"
                       | None ->
                           let literal = call.Replace("'", "''")
-                          $"Use session_history on the active branch from sessions.head_id through messages.parent_id. Filter result rows by json_extract(m.body, '%s{StorePath.resultCallId}') = '%s{literal}'."
+                          $"Use session_query on the active branch from sessions.head_id through messages.parent_id. Filter result rows by json_extract(m.body, '%s{StorePath.resultCallId}') = '%s{literal}'."
 
                   let content =
                       parts
@@ -115,7 +129,7 @@ module internal SummaryRetention =
             |> List.sumBy (fun (label, content, pointer) ->
                 int64 label.Length + int64 (min content.Length pointer.Length))
 
-        let available = capacity - int64 history.Length - minimum
+        let available = capacity - int64 history.Length - int64 checklist.Length - minimum
 
         if available < int64 (String.length summary) then
             Error "The summary and its history lookup hints exceed the remaining context window."
@@ -132,4 +146,4 @@ module internal SummaryRetention =
                       else
                           yield label + pointer ]
 
-            Ok(summary + String.concat "" retained + history)
+            Ok(summary + checklist + String.concat "" retained + history)

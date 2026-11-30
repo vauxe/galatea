@@ -26,6 +26,7 @@ let private session id title =
           workdir = "/project"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = id
       profile = None

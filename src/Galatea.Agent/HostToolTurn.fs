@@ -61,8 +61,8 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                 | Decision.Deny reason ->
                     let outcome = Outcome.Denied reason
 
-                    if call.name = SessionHistory.spec.name then
-                        TaskState.Done(SessionHistory.boundOutcome config.inlineChars outcome)
+                    if call.name = SessionQuery.spec.name then
+                        TaskState.Done(SessionQuery.boundOutcome config.inlineChars outcome)
                     else
                         TaskState.Done outcome
                 | Decision.Ask
@@ -72,6 +72,12 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                     | Ok _ -> TaskState.WaitingForAnswer
                     | Error reason -> TaskState.Done(Outcome.Failed reason)
                 | Decision.Allow -> TaskState.Pending
+
+            let inlineTodo =
+                if initial = TaskState.Pending && call.name = BuiltInTool.Todo then
+                    Some(HostBuiltIns.todo call.arguments)
+                else
+                    None
 
             let inlineWait =
                 match initial, tool, call.name with
@@ -105,7 +111,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                         | _ -> ()
 
                         let completed =
-                            if initial = TaskState.Pending then
+                            if initial = TaskState.Pending && inlineTodo.IsNone then
                                 launch
                                     current
                                     record
@@ -126,6 +132,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
 
             match admitted with
             | None -> return CallReply.Answered(TaskReply.Finished Outcome.Cancelled)
+            | Some(record, _) when inlineTodo.IsSome -> return CallReply.Inline(record.id, inlineTodo.Value)
             | Some(record, completed) ->
                 match initial with
                 | TaskState.Done outcome ->
@@ -151,6 +158,40 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                     return CallReply.Answered answer
         }
 
+
+    let appendReplies session replies notice =
+        let replies =
+            replies
+            |> List.map (fun (call, reply) ->
+                match reply with
+                | CallReply.Inline(id, _) ->
+                    match store.Task id with
+                    | Some { state = TaskState.Done outcome } -> call, CallReply.Answered(TaskReply.Finished outcome)
+                    | _ -> call, reply
+                | _ -> call, reply)
+
+        let completed =
+            replies
+            |> List.choose (function
+                | _, CallReply.Inline(id, outcome) -> Some(id, outcome)
+                | _ -> None)
+
+        let results =
+            replies
+            |> List.map (fun (call, reply) ->
+                call,
+                (match reply with
+                 | CallReply.Answered answer -> answer
+                 | CallReply.Inline(_, outcome) -> TaskReply.Finished outcome
+                 | CallReply.Waiting _ -> invalidOp "A waiting call requires a suspended turn."))
+
+        let messages =
+            store.AppendTurnResults(session, results, now (), completed = completed, ?notice = notice)
+
+        for _, outcome in completed do
+            runtime.Update(HostState.recordToolOutcome session outcome)
+
+        messages, List.map fst completed, results
 
     let attachTools adapters id (turn: AssistantTurn) (assistant: StoredMessage) (cancellation: CancellationToken) =
         let origin = assistant.message.id
@@ -206,8 +247,8 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                         committed <- true
                         messages, cancelled))
 
-        let publishSettlement (messages, cancelled) =
-            cancelled |> List.iter publishTask
+        let publishSettlement (messages, changed) =
+            changed |> List.iter publishTask
             messages |> List.iter (Event.MessageAppended >> publish)
 
         let answer (stopAdmission: CancellationTokenSource) current hasNextBatch (index, (call, tool)) =
@@ -273,7 +314,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                             let! reply = answer call
                             collect [ reply ]
 
-                let messages, cancelled, yielded =
+                let messages, changed, yielded =
                     runtime.Close(fun () ->
                         runtime.Run(fun () ->
                             if not (isOpen id) then
@@ -302,13 +343,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                     committed <- true
                                     [], [], false
                                 else
-                                    let results =
-                                        ordered
-                                        |> List.map (function
-                                            | call, CallReply.Answered answer -> call, answer
-                                            | _ -> invalidOp "A waiting call requires a suspended turn.")
-
-                                    let messages = store.AppendTurnResults(id, results, now ())
+                                    let messages, completed, results = appendReplies id ordered None
                                     committed <- true
 
                                     let yielded =
@@ -318,9 +353,9 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                                 | _, TaskReply.Finished(Outcome.Returned _) -> true
                                                 | _ -> false))
 
-                                    messages, [], yielded))
+                                    messages, completed, yielded))
 
-                publishSettlement (messages, cancelled)
+                publishSettlement (messages, changed)
                 cancellation.ThrowIfCancellationRequested()
                 return not yielded
             with
@@ -339,10 +374,10 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
         }
 
     let resumeTurn (current: Session) =
-        let ready, messages =
+        let ready, messages, completed =
             runtime.Run(fun () ->
                 match runtime.Suspended.TryGetValue current.id with
-                | false, _ -> true, []
+                | false, _ -> true, [], []
                 | true, turn ->
                     let tasks =
                         turn.replies
@@ -356,23 +391,38 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                         |> List.exists (fun (task, _, _) ->
                             taskRunner.IsActive task.id || runtime.PromptNotifications.ContainsKey task.id)
                     then
-                        false, []
+                        false, [], []
                     else
-                        match tasks |> List.tryFind (fun (task, _, _) -> task.state = TaskState.Approved) with
+                        match
+                            tasks
+                            |> List.tryFind (fun (task, _, _) ->
+                                task.state = TaskState.Approved && task.name <> BuiltInTool.Todo)
+                        with
                         | Some(task, target, adapter) ->
                             launch current task task.turn TaskDelivery.Suspended adapter target ignore
                             |> ignore
 
-                            false, []
+                            false, [], []
                         | None when tasks |> List.exists (fun (task, _, _) -> TaskState.isWaiting task.state) ->
-                            false, []
+                            false, [], []
                         | None ->
                             let outcomes =
                                 tasks
                                 |> List.map (fun (task, _, _) ->
-                                    match task.state with
-                                    | TaskState.Done outcome -> task.id, outcome
-                                    | _ -> invalidOp "The suspended tool has no outcome.")
+                                    let reply =
+                                        match task.state with
+                                        | TaskState.Done outcome -> CallReply.Answered(TaskReply.Finished outcome)
+                                        | TaskState.Approved when task.name = BuiltInTool.Todo ->
+                                            let outcome =
+                                                if turn.interrupted then
+                                                    Outcome.Cancelled
+                                                else
+                                                    HostBuiltIns.todo task.arguments
+
+                                            CallReply.Inline(task.id, outcome)
+                                        | _ -> invalidOp "The suspended tool has no outcome."
+
+                                    task.id, reply)
                                 |> Map.ofList
 
                             let replies =
@@ -380,13 +430,14 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                 |> List.map (fun (id, reply) ->
                                     id,
                                     (match reply with
-                                     | CallReply.Answered answer -> answer
-                                     | CallReply.Waiting(record, _, _) -> TaskReply.Finished outcomes[record.id]))
+                                     | CallReply.Waiting(record, _, _) -> outcomes[record.id]
+                                     | CallReply.Inline(id, _) when turn.interrupted ->
+                                         CallReply.Inline(id, Outcome.Cancelled)
+                                     | other -> other))
 
                             let notice = if turn.interrupted then Some "Interrupted." else None
 
-                            let messages =
-                                store.AppendTurnResults(current.id, replies, now (), ?notice = notice)
+                            let messages, completed, _ = appendReplies current.id replies notice
 
                             runtime.Suspended.Remove current.id |> ignore
                             turn.settled.SetResult()
@@ -394,8 +445,9 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                             if turn.interrupted then
                                 runtime.Update(HostState.interrupt current.id)
 
-                            not turn.interrupted, messages)
+                            not turn.interrupted, messages, completed)
 
+        completed |> List.iter publishTask
         messages |> List.iter (Event.MessageAppended >> publish)
         ready, not messages.IsEmpty
 

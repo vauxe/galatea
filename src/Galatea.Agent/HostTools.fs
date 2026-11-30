@@ -52,7 +52,8 @@ type internal ToolCatalog(config: HostConfig) =
         | BuiltInTool.Agent
         | BuiltInTool.AgentSend -> Some(ToolKind.Agent, None)
         | BuiltInTool.TaskStop
-        | BuiltInTool.SessionHistory
+        | BuiltInTool.SessionQuery
+        | BuiltInTool.Todo
         | BuiltInTool.AskUser -> Some(ToolKind.Harness, None)
         | _ -> adapters.TryFind name |> Option.map (fun adapter -> adapter.kind, Some adapter)
 
@@ -89,7 +90,11 @@ module internal HostTools =
               "Ask the user a question when a decision belongs to them. The current turn waits for the user and receives their answer as this call’s result. Offer up to 6 short options (60 characters each) when they help; the user can always answer in their own words."
             schema =
               """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}""" }
-          SessionHistory.spec ]
+          { name = BuiltInTool.Todo
+            description = "Replace the Session checklist."
+            schema =
+              """{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","description":"Replace the whole checklist in order. Supply 0 to 12 items. Use [] to clear it.","items":{"type":"object","additionalProperties":false,"required":["title","status"],"properties":{"title":{"type":"string","description":"A nonblank single-line title of at most 200 UTF-8 bytes."},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"]}}}}}}""" }
+          SessionQuery.spec ]
 
     let builtInNames = builtins |> List.map _.name |> Set.ofList
     let usesLeafSlot (name: string) = not (builtInNames.Contains name)
@@ -240,16 +245,17 @@ module internal HostTools =
 
             match subject with
             | Error message -> return Decision.Deny message, None, Target.Nothing
+            | Ok _ when
+                (call.name = BuiltInTool.Agent || call.name = BuiltInTool.AgentSend)
+                && depth () >= config.maxDepth
+                ->
+                return Decision.Deny "The child agent depth limit has been reached.", None, Target.Nothing
             | Ok _ when not (current.settings.tools.Contains call.name) ->
                 return Decision.Deny "This tool is not selected for the Session.", None, Target.Nothing
-            | Ok _ when call.name = BuiltInTool.Agent && depth () >= config.maxDepth ->
-                return Decision.Deny "The child agent depth limit has been reached.", None, Target.Nothing
             | Ok { target = Target.Command(CommandScope.Unsandboxed, _) } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use unsandboxed shell.", None, Target.Nothing
             | Ok { target = Target.Command(CommandScope.NetworkSandbox, _) } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use network-enabled shell.", None, Target.Nothing
-            | Ok { target = Target.Url _ } when current.parent.IsSome ->
-                return Decision.Deny "Child Sessions cannot fetch URLs.", None, Target.Nothing
             | Ok subject when hostScopeDisabled config subject.target ->
                 return Decision.Deny hostScopeDisabledReason, None, subject.target
             | Ok subject ->

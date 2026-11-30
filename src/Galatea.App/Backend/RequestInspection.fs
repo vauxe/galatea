@@ -84,6 +84,7 @@ let private message fileLength cleared (value: Galatea.Agent.Message) =
                | Part.Text text
                | Part.Saved(_, text)
                | Part.Diff(text, _) -> size text
+               | Part.TodoList items -> size (TodoItem.confirmation items)
                | Part.Image _ -> 0L))
       image_parts = images.Length
       media_bytes =

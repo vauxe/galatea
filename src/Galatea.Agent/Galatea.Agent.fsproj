@@ -20,7 +20,7 @@
     <Compile Include="HostState.fs" />
     <Compile Include="Loop.fs" />
     <Compile Include="SummaryRetention.fs" />
-    <Compile Include="SessionHistory.fs" />
+    <Compile Include="SessionQuery.fs" />
     <Compile Include="Recovery.fs" />
     <Compile Include="HostHistory.fs" />
     <Compile Include="HostTools.fs" />

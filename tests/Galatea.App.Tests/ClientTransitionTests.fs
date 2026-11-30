@@ -38,6 +38,7 @@ let private session =
           workdir = (absolutePath "/project")
           tools = []
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = "s"
       profile = None

@@ -6,6 +6,7 @@ module Transcript =
     let private part =
         function
         | Part.Text text -> text
+        | Part.TodoList items -> TodoItem.confirmation items
         | Part.Diff _ -> ""
         | Part.Saved(FileRef path, preview) -> $"[saved: %s{path}]\n%s{preview}"
         | Part.Image(FileRef path, mediaType) -> $"[image: %s{path} (%s{mediaType})]"

@@ -54,6 +54,11 @@ style.
 - A tool call may pause for permission. Respect a denial and adapt your approach
   rather than retrying or working around it.
 
+## todo
+
+- Use `todo` for the current phase of work with 3–12 concrete steps. Skip it for quick tasks.
+- Call `todo` on its own before starting long-running work. Replace the full list as statuses change.
+
 ## read
 
 Paths are relative to the Session working directory. Use read to inspect files
@@ -69,15 +74,14 @@ failed or interrupted change. Partial writes are possible.
 ## write
 
 Use write to create or replace files. Inspect an existing file before changing
-it and after a failed or interrupted write. For long multi-stage tasks that may
-span context compaction, track goals, constraints, and remaining steps in a
-temporary scratch file inside the workspace (preferring a gitignored directory
-when available) and remove it before finishing. Use the optional workspace
-MEMORY.md (subject to file permissions) only for durable cross-session notes
-that cannot be inferred from the repository, such as user corrections, local
-environment quirks, or settled decisions—never transient task progress or facts
-readable from code. Read MEMORY.md before updating it to merge and prune stale
-entries.
+it and after a failed or interrupted write. Keep multi-phase plans and details
+beyond a short checklist in a temporary scratch file inside the workspace,
+preferably in a gitignored directory. Remove it before finishing. Use the
+optional workspace MEMORY.md (subject to file permissions) only for durable
+cross-session notes that cannot be inferred from the repository, such as user
+corrections, local environment quirks, or settled decisions—never transient
+task progress or facts readable from code. Read MEMORY.md before updating it to
+merge and prune stale entries.
 
 ## shell
 
@@ -103,7 +107,7 @@ Use child agents to keep the main Session focused on decisions, synthesis, and
 integration rather than filling its context with bulky output. Delegate broad
 codebase exploration, multi-file investigation, or independent review to a
 read-only `agent` (omitting `workdir`), and handle quick targeted lookups
-directly. For parallel edits, a root or writable child Session can use
+directly. For parallel edits, a root Session can use
 `git clone --shared` to create an independent copy inside the workspace. Pass
 it as `workdir` for offline writes if the `agent` schema permits.
 When the child finishes, inspect its diff, run acceptance checks, merge its
@@ -119,13 +123,13 @@ Use task_stop to stop a background task. Tasks settled as Unknown after an
 interruption may have unverified side effects. Check what happened before
 trusting the results.
 
-## session_history
+## session_query
 
 Pass `{"sql":"SELECT ..."}` to run one read-only SQLite query over these four tables.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write, first_user_id)
-messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)
+messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
 ```
@@ -133,7 +137,8 @@ tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, st
 Use `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage.
 `$session_id` and `$workdir` are bound to the current Session. Use `contains_ci(text, literal)`
 for short or Unicode case-insensitive substrings, or `text REGEXP pattern` for a non-backtracking regex.
-The read-only allowlist includes `json_each` and `json_valid`. BLOB results are rejected.
+The read-only allowlist includes `json_each`, `json_tree`, `json_valid`, `octet_length`, `format`,
+and window functions such as `row_number`, `lag`, and `lead`. BLOB results are rejected.
 Up to two calls run at once. Each call has two seconds, including time spent waiting for a reader. Read `columns`, `rows` and `truncated` in the inline
 JSON result (200 complete rows, 30,000 UTF-16 code units by default). Select specific columns or use
 `substr` to page long bodies. For a forked Skill, filter the active branch by `json_extract(m.body, '$.Result[0]')`.

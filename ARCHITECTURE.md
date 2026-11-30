@@ -130,9 +130,9 @@ Check budget -> Build context -> Stream and persist assistant turn
 5. The host persists the assistant turn before executing anything. It checks each call and runs the admissible calls in batches. Commands and agents admitted for background work may return a handle and publish a later notification.
 6. A suspended turn releases the model loop while its task records remain visible to clients. An interrupt cancels its open prompts and approved calls. Tasks that returned a background handle keep running. A tool can request that the Session yield after the host commits all of the turn's tool results. A natural root turn can trigger the Stop hook before going idle.
 
-Child agents are persistent Sessions. By default they inherit the parent's working directory with read-only tools and shell. A parent with write authority can delegate a separately prepared subdirectory and confine local writes to that copy. Child shells use the offline OS policy in both cases. Clients can follow live output and send further input. [Delegation](docs/agent.md#delegation) defines the binding and permission rules.
+Child agents are persistent Sessions. By default they inherit the parent's working directory with read-only tools, `web_fetch`, and an offline read-only shell (without nested child delegation at the default depth limit of 1). A parent with write authority can delegate a separately prepared subdirectory and confine local writes to that copy. Child shells use the offline OS policy in both cases. Clients can follow live output and send further input. [Delegation](docs/agent.md#delegation) defines the binding and permission rules.
 
-Microcompaction pins its cutoff in memory to preserve the model request prefix across steps, leaving placeholders that point to original SQLite message IDs for read-only inspection via [`session_history`](docs/agent.md#session-history). [Agent core](docs/agent.md) defines the exact contracts.
+Microcompaction pins its cutoff in memory to preserve the model request prefix across steps, leaving placeholders that point to original SQLite message IDs for read-only inspection via [`session_query`](docs/agent.md#session-query). [Agent core](docs/agent.md) defines the exact contracts.
 
 ## Permissions
 

@@ -78,6 +78,7 @@ let private session =
           workdir = "/tmp"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = "s"
       profile = None

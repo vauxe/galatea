@@ -63,7 +63,8 @@ type OutcomeRecord =
     { kind: OutcomeKind
       text: string
       complete: bool
-      diff: TextPreview option }
+      diff: TextPreview option
+      summary: string option }
 
 [<RequireQualifiedAccess>]
 type ToolReply =

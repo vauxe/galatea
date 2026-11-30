@@ -8,6 +8,7 @@ open System.Threading.Tasks
 [<RequireQualifiedAccess>]
 type internal CallReply =
     | Answered of TaskReply
+    | Inline of TaskId * Outcome
     | Waiting of TaskRecord * reviewedTarget: Target * adapter: ToolAdapter option
 
 type internal SuspendedTurn =

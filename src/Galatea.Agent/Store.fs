@@ -146,7 +146,7 @@ type Store
             writeConnection.Open()
 
             let checkVersion found =
-                if found <> 0L && found <> schemaVersion then
+                if found <> 0L && found <> 1L && found <> schemaVersion then
                     raise (
                         InvalidDataException
                             $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
@@ -174,6 +174,12 @@ type Store
                     create.Transaction <- transaction
                     create.CommandText <- schema + $"PRAGMA user_version = %d{schemaVersion};"
                     create.ExecuteNonQuery() |> ignore
+                elif found = 1L then
+                    execute
+                        transaction
+                        $"ALTER TABLE messages ADD COLUMN last_todo_id TEXT; PRAGMA user_version = %d{schemaVersion};"
+                        []
+                    |> ignore
 
                 transaction.Commit()
 
@@ -356,12 +362,21 @@ type Store
             appendAfter transaction session current.head [ body, None, now ]
             |> List.exactlyOne)
 
-    member internal _.AppendTurnResults(session, replies, now, ?cancelled, ?notice) =
+    member internal _.AppendTurnResults(session, replies, now, ?cancelled, ?notice, ?completed) =
         write (fun transaction ->
             let current = sessionIn transaction session |> Option.get
 
             for id in defaultArg cancelled [] do
                 setTaskState transaction id (TaskState.Done Outcome.Cancelled) now
+
+            for id, outcome in defaultArg completed [] do
+                let taskOutcome =
+                    match outcome with
+                    | Outcome.Returned [ Part.TodoList items ] ->
+                        Outcome.Returned [ Part.Text(TodoItem.confirmation items) ]
+                    | _ -> outcome
+
+                setTaskState transaction id (TaskState.Done taskOutcome) now
 
             let bodies =
                 [ for call, reply in replies do
@@ -529,7 +544,8 @@ type Store
                               """UPDATE messages SET queued = 0, parent_id = @parent,
                                      first_user_id = coalesce((SELECT first_user_id FROM messages WHERE id = @parent), first_user_id),
                                      last_background_id = coalesce(last_background_id,
-                                         (SELECT last_background_id FROM messages WHERE id = @parent))
+                                         (SELECT last_background_id FROM messages WHERE id = @parent)),
+                                     last_todo_id = (SELECT last_todo_id FROM messages WHERE id = @parent)
                                  WHERE id = @id;"""
                               [ "@parent", optional (head |> Option.map (fun (MessageId p) -> p))
                                 "@id", box message ]
@@ -682,16 +698,28 @@ type Store
 
                 Ok(kept, detached))
 
+    member internal _.TodosAt(head) =
+        head
+        |> Option.bind (fun (MessageId id) ->
+            read (fun transaction ->
+                let column = todoColumn "@head"
+
+                query transaction $"SELECT %s{column};" [ "@head", box id ] (fun reader -> text reader 0)
+                |> List.exactlyOne
+                |> readTodos))
+
     /// Metadata and current context for one Session from the same committed snapshot.
     member _.ObserveActive(SessionId id) =
         read (fun transaction ->
             query
                 transaction
-                $"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn} FROM sessions WHERE id = @id;"
+                ($"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn}, "
+                 + todoColumn "sessions.head_id"
+                 + " FROM sessions WHERE id = @id;")
                 [ "@id", box id; "@parts", box inputPartsPath ]
                 readSummaryRow
             |> List.tryHead
-            |> Option.map (fun ((session, _, _) as row) ->
+            |> Option.map (fun ((session, _, _, _) as row) ->
                 metadata (unfinishedTasksIn transaction session.id) row,
                 pathIn transaction session.id session.head false false
                 @ queuedIn transaction session.id))
@@ -699,7 +727,9 @@ type Store
     member _.ObserveSummaries(?includeClosed: bool) =
         read (fun transaction ->
             let select =
-                $"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn} FROM sessions"
+                $"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn}, "
+                + todoColumn "sessions.head_id"
+                + " FROM sessions"
 
             let openSessions = select + " WHERE closed = 0"
 
@@ -716,10 +746,11 @@ type Store
                     [ "@parts", box inputPartsPath ]
                     readSummaryRow
 
-            let tasks = unfinishedTasksBySession transaction rows
+            let tasks =
+                unfinishedTasksBySession transaction (rows |> List.map (fun (session, _, _, _) -> session.id))
 
             rows
-            |> List.map (fun ((session, _, _) as row) ->
+            |> List.map (fun ((session, _, _, _) as row) ->
                 metadata (tasks.TryFind session.id |> Option.defaultValue []) row))
 
     member _.HasUnfinishedTasks() : bool =

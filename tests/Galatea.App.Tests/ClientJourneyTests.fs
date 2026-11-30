@@ -77,6 +77,7 @@ let private sessionNotice id selector title state _runningCalls =
               workdir = Path.GetTempPath()
               tools = []
               permission_mode = SessionPermissionMode.Ask }
+          todos = None
           question = None
           root = id
           profile = None
@@ -242,10 +243,97 @@ let private landingClickTest name startingFocus draft =
                 do! view.WaitFor("◇ Quick setup", token)
             })
 
+let private todoJourney =
+    testList
+        "todo journey/unit"
+        [ testCase "client retains checklist across branch updates and collapses it on clear or conversation change"
+          <| fun () ->
+              let root = QueryResponseFixtures.snapshot "main"
+              let branch = QueryResponseFixtures.snapshot "branch"
+
+              let update event state =
+                  ClientTransition.update 0L event state |> fst
+
+              let act action = update (ClientEvent.Act action)
+
+              let receive notification =
+                  update (ClientEvent.Received notification)
+
+              let note snapshot = receive (Notification.Session snapshot)
+              let layout = ClientComposer.layout 80 24
+
+              let todo title =
+                  Some
+                      [ { title = title
+                          status = "in_progress" } ]
+
+              let a =
+                  { root with
+                      todos = todo "A"
+                      head = Some "before" }
+
+              let b =
+                  { root with
+                      todos = todo "B"
+                      head = Some "after" }
+
+              let compacted = { b with head = Some "summary" }
+
+              let forked =
+                  { branch with
+                      todos = b.todos
+                      head = Some "copied-summary" }
+
+              let initial =
+                  ClientState.create root.binding.workdir root.selector
+                  |> note root
+                  |> act (ClientAction.TypeComposerText "draft for source")
+
+              Expect.equal (layout initial).todoRows 0 "no checklist yet"
+              let expanded = initial |> note a |> act (ClientAction.ToggleTodo root.session)
+              Expect.equal (layout expanded).todoRows 2 "update can be expanded"
+              let afterSummary = expanded |> note b |> note compacted
+              Expect.equal (ClientComposer.todos afterSummary) b.todos.Value "compaction snapshot still has B"
+              Expect.equal (layout afterSummary).todoRows 2 "compaction keeps the expansion"
+
+              let reconnected =
+                  afterSummary
+                  |> update (ClientEvent.Disconnected "transport closed")
+                  |> update ClientEvent.Reconnected
+                  |> note compacted
+
+              Expect.equal (ClientComposer.todos reconnected) b.todos.Value "reconnect projects committed B"
+              let rewound = reconnected |> note a
+              Expect.equal (ClientComposer.todos rewound) a.todos.Value "rewind displays A"
+              let fork = rewound |> note forked |> act (ClientAction.SelectSession branch.session)
+              Expect.equal (ClientComposer.todos fork) b.todos.Value "fork displays its own copied B"
+              Expect.equal (layout fork).todoRows 1 "session switch resets expansion"
+
+              let source =
+                  fork
+                  |> act (ClientAction.ToggleTodo branch.session)
+                  |> act (ClientAction.SelectSession root.session)
+
+              Expect.equal (layout source).todoRows 1 "returning to source stays collapsed"
+              Expect.equal (ClientState.composerEditor source).Text "draft for source" "source draft stays editable"
+
+              let cleared =
+                  source
+                  |> act (ClientAction.ToggleTodo root.session)
+                  |> note
+                      { a with
+                          todos = None
+                          head = Some "clear" }
+
+              Expect.equal (layout cleared).todoRows 0 "omission on a full snapshot means cleared"
+              Expect.isFalse cleared.interaction.todoExpanded "clear resets the disclosure state"
+              Expect.equal (ClientState.composerEditor cleared).Text "draft for source" "clear preserves source draft" ]
+
 let tests =
     testList
         "client journeys"
-        [ testList
+        [ todoJourney
+          testList
               "integration"
               [ landingClickTest
                     "landing click from the composer keeps Enter on Quick Setup"
@@ -1974,6 +2062,7 @@ let tests =
                                               workdir = Path.GetTempPath()
                                               tools = []
                                               permission_mode = SessionPermissionMode.Ask }
+                                          todos = None
                                           question =
                                             Some
                                                 { id = "a1/call-approve"
@@ -2115,6 +2204,7 @@ let tests =
                                               workdir = Path.GetTempPath()
                                               tools = []
                                               permission_mode = SessionPermissionMode.Ask }
+                                          todos = None
                                           question = None
                                           root = "sess-root"
                                           profile = None
@@ -2503,6 +2593,7 @@ let tests =
                                               workdir = Path.GetTempPath()
                                               tools = []
                                               permission_mode = SessionPermissionMode.Ask }
+                                          todos = None
                                           question = None
                                           root = "sess-rewind"
                                           profile = None

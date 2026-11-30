@@ -46,7 +46,8 @@ let outcome kind text : OutcomeRecord =
     { kind = kind
       text = text
       complete = true
-      diff = None }
+      diff = None
+      summary = None }
 
 let finished session id parent sequence callId (result: OutcomeRecord) =
     message session id parent sequence (MessageContent.Result(callId, ToolReply.Finished result))

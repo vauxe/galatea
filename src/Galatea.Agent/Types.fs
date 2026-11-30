@@ -18,12 +18,48 @@ type Source =
     | Harness of string
 
 [<RequireQualifiedAccess>]
+type TodoStatus =
+    | Pending
+    | InProgress
+    | Done
+    | Skipped
+    | Failed
+
+module TodoStatus =
+    let key =
+        function
+        | TodoStatus.Pending -> "pending"
+        | TodoStatus.InProgress -> "in_progress"
+        | TodoStatus.Done -> "done"
+        | TodoStatus.Skipped -> "skipped"
+        | TodoStatus.Failed -> "failed"
+
+    let internal parse =
+        function
+        | "pending" -> Some TodoStatus.Pending
+        | "in_progress" -> Some TodoStatus.InProgress
+        | "done" -> Some TodoStatus.Done
+        | "skipped" -> Some TodoStatus.Skipped
+        | "failed" -> Some TodoStatus.Failed
+        | _ -> None
+
+type TodoItem = { title: string; status: TodoStatus }
+
+module TodoItem =
+    let confirmation (items: TodoItem list) =
+        if items.IsEmpty then
+            "Todo list cleared."
+        else
+            "Todo list updated."
+
+[<RequireQualifiedAccess>]
 type Part =
     | Text of string
     | Image of FileRef * mediaType: string
     /// Output too large to inline: a preview for the model and the saved full text.
     | Saved of FileRef * preview: string
     | Diff of preview: string * saved: FileRef option
+    | TodoList of TodoItem list
 
 /// One tool call as the provider issued it.
 type ToolCall =
@@ -191,7 +227,10 @@ module internal BuiltInTool =
     let AskUser = "ask_user"
 
     [<Literal>]
-    let SessionHistory = "session_history"
+    let SessionQuery = "session_query"
+
+    [<Literal>]
+    let Todo = "todo"
 
 module internal TextBoundary =
     let beforeSurrogatePair (text: string) index =

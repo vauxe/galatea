@@ -28,6 +28,7 @@ let private session id parent =
           workdir = "/report"
           tools = [ "file.read" ]
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = "root"
       profile = None

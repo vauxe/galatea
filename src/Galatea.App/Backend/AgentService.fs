@@ -49,6 +49,13 @@ type internal AgentService
 
     let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
 
+    let excludeTools unavailable catalog =
+        (catalog, unavailable)
+        ||> List.fold (fun catalog name -> Map.remove name catalog)
+
+    let excludeNames unavailable names =
+        (names, unavailable) ||> List.fold (fun names name -> Set.remove name names)
+
     let catalogWithChannels (snapshot: ToolSnapshot) =
         let snapshot =
             { snapshot with
@@ -66,10 +73,6 @@ type internal AgentService
     let currentTools () =
         let snapshot, _, _ = Volatile.Read(&available)
         snapshot
-
-    let rootNames () =
-        let _, _, names = Volatile.Read(&available)
-        names
 
     let findTool name =
         (currentTools ()).tools
@@ -142,16 +145,17 @@ type internal AgentService
             | Some _ -> review { request with settings = binding } cancellation
             | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
-    let toolCatalog mode parent writable =
+    let toolCatalog unavailable mode parent writable =
         let _, (rootCatalog, planCatalog, childCatalog, writableChildCatalog), _ =
             Volatile.Read(&available)
 
-        match mode, parent, writable with
-        | PermissionMode.Plan, None, _ -> planCatalog
-        | PermissionMode.Plan, Some _, _
-        | _, Some _, false -> childCatalog
-        | _, None, _ -> rootCatalog
-        | _, Some _, true -> writableChildCatalog
+        (match mode, parent, writable with
+         | PermissionMode.Plan, None, _ -> planCatalog
+         | PermissionMode.Plan, Some _, _
+         | _, Some _, false -> childCatalog
+         | _, None, _ -> rootCatalog
+         | _, Some _, true -> writableChildCatalog)
+        |> excludeTools unavailable
 
     let instructions (settings: Settings) tools profile =
         AgentInstructions.build directory settings.directory tools profile settings.instructions
@@ -198,6 +202,9 @@ type internal AgentService
             publish = fun event -> this.OnEvent event }
 
     let agent = new Host(store, hostConfig)
+
+    let rootNames (_, _, names) =
+        excludeNames (agent.UnavailableBuiltInTools()) names
 
     let context: ProjectionContext =
         { instance = transport.Instance
@@ -450,23 +457,25 @@ type internal AgentService
         | Approval.Once -> agent.Answer(task, true)
         | Approval.Deny -> agent.Answer(task, false)
 
-    member _.RootToolNames = rootNames ()
+    member _.RootToolNames = rootNames (Volatile.Read(&available))
 
     member _.ToolCatalog(session: Session) =
-        toolCatalog session.settings.mode session.parent session.workspaceWrite
+        toolCatalog (agent.UnavailableBuiltInTools session) session.settings.mode session.parent session.workspaceWrite
 
     member this.DraftToolCatalog(profile) =
         result {
             let! role = traverseOption (fun name -> this.GetProfile name) profile
             let _, (catalog, _, _, _), names = Volatile.Read(&available)
+            let unavailable = agent.UnavailableBuiltInTools()
 
             let selected =
                 role
                 |> Option.bind _.tools
                 |> Option.map Set.ofList
                 |> Option.defaultValue names
+                |> excludeNames unavailable
 
-            return catalog, selected
+            return excludeTools unavailable catalog, selected
         }
 
     member _.Notices =
@@ -498,12 +507,12 @@ type internal AgentService
 
     member private this.PublishTools mounts retired snapshot replace =
         let next = catalogWithChannels snapshot
-        let _, _, names = next
+        let names = rootNames next
 
         this.ChangeSession(
             (fun () ->
                 let sessions = store.OpenRootSessions()
-                let prior = rootNames ()
+                let prior = rootNames (Volatile.Read(&available))
 
                 let drained =
                     agent.ReplaceToolSnapshot(
@@ -788,7 +797,8 @@ type internal AgentService
         ) =
         let length =
             let available =
-                toolCatalog settings.mode (None: SessionId option) false |> toolNames
+                toolCatalog (agent.UnavailableBuiltInTools()) settings.mode (None: SessionId option) false
+                |> toolNames
 
             instructions settings (Set.intersect settings.tools available) profile
             |> String.length

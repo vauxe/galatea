@@ -25,6 +25,7 @@ module internal HistoryQuery =
               "tasks"
               "messages_fts"
               "json_each"
+              "json_tree"
               "messages_fts_data"
               "messages_fts_idx"
               "messages_fts_content"
@@ -38,6 +39,9 @@ module internal HistoryQuery =
               "char"
               "coalesce"
               "count"
+              "dense_rank"
+              "first_value"
+              "format"
               "group_concat"
               "ifnull"
               "iif"
@@ -53,6 +57,9 @@ module internal HistoryQuery =
               "json_valid"
               "glob"
               "hex"
+              "lag"
+              "last_value"
+              "lead"
               "length"
               "like"
               "lower"
@@ -60,9 +67,12 @@ module internal HistoryQuery =
               "max"
               "min"
               "nullif"
+              "octet_length"
               "printf"
+              "rank"
               "replace"
               "round"
+              "row_number"
               "rtrim"
               "substr"
               "substring"
@@ -226,7 +236,7 @@ module internal HistoryQuery =
                 TooLarge
             else
                 Encoded(encode (Encoding.UTF8.GetString(raw.sqlite3_column_blob (stmt, index))))
-        | _ -> Unsupported "BLOB values cannot be returned by session_history."
+        | _ -> Unsupported "BLOB values cannot be returned by session_query."
 
     let private results handle stmt maxChars interrupted =
         let count = raw.sqlite3_column_count stmt

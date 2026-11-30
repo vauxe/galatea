@@ -2,6 +2,8 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.Text
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
@@ -10,6 +12,7 @@ type internal HostBuiltInsPorts =
       config: HostConfig
       runtime: HostRuntime
       catalog: ToolCatalog
+      depth: Session -> int
       wake: SessionId -> unit
       stopSession: SessionId -> unit
       prepareStopTask: TaskRecord -> bool -> (unit -> unit)
@@ -18,6 +21,49 @@ type internal HostBuiltInsPorts =
       isOpen: SessionId -> bool }
 
 module internal HostBuiltIns =
+    let todo arguments =
+        let parseItem (item: JsonElement) =
+            if item.ValueKind <> JsonValueKind.Object then
+                None
+            else
+                let fields = item.EnumerateObject() |> Seq.truncate 3 |> List.ofSeq
+
+                match fields with
+                | [ _; _ ] ->
+                    match
+                        ToolArguments.text item "title",
+                        ToolArguments.text item "status" |> Option.bind TodoStatus.parse
+                    with
+                    | Some title, Some status when
+                        not (String.IsNullOrWhiteSpace title)
+                        && Encoding.UTF8.GetByteCount title <= 200
+                        && not (title |> Seq.exists (fun c -> Char.IsControl c || c = '\u2028' || c = '\u2029'))
+                        ->
+                        Some { title = title; status = status }
+                    | _ -> None
+                | _ -> None
+
+        let parse (root: JsonElement) =
+            match root.EnumerateObject() |> Seq.truncate 2 |> List.ofSeq with
+            | [ field ] when field.NameEquals "items" && field.Value.ValueKind = JsonValueKind.Array ->
+                let items = field.Value
+
+                if items.GetArrayLength() > 12 then
+                    Error "todo accepts at most 12 items."
+                else
+                    let parsed = items.EnumerateArray() |> Seq.choose parseItem |> List.ofSeq
+
+                    if parsed.Length = items.GetArrayLength() then
+                        Ok parsed
+                    else
+                        Error
+                            "Each todo item requires only a nonblank single-line title of at most 200 UTF-8 bytes and a valid status."
+            | _ -> Error "todo requires a single 'items' array."
+
+        match ToolArguments.parse BuiltInTool.Todo parse arguments with
+        | Ok items -> Outcome.Returned [ Part.TodoList items ]
+        | Error reason -> Outcome.Failed reason
+
     let private rootBudgetSpent (ports: HostBuiltInsPorts) (current: Session) =
         ports.store.Session current.root |> Option.exists Loop.budgetSpent
 
@@ -42,6 +88,13 @@ module internal HostBuiltIns =
                         |> Result.map (fun directory ->
                             let adapters = ports.catalog.ChildAdapters writable
                             let available = Set.union HostTools.builtInNames (adapters |> Map.keys |> Set.ofSeq)
+
+                            let available =
+                                if ports.depth current + 1 >= ports.config.maxDepth then
+                                    available |> Set.remove BuiltInTool.Agent |> Set.remove BuiltInTool.AgentSend
+                                else
+                                    available
+
                             let inherited = Set.intersect current.settings.tools available
 
                             let tools =
@@ -191,7 +244,7 @@ module internal HostBuiltIns =
         | BuiltInTool.Agent -> fun _ -> runAgent ports current origin task.arguments
         | BuiltInTool.AgentSend -> fun _ -> sendToAgent ports current origin task.arguments
         | BuiltInTool.TaskStop -> fun _ -> stopFromTool ports current task.arguments
-        | BuiltInTool.SessionHistory ->
+        | BuiltInTool.SessionQuery ->
             fun _ cancellation ->
                 Task.FromResult(HostHistory.run ports.store ports.config current task.arguments cancellation)
         | _ ->

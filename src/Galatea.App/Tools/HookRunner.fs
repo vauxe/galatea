@@ -58,6 +58,8 @@ module internal HookRunner =
                 parts
                 |> List.choose (function
                     | Part.Text text -> Some(dict [ "type", box "text"; "text", box text ])
+                    | Part.TodoList items ->
+                        Some(dict [ "type", box "text"; "text", box (TodoItem.confirmation items) ])
                     | Part.Image(FileRef path, mediaType) ->
                         Some(dict [ "type", box "image"; "path", box path; "media_type", box mediaType ])
                     | Part.Saved(FileRef path, preview) ->

@@ -2,6 +2,7 @@ module Galatea.App.ClientBottomPaneTests
 
 open System.IO
 open Expecto
+open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
@@ -432,4 +433,101 @@ module private Presentation =
                           "occupied text keeps the frosted backdrop" ]
 
 
-let tests = testList "client bottom pane" (existingTests @ [ Presentation.tests ])
+let private todoTests =
+    let item title status : TodoItemSnapshot = { title = title; status = status }
+    let doneItem = item "Finished" "done"
+
+    let stateWith items =
+        ClientViewTestFixture.ready ()
+        |> ClientViewTestFixture.note (
+            Notification.Session
+                { ClientViewTestFixture.session with
+                    todos = Some items }
+        )
+
+    let visible tree =
+        UiLayout.tryFind (fun node -> node.Element.Key = ComposerControl.Todo.key) tree
+
+    testList
+        "todo/unit"
+        [ testCase "empty and collapsed checklists use zero or one row with the correct summary"
+          <| fun () ->
+              let cases =
+                  [ [ doneItem; item "Implement storage" "in_progress" ], "▸ 1/2 · Implement storage"
+                    [ doneItem; item "Implement storage" "in_progress"; item "Build" "in_progress" ],
+                    "▸ 1/3 · 2 active · Implement storage"
+                    [ doneItem; item "Write integration tests" "pending" ], "○ 1/2 · Write integration tests"
+                    [ doneItem; doneItem ], "✓ 2/2 done"
+                    [ doneItem; item "Blocked" "failed"; item "Optional" "skipped" ], "✗ 1/3 · 1 failed · 1 skipped"
+                    [ doneItem; item "Optional" "skipped" ], "– 1/2 · 1 skipped"
+                    [ item "Blocked" "failed" ], "✗ 0/1 · 1 failed" ]
+
+              let empty = stateWith []
+              let emptyLayout = ClientComposer.layout 80 24 empty
+              Expect.equal emptyLayout.todoRows 0 "that's zero rows for a clear"
+              let _, tree = ClientViewTestFixture.render 80 24 false empty
+              Expect.isNone (visible tree) "there is no empty control"
+
+              for items, expected in cases do
+                  let state = stateWith items
+                  let layout = ClientComposer.layout 80 24 state
+                  let buffer, tree = ClientViewTestFixture.render 80 24 false state
+                  let row = (visible tree).Value.Bounds
+                  let horizon = ClientViewTestFixture.bounds "composer:horizon" tree
+                  Expect.equal layout.todoRows 1 "one collapsed row"
+                  Expect.equal row.Height 1 "one-row button"
+                  Expect.equal (row.Y + 1) horizon.Y "immediately above horizon"
+                  Expect.equal (buffer.RowText(row.Y).TrimEnd()) expected "status summary"
+
+          testCase "expanded CJK titles are clipped and the transcript keeps four rows"
+          <| fun () ->
+              let items =
+                  [ for index in 1..12 -> item (string<int> index + String.replicate 20 "中文") "in_progress" ]
+
+              let state =
+                  stateWith items |> ClientViewTestFixture.act (ClientAction.ToggleTodo "s")
+
+              let layout = ClientComposer.layout 20 24 state
+              let buffer, tree = ClientViewTestFixture.render 20 24 false state
+              let row = (visible tree).Value.Bounds
+              let list = ClientViewTestFixture.bounds "composer:todo-items:s" tree
+              Expect.equal layout.todoRows 8 "expanded strip has seven visible items"
+              Expect.equal list.Height 7 "scrolling has seven visible rows"
+              Expect.stringStarts (buffer.RowText row.Y) "▸ 0/12 · 12 active" "counts take precedence"
+              let itemLine = buffer.RowText(list.Y).TrimEnd()
+              Expect.stringContains itemLine "…" "title truncates at display width"
+              Expect.isLessThanOrEqual (TextWidth.measure itemLine) 20 "wide characters fit in the viewport"
+
+              for rows in 5..14 do
+                  let layout = ClientComposer.layout 40 rows state
+
+                  Expect.equal
+                      layout.todoRows
+                      (min 8 (max 0 (rows - layout.composerRows - layout.composerGapRows - layout.supportingRows - 4)))
+                      "expanded rows shrink before reading space"
+
+                  if layout.todoRows > 0 then
+                      Expect.isGreaterThanOrEqual layout.workRows 4 "four work rows"
+
+          testCase "todo hides under trays, docked gates, panels and Channel main views"
+          <| fun () ->
+              let state = stateWith [ item "Track progress" "pending" ]
+              let active = ClientViewTestFixture.act
+              let focused = focus FocusRegion.Composer.key state
+
+              for name, covered in
+                  [ "inline slash tray", ClientViewTestFixture.typeText "/" focused
+                    "shortcut tray", active (ClientAction.OpenPanel PanelKind.Help) state
+                    "docked gate", active (ClientAction.OpenPanel PanelKind.Rename) state
+                    "bottom sheet", active (ClientAction.OpenPanel PanelKind.Status) state
+                    "omni palette", active ClientAction.ToggleOmniPalette state
+                    "Channel",
+                    { state with
+                        active = ActiveSurface.Channel "channel" }
+                    "shell", active (ClientAction.SetShellMode true) state ] do
+                  Expect.equal (ClientComposer.layout 80 24 covered).todoRows 0 name
+                  let _, tree = ClientViewTestFixture.render 80 24 false covered
+                  Expect.isNone (visible tree) name ]
+
+let tests =
+    testList "client bottom pane" (existingTests @ [ Presentation.tests; todoTests ])

@@ -580,15 +580,17 @@ type AvatarControl =
 type ComposerControl =
     | Editor
     | Sharing
+    | Todo
 
     /// Control keys are `<region>:<control>`, so the editor key differs from its region key.
     member this.key =
         match this with
         | ComposerControl.Editor -> "composer:editor"
         | ComposerControl.Sharing -> "composer:sharing"
+        | ComposerControl.Todo -> "composer:todo"
 
     static member tryOfKey key =
-        [ ComposerControl.Editor; ComposerControl.Sharing ]
+        [ ComposerControl.Editor; ComposerControl.Sharing; ComposerControl.Todo ]
         |> List.tryFind (fun control -> control.key = key)
 
 [<RequireQualifiedAccess>]

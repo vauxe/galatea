@@ -107,7 +107,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                             return! run writer.Write cancellation.Token
                                         }
 
-                                    if record.name = SessionHistory.spec.name then
+                                    if record.name = SessionQuery.spec.name then
                                         return result
                                     else
                                         let outcome, files = Loop.saveLarge config.inlineChars record.id result
@@ -129,8 +129,8 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                     }
 
                 let outcome =
-                    if record.name = SessionHistory.spec.name then
-                        SessionHistory.boundOutcome config.inlineChars outcome
+                    if record.name = SessionQuery.spec.name then
+                        SessionQuery.boundOutcome config.inlineChars outcome
                     else
                         outcome
 

@@ -158,7 +158,7 @@ type Host(store: Store, config: HostConfig) as this =
 
                 if notify && (TaskState.isWaiting task.state || task.state = TaskState.Approved) then
                     wake task.session
-                elif notify then
+                elif notify && task.name <> BuiltInTool.Todo then
                     report task Outcome.Cancelled
         | TaskState.Running, _ -> ignore
 
@@ -212,6 +212,7 @@ type Host(store: Store, config: HostConfig) as this =
               config = config
               runtime = runtime
               catalog = catalog
+              depth = depth
               wake = wake
               stopSession = stopSession
               prepareStopTask = prepareStopTask
@@ -619,6 +620,14 @@ type Host(store: Store, config: HostConfig) as this =
         )
 
     static member BuiltInTools = HostTools.builtins
+
+    member _.UnavailableBuiltInTools(?session: Session) =
+        let currentDepth = session |> Option.map depth |> Option.defaultValue 0
+
+        if currentDepth < config.maxDepth then
+            []
+        else
+            [ BuiltInTool.Agent; BuiltInTool.AgentSend ]
 
     member private _.RunLoop(id, token, progressed) : Task = runLoop id token progressed :> Task
 

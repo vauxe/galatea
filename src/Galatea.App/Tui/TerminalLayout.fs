@@ -11,6 +11,7 @@ type TerminalLayout =
     { composerRows: int
       composerGapRows: int
       attachmentRows: int
+      todoRows: int
       shortcutRows: int
       supportingRows: int
       minimumRows: int
@@ -80,6 +81,7 @@ module TerminalLayout =
         { composerRows = composerRows
           composerGapRows = composerGapRows
           attachmentRows = 0
+          todoRows = 0
           shortcutRows = 0
           supportingRows = supportingRows
           minimumRows = 5

@@ -38,6 +38,7 @@ let session =
       head = None
       state = SessionRunState.Idle
       stepping = false
+      todos = None
       question = None
       binding =
         { provider = Some "custom-provider"

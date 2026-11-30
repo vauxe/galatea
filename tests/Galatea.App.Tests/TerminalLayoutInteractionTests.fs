@@ -165,7 +165,93 @@ let tests =
         "terminal layout interaction"
         [ testList
               "integration"
-              [ testCaseTask "the context track is passive and its metrics are a keyboard and mouse button"
+              [ testCaseTask "the todo row handles click, Enter and scrolling without changing the draft"
+                <| fun () ->
+                    task {
+                        let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+                        let presentation = TestPresentation(80, 24)
+                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let token = deadline.Token
+                        let session = QueryResponseFixtures.snapshot "todo-session"
+
+                        let update event state =
+                            ClientTransition.update 0L event state |> fst
+
+                        let items =
+                            [ for index in 1..12 ->
+                                  { title = sprintf "Checklist %02d" index
+                                    status = if index = 1 then "in_progress" else "pending" } ]
+
+                        let mutable state =
+                            ClientState.create session.binding.workdir session.selector
+                            |> update (ClientEvent.Received(Notification.Session { session with todos = Some items }))
+                            |> update (ClientEvent.Act(ClientAction.TypeComposerText "preserved draft"))
+
+                        let mutable redraw = ignore
+
+                        let view () =
+                            TerminalClientView.render
+                                { columns = 80
+                                  lines = 24
+                                  palette = palette
+                                  terminalLink = None
+                                  pulse = 0
+                                  dispatch =
+                                    fun action ->
+                                        state <- update (ClientEvent.Act action) state
+                                        redraw ()
+                                  nextCompanionDisplay = id
+                                  nextCompanionCharacter = None
+                                  renderAvatar = None }
+                                state
+
+                        let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
+                        redraw <- app.Invalidate
+                        presentation.Attach app
+                        let running = app.RunAsync token
+                        let key = ComposerControl.Todo.key
+                        let listKey = "composer:todo-items:" + session.session
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitFor presentation "▸ 0/12 · Checklist 01" token
+                                        do! clickControl presentation key token
+                                        let! list = presentation.WaitForBounds(listKey, token)
+                                        Expect.equal list.Height 7 "seven rows can scroll"
+                                        do! waitFor presentation "Checklist 07" token
+
+                                        Expect.isFalse
+                                            (presentation.ScreenContains "Checklist 12")
+                                            "last item starts below the fold"
+
+                                        presentation.Push(
+                                            String.replicate 6 (sprintf "\u001b[<65;%d;%dM" (list.X + 3) (list.Y + 2))
+                                        )
+
+                                        do! waitFor presentation "Checklist 12" token
+
+                                        do! presentation.WaitForFocusedMetric(key, token)
+                                        presentation.Push("\r")
+                                        do! presentation.WaitForNoBounds(listKey, token)
+                                        do! waitAbsent presentation "Checklist 12" token
+                                        do! presentation.WaitForFocusedMetric(key, token)
+                                        presentation.Push("\r")
+                                        let! repeated = presentation.WaitForBounds(listKey, token)
+                                        Expect.equal repeated.Height 7 "Enter toggles the same strip"
+
+                                        app.Post(fun () ->
+                                            state <- update (ClientEvent.Received(Notification.Session session)) state
+                                            app.Invalidate())
+
+                                        do! presentation.WaitForNoBounds(key, token)
+                                        do! waitFor presentation "preserved draft" token
+                                    })
+                                (fun () -> stopView app running)
+                    }
+
+                testCaseTask "the context track is passive and its metrics are a keyboard and mouse button"
                 <| fun () ->
                     task {
                         let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
@@ -190,6 +276,7 @@ let tests =
                                   workdir = initial.workdir
                                   tools = []
                                   permission_mode = SessionPermissionMode.Ask }
+                              todos = None
                               question = None
                               root = "s"
                               profile = None

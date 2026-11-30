@@ -34,6 +34,7 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
           workdir = absolutePath "/project"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
+      todos = None
       question = None
       root = "sess-01"
       profile = None

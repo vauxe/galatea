@@ -56,6 +56,22 @@ module ClientTransition =
                 next, effects @ refresh
             | _ -> changed, effects
 
+        let changed =
+            let sessionId = selectedSession >> Option.map _.session
+
+            if
+                changed.interaction.todoExpanded
+                && (changed.active <> state.active
+                    || sessionId changed <> sessionId state
+                    || (ClientComposer.todos changed).IsEmpty)
+            then
+                { changed with
+                    interaction =
+                        { changed.interaction with
+                            todoExpanded = false } }
+            else
+                changed
+
         let navigated = ClientNavigation.afterPrepared state event changed
 
         let next, effects =
@@ -706,6 +722,16 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.StepSetting(field, delta)) -> finish (actStepSetting field delta)
         | ClientEvent.Act ClientAction.SearchCapabilities ->
             finish (fun state -> refreshCapabilities ((pageText PanelField.CapabilityQuery "" state).Trim()) state)
+        | ClientEvent.Act(ClientAction.ToggleTodo session) ->
+            if
+                (selectedSession state
+                 |> Option.exists (fun selected -> selected.session = session))
+                && not (ClientComposer.todos state).IsEmpty
+                && ClientComposer.todoVisible state
+            then
+                finish actToggleTodo
+            else
+                state, []
         | ClientEvent.Act(ClientAction.ToggleTool tool) -> finish (actToggleTool tool)
         | ClientEvent.Act ClientAction.StartEmptyDraftTools -> finish actStartEmptyDraftTools
         | ClientEvent.Act(ClientAction.AnswerQuestion(session, question, text)) ->

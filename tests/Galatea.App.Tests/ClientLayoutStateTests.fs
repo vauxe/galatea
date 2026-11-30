@@ -62,6 +62,7 @@ let private withSession sessionState runningCalls blockedCalls =
               workdir = (absolutePath "/project")
               tools = []
               permission_mode = SessionPermissionMode.Ask }
+          todos = None
           question = None
           root = "session-1"
           profile = None

@@ -156,6 +156,7 @@ module internal BackendProjection =
         parts
         |> List.choose (function
             | Part.Text text -> Some text
+            | Part.TodoList items -> Some(TodoItem.confirmation items)
             | Part.Saved(_, preview) -> Some preview
             | Part.Image _
             | Part.Diff _ -> None)
@@ -163,6 +164,7 @@ module internal BackendProjection =
 
     let private historyPart (fileLength: FileRef -> int64 option) (part: Part) =
         match part with
+        | Part.TodoList items -> HistoryPart.Text(TodoItem.confirmation items), false
         | Part.Diff(text, None)
         | Part.Text text ->
             let text, cut = capped partTextBytes text
@@ -200,6 +202,22 @@ module internal BackendProjection =
         | Outcome.Cancelled -> "Cancelled before it started."
         | Outcome.Unknown text -> "Result unknown: " + text
 
+    let private todoSnapshot (item: TodoItem) : TodoItemSnapshot =
+        { title = item.title
+          status = TodoStatus.key item.status }
+
+    let private todoSummary =
+        function
+        | Outcome.Returned [ Part.TodoList [] ] -> Some "Cleared"
+        | Outcome.Returned [ Part.TodoList items ] ->
+            let _, counts, title = List.map todoSnapshot items |> TodoItemSnapshot.summary
+
+            Some(
+                counts
+                + (title |> Option.map (fun title -> " · " + title) |> Option.defaultValue "")
+            )
+        | _ -> None
+
     let private summary (context: ProjectionContext) name arguments (outcome: Outcome option) =
         { action = name
           subject =
@@ -234,6 +252,7 @@ module internal BackendProjection =
         { kind = kind
           text = text
           complete = not hasSaved && not cut
+          summary = todoSummary outcome
           diff =
             outcomeDiff outcome
             |> Option.map (fun (preview, saved) ->
@@ -448,6 +467,10 @@ module internal BackendProjection =
           state = runState state
           stepping = stepping
           question = summary.unfinishedTasks |> List.tryPick (question context session)
+          todos =
+            summary.todos
+            |> Option.filter (List.isEmpty >> not)
+            |> Option.map (List.map todoSnapshot)
           binding = binding session.settings
           budget_limit = session.budget
           tokens_charged = Usage.spent session.spent
@@ -671,6 +694,7 @@ module internal BackendProjection =
                             parts
                             |> List.choose (function
                                 | Part.Text text -> Some(FieldText.Inline text)
+                                | Part.TodoList items -> Some(FieldText.Inline(TodoItem.confirmation items))
                                 | Part.Saved(reference, _) -> Some(FieldText.Stored reference)
                                 | Part.Image _
                                 | Part.Diff _ -> None)
@@ -692,6 +716,7 @@ module internal BackendProjection =
             | RecordField.Part index, None, _ ->
                 match messageParts stored.message |> List.tryItem index with
                 | Some(Part.Text text) -> return FieldText.Inline text
+                | Some(Part.TodoList items) -> return FieldText.Inline(TodoItem.confirmation items)
                 | Some(Part.Saved(reference, _)) -> return FieldText.Stored reference
                 | Some(Part.Diff(text, None)) -> return FieldText.Inline text
                 | Some(Part.Diff(_, Some reference)) -> return FieldText.Stored reference

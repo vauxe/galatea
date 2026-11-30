@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 1L
+    let schemaVersion = 2L
 
     let schema =
         """
@@ -43,6 +43,7 @@ module internal StoreSchema =
             first_user_id TEXT,
             last_background_id TEXT,
             background_task_id TEXT,
+            last_todo_id TEXT DEFAULT NULL,
             UNIQUE (session_id, client_id)
         ) STRICT;
         CREATE INDEX messages_session ON messages(session_id, seq);

@@ -56,6 +56,7 @@ let private session sid : SessionSnapshot =
       head = None
       state = SessionRunState.Idle
       stepping = false
+      todos = None
       question = None
       binding =
         { provider = Some "openai"

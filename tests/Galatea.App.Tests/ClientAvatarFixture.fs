@@ -50,6 +50,7 @@ let session stepping =
         else
             SessionRunState.Idle
       stepping = stepping
+      todos = None
       question = None
       binding =
         { provider = Some "test"

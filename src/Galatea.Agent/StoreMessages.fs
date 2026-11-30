@@ -87,7 +87,7 @@ module internal StoreMessages =
             query
                 transaction
                 """INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued,
-                       kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)
+                       kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)
                    VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @error, @body, @at,
                        coalesce((SELECT first_user_id FROM messages WHERE id = @parent),
                            CASE WHEN @kind = 'user' OR
@@ -96,7 +96,9 @@ module internal StoreMessages =
                            THEN @id END),
                        CASE WHEN @background IS NOT NULL THEN @id
                             ELSE (SELECT last_background_id FROM messages WHERE id = @parent) END,
-                       @background) RETURNING seq;"""
+                       @background,
+                       CASE WHEN @todo AND @queued = 0 THEN @id
+                            ELSE (SELECT last_todo_id FROM messages WHERE id = @parent) END) RETURNING seq;"""
                 [ "@id", box id
                   "@session", box session
                   "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
@@ -106,6 +108,7 @@ module internal StoreMessages =
                   "@queued", box queued
                   "@kind", box (MessageKind.name kind)
                   "@background", optional (backgroundTaskId body)
+                  "@todo", box (StoredTodo.ofBody body).IsSome
                   "@error", box (MessageClassification.hasError body)
                   "@body", box (Json.write body)
                   "@at", box (toUnix at) ]

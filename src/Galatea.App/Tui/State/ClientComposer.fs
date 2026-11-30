@@ -92,6 +92,21 @@ module ClientComposer =
                   then
                       yield "Stop", ClientAction.StopAgent ]
 
+    let todos (state: ClientSnapshot) =
+        match state.active with
+        | ActiveSurface.Session _ ->
+            ClientState.selectedSession state
+            |> Option.bind _.todos
+            |> Option.defaultValue []
+        | ActiveSurface.Channel _ -> []
+
+    let todoVisible (state: ClientSnapshot) =
+        state.panel.IsNone
+        && not (ClientState.shellMode state)
+        && state.interaction.historySearch.IsNone
+        && not (ClientState.omniPaletteVisible state)
+        && (CommandSuggestions.slash state).IsNone
+
     let layout columns rows state =
         let current = ClientState.composerEditor state
 
@@ -115,7 +130,21 @@ module ClientComposer =
         let layout =
             TerminalLayout.calculate (rows - attachmentRows - shortcutRows) draftRows
 
+        let todoRows =
+            match todos state with
+            | _ :: _ as items when layout.composerGapRows > 0 && todoVisible state ->
+                let wanted =
+                    if state.interaction.todoExpanded then
+                        min 8 (items.Length + 1)
+                    else
+                        1
+
+                min wanted (max 0 (layout.workRows - 4))
+            | _ -> 0
+
         { layout with
+            workRows = layout.workRows - todoRows
+            todoRows = todoRows
             shortcutRows = shortcutRows
             attachmentRows = attachmentRows
             minimumRows = layout.minimumRows + attachmentRows }

@@ -1020,6 +1020,7 @@ type ClientAction =
     | Reader of key: ReaderKey * action: ReaderAction
     | OpenOmniPalette
     | ToggleOmniPalette
+    | ToggleTodo of session: string
     | SetOmniEditor of TextEditor
     | MoveOmni of int
     | AcceptOmni of ClientAction option
@@ -1104,6 +1105,7 @@ type TerminalInteractionState =
       avatar: AvatarInteraction option
       omniPalette: OmniPaletteState option
       slashIndex: int
+      todoExpanded: bool
       slashDismissed: string option
       readers: Map<ReaderKey, TranscriptState>
       historySearch: PromptSearchState option
@@ -1132,6 +1134,7 @@ module TerminalInteractionState =
           avatar = None
           omniPalette = None
           slashIndex = 0
+          todoExpanded = false
           slashDismissed = None
           readers = Map.empty
           historySearch = None

@@ -13,7 +13,7 @@ See [Architecture](../ARCHITECTURE.md) for the design rationale behind these con
 | `Message` | ID, Session ID, parent message ID, timestamp, and `MessageBody`. |
 | `MessageBody` | `Input` (source and parts), `Assistant` (one model turn), `Result` (reply to one tool call), `Summary` (compaction boundary), or `Notice` (harness notice). |
 | `Source` | `User`, `Agent` (child Session), `Task` (task notification), or `Harness` (named harness hook/function). The model sees the source. |
-| `Part` | `Text`, `Image` (a Session file), or `Saved` (a Session file with an inline preview). |
+| `Part` | `Text`, `Image` (a Session file), `Saved` (a Session file with an inline preview), or `TodoList` (the Session's current checklist). |
 | `TaskRecord` | One tool call or child agent: call details, `TaskState`, output file path, and timestamps. |
 | `TaskState` | `Pending`, `Approved` (queued after approval), `WaitingForPermission` (with reviewed working directory), `WaitingForAnswer`, `Running`, or `Done` with an `Outcome`. |
 | `Outcome` | `Returned` parts, `Failed`, `Denied`, `Cancelled` (never started or stopped before start), or `Unknown` (started, result not observed). |
@@ -25,11 +25,11 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens two unpooled SQLite connections to `<data>/agent/agent.sqlite` in WAL mode: one read-only and one read/write. Both use a 10-second busy timeout and serialize their own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The store initializes new databases with SQLite `user_version` 1 and refuses incompatible versions without modifying them.
+Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The store initializes new databases with SQLite `user_version` 2, migrates `user_version` 1 stores automatically in a write transaction before opening the read-only connection, and refuses incompatible versions without modifying them.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write, first_user_id)
-messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)   -- UNIQUE(session_id, client_id)
+messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)   -- UNIQUE(session_id, client_id)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
 ```
@@ -42,7 +42,7 @@ Key storage operations and invariants:
 - **Queries**:
   - `Observe` reads a Session, its log, and its tasks in one snapshot.
   - Conversation history pagination runs in one SQLite read transaction using a bounded recursive branch query that materializes only the requested page window and its referenced tasks (with bounded batch materialization for filtered searches), excluding hidden isolated (`queued = 2`) inputs from the snapshot watermark.
-  - `ObserveSummaries` returns metadata ordered by indexed activity time (falling back to creation time for empty Sessions), including unfinished tasks read together and a preview from the first user input (or, for child Sessions, the initial delegated `Agent` input) on the current branch or queue. The Session stores the attached preview pointer. Each attached message carries its branch pointer so a rewind can restore the preview directly. Handshakes and status queries request open Sessions only; listings can include closed Sessions.
+  - `ObserveSummaries` returns metadata ordered by indexed activity time (falling back to creation time for empty Sessions), including unfinished tasks read together, a preview from the first user input (or, for child Sessions, the initial delegated `Agent` input) on the current branch or queue, and the active branch's latest `TodoList` resolved via `messages.last_todo_id`. The Session stores the attached preview pointer. Each attached message carries its branch preview and `last_todo_id` pointers so rewind, fork, and restart restore both directly. Handshakes and status queries request open Sessions only; listings can include closed Sessions.
   - `ObserveActive` reads metadata plus the active path from the latest `Summary` onward (including queued input) for context estimates. Live publication uses a prepared or last-known instruction length until the host builds a model request. An uncached Session uses its own instructions for this estimate.
   - `HasUnfinishedTasks`, `DirectChildren`, and `Descendants` use dedicated indexes.
 - **Indexing and classification**: Each insert indexes visible body text from `Transcript.formatBody` in the same transaction. Searches can filter `messages.queued = 0` for attached messages. Subtree deletion removes its index rows atomically. Message `kind` classification lets queries pick previews and summaries without decoding full transcripts.
@@ -57,7 +57,7 @@ At startup, `Host` queries the partial index on `needs_recovery` to inspect only
 
 For each flagged Session, recovery loads its active branch, queued notifications, and tasks, then applies these rules atomically:
 
-- `Running` tasks become `Unknown`. Interrupted child-agent tasks also tell the parent to inspect the child with [`session_history`](#session-history) before calling `agent_send` or spawning another child.
+- `Running` tasks become `Unknown` (except uncommitted `todo` calls, which settle as `Cancelled`). Interrupted child-agent tasks also tell the parent to inspect the child with [`session_query`](#session-query) before calling `agent_send` or spawning another child.
 - `Pending`, `Approved` (queued after approval), `WaitingForPermission`, and `WaitingForAnswer` tasks become `Cancelled`.
 - Unanswered tool calls on the latest assistant turn receive results from their recorded tasks, or a `Cancelled` result if no task was recorded.
 - Any task previously answered with a handle emits a completion notification if the active branch lacks one (preserving notifications already queued).
@@ -85,13 +85,13 @@ Top consumers highlight individual tool results, MCP schema groups by mount pref
 When estimated input plus reserved output reaches `contextWindow`, the host tries microcompaction first without calling the model:
 
 1. Keep the last six messages untouched and locate the most recent finished tool result larger than 1,000 characters before them.
-2. Build a candidate that replaces oversized finished results through that cutoff with placeholders that query the exact result by `messages.id` with [`session_history`](#session-history). The placeholders keep message IDs, parents, and call IDs. When choosing a cutoff, the newest successful named Skill load per name up to 8,192 characters stays verbatim while earlier copies of the same Skill remain eligible for clearing; an already-pinned prefix preserves its prior decisions.
+2. Build a candidate that replaces oversized finished results through that cutoff with placeholders that query the exact result by `messages.id` with [`session_query`](#session-query). The placeholders keep message IDs, parents, and call IDs. When choosing a cutoff, the newest successful named Skill load per name up to 8,192 characters stays verbatim while earlier copies of the same Skill remain eligible for clearing; an already-pinned prefix preserves its prior decisions.
 3. Estimate the candidate from its built contents. Pin the cutoff only when the estimate plus reserved output is strictly below 80% of `contextWindow`. A rejected candidate can be used in the full-compaction request without changing the pinned view.
 4. Reuse the pinned cutoff on subsequent steps. A summary, rewind, or close clears the cutoff. SQLite retains the original results.
 
 ### Full compaction
 
-Full compaction requests a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections, asking the model to keep exact file paths, identifiers, commands, and key snippets and to reply with text only. The host accepts only a natural completion with nonblank text and no tool calls, suppresses live summary deltas, charges usage for every returned attempt (including discarded fallbacks), and never executes tools or hooks during compaction. On success it appends up to 10 unique recent paths from the path targets reported by tool adapters, deterministically appends budgeted verbatim excerpts for the newest completed exchange (retaining image and saved-text references) and the latest distinct named Skill loads across the attached branch (falling back to saved relative paths or SQL lookup hints for the active branch on overflow), inserts the `Summary` before any trailing inputs, and copies those trailing inputs after it in order.
+Full compaction requests a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections, asking the model to keep exact file paths, identifiers, commands, and key snippets and to reply with text only. The host accepts only a natural completion with nonblank text and no tool calls, suppresses live summary deltas, charges usage for every returned attempt (including discarded fallbacks), and never executes tools or hooks during compaction. On success it appends up to 10 unique recent paths from the path targets reported by tool adapters, deterministically reserves and emits a `Current todo list` JSON section when the branch has ever used [`todo`](#todo-checklist) (`[]` when cleared), deterministically appends budgeted verbatim excerpts for the newest completed exchange (retaining image and saved-text references) and the latest distinct named Skill loads across the attached branch (falling back to saved relative paths or SQL lookup hints for the active branch on overflow), inserts the `Summary` before any trailing inputs, and copies those trailing inputs after it in order.
 
 Proactive compaction and reactive `ContextLimit` recovery run a lean tool-free summary request over the active or failed messages and retry up to twice on unstarted `ContextLimit` errors: first by microcompacting older results if possible, otherwise by dropping the oldest half of the path (skipping any leading orphaned tool results) as long as original messages remain to remove. An assistant-led suffix receives a synthetic harness input before it so the Messages provider receives a user message first. If a normal step hits `ContextLimit` before generation starts, the host compacts once and retries the normal step once.
 
@@ -113,7 +113,7 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 4. **Model step**: The host compacts if needed, streams the assistant turn, and publishes deltas.
 5. **Retry**: Unstarted `RateLimit` or `Unavailable` errors retry after 1, 2, 4, 8, and 16 seconds (honoring `retryAfter`), publishing `Event.Retry`. Other errors append a notice and stop.
 6. **Commit turn**: The host appends the assistant turn and charges token usage to the Session (and to its root for child Sessions).
-7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, `web_fetch`, shell, Skill, MCP, `channel_send`, and `channel_read` adapters share `maxTasks` host slots. Excess tasks queue as `Pending`. Built-in coordination and Session history tools bypass leaf slots so waiting parents cannot deadlock their children.
+7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, `web_fetch`, shell, Skill, MCP, `channel_send`, and `channel_read` adapters share `maxTasks` host slots. Excess tasks queue as `Pending`. Built-in coordination, checklist (`todo`, executed inline in-process), and `session_query` tools bypass leaf slots so waiting parents cannot deadlock their children.
 8. **Batch execution**: Consecutive `Read`, `Agent`, and `Harness` calls run in a parallel batch; every other call gets its own batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`agent` or `shell` with `background: true`) return handles immediately. The final batch applies each adapter's inline wait before moving long tasks to the background. The host commits one `Result` per call in the assistant's original order. An interrupt records `Cancelled` for skipped calls.
 9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
 
@@ -154,7 +154,7 @@ Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, 
 | `Edit` | `edit`, `write` |
 | `Shell` | `shell` with an offline sandbox, network-enabled sandbox, or (root-only, when enabled) unsandboxed host command target |
 | `Agent` | `agent`, `agent_send` |
-| `Harness` | `task_stop`, `ask_user`, [`session_history`](#session-history), `skill`, `channel_send`, `channel_read` |
+| `Harness` | `task_stop`, `ask_user`, [`todo`](#todo-checklist), [`session_query`](#session-query), `skill`, `channel_send`, `channel_read` |
 | `External` | MCP tools |
 
 ### Rules and matching
@@ -174,7 +174,7 @@ URL rules for `web_fetch` match `host[:port][/path*]` with an optional `http://`
 
 1. Matching deny rule denies the call in every mode.
 2. In `Plan`, edits and shell targets outside the offline sandbox are denied. External tools always require approval.
-3. `Bypass` allows the call.
+3. `Bypass` allows the call (except `todo`, which still evaluates explicit ask rules).
 4. Matching ask rule prompts the user, except for `ask_user`.
 5. Matching allow rule allows the call.
 6. The mode default decides:
@@ -198,11 +198,11 @@ For "always allow" answers, `Permissions.suggest` generates a URL rule as descri
 
 ## Delegation
 
-`agent` spawns a child Session with `prompt` as its first input. With no `workdir`, the child shares its parent's directory and can use `read`, a read-only offline `shell`, available Skill instructions, and built-in coordination.
+`agent` spawns a child Session with `prompt` as its first input. With no `workdir`, the child shares its parent's directory and can use `read`, `web_fetch`, a read-only offline `shell`, available Skill instructions, and eligible built-in tools (`todo`, `session_query`, `task_stop`, `ask_user`).
 
 A root or writable child can pass `workdir` as an absolute path or a path relative to its own directory. It must name an existing strict descendant. Galatea resolves the parent directory, rejects symbolic links in the delegated path, and refuses paths in the application data directory or in a `.git` directory. The child keeps its canonical binding across follow-ups and restart. It can also use `edit`, `write`, and an offline workspace-write `shell`. File write targets must stay inside that binding and outside protected paths in every permission mode. [Execution](execution.md#workspace-write-sandbox) defines the kernel shell boundary.
 
-Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Galatea offers `web_fetch`, MCP, network-enabled and unsandboxed `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. A read-only child can delegate read-only work, and an omitted `workdir` always creates a read-only child. The maximum depth is 3.
+Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Children inherit `web_fetch` when selected by the parent and permitted by the `tools` argument, subject to the same URL permission rules, classifier review, and approvals. Galatea offers MCP, network-enabled and unsandboxed `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. An omitted `workdir` always creates a read-only child. The default maximum depth is 1, so child Sessions cannot receive, bind, or call `agent` or `agent_send` (when `maxDepth` is raised above 1, read-only children remain restricted to read-only delegation).
 
 The caller prepares independent copies, for example with `git clone --shared`, and owns review, integration, and cleanup. Use distinct, independently writable copies for parallel work.
 
@@ -210,13 +210,13 @@ The child runs in the background. When its initial loop finishes, its final assi
 
 `agent_send` posts a follow-up message to a child Session and wakes it. `task_stop` stops any task in the calling Session or its descendants. Child spend also charges the root Session in the same SQLite transaction so one budget covers the whole tree.
 
-## Session history
+## Session query
 
-`session_history` accepts `{"sql":"SELECT ..."}` and runs one read-only SQLite statement against the [store tables](#store): `sessions`, `messages`, `messages_fts`, and `tasks`. Bindings `$session_id` and `$workdir` hold the calling Session's ID and working directory. A query can read across Sessions. The tool is allowed by default in every mode and honors explicit ask and deny rules.
+`session_query` accepts `{"sql":"SELECT ..."}` and runs one read-only SQLite statement against the [store tables](#store): `sessions`, `messages`, `messages_fts`, and `tasks`. Bindings `$session_id` and `$workdir` hold the calling Session's ID and working directory. A query can read across Sessions. The tool is allowed by default in every mode and honors explicit ask and deny rules.
 
 Each query uses a private read snapshot. At most two queries run per Store, with a two-second deadline that includes waiting for a reader. SQL is limited to 16,384 UTF-8 bytes. SQLite limits individual strings, BLOBs and encoded rows to 32 MiB. The single inline JSON result contains `columns`, `rows` (arrays of numbers, strings or nulls), and `truncated`. It holds up to 200 complete rows and fits `HostConfig.inlineChars` (default 30,000 UTF-16 code units), including JSON syntax. Narrow the projection or use `substr` when a large value prevents even the first row from fitting. BLOB results are refused.
 
-Use FTS5 `MATCH` for trigram searches of rendered message text. Use `contains_ci(text, literal)` for short or exact .NET ordinal case-insensitive substrings. The `text REGEXP pattern` operator uses culture-invariant, non-backtracking .NET regex with a 512-character pattern limit and a 100 ms match timeout. Both functions return null for null arguments. Use scalar JSON functions (`json`, `json_valid`, `json_extract`, `json_type`, `json_array_length`, `json_array`, `json_object`, `json_group_array`, `json_group_object`, `->`, `->>`) and the `json_each` table-valued function on stored JSON values, such as `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage. Standard read-only functions such as `avg`, `date`, `time`, `julianday`, `glob`, `hex`, and `char` are also allowed within the strict SQLite authorizer allowlist. Stored message bodies remain available across summaries and microcompaction.
+Use FTS5 `MATCH` for trigram searches of rendered message text. Use `contains_ci(text, literal)` for short or exact .NET ordinal case-insensitive substrings. The `text REGEXP pattern` operator uses culture-invariant, non-backtracking .NET regex with a 512-character pattern limit and a 100 ms match timeout. Both functions return null for null arguments. Use scalar JSON functions (`json`, `json_valid`, `json_extract`, `json_type`, `json_array_length`, `json_array`, `json_object`, `json_group_array`, `json_group_object`, `->`, `->>`) and the `json_each` and `json_tree` table-valued functions on stored JSON values, such as `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage. Standard read-only functions (`avg`, `date`, `time`, `julianday`, `glob`, `hex`, `char`, `octet_length`, `format`) and window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value`) are also allowed within the strict SQLite authorizer allowlist. Stored message bodies remain available across summaries and microcompaction.
 
 ```sql
 SELECT id, kind FROM messages
@@ -234,6 +234,12 @@ SELECT m.id, m.kind FROM branch b JOIN messages m ON m.id = b.id ORDER BY m.seq 
 SELECT session_id, count(*) AS unfinished FROM tasks WHERE done = 0 GROUP BY session_id;
 ```
 
+## Todo checklist
+
+`todo` accepts `{"items":[{"title":"...","status":"..."}]}` to atomically replace the active Session's checklist (pass `[]` to clear it). It accepts 0 to 12 items, each with a nonblank single-line `title` up to 200 UTF-8 bytes (no control characters or Unicode line/paragraph separators) and a `status` of `pending`, `in_progress`, `done`, `blocked`, or `skipped`. Unknown, duplicate, or malformed keys reject the call atomically without changing the list.
+
+`todo` is a `Harness` built-in available to root and child Sessions in all four modes including `Plan`, honoring explicit `ask` and `deny` rules (even in `Bypass`). It executes inline in-process without consuming leaf task slots, commits `Part.TodoList`, updates `messages.last_todo_id` on the branch so rewind, fork, and restart stay branch-consistent, and never alters the frozen instruction prefix.
+
 ## Questions
 
 `ask_user` accepts a `question` (up to 8,000 characters) and up to 6 `options` (up to 60 characters each); users can always answer freely. A matching deny rule blocks the call, while ask rules are bypassed so the question opens directly.
@@ -249,7 +255,7 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 | field | default | meaning |
 |---|---|---|
 | `model` | — | Resolves a `ModelAdapter` for a Session's settings. |
-| `toolSnapshot` | `ToolSnapshot.defaults tools` | Supplies the current `ToolSnapshot` (`tools`, `planTools`, `childTools`, `writableChildTools`). Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`, and excludes Edit adapters in Plan. |
+| `toolSnapshot` | `ToolSnapshot.defaults tools` | Supplies the current `ToolSnapshot` (`tools`, `planTools`, `childTools`, `writableChildTools`). Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, `todo`, and `session_query` (excluding `agent` and `agent_send` at `depth >= maxDepth`), and excludes Edit adapters in Plan. |
 | `retainedResult`, `retentionHeading` | none; `"Pinned tool results:"` | Identifies tool calls whose results stay pinned across compaction and names the retention section. |
 | `instructions` | empty | Builds the instruction prefix for a Session. |
 | `childDirectory` | refuse | Resolves and validates an explicit child directory. |
@@ -263,8 +269,8 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 | `publish` | no-op | Callback receiving live `Event` notifications. |
 | `contextWindow`, `reservedOutput` | 200,000; 32,000 | Compaction threshold inputs. |
 | `maxTasks` | 16 | Concurrent leaf tool slots per host. |
-| `maxDepth` | 3 | Maximum child agent nesting depth. |
-| `inlineChars` | 30,000 | Inline tool result size limit (including `session_history`). |
+| `maxDepth` | 1 | Maximum child agent nesting depth. |
+| `inlineChars` | 30,000 | Inline tool result size limit (including `session_query`). |
 | `retryDelays` | 1, 2, 4, 8, 16 s | Backoff schedule for unstarted transient provider errors. |
 | `classifierTimeout` | 30 s | Deadline for one `Auto` classifier request. |
 | `onSessionCleared` | no-op | Releases adapter state on Session close, rewind, or delete. |

@@ -83,6 +83,7 @@ module internal HostCompaction =
                         readPage
                         parent
                         summary
+                        (ports.store.TodosAt parent)
                         capacity
                         cancellation
                 with

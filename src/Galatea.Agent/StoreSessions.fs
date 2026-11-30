@@ -58,14 +58,27 @@ module internal StoreSessions =
                  AND (kind = 'user' OR (sessions.parent_id IS NOT NULL AND kind = 'agent' AND origin_id IS NOT NULL))
                  ORDER BY seq LIMIT 1)))"""
 
-    let readSummaryRow (reader: SqliteDataReader) =
-        readSession reader, ofUnix (reader.GetInt64 12), (text reader 13 |> Option.map Json.read<Part list>)
+    let todoColumn head =
+        $"(SELECT result.body FROM messages tip JOIN messages result ON result.id = tip.last_todo_id WHERE tip.id = %s{head})"
 
-    let metadata unfinishedTasks (session, lastActivityAt, firstUserParts) : SessionSummaryRecord =
+    let readTodos =
+        Option.map (fun body ->
+            match Json.read<MessageBody> body |> StoredTodo.ofBody with
+            | Some items -> items
+            | None -> raise (InvalidDataException "Invalid stored todo pointer."))
+
+    let readSummaryRow (reader: SqliteDataReader) =
+        readSession reader,
+        ofUnix (reader.GetInt64 12),
+        (text reader 13 |> Option.map Json.read<Part list>),
+        (text reader 14 |> readTodos)
+
+    let metadata unfinishedTasks (session, lastActivityAt, firstUserParts, todos) : SessionSummaryRecord =
         { session = session
           firstUserParts = firstUserParts
           lastActivityAt = lastActivityAt
-          unfinishedTasks = unfinishedTasks }
+          unfinishedTasks = unfinishedTasks
+          todos = todos }
 
     let createSession transaction settings parent title now chosenId selector workspaceWrite budget =
         let root =

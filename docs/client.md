@@ -247,6 +247,7 @@ Problem codes (`problem.code`):
 | `stepping` | Whether a model step is currently active (`state` can still be `running` for background tasks alone). |
 | `binding` | Optional provider name, model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, `plan`, or `bypass`). |
 | `question` | Oldest open permission prompt or `ask_user` question, if any. |
+| `todos` | Active branch checklist entries (`title` and `status`: `pending`, `in_progress`, `done`, `blocked`, or `skipped`). Omitted when empty or cleared. |
 | `root`, `budget_limit`, `tokens_charged` | Root Session ID (budget owner), optional limit, and recorded spend (root spend includes descendants). |
 | `profile` | Name of the bound root Session profile, when present. |
 | `workspace_write` | `true` for a child with a writable workspace. Omitted otherwise. |
@@ -256,7 +257,7 @@ Problem codes (`problem.code`):
 
 A parked turn reports `state: waiting` with its open question and no active model step. A prompt uses a waiting task snapshot. After settlement, the host publishes the matched result for the original call. A background reply carries a live task handle and is followed by its task notification.
 
-Each `sessions` list item pairs `snapshot` with `activity`, `priority` (`0` attention, `1` running, `2` idle), and `last_activity`. Pagination uses a keyset cursor (`priority:lastActivity:session`) so unrelated Session updates above the boundary do not shift offsets to skip or duplicate rows; malformed cursors return `invalid_request`.
+Each `sessions` list item pairs `snapshot` with `activity`, `priority` (`0` attention, `1` running, `2` idle), and `last_activity`. Pagination uses a keyset cursor (`priority:lastActivity:session`) so unrelated Session updates above the boundary do not shift offsets to skip or duplicate rows, and stops a page early (emitting at least one row) when needed to stay within the reply byte budget; malformed cursors return `invalid_request`.
 
 ### Messages and tasks
 

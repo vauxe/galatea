@@ -77,7 +77,96 @@ let tests =
         "context"
         [ testList
               "unit"
-              [ testCase "path follows parents from the head, oldest first"
+              [ testCase "todo results stay short and survive microcompaction with their calls"
+                <| fun () ->
+                    let items =
+                        [ for _ in 1..12 ->
+                              { title = String('x', 200)
+                                status = TodoStatus.InProgress } ]
+
+                    let turn =
+                        match assistant 0L "" with
+                        | MessageBody.Assistant value ->
+                            MessageBody.Assistant
+                                { value with
+                                    calls =
+                                        [ { id = "todo"
+                                            name = "todo"
+                                            arguments = """{"items":[]}""" } ]
+                                    stop = StopReason.ToolUse }
+                        | _ -> failtest "expected assistant turn"
+
+                    let update =
+                        message
+                            "t2"
+                            (Some "t1")
+                            (MessageBody.Result("todo", TaskReply.Finished(Outcome.Returned [ Part.TodoList items ])))
+
+                    let path =
+                        [ message "t0" None (user "work")
+                          message "t1" (Some "t0") turn
+                          update
+                          message "t3" (Some "t2") (result "large" (String('x', 10_000)))
+                          for index in 4..24 do
+                              message (string<int> index) None (user "recent") ]
+
+                    let plan = Context.selectMicrocompaction (fun _ -> None) None path
+                    Expect.isSome plan "the oversized result triggers microcompaction"
+                    let compacted = Context.applyMicrocompact plan path
+                    Expect.equal compacted[..2] path[..2] "call and typed result stay unchanged"
+                    Expect.notEqual compacted[3] path[3] "the sibling large result is compacted"
+
+                    Expect.equal
+                        (Transcript.formatBody update.body)
+                        "[tool_result todo]\nTodo list updated."
+                        "short result text"
+
+                testCase "summary budgets reserve exact checklist JSON before excerpts"
+                <| fun () ->
+                    let compose items capacity =
+                        SummaryRetention.compose
+                            (fun _ -> None)
+                            "Pinned"
+                            (fun _ -> [])
+                            None
+                            "summary"
+                            items
+                            capacity
+                            CancellationToken.None
+
+                    let items =
+                        [ { title = "Quoted \"title\""
+                            status = TodoStatus.InProgress } ]
+
+                    let value = compose (Some items) 1000L |> Result.defaultWith failtest
+                    let title = "\n\nCurrent todo list:\n"
+                    let suffix = (value.Split(title, StringSplitOptions.None))[1]
+                    let json = (suffix.Split("\n\n", StringSplitOptions.None))[0]
+                    use parsed = System.Text.Json.JsonDocument.Parse json
+                    let item = parsed.RootElement[0]
+
+                    Expect.equal
+                        (item.GetProperty("title").GetString())
+                        items.Head.title
+                        "JSON escaping preserves the title"
+
+                    Expect.equal (item.GetProperty("status").GetString()) "in_progress" "wire keys in continuation"
+                    Expect.equal (compose (Some items) (int64 value.Length)) (Ok value) "exact fit"
+
+                    Expect.isError
+                        (compose (Some items) (int64 value.Length - 1L))
+                        "insufficient budget fails atomically"
+
+                    Expect.stringContains
+                        (compose (Some []) 1000L |> Result.defaultWith failtest)
+                        (title + "[]")
+                        "explicit clear"
+
+                    Expect.isFalse
+                        (((compose None 1000L |> Result.defaultWith failtest).Contains title))
+                        "never-used state is omitted"
+
+                testCase "path follows parents from the head, oldest first"
                 <| fun () ->
                     let messages =
                         tree
@@ -351,6 +440,7 @@ let tests =
                             (fun head -> if head = (List.last full).id then List.rev full else [])
                             (Some (List.last full).id)
                             "summary"
+                            None
                             capacity
                             CancellationToken.None
                         |> Result.defaultWith failtest
@@ -411,7 +501,7 @@ let tests =
                                     (fun i large entry ->
                                         if large && (expectedIndex |> Option.exists (fun last -> i <= last)) then
                                             let tombstone =
-                                                $"[Result cleared. session_history SQL: SELECT body FROM messages WHERE id='%d{i}']"
+                                                $"[Result cleared. session_query SQL: SELECT body FROM messages WHERE id='%d{i}']"
 
                                             { entry with
                                                 body = result (string i) tombstone }
@@ -566,7 +656,7 @@ let tests =
 
                 testCase "history requires one bounded SQL string"
                 <| fun () ->
-                    let parse = SessionHistory.parse
+                    let parse = SessionQuery.parse
                     let sql = String('界', 5461) + "x"
                     Expect.equal (parse (Json.write {| sql = sql |})) (Ok sql) "16384 UTF-8 bytes"
 
@@ -578,16 +668,17 @@ let tests =
                           """{"sql":"x\u0000y"}"""
                           """{"sql":"x","limit":2}"""
                           """{"sql":"x","sql":"y"}"""
+                          """{"\uD800":"x","sql":"SELECT 1"}"""
                           Json.write {| sql = sql + "x" |} ] do
                         Expect.isError (parse arguments) "invalid arguments"
 
                     Expect.equal
                         (parse """{"action":"list"}""")
-                        (Error """Use {"sql":"SELECT ..."} for session_history.""")
+                        (Error """Use {"sql":"SELECT ..."} for session_query.""")
                         "legacy correction"
 
                     Expect.equal
-                        (SessionHistory.boundOutcome 1 (Outcome.Denied "😀x"))
+                        (SessionQuery.boundOutcome 1 (Outcome.Denied "😀x"))
                         (Outcome.Denied "")
                         "surrogate-safe host denial"
 

@@ -3177,6 +3177,9 @@
         },
         "diff": {
           "$ref": "#/$defs/TextPreview"
+        },
+        "summary": {
+          "type": "string"
         }
       },
       "required": [
@@ -3653,6 +3656,12 @@
         "question": {
           "$ref": "#/$defs/QuestionSnapshot"
         },
+        "todos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TodoItemSnapshot"
+          }
+        },
         "binding": {
           "$ref": "#/$defs/BindingSnapshot"
         },
@@ -3708,6 +3717,22 @@
         "kind",
         "text",
         "options"
+      ],
+      "additionalProperties": false
+    },
+    "TodoItemSnapshot": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "status"
       ],
       "additionalProperties": false
     },

@@ -12,6 +12,13 @@ module internal ClientActions =
     open ClientDrafts
     open ClientNotifications
 
+    let actToggleTodo (state: ClientSnapshot) =
+        { state with
+            interaction =
+                { state.interaction with
+                    todoExpanded = not state.interaction.todoExpanded } },
+        []
+
     let actNotice text (state: ClientSnapshot) =
         let operation =
             if state.activeChannel.IsSome then

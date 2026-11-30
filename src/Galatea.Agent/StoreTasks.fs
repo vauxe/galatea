@@ -103,10 +103,8 @@ module internal StoreTasks =
         |> List.isEmpty
         |> not
 
-    let unfinishedTasksBySession transaction rows =
-        let ids =
-            rows
-            |> List.map (fun ((session: Session), _, _) -> let (SessionId id) = session.id in id)
+    let unfinishedTasksBySession transaction sessions =
+        let ids = sessions |> List.map (fun (SessionId id) -> id)
 
         match ids with
         | [] -> Map.empty

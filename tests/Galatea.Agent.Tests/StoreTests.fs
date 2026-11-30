@@ -277,7 +277,7 @@ let private storageRegressions =
               use command = connection.CreateCommand()
 
               command.CommandText <- "PRAGMA user_version;"
-              Expect.equal (command.ExecuteScalar() :?> int64) 1L "a fresh database has schema v1"
+              Expect.equal (command.ExecuteScalar() :?> int64) 2L "a fresh database has schema v2"
 
               let names sql =
                   command.CommandText <- sql
@@ -321,7 +321,8 @@ let private storageRegressions =
                     "created_at"
                     "first_user_id"
                     "last_background_id"
-                    "background_task_id" ]
+                    "background_task_id"
+                    "last_todo_id" ]
                   "message columns"
 
               Expect.equal
@@ -591,11 +592,206 @@ let private admissionAndPagingTests =
                   (store.ReadConversation(session.id, 0L, Some position, None, 3, None, fun window _ -> window))
                   "a queued boundary cannot continue after attachment") ]
 
+let private todoTests =
+    [ testCase "v1 SQLite migrates without changing existing messages, settings or branch state"
+      <| fun () ->
+          withDirectory (fun directory ->
+              Directory.CreateDirectory directory |> ignore
+              let db = Path.Combine(directory, "agent.sqlite")
+              let session = SessionId "legacy"
+
+              do
+                  use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+                  connection.Open()
+                  use command = connection.CreateCommand()
+
+                  let schema =
+                      StoreSchema.schema.Replace("last_todo_id TEXT DEFAULT NULL,", "", StringComparison.Ordinal)
+
+                  command.CommandText <-
+                      schema
+                      + """PRAGMA user_version = 1;
+                           INSERT INTO sessions(id, root_id, head_id, settings, spent, created_at, last_activity_at, first_user_id)
+                           VALUES ('legacy', 'legacy', 'first', @settings, @spent, 0, 0, 'first');
+                           INSERT INTO messages(id, session_id, kind, body, created_at, first_user_id)
+                           VALUES ('first', 'legacy', 'user', @body, 0, 'first');
+                           INSERT INTO messages_fts(rowid, body_text) VALUES (1, 'old input');"""
+
+                  command.Parameters.AddWithValue("@settings", Json.write settings) |> ignore
+                  command.Parameters.AddWithValue("@spent", Json.write Usage.zero) |> ignore
+
+                  command.Parameters.AddWithValue("@body", Json.write (user "old input"))
+                  |> ignore
+
+                  command.ExecuteNonQuery() |> ignore
+
+              let items =
+                  [ { title = "New checklist"
+                      status = TodoStatus.Pending } ]
+
+              do
+                  use store = Store.Open directory
+                  let active, path = store.ObserveActive(session).Value
+                  Expect.equal (bodies path) [ user "old input" ] "v1 message survives"
+                  Expect.equal active.session.settings settings "v1 tool selection survives"
+                  Expect.isNone active.todos "v1 rows have no checklist"
+
+                  store.Append(
+                      session,
+                      MessageBody.Result("new", TaskReply.Finished(Outcome.Returned [ Part.TodoList items ])),
+                      now
+                  )
+                  |> ignore
+
+              use reopened = Store.Open directory
+              Expect.equal (reopened.ObserveActive(session).Value |> fst).todos (Some items) "v2 writes survive reopen")
+
+      testCase "todo state follows rewind, fork, queued attachment and Summary copies"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let session = created store (settings, None, None, now, None)
+              let first = store.Append(session.id, user "start", now).message.id
+
+              let a =
+                  [ { title = "A"
+                      status = TodoStatus.Done } ]
+
+              let b =
+                  [ { title = "B"
+                      status = TodoStatus.InProgress } ]
+
+              let write call items =
+                  store
+                      .Append(
+                          session.id,
+                          MessageBody.Result(call, TaskReply.Finished(Outcome.Returned [ Part.TodoList items ])),
+                          now
+                      )
+                      .message.id
+
+              let updateA = write "a" a
+              let updateB = write "b" b
+              let clear = write "clear" []
+
+              for point, expected in [ first, None; updateA, Some a; updateB, Some b; clear, Some [] ] do
+                  store.MoveHead(session.id, Some point)
+
+                  Expect.equal
+                      (store.ObserveActive(session.id).Value |> fst).todos
+                      expected
+                      "rewind follows the selected branch"
+
+                  let copy = created store (settings, None, None, now, None)
+                  store.AppendBatch(copy.id, store.ActiveBranch session.id)
+
+                  let copyRow =
+                      store.ObserveSummaries() |> List.find (fun row -> row.session.id = copy.id)
+
+                  Expect.equal copyRow.todos expected "fork rebuilds the checklist pointer in its own history"
+
+              store.MoveHead(session.id, Some updateB)
+
+              store.Queue(session.id, user "queued", now)
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let trailing = store.AttachQueued session.id |> List.map _.message
+
+              Expect.equal
+                  (store.ObserveActive(session.id).Value |> fst).todos
+                  (Some b)
+                  "attaching queued input inherits B"
+
+              let summary =
+                  store.AppendSummary(session.id, Some updateB, "summary", trailing, now)
+
+              Expect.hasLength summary 2 "Summary and copied input commit together"
+
+              for copy in summary do
+                  Expect.equal (store.TodosAt(Some copy.message.id)) (Some b) "both messages inherit the same state"
+
+              let sql =
+                  "SELECT COUNT(*) FROM messages tip JOIN messages result ON result.id = tip.last_todo_id WHERE tip.session_id <> result.session_id"
+
+              let database = Path.Combine(directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
+              connection.Open()
+              use query = connection.CreateCommand()
+              query.CommandText <- sql
+              Expect.equal (query.ExecuteScalar() :?> int64) 0L "fork pointers stay inside their own Sessions")
+
+      testCase "restart cancels an unpaired todo and does not restore an abandoned result"
+      <| fun () ->
+          withDirectory (fun directory ->
+              let previous =
+                  [ { title = "A"
+                      status = TodoStatus.Pending } ]
+
+              let abandoned =
+                  [ { title = "B"
+                      status = TodoStatus.Done } ]
+
+              let request =
+                  { id = "todo-b"
+                    name = "todo"
+                    arguments = """{"items":[{"title":"B","status":"done"}]}""" }
+
+              let session, pending =
+                  use store = Store.Open directory
+                  let session = created store (settings, None, None, now, None)
+                  store.Append(session.id, user "start", now) |> ignore
+
+                  store.Append(
+                      session.id,
+                      MessageBody.Result("todo-a", TaskReply.Finished(Outcome.Returned [ Part.TodoList previous ])),
+                      now
+                  )
+                  |> ignore
+
+                  let turn = store.Append(session.id, assistant [ request ], now).message.id
+                  let pending = store.CreateTask(session.id, request, TaskState.Pending, turn)
+                  let outcome = Outcome.Returned [ Part.TodoList abandoned ]
+
+                  store.AppendTurnResults(
+                      session.id,
+                      [ request.id, TaskReply.Finished outcome ],
+                      now,
+                      completed = [ pending.id, outcome ]
+                  )
+                  |> ignore
+
+                  store.MoveHead(session.id, Some turn)
+                  session.id, pending.id
+
+              use reopened = Store.Open directory
+
+              let config =
+                  HostConfig.defaults (fun _ -> failtest "recovery must not call the model") []
+
+              use _host = new Host(reopened, config)
+
+              Expect.equal
+                  (reopened.Task pending).Value.state
+                  (TaskState.Done Outcome.Cancelled)
+                  "the unpaired task is cancelled"
+
+              Expect.equal
+                  (reopened.ObserveActive(session).Value |> fst).todos
+                  (Some previous)
+                  "the abandoned result stays off branch"
+
+              Expect.equal
+                  (List.last (reopened.Path session)).body
+                  (MessageBody.Result(request.id, TaskReply.Finished Outcome.Cancelled))
+                  "the interrupted call is paired with cancellation") ]
+
 let tests =
     testList
         "store"
         [ testList "admission and pagination/integration" admissionAndPagingTests
           testList "regressions/integration" storageRegressions
+          testList "todo/integration" todoTests
           testList
               "integration"
               [ testCase "targeted record reads preserve visibility and load only the named call's outcome"
@@ -831,7 +1027,7 @@ let tests =
                         Expect.equal (row.[1].GetString()) @"😀\uD83D\uDE00" "literal escapes survive"
                         Expect.isFalse (data.GetProperty("truncated").GetBoolean()) "complete row")
 
-                testCase "history SQL allows safe JSON table reads and scalar functions"
+                testCase "history SQL allows safe JSON table reads, scalar functions and windows"
                 <| fun () ->
                     withDirectory (fun directory ->
                         use store = Store.Open directory
@@ -862,7 +1058,31 @@ let tests =
                         Expect.equal
                             (values.ToString())
                             """[[1.5,"2024-01-02","03:04:05",2451544.5,"[1,2]","{\"0\":1,\"1\":2}","[3]","{\"x\":4}",1,"AB","A"]]"""
-                            "the added read-only functions run inside the same authorizer")
+                            "scalar functions run inside the same authorizer"
+
+                        let nested =
+                            rows
+                                """SELECT fullkey, octet_length(atom), format('%s:%02d', type, octet_length(atom))
+                                   FROM json_tree('{"items":["é","猫"]}') WHERE type = 'text' ORDER BY fullkey"""
+
+                        Expect.equal
+                            (nested.GetRawText())
+                            """[["$.items[0]",2,"text:02"],["$.items[1]",3,"text:03"]]"""
+                            "JSON descendants and UTF-8 lengths are readable"
+
+                        let windows =
+                            rows
+                                """WITH samples(n) AS (VALUES (1), (1), (3))
+                                   SELECT row_number() OVER w, rank() OVER w, dense_rank() OVER w,
+                                          lag(n) OVER w, lead(n) OVER w, first_value(n) OVER w, last_value(n) OVER w
+                                   FROM samples
+                                   WINDOW w AS (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                                   ORDER BY 1"""
+
+                        Expect.equal
+                            (windows.GetRawText())
+                            "[[1,1,1,null,1,1,3],[2,1,1,1,3,1,3],[3,3,2,1,null,1,3]]"
+                            "window functions run inside the same authorizer")
 
                 testCase "history SQL refuses unauthorized statements, parameters, values and functions"
                 <| fun () ->
@@ -891,7 +1111,6 @@ let tests =
                               "SELECT name FROM sqlite_master"
                               "SELECT count(*) FROM sqlite_schema"
                               "SELECT * FROM sqlite_sequence"
-                              "SELECT value FROM json_tree('[1]')"
                               "SELECT name FROM temp.sqlite_master"
                               "SELECT sqlite_version()"
                               "SELECT load_extension('unused')"
@@ -2148,7 +2367,7 @@ let tests =
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 3 does not match this build (1)"
+                                "version 3 does not match this build (2)"
                                 "version refusal"
 
                         Expect.equal

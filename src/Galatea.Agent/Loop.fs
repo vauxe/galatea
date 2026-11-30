@@ -5,6 +5,22 @@ open System.IO
 open System.Text.Json
 
 module internal ToolArguments =
+    let rec private validPropertyNames (element: JsonElement) =
+        match element.ValueKind with
+        | JsonValueKind.Object ->
+            element.EnumerateObject()
+            |> Seq.forall (fun property ->
+                // JsonDocument parses escapes before checking whether a property name decodes as UTF-16.
+                let name =
+                    try
+                        ValueSome property.Name
+                    with :? InvalidOperationException ->
+                        ValueNone
+
+                name.IsSome && validPropertyNames property.Value)
+        | JsonValueKind.Array -> element.EnumerateArray() |> Seq.forall validPropertyNames
+        | _ -> true
+
     let parse tool decode (arguments: string) =
         let error = Error $"%s{tool} arguments must be a JSON object."
 
@@ -12,7 +28,7 @@ module internal ToolArguments =
             use document = JsonDocument.Parse arguments
             let root = document.RootElement
 
-            if root.ValueKind = JsonValueKind.Object then
+            if root.ValueKind = JsonValueKind.Object && validPropertyNames root then
                 decode root
             else
                 error
@@ -243,11 +259,14 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             Outcome.Returned(List.map fst folded), List.choose snd folded
         | other -> other, []
 
-    /// Tools offered to a Session: selected adapters and built-ins, without `agent` at the depth limit.
     let offered maxDepth depth (builtins: ToolSpec list) (adapters: ToolSpec list) (settings: Settings) =
         adapters @ builtins
         |> List.filter (fun spec -> settings.tools.Contains spec.name)
-        |> List.filter (fun spec -> spec.name <> BuiltInTool.Agent || depth < maxDepth)
+        |> List.filter (fun spec ->
+            match spec.name with
+            | BuiltInTool.Agent
+            | BuiltInTool.AgentSend -> depth < maxDepth
+            | _ -> true)
         |> List.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.name, b.name))
 
     /// The display state of a Session: closed, waiting while a permission prompt is open,
