@@ -113,7 +113,7 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 4. **Model step**: The host compacts if needed, streams the assistant turn, and publishes deltas.
 5. **Retry**: Unstarted `RateLimit` or `Unavailable` errors retry after jittered delays based on 1, 2, 4, 8, and 16 seconds (`0.75x`–`1.25x`, honoring `retryAfter` as a lower bound up to the 60-second cap), publishing `Event.Retry`. Other errors append a notice and stop.
 6. **Commit turn**: The host appends the assistant turn and charges token usage to the Session (and to its root for child Sessions).
-7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, `web_fetch`, shell, Skill, MCP, `channel_send`, and `channel_read` adapters share `maxTasks` host slots. Excess tasks queue as `Pending`. Built-in coordination, checklist (`todo`, executed inline in-process), and `session_query` tools bypass leaf slots so waiting parents cannot deadlock their children.
+7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. File, `web_fetch`, shell, Skill, MCP, `room_send`, and `room_read` adapters share `maxTasks` host slots. Excess tasks queue as `Pending`. Built-in coordination, checklist (`todo`, executed inline in-process), and `session_query` tools bypass leaf slots so waiting parents cannot deadlock their children.
 8. **Batch execution**: Consecutive `Read`, `Agent`, and `Harness` calls run in a parallel batch; every other call gets its own batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`agent` or `shell` with `background: true`) return handles immediately. The final batch applies each adapter's inline wait before moving long tasks to the background. The host commits one `Result` per call in the assistant's original order. An interrupt records `Cancelled` for skipped calls.
 9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
 
@@ -154,7 +154,7 @@ Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, 
 | `Edit` | `edit`, `write` |
 | `Shell` | `shell` with an offline sandbox, network-enabled sandbox, or (root-only, when enabled) unsandboxed host command target |
 | `Agent` | `agent`, `agent_send` |
-| `Harness` | `task_stop`, `ask_user`, [`todo`](#todo-checklist), [`session_query`](#session-query), `skill`, `channel_send`, `channel_read` |
+| `Harness` | `task_stop`, `ask_user`, [`todo`](#todo-checklist), [`session_query`](#session-query), `skill`, `room_send`, `room_read` |
 | `External` | MCP tools |
 
 ### Rules and matching
@@ -202,7 +202,7 @@ For "always allow" answers, `Permissions.suggest` generates a URL rule as descri
 
 A root or writable child can pass `workdir` as an absolute path or a path relative to its own directory. It must name an existing strict descendant. Galatea resolves the parent directory, rejects symbolic links in the delegated path, and refuses paths in the application data directory or in a `.git` directory. The child keeps its canonical binding across follow-ups and restart. It can also use `edit`, `write`, and an offline workspace-write `shell`. File write targets must stay inside that binding and outside protected paths in every permission mode. [Execution](execution.md#workspace-write-sandbox) defines the kernel shell boundary.
 
-Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Children inherit `web_fetch` when selected by the parent and permitted by the `tools` argument, subject to the same URL permission rules, classifier review, and approvals. Galatea offers MCP, network-enabled and unsandboxed `shell`, `channel_send`, and `channel_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. An omitted `workdir` always creates a read-only child. The default maximum depth is 1, so child Sessions cannot receive, bind, or call `agent` or `agent_send` (when `maxDepth` is raised above 1, read-only children remain restricted to read-only delegation).
+Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. Children inherit `web_fetch` when selected by the parent and permitted by the `tools` argument, subject to the same URL permission rules, classifier review, and approvals. Galatea offers MCP, network-enabled and unsandboxed `shell`, `room_send`, and `room_read` only to root Sessions. Children inherit the parent's model settings, Session instructions, and permission mode. An omitted `workdir` always creates a read-only child. The default maximum depth is 1, so child Sessions cannot receive, bind, or call `agent` or `agent_send` (when `maxDepth` is raised above 1, read-only children remain restricted to read-only delegation).
 
 The caller prepares independent copies, for example with `git clone --shared`, and owns review, integration, and cleanup. Use distinct, independently writable copies for parallel work.
 

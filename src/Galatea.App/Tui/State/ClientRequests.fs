@@ -34,9 +34,7 @@ module internal ClientRequests =
         | request ->
             let source =
                 match request, pending.context with
-                | Request.Answer(_, session, question, _), _ -> RequestSource.Answer(session, question)
-                | Request.Control(_, ControlRequest.Cancel session), RequestContext.ChannelCancel ->
-                    RequestSource.ChannelCancel session
+                | Request.AnswerPayload(session, question, _), _ -> RequestSource.Answer(session, question)
                 | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
                 | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, _) }),

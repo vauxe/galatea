@@ -37,12 +37,11 @@ module TerminalLayout =
         | PanelKind.QuickSetup
         | PanelKind.Settings
         | PanelKind.SettingsDetail
-        | PanelKind.Channels
-        | PanelKind.ChannelDetail
+        | PanelKind.RoomEditor
         | PanelKind.Profiles
         | PanelKind.ProfileDetail
         | PanelKind.PathPicker
-        | PanelKind.Sessions
+        | PanelKind.Workspace
         | PanelKind.Search
         | PanelKind.Status
         | PanelKind.Context

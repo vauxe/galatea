@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Globalization
 open System.IO
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -119,6 +118,12 @@ module internal DetailForms =
                 |> List.map (fun (id, value) -> PanelField.Detail id, TextEditor value)
                 |> Map.ofList }
 
+    let mergeValues values (panel: ClientPanel) =
+        { panel with
+            editors =
+                (panel.editors, values)
+                ||> List.fold (fun editors (id, value) -> Map.add (PanelField.Detail id) (TextEditor value) editors) }
+
     let read panel id =
         ClientEditors.pageText panel (PanelField.Detail id) ""
 
@@ -164,91 +169,43 @@ module internal DetailForms =
 
     let channelFields managing =
         [ text (cf ChannelField.Title) "Title"
-          text (cf ChannelField.Ttl) ("Relay budget (1–" + string<int> ChannelLimits.maximumTtl + ")")
-
+          choice (cf ChannelField.Mode) "Mode" [ "mention", "Mention"; "banter", "Banter" ]
           if managing then
               toggle (cf ChannelField.Archived) "Archived" ]
 
-    let channelSeed (snapshot: ChannelSnapshot option) =
-        [ cf ChannelField.Title, (snapshot |> Option.map _.title |> raw)
-          cf ChannelField.Ttl, (snapshot |> Option.map _.ttl_budget |> Option.map string<int> |> raw)
-          for channel in Option.toList snapshot do
-              cf ChannelField.Archived, boolText channel.archived ]
+    let channelSeed (snapshot: RoomSnapshot) =
+        [ cf ChannelField.Title, snapshot.title
+          cf ChannelField.Mode, snapshot.mode.key
+          cf ChannelField.Archived, boolText snapshot.archived ]
 
-    let channelMemberFields source =
-        [ match source with
-          | ChannelMemberSource.Human -> text (mf ChannelMemberField.Handle) "Human handle"
-          | ChannelMemberSource.Session ->
-              text (mf ChannelMemberField.Session) "Open root Session ID"
-              text (mf ChannelMemberField.Handle) "Handle (optional)"
-          | ChannelMemberSource.Profile ->
-              text (mf ChannelMemberField.Profile) "Profile"
-              path (mf ChannelMemberField.Workdir) "Working directory"
-              text (mf ChannelMemberField.Handle) "Handle (optional)"
-              text (mf ChannelMemberField.Provider) "Provider override"
-              text (mf ChannelMemberField.Model) "Model override"
-              text (mf ChannelMemberField.Effort) "Reasoning effort override" ]
+    let channelValues panel =
+        RoomMode.parse (read panel (cf ChannelField.Mode))
+        |> Result.map (fun mode ->
+            (read panel (cf ChannelField.Title)).Trim(), mode, read panel (cf ChannelField.Archived) = "true")
 
-    let channelMemberSeed source workdir =
-        if source = ChannelMemberSource.Profile then
-            [ mf ChannelMemberField.Workdir, workdir ]
-        else
-            []
+    let roomMemberSeed index handle role chatOnly workdir =
+        [ mf (index, ChannelMemberField.Handle), handle
+          mf (index, ChannelMemberField.RolePrompt), role
+          mf (index, ChannelMemberField.ChatOnly), boolText chatOnly
+          mf (index, ChannelMemberField.Workdir), if chatOnly then "" else workdir ]
 
-    let channelValues defaultTtl panel =
-        result {
-            let! title = ChannelLimits.title ((read panel (cf ChannelField.Title)).Trim())
+    let roomProfile index (profile: Profile) =
+        [ mf (index, ChannelMemberField.RolePrompt), profile.system_prompt ]
 
-            let! ttl =
-                let budget = read panel (cf ChannelField.Ttl)
+    let roomMember index panel =
+        let value key = read panel (mf (index, key))
+        let chatOnly = value ChannelMemberField.ChatOnly = "true"
 
-                match defaultTtl, System.String.IsNullOrWhiteSpace budget with
-                | Some value, true -> Ok value
-                | _ ->
-                    match Int32.TryParse(budget, NumberStyles.Integer, CultureInfo.InvariantCulture) with
-                    | true, value -> ChannelLimits.ttl value
-                    | _ ->
-                        Error(
-                            "Relay budget must be an integer between 1 and "
-                            + string<int> ChannelLimits.maximumTtl
-                            + "."
-                        )
-
-            return title, ttl, read panel (cf ChannelField.Archived) = "true"
-        }
-
-    let channelMember source panel (sessions: Map<string, SessionSnapshot>) =
-        let value key = (read panel (mf key)).Trim()
-        let handle = value ChannelMemberField.Handle |> optional
-
-        result {
-            for name in Option.toList handle do
-                let! _ = CollaborationChecks.handle "Handle" name
-                ()
-
-            match source with
-            | ChannelMemberSource.Human ->
-                let! name = handle |> ofOption "Enter a human handle."
-                return ChannelMemberSpec.Human name
-            | ChannelMemberSource.Session ->
-                let sid = value ChannelMemberField.Session
-
-                let openRoot =
-                    sessions.TryFind sid
-                    |> Option.exists (fun s -> s.parent.IsNone && s.state <> SessionRunState.Closed)
-
-                do! check openRoot "Choose an open root Session."
-                return ChannelMemberSpec.Session(sid, handle)
-            | ChannelMemberSource.Profile ->
-                let! name = RequestChecks.profileName "Profile" (value ChannelMemberField.Profile)
-                let directory = value ChannelMemberField.Workdir
-                do! check (System.IO.Path.IsPathFullyQualified directory) "Choose a working directory."
-
-                let provider, model, effort =
-                    value ChannelMemberField.Provider |> optional,
-                    value ChannelMemberField.Model |> optional,
-                    value ChannelMemberField.Effort |> optional
-
-                do! RequestChecks.modelOptions provider model effort
-                return ChannelMemberSpec.Profile(name, directory, handle, provider, model, effort)
-        }
+        RoomMemberSpec.InlineAgent
+            { handle = (value ChannelMemberField.Handle).Trim()
+              role_prompt = value ChannelMemberField.RolePrompt |> optional
+              profile = None
+              chat_only = chatOnly
+              workdir =
+                if chatOnly then
+                    None
+                else
+                    (value ChannelMemberField.Workdir).Trim() |> optional
+              provider = None
+              model = None
+              reasoning_effort = None }

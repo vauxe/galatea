@@ -4,7 +4,7 @@ This page records compatibility baselines, known limits, and verification bounda
 
 ## Compatibility
 
-- `agent.sqlite` uses SQLite `user_version` 2 (v1 Session stores migrate automatically at startup) and `channels.sqlite` uses `user_version` 2 (v1 channel stores migrate automatically at startup); older development stores require a fresh `GALATEA_HOME`.
+- `agent.sqlite` uses SQLite `user_version` 2 (v1 Session stores migrate automatically at startup) and `channels.sqlite` uses `user_version` 3 (v1 and v2 channel tables are reset when creating v3 room tables while preserving `session_profiles`; run `galatea backup` beforehand if you need an offline copy); unknown future versions are rejected.
 - Legacy inline provider configurations must be converted to named `providers` entries.
 - The unpublished client protocol is unversioned; host and terminal client ship together and decode JSON strictly.
 
@@ -27,7 +27,7 @@ This page records compatibility baselines, known limits, and verification bounda
 
 TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets and Quick Setup, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI and Config wiring. [Terminal client](terminal-client.md) defines the interaction contract. The companion engine loads local packs and includes a pinned-digest release installer. Downloadable GitHub Release character art packs and their user-facing download workflow remain pending. Hardware GPU and real-terminal acceptance of the unified director and companion wiring remain pending.
 
-- Pending channel wakes and reply scopes live in memory and do not replay after a host restart; startup also discards unattached isolated input.
+- Pending room deliveries check `agent.sqlite` attachment on startup recovery without automatically replaying turns that may have external side effects; startup also discards unattached isolated input.
 - Session snapshots include the profile name but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
 - The HTTP transport and Web UI are not yet implemented, and `@path` completion assumes the client runs on the same machine as the host.
 - Local `!` shell output sharing is capped at 64 KiB below the capture limit; oversized output stays local with a refusal notice.

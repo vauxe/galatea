@@ -30,7 +30,7 @@ module ClientProtocol =
 
         if root.ValueKind = JsonValueKind.Object then
             match memberText HostJson.tag with
-            | Some("btw" | "history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "channel") ->
+            | Some("btw" | "history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "room") ->
                 memberText "id"
             | _ -> None
         else

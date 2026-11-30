@@ -24,15 +24,15 @@ module CommandAvailability =
         | _, ClientAction.PasteImage -> ClientDrafts.attachmentReason state
         | ActiveSurface.Channel _,
           (ClientAction.AskSideQuestion _ | ClientAction.CompactContext _ | ClientAction.CyclePermissionMode | ClientAction.TogglePlanMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
-            Some "Available in a private Session."
+            Some "Available in a private session."
         | ActiveSurface.Channel _, ClientAction.OpenPanel panel when privatePanel panel ->
-            Some "Available in a private Session."
+            Some "Available in a private session."
         | ActiveSurface.Channel _, (ClientAction.RestoreRecovered id | ClientAction.CopyRecovered id) when
             match state.drafts.TryFind id with
             | Some(PromptDraft.Recovered { surface = ActiveSurface.Session _ }) -> true
             | _ -> false
             ->
-            Some "Available in a private Session."
+            Some "Available in a private session."
         | ActiveSurface.Channel _, ClientAction.RetryPending id when
             state.pending.TryFind id
             |> Option.exists (fun pending ->
@@ -40,7 +40,7 @@ module CommandAvailability =
                 | Request.Message _ -> true
                 | _ -> false)
             ->
-            Some "Available in a private Session."
+            Some "Available in a private session."
         | _ -> None
 
     let private otherReason (state: ClientSnapshot) action =
@@ -79,16 +79,17 @@ module CommandAvailability =
         | ClientAction.OpenPanel PanelKind.Status
         | ClientAction.OpenPanel PanelKind.Context
         | ClientAction.OpenPanel PanelKind.Notice -> None
-        | ClientAction.ReturnToChannel ->
-            if state.channelReturn.IsSome then
+        | ClientAction.ReturnToRoomOrParent ->
+            if
+                state.activeChannel.IsNone
+                && (state.channelReturn.IsSome
+                    || (ClientState.selectedSession state
+                        |> Option.exists (fun session -> session.parent.IsSome)))
+            then
                 None
             else
-                Some "Open a member's Session from a channel first."
-        | ClientAction.StopAgent when state.activeChannel.IsSome ->
-            if (ClientState.runningChannelMembers state).IsEmpty then
-                Some "No channel members are running."
-            else
-                None
+                Some "There is no source room or parent session."
+        | ClientAction.StopAgent when state.activeChannel.IsSome -> Some "Open a member’s private Session to stop it."
         | ClientAction.CopyLatest when state.activeChannel.IsSome ->
             if
                 (state.interaction.reader state.readerKey).Entries

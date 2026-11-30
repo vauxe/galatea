@@ -650,7 +650,7 @@ module internal TerminalClientRuntime =
                     state.pending
                     |> Map.exists (fun _ pending ->
                         match pending.request with
-                        | Request.Channel(_, ChannelRequest.Post _) -> true
+                        | Request.Room(_, RoomRequest.Post _) -> true
                         | _ -> false)
 
                 if stopHost && not pendingChannelPost then
@@ -685,7 +685,7 @@ module internal TerminalClientRuntime =
                                             |> Map.exists (fun id pending ->
                                                 match pending.request with
                                                 | Request.Message _
-                                                | Request.Channel(_, ChannelRequest.Post _) ->
+                                                | Request.Room(_, RoomRequest.Post _) ->
                                                     not (ClientState.admissionUnknown id state)
                                                 | _ -> false)))
 
@@ -970,7 +970,7 @@ module internal TerminalClientRuntime =
                         (ClientState.desiredChannelSubscription state)
                         lastSubscribedChannel
                         (reconnected || retry)
-                        (fun id target -> Request.Channel(id, ChannelRequest.Subscribe target))
+                        (fun id target -> Request.Room(id, RoomRequest.Subscribe target))
                         (fun id target -> channelSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
@@ -990,14 +990,14 @@ module internal TerminalClientRuntime =
                 | Some pending ->
                     match pending.request with
                     | Request.Message _
-                    | Request.Channel(_, ChannelRequest.Post _) -> exitRejected <- true
+                    | Request.Room(_, RoomRequest.Post _) -> exitRejected <- true
                     | _ -> ()
                 | None -> ()
             | _ -> ()
 
             let event =
                 match event, channelSubscriptionRequest with
-                | ClientEvent.Received(Notification.Channel(id, ChannelReply.Subscribed _)), Some(request, _) when
+                | ClientEvent.Received(Notification.Room(id, RoomReply.Subscribed _)), Some(request, _) when
                     id = request
                     ->
                     channelSubscriptionRequest <- None

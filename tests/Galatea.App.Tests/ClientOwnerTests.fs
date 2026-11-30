@@ -390,7 +390,7 @@ let private integrationTests =
                       [ PanelKind.Settings, PanelField.SettingsFilter
                         PanelKind.Search, PanelField.Query
                         PanelKind.Tools, PanelField.CapabilityQuery
-                        PanelKind.Sessions, PanelField.SessionQuery ] do
+                        PanelKind.Workspace, PanelField.WorkspaceQuery ] do
                       for key in [ "\u001b"; "\u0003" ] do
                           do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel kind))
 

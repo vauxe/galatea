@@ -167,7 +167,9 @@ module ClientBottomPane =
                     [ "Enter run"; "Esc exit" ]
                 else
                     [ "Esc exit" ]
-            elif ClientState.executionActive state then
+            elif state.activeChannel.IsSome && typing then
+                [ "Enter send"; "Shift+Enter newline" ]
+            elif state.activeChannel.IsNone && ClientState.executionActive state then
                 if columns < 35 then
                     [ "Esc interrupt"; "Enter queue" ]
                 else
@@ -186,6 +188,17 @@ module ClientBottomPane =
                 && ClientState.panelFree state
             then
                 hints @ [ "Alt+V Hide UI" ]
+            else
+                hints
+
+        let hints =
+            if
+                ClientState.panelFree state
+                && state.channelReturn.IsNone
+                && (ClientState.selectedSession state
+                    |> Option.forall (fun session -> session.parent.IsNone))
+            then
+                hints @ [ "Alt+← Workspace" ]
             else
                 hints
 
@@ -331,6 +344,7 @@ module ClientBottomPane =
                   let action =
                       match hint with
                       | "? keys" -> Some("footer.keys", ClientAction.OpenPanel PanelKind.Help)
+                      | "Alt+← Workspace" -> Some("footer.workspace", ClientAction.Navigate SpatialNavigation.Back)
                       | "Alt+V Hide UI" -> Some("footer.hide", ClientAction.Avatar AvatarAction.ToggleUiOverlay)
                       | _ -> None
 
@@ -462,14 +476,6 @@ module ClientBottomPane =
 
         let supporting = supporting columns snapshot
 
-        let datumAction =
-            match supporting.action with
-            | Some FooterAction.Details -> Some(fun () -> dispatch (ClientAction.OpenPanel PanelKind.Notice))
-            | Some FooterAction.Reconnect -> Some(fun () -> dispatch ClientAction.Reconnect)
-            | Some FooterAction.Status -> Some(fun () -> dispatch (ClientAction.OpenPanel PanelKind.Status))
-            | Some FooterAction.Question -> Some(fun () -> dispatch (ClientAction.OpenPanel PanelKind.Question))
-            | None -> None
-
         let horizon =
             let alert = "!" + string<int> snapshot.attention.Count
 
@@ -483,7 +489,7 @@ module ClientBottomPane =
                 snapshot.channelReturn
                 |> Option.bind (fun returning -> snapshot.channels.TryFind returning.channelId)
                 |> Option.map (fun channel ->
-                    "Back to #"
+                    "Return to room #"
                     + ClientChrome.abbreviate (max 1 (columns / 4)) (singleLine channel.snapshot.title))
 
             let backWidth =
@@ -503,15 +509,38 @@ module ClientBottomPane =
 
             let copies = if layout.supportingRows = 0 then copyControls else []
 
+            let continueRoom =
+                snapshot.activeChannel
+                |> Option.filter (ClientChannels.canContinue snapshot)
+                |> Option.map (fun _ ->
+                    button "room:continue" "Continue" (fun () -> dispatch ClientAction.ChannelContinue))
+                |> Option.toList
+
             let ruleColumns =
                 columns
+                - List.sumBy UiMeasure.width continueRoom
                 - alertWidth
                 - backWidth
                 - sharingWidth
                 - List.sumBy UiMeasure.width copies
 
             let segments =
-                if ClientState.shellMode snapshot || snapshot.activeChannel.IsSome then
+                match snapshot.activeChannel with
+                | Some view ->
+                    let hint =
+                        if view.snapshot.archived then "Archived"
+                        elif view.snapshot.mode = RoomMode.Banter then "Banter"
+                        else "Mention · @handle or @all"
+
+                    let hint = ClientChrome.abbreviate (max 1 (ruleColumns - 2)) hint
+                    let remaining = max 0 (ruleColumns - TextWidth.measure hint - 3)
+                    let title = ClientChrome.abbreviate remaining ("#" + singleLine view.snapshot.title)
+
+                    [ [ Ui.span hint (TerminalTheme.foreground palette.SecondaryAccent)
+                        if title <> "" then
+                            Ui.span (" · " + title) (TerminalTheme.foreground palette.Muted) ],
+                      None ]
+                | None when ClientState.shellMode snapshot ->
                     let landmark =
                         if reader.Follow then
                             []
@@ -529,19 +558,11 @@ module ClientBottomPane =
                         - (landmark
                            |> List.sumBy (fst >> List.sumBy (fun span -> TextWidth.measure span.Text)))
 
-                    let label, style =
-                        match snapshot.activeChannel with
-                        | Some view ->
-                            "#"
-                            + singleLine view.snapshot.title
-                            + " · "
-                            + ClientChannelDetails.modeText view.snapshot,
-                            TerminalTheme.foreground palette.Foreground
-                            |> Style.withAttributes TextAttributes.Bold
-                        | None ->
-                            "! Shell · "
-                            + ClientChrome.directory (max 1 (min 28 (remaining - 10))) conversation.workdir,
-                            TerminalTheme.foreground palette.Attention
+                    let label =
+                        "! Shell · "
+                        + ClientChrome.directory (max 1 (min 28 (remaining - 10))) conversation.workdir
+
+                    let style = TerminalTheme.foreground palette.Attention
 
                     let label = ClientChrome.abbreviate (max 0 (remaining - 2)) label
 
@@ -551,12 +572,12 @@ module ClientBottomPane =
                             (String.replicate (max 0 (remaining - TextWidth.measure label - 1)) "─")
                             (TerminalTheme.foreground palette.ComposerBorder) ],
                       None ]
-                else
-                    ClientChrome.horizonSegments palette ruleColumns pulseFrame snapshot
+                | None -> ClientChrome.horizonSegments palette ruleColumns pulseFrame snapshot
 
             Ui.horizontal
                 [ ruleSegments dispatch segments |> Ui.fillWidth
                   yield! copies
+                  yield! continueRoom
                   if sharingWidth > 0 then
                       Ui.canvas
                           { Focusable = true
@@ -576,7 +597,7 @@ module ClientBottomPane =
                           bindings.Bind(KeyPress.Of Key.Space, toggle)
                           bindings.Click <- Some(fun _ -> toggle ()))
                   for label in Option.toList back do
-                      button "channel:back" label (fun () -> dispatch ClientAction.ReturnToChannel)
+                      button "room:back" label (fun () -> dispatch ClientAction.ReturnToRoomOrParent)
                       |> Ui.fixedWidth backWidth
                   if alertWidth > 0 then
                       Ui.styledButton (TerminalTheme.foreground palette.Attention) alert (fun () ->
@@ -637,37 +658,33 @@ module ClientBottomPane =
                         |> Ui.fixedHeight layout.composerRows
                         |> Ui.inRegion FocusRegion.Composer
                         if layout.supportingRows > 0 then
-                            let action =
-                                match supporting.action with
-                                | Some FooterAction.Details -> Some("footer.details", "Details")
-                                | Some FooterAction.Reconnect -> Some("footer.reconnect", "Reconnect")
-                                | Some FooterAction.Status -> Some("footer.status", "Status")
-                                | Some FooterAction.Question -> Some("question.answer", "Answer question")
-                                | None -> None
+                            let pending = ClientChannels.questions snapshot |> List.length
 
-                            let sender =
-                                snapshot.activeChannel
-                                |> Option.bind (fun view ->
-                                    let handles = ClientChannels.humans view
-
-                                    ClientChannels.sender view
-                                    |> Option.bind (fun handle ->
-                                        if handles.Length <= 1 then
-                                            None
-                                        else
-                                            let index = handles |> List.findIndex ((=) handle)
-                                            Some(handle, handles[(index + 1) % handles.Length])))
+                            let footerControls =
+                                [ match supporting.action with
+                                  | Some FooterAction.Details ->
+                                      yield "footer.details", "Details", ClientAction.OpenPanel PanelKind.Notice
+                                  | Some FooterAction.Reconnect ->
+                                      yield "footer.reconnect", "Reconnect", ClientAction.Reconnect
+                                  | Some FooterAction.Status ->
+                                      yield "footer.status", "Status", ClientAction.OpenPanel PanelKind.Status
+                                  | Some FooterAction.Question when pending = 0 ->
+                                      yield
+                                          "question.answer",
+                                          "Answer question",
+                                          ClientAction.OpenPanel PanelKind.Question
+                                  | _ -> ()
+                                  if pending > 0 then
+                                      yield
+                                          "room:answer",
+                                          sprintf "Answer (%d)" pending,
+                                          ClientAction.OpenPanel PanelKind.Question ]
 
                             let controlsWidth =
-                                (action
-                                 |> Option.map (snd >> TextWidth.measure >> (+) 2)
-                                 |> Option.defaultValue 0)
-                                + (sender
-                                   |> Option.map (fun (handle, _) -> TextWidth.measure ("As @" + handle) + 2)
-                                   |> Option.defaultValue 0)
+                                (footerControls |> List.sumBy (fun (_, label, _) -> TextWidth.measure label + 2))
+                                + List.sumBy UiMeasure.width copyControls
 
-                            let controlsWidth = controlsWidth + List.sumBy UiMeasure.width copyControls
-                            let controlsWidth = controlsWidth + (if controlsWidth > 0 then 4 else 0)
+                            let controlsWidth = if controlsWidth > 0 then controlsWidth + 4 else 0
 
                             Ui.horizontal
                                 [ datumSegments palette (max 0 (columns - controlsWidth)) avatarChrome.IsSome snapshot
@@ -676,11 +693,8 @@ module ClientBottomPane =
                                   if controlsWidth > 0 then
                                       Ui.text " " |> Ui.fixedWidth 1
                                   yield! copyControls
-                                  for key, label in Option.toList action do
-                                      button key label (fun () -> datumAction |> Option.iter (fun action -> action ()))
-                                  for handle, next in Option.toList sender do
-                                      button "channel:sender" ("As @" + handle) (fun () ->
-                                          dispatch (ClientAction.ChannelSender next))
+                                  for key, label, action in footerControls do
+                                      button key label (fun () -> dispatch action)
                                   if controlsWidth > 0 then
                                       Ui.spans
                                           Clip

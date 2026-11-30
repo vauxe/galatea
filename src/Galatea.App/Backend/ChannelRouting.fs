@@ -8,6 +8,7 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.Data.Sqlite
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -16,27 +17,25 @@ open Galatea.Protocol
 
 type internal MemberStatus =
     { state: SessionRunState
-      stepping: bool
-      isolatedInput: string option
       question: QuestionSnapshot option }
 
 type internal ChannelMemberDriver =
-    { send: string -> string -> Result<string, IsolatedSendError>
+    { send: string -> string -> string -> Result<unit, IsolatedSendError>
+      admission: string -> Result<unit, IsolatedSendError>
+      wakeOrdinary: string -> unit
       status: string -> MemberStatus option
-      isolatedInput: string -> string option }
+      isolatedInput: string -> string option
+      head: string -> string option
+      attached: string -> string -> bool }
 
-type internal CreatedChannelSession =
-    { publish: unit -> unit
-      rollback: unit -> unit }
-
-type internal PreparedChannelMember =
-    | ExistingMember of ChannelMember
-    | NewSession of ChannelMember * create: (unit -> Result<CreatedChannelSession, string>)
+type internal PreparedRoomMember =
+    | ExistingMember of RoomMember
+    | NewSession of RoomMember * create: (unit -> Result<unit, string>) * publish: (unit -> unit)
 
     member this.memberInfo =
         match this with
         | ExistingMember member_
-        | NewSession(member_, _) -> member_
+        | NewSession(member_, _, _) -> member_
 
 [<RequireQualifiedAccess>]
 type internal ChannelMemberEvent =
@@ -47,33 +46,43 @@ type internal ChannelMemberEvent =
     | TaskChanged
     | StateChanged
 
-type private Relay =
-    { mutable remaining: int
-      announced: HashSet<string> }
-
-type private Wake =
-    { channel: string
-      mutable cause: int64 option
-      relay: Relay }
-
-type private ChannelTurn =
-    { wake: Wake
-      handle: string
-      receipt: string
-      seenThrough: int64
-      mutable state: ChannelTurnState }
+type private RoomTurn =
+    { delivery: RoomDelivery
+      memberInfo: RoomMember
+      mutable attached: bool
+      mutable assistant: string option
+      mutable failed: bool
+      mutable finalText: (string * string) option
+      mutable posted: bool
+      mutable postedInRoom: bool }
 
 module internal ChannelTool =
     [<Literal>]
-    let name = "channel_send"
+    let name = "room_send"
 
-    let create (send: SessionId -> string -> string -> Result<ChannelMessage, string>) : ToolAdapter =
+    let private wake (arguments: JsonElement) =
+        match arguments.TryGetProperty "wake" with
+        | false, _ -> Ok []
+        | true, value when
+            value.ValueKind = JsonValueKind.Array
+            && value.GetArrayLength() <= RoomLimits.maximumMembers
+            ->
+            value.EnumerateArray()
+            |> Seq.toList
+            |> traverse (fun item ->
+                StrictJson.decodeElement<string> item
+                |> Result.bind (RequestChecks.identity "$.wake"))
+        | _ -> Error "'wake' must contain up to 16 member IDs or handles."
+
+    let create
+        (send: SessionId -> MessageId -> string -> string -> string list -> Result<RoomMessage * bool, string>)
+        : ToolAdapter =
         { spec =
             { name = name
               description =
-                "Publish to #<channel_id> or open a direct conversation with @handle. Pass wait: true to park the current turn after posting."
+                "Post to #<room_id>. Specify wake member IDs or handles to request replies. Pass wait: true to yield after at least one wake is accepted."
               schema =
-                """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},"message":{"type":"string"},"wait":{"type":"boolean"}},"required":["target","message"]}""" }
+                """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},"message":{"type":"string"},"wake":{"type":"array","maxItems":16,"items":{"type":"string"}},"wait":{"type":"boolean"}},"required":["target","message"]}""" }
           source = ToolSource.Local "Galatea"
           kind = ToolKind.Harness
           inlineWait = fun _ -> TimeSpan.FromSeconds 3.
@@ -83,20 +92,18 @@ module internal ChannelTool =
                 cancellation.ThrowIfCancellationRequested()
 
                 result {
-                    let! arguments = ToolJson.parseObject [ "target"; "message"; "wait" ] arguments
+                    let! arguments = ToolJson.parseObject [ "target"; "message"; "wake"; "wait" ] arguments
                     let! target = ToolJson.requiredString arguments "target"
                     let! content = ToolJson.requiredString arguments "message"
+                    let! targets = wake arguments
                     let! wait = ToolJson.optionalBool arguments "wait"
-                    do! ChannelLimits.content content
-                    let! message = send context.session target content
+                    do! RoomLimits.content content
+                    let! message, wakeAccepted = send context.session context.turn target content targets
 
-                    let posted = "Posted to #" + message.channel_id + " (message " + message.id + ")."
-
-                    if wait = Some true then
+                    if wait = Some true && wakeAccepted then
                         context.yieldTurn ()
-                        return Outcome.Returned [ Part.Text(posted + " Waiting for replies.") ]
-                    else
-                        return Outcome.Returned [ Part.Text posted ]
+
+                    return Outcome.Returned [ Part.Text $"Posted to #%s{message.room_id} (message %s{message.id})." ]
                 }
                 |> Result.defaultWith Outcome.Failed
                 |> Task.FromResult }
@@ -131,7 +138,7 @@ module internal ChannelReadTool =
         else
             Error "'seqs' must be an array of up to 64 sequence numbers."
 
-    let private format explicit limit (messages: ChannelMessage list) =
+    let private format explicit limit (messages: RoomMessage list) =
         let mutable remaining = int ChannelRouting.maximumReadBytes - 128
 
         let included =
@@ -144,7 +151,7 @@ module internal ChannelReadTool =
             |> Seq.toList
 
         [ if included.IsEmpty then
-              yield "No channel messages found."
+              yield "No room messages found."
           yield! List.map snd included
           if included.Length < messages.Length then
               if explicit then
@@ -155,18 +162,18 @@ module internal ChannelReadTool =
 
     let rec private inlineParts text =
         // The host retains oversized text in a file. Keep the whole page and its cursor visible to the model.
-        let head = UnicodeText.prefixUtf8Bytes ChannelLimits.maximumContentBytes text
+        let head = UnicodeText.prefixUtf8Bytes RoomLimits.maximumContentBytes text
 
         [ yield Part.Text head
           if head.Length < text.Length then
               yield! inlineParts (text.Substring head.Length) ]
 
     let create
-        (read: SessionId -> string -> int64 option -> int64 list option -> int -> Result<ChannelMessage list, string>)
+        (read: SessionId -> string -> int64 option -> int64 list option -> int -> Result<RoomMessage list, string>)
         : ToolAdapter =
         { spec =
-            { name = "channel_read"
-              description = "Read channel history after a cursor or by specific sequence numbers."
+            { name = "room_read"
+              description = "Read room history after a cursor or by specific sequence numbers."
               schema =
                 """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},"after":{"type":"integer","minimum":0},"seqs":{"type":"array","maxItems":64,"items":{"type":"integer","minimum":1}},"limit":{"type":"integer","minimum":1,"maximum":64}},"required":["target"]}""" }
           source = ToolSource.Local "Galatea"
@@ -198,354 +205,244 @@ module internal ChannelReadTool =
                 |> Result.defaultWith Outcome.Failed
                 |> Task.FromResult }
 
-/// Owns in-process queues and reply scopes. Durable facts belong to ChannelStore.
-[<RequireQualifiedAccess>]
-type private MemberChanges =
-    | Idle
-    | Active of count: int * completion: TaskCompletionSource<unit>
+module internal RoomCreation =
+    let rollback (store: ChannelStore) discard sessions =
+        let failures =
+            sessions
+            |> List.choose (fun id ->
+                try
+                    discard id
+                    None
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException
+                | :? SqliteException as failure -> Some failure)
+
+        match failures with
+        | [] -> store.ClearStaged sessions
+        | _ -> raise (AggregateException("Could not clean all Sessions staged for the room.", failures))
 
 type internal ChannelRouter
-    (
-        store: ChannelStore,
-        driver: ChannelMemberDriver,
-        publish: Notification -> unit,
-        primaryHandle: string -> string option,
-        candidates: string -> string list,
-        failed: exn -> unit
-    ) =
-    // Service -> Router -> Host scheduling -> Store. Router callbacks read immutable presentation snapshots.
-    // Member creation and its publication run outside this gate, so they cannot acquire Service in reverse.
+    (store: ChannelStore, driver: ChannelMemberDriver, publish: Notification -> unit, failed: exn -> unit) =
     let gate = obj ()
-    let maximumMemberships = 64
-    let pending = Dictionary<string, Queue<Wake>>()
-    let turns = Dictionary<string, ChannelTurn>()
-
-    let hasReadyWork () =
-        (pending.Keys
-         |> Seq.exists (fun session ->
-             driver.status session
-             |> Option.exists (fun state -> state.state = SessionRunState.Idle)))
-        || (turns.Keys
-            |> Seq.exists (fun session ->
-                driver.status session
-                |> Option.exists (fun state -> state.state <> SessionRunState.Waiting)))
-
-    let directRelays = Dictionary<string, Relay>()
-    let provisionalSessions = HashSet<string>()
-
-    let primaryHandle session =
-        if provisionalSessions.Contains session then
-            None
-        else
-            primaryHandle session
-
-    let mutable pendingCount = 0
     let signal = new SemaphoreSlim(0, 1)
     let shutdown = new CancellationTokenSource()
-    let mutable memberChanges = MemberChanges.Idle
+    let turns = Dictionary<string, RoomTurn>()
+    let directRelays = Dictionary<string, RoomRelay>()
+    let relayRemaining = Dictionary<string, int>()
+    let mutable creating: TaskCompletionSource<unit> option = None
 
-    let changeMembers run =
-        let admitted =
-            lock gate (fun () ->
-                if shutdown.IsCancellationRequested then
-                    false
-                else
-                    memberChanges <-
-                        match memberChanges with
-                        | MemberChanges.Idle ->
-                            MemberChanges.Active(
-                                1,
-                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-                            )
-                        | MemberChanges.Active(count, completion) -> MemberChanges.Active(count + 1, completion)
-
-                    true)
-
-        if not admitted then
-            Error "Channel routing is stopping."
-        else
-            try
-                run ()
-            finally
-                lock gate (fun () ->
-                    match memberChanges with
-                    | MemberChanges.Active(1, completion) ->
-                        memberChanges <- MemberChanges.Idle
-                        completion.SetResult()
-                    | MemberChanges.Active(count, completion) ->
-                        memberChanges <- MemberChanges.Active(count - 1, completion)
-                    | MemberChanges.Idle -> invalidOp "No channel member request is active.")
+    let newId () = Guid.NewGuid().ToString("N")
+    let newRelay () = { id = newId (); remaining = 6 }
 
     let pulse () =
-        if not shutdown.IsCancellationRequested && signal.CurrentCount = 0 then
+        if signal.CurrentCount = 0 then
             signal.Release() |> ignore
 
-    let newRelay (channel: ChannelSnapshot) =
-        { remaining = channel.ttl_budget
-          announced = HashSet<string>() }
+    let get room =
+        store.Get room |> ofOption "Room is unavailable."
 
-    let snapshot (channel: ChannelSnapshot) =
-        let members =
-            channel.members
-            |> List.map (fun member_ ->
-                if member_.actor_kind = ChannelActorKind.Session then
-                    match driver.status member_.actor_id with
-                    | Some current ->
-                        let question =
-                            match turns.TryGetValue member_.actor_id with
-                            | true, turn when
-                                ChannelTurnState.attached turn.state
-                                && ChannelTurnState.visible turn.state
-                                && turn.wake.channel = channel.channel_id
-                                && current.isolatedInput = Some turn.receipt
-                                ->
-                                current.question
-                            | _ -> None
+    let enabled (room: RoomSnapshot) =
+        check (not room.archived) "The room is archived."
 
-                        { member_ with
-                            state = Some current.state
-                            question = question }
-                    | None -> member_
-                else
-                    member_)
-
-        { channel with members = members }
-
-    let publishSnapshot (channel: ChannelSnapshot) =
-        let current = snapshot channel
-        publish (Notification.ChannelUpdated current)
-        current
-
-    let publishCurrent id =
-        store.Get id |> Option.iter (publishSnapshot >> ignore)
-
-    let emit (message: ChannelMessage) =
-        publish (Notification.ChannelMessage(message.channel_id, message.session_id, message.handle, message))
-
-    let systemMessage channel text =
-        let message =
-            store.Append(channel, ChannelActorKind.System, "system", "system", text, [])
-
-        emit message
-        message
-
-    let notice channel text = systemMessage channel text |> ignore
-
-    let live id =
-        not (provisionalSessions.Contains id)
-        && (driver.status id
-            |> Option.exists (fun state -> state.state <> SessionRunState.Closed))
-
-    let enqueue session wake charge =
-        let queue =
-            match pending.TryGetValue session with
-            | true, queue -> queue
-            | _ -> Queue<Wake>()
-
-        let existing =
-            queue
-            |> Seq.tryFind (fun entry -> entry.channel = wake.channel && obj.ReferenceEquals(entry.relay, wake.relay))
-
-        match ChannelRouting.admitWake existing.IsSome charge wake.relay.remaining pendingCount queue.Count with
-        | WakeAdmission.Coalesced ->
-            let entry = Option.get existing
-            entry.cause <- ChannelRouting.coalesceCause entry.cause wake.cause
-            WakeAdmission.Coalesced
-        | WakeAdmission.Exhausted -> WakeAdmission.Exhausted
-        | WakeAdmission.Full -> WakeAdmission.Full
-        | WakeAdmission.Queued ->
-            if queue.Count = 0 then
-                pending[session] <- queue
-
-            queue.Enqueue wake
-            pendingCount <- pendingCount + 1
-
-            if charge then
-                wake.relay.remaining <- wake.relay.remaining - 1
-
-            pulse ()
-            WakeAdmission.Queued
-
-    let route (channel: ChannelSnapshot) relay (message: ChannelMessage) targets =
-        let automatic = message.sender_kind <> ChannelActorKind.Human
-        let mutable full = false
-
-        for member_ in targets do
-            let wake =
-                { channel = channel.channel_id
-                  cause = Some message.seq
-                  relay = relay }
-
-            match enqueue member_.actor_id wake automatic with
-            | WakeAdmission.Full -> full <- true
-            | WakeAdmission.Exhausted when relay.announced.Add channel.channel_id ->
-                notice
-                    channel.channel_id
-                    "The relay reached its TTL limit. A new human message or trigger starts a new relay."
-            | _ -> ()
-
-        if full then
-            notice channel.channel_id "A member's wake queue is full. Use trigger to request a reply later."
-
-    let publishMessage (channel: ChannelSnapshot) (sender: ChannelMember) relay (message: ChannelMessage) =
-        if
-            sender.actor_kind = ChannelActorKind.Session
-            && sender.last_seen_seq = channel.latest_seq
-        then
-            store.Seen(channel.channel_id, sender.actor_id, message.seq)
-
-        emit message
-
-        let routing =
-            { channel with
-                members = channel.members |> List.filter (fun m -> live m.actor_id) }
-
-        route channel relay message (ChannelRouting.targets routing message)
-        publishCurrent channel.channel_id
-
-    let append (channel: ChannelSnapshot) (sender: ChannelMember) relay text mentions =
-        let message =
-            store.Append(channel.channel_id, sender.actor_kind, sender.actor_id, sender.handle, text, mentions)
-
-        publishMessage channel sender relay message
-        message
-
-    let enabled (channel: ChannelSnapshot) =
-        result {
-            do! check (not channel.archived) "The channel is archived."
-            do! check (channel.kind <> ChannelKind.Dm || channel.members.Length = 2) "A DM needs two members."
-        }
-
-    let finish session (turn: ChannelTurn) =
-        turns.Remove session |> ignore
-
-        if ChannelTurnState.needsReply turn.state then
-            match store.Get turn.wake.channel with
-            | Some channel when Result.isOk (enabled channel) ->
-                let reply =
-                    if ChannelTurnState.attached turn.state then
-                        ChannelTurnState.reply turn.state
-                        |> Option.filter (snd >> String.IsNullOrWhiteSpace >> not)
-                    else
-                        None
-
-                let published =
-                    match reply, ChannelRouting.findSession session channel with
-                    | Some(message, text), Some sender when live session ->
-                        let prefix, suffix =
-                            if Encoding.UTF8.GetByteCount text > int ChannelLimits.maximumContentBytes then
-                                let suffix =
-                                    "\n\n[Truncated at 16 KiB; full reply in Session "
-                                    + session
-                                    + ", message "
-                                    + message
-                                    + ".]"
-
-                                let remaining =
-                                    ChannelLimits.maximumContentBytes - int64 (Encoding.UTF8.GetByteCount suffix)
-
-                                UnicodeText.prefixUtf8Bytes remaining text, suffix
-                            else
-                                text, ""
-
-                        let mentions = ChannelRouting.mentionsThrough prefix.Length text
-                        append channel sender turn.wake.relay (prefix + suffix) mentions |> ignore
-                        true
-                    | _ -> false
-
-                if not published then
-                    let message =
-                        systemMessage channel.channel_id ("@" + turn.handle + " ended its turn without a reply.")
-
-                    let targets =
-                        channel.coordinator
-                        |> Option.filter (ChannelRouting.sameHandle turn.handle >> not)
-                        |> Option.bind (fun coord -> ChannelRouting.findHandle coord channel)
-                        |> Option.filter (fun coord -> ChannelRouting.canWake coord && live coord.actor_id)
-                        |> Option.toList
-
-                    route channel turn.wake.relay message targets
-                    publishCurrent channel.channel_id
-            | _ -> ()
-
-    let activeTurn settle session =
-        match turns.TryGetValue session with
-        | true, turn when driver.isolatedInput session = Some turn.receipt -> Some turn
-        | true, turn ->
-            if settle then
-                finish session turn
-
-            None
-        | _ -> None
-
-    let dispatch session (wake: Wake) =
-        match store.Get wake.channel with
-        | Some channel when Result.isOk (enabled channel) ->
-            match ChannelRouting.findSession session channel with
-            | Some member_ when
-                ChannelRouting.canWake member_
-                && (wake.cause |> Option.forall (fun seq -> seq > member_.last_seen_seq))
-                ->
-                let messages =
-                    store.Recent(wake.channel, member_.last_seen_seq, ChannelRouting.maximumWakeMessages + 1)
-
-                let input = ChannelRouting.input (snapshot channel) member_ wake.cause messages
-
-                match driver.send session input with
-                | Ok receipt ->
-                    directRelays.Remove session |> ignore
-
-                    turns.Add(
-                        session,
-                        { wake = wake
-                          handle = member_.handle
-                          receipt = receipt
-                          seenThrough = channel.latest_seq
-                          state =
-                            ChannelTurnState.Pending(
-                                if ChannelRouting.isCoordinator member_.handle channel then
-                                    ReplyAudience.Coordinator
-                                else
-                                    ReplyAudience.Channel
-                            ) }
-                    )
-
-                    publishCurrent wake.channel
-                    true
-                | Error IsolatedSendError.Busy -> false
-                | Error(IsolatedSendError.Unavailable _) ->
-                    notice
-                        wake.channel
-                        ("@" + member_.handle + " could not start a channel turn. Use trigger to retry.")
-
-                    publishCurrent wake.channel
-                    true
-            | _ -> true
+    let openSession session =
+        match driver.admission session with
+        | Error(IsolatedSendError.Unavailable _) -> false
         | _ -> true
 
+    let eligible (m: RoomMember) = not m.muted && openSession m.session_id
+
+    let ownedTurn room session =
+        match turns.TryGetValue session with
+        | true, turn when
+            turn.delivery.roomId = room
+            && turn.attached
+            && driver.isolatedInput session = Some turn.delivery.inputId
+            && store.HasDelivery turn.delivery.inputId
+            ->
+            Some turn
+        | _ -> None
+
+    let previewQuestion (question: QuestionSnapshot) =
+        // JSON escaping can expand a UTF-8 byte to six bytes. Keep room previews small even at that rate.
+        let prefix = UnicodeText.prefixUtf8Bytes 4_096L question.text
+
+        if prefix.Length = question.text.Length then
+            question
+        else
+            { question with
+                text = prefix + "\n[…] See the Session for the full question." }
+
+    let snapshot (room: RoomSnapshot) =
+        { room with
+            members =
+                room.members
+                |> List.map (fun member_ ->
+                    let status = driver.status member_.session_id
+
+                    let active =
+                        ownedTurn room.room_id member_.session_id
+                        |> Option.exists (fun turn -> turn.delivery.memberId = member_.member_id)
+
+                    { member_ with
+                        state = status |> Option.map _.state
+                        turn_active = if active then Some true else None
+                        question =
+                            if active then
+                                status |> Option.bind _.question |> Option.map previewQuestion
+                            else
+                                None }) }
+
+    let publishRoom room =
+        store.Get room |> Option.iter (snapshot >> Notification.RoomUpdated >> publish)
+
+    let emit (message: RoomMessage) =
+        publish (Notification.RoomMessage(message.room_id, message.session_id, message.handle, message))
+
+    let request (id: string) (request: RoomRequest) : ClientRequest =
+        let digest =
+            HostJson.serializeToUtf8Bytes request
+            |> SHA256.HashData
+            |> Convert.ToHexStringLower
+
+        { id = id; digest = digest }
+
+    let plan (room: RoomSnapshot) content delivery =
+        let serial = room.mode = RoomMode.Banter
+
+        let members =
+            match delivery with
+            | DeliveryIntent.NoteOnly -> []
+            | DeliveryIntent.Auto when serial ->
+                ChannelRouting.sequential room.members eligible (store.LastSpeaker room.room_id) content
+            | DeliveryIntent.Auto -> ChannelRouting.mentioned (List.filter eligible room.members) content
+
+        { members = members
+          serial = serial
+          relay = newRelay () }
+
+    let settleDelivery delivery outcome =
+        store.Settle(delivery, outcome) |> Option.iter emit
+        pulse ()
+
+    let exchanging room =
+        store.HasActiveDeliveries room
+        || (turns.Values |> Seq.exists (fun turn -> turn.delivery.roomId = room))
+
+    let finish (turn: RoomTurn) =
+        let delivery = turn.delivery
+        turns.Remove delivery.sessionId |> ignore
+
+        let outcome =
+            if not turn.attached || turn.failed then
+                RoomTurnOutcome.Cancelled
+            elif turn.postedInRoom then
+                RoomTurnOutcome.Posted
+            elif turn.posted then
+                RoomTurnOutcome.Cancelled
+            else
+                match turn.finalText with
+                | Some(message, text) when not (String.IsNullOrWhiteSpace text) ->
+                    RoomTurnOutcome.Replied(
+                        turn.memberInfo,
+                        ChannelRouting.truncateReply delivery.sessionId message text
+                    )
+                | _ -> RoomTurnOutcome.Cancelled
+
+        settleDelivery delivery outcome
+        publishRoom delivery.roomId
+
+    let settle session =
+        match turns.TryGetValue session with
+        | true, turn when driver.isolatedInput session <> Some turn.delivery.inputId ->
+            if not turn.attached && not turn.failed && openSession session then
+                store.SetDispatch(turn.delivery.inputId, None)
+                turns.Remove session |> ignore
+                publishRoom turn.delivery.roomId
+            else
+                finish turn
+        | _ -> ()
+
+    let target (delivery: RoomDelivery) =
+        store.Get delivery.roomId
+        |> Option.filter (fun room -> not room.archived)
+        |> Option.bind (fun room ->
+            ChannelRouting.findMember delivery.memberId room
+            |> Option.filter (fun m -> not m.muted)
+            |> Option.map (fun m -> room, m))
+
+    let dispatch (delivery: RoomDelivery) =
+        match target delivery with
+        | Some(room, member_) when not (turns.ContainsKey delivery.sessionId) ->
+            match driver.admission delivery.sessionId with
+            | Ok() ->
+                let timeline =
+                    store.Unread(room.room_id, member_.member_id, ChannelRouting.maximumWakeMessages + 1)
+
+                let input = ChannelRouting.input room member_ timeline
+                store.SetDispatch(delivery.inputId, Some room.latest_seq)
+
+                match driver.send delivery.sessionId delivery.inputId input with
+                | Ok() ->
+                    turns.Add(
+                        delivery.sessionId,
+                        { delivery =
+                            { delivery with
+                                state = RoomDeliveryState.Dispatched room.latest_seq }
+                          memberInfo = member_
+                          attached = false
+                          assistant = None
+                          failed = false
+                          finalText = None
+                          posted = false
+                          postedInRoom = false }
+                    )
+
+                    publishRoom room.room_id
+                | Error(IsolatedSendError.Busy | IsolatedSendError.OrdinaryQueued) ->
+                    store.SetDispatch(delivery.inputId, None)
+                | Error(IsolatedSendError.Unavailable _) ->
+                    settleDelivery delivery RoomTurnOutcome.Cancelled
+                    publishRoom room.room_id
+            | Error IsolatedSendError.Busy -> ()
+            | Error IsolatedSendError.OrdinaryQueued -> driver.wakeOrdinary delivery.sessionId
+            | Error(IsolatedSendError.Unavailable _) ->
+                settleDelivery delivery RoomTurnOutcome.Cancelled
+                publishRoom room.room_id
+        | Some _ -> ()
+        | None ->
+            settleDelivery delivery RoomTurnOutcome.Cancelled
+            publishRoom delivery.roomId
+
     let pump () =
-        for session in pending.Keys |> Seq.toArray do
-            let queue = pending[session]
+        let active = store.ActiveDeliveries()
 
-            if not (turns.ContainsKey session) then
-                match driver.status session with
-                | Some { state = SessionRunState.Idle
-                         stepping = false } ->
-                    let mutable ready = true
+        let banterRooms = HashSet<string>()
+        let sessions = HashSet<string>(turns.Keys)
 
-                    while ready && queue.Count > 0 && not (turns.ContainsKey session) do
-                        ready <- dispatch session (queue.Peek())
+        for delivery in active do
+            match delivery.state with
+            | RoomDeliveryState.Dispatched _ when delivery.batchId.IsSome -> banterRooms.Add delivery.roomId |> ignore
+            | _ -> ()
 
-                        if ready then
-                            queue.Dequeue() |> ignore
-                            pendingCount <- pendingCount - 1
-                | Some { state = SessionRunState.Idle | SessionRunState.Running | SessionRunState.Waiting } -> ()
-                | _ ->
-                    pendingCount <- pendingCount - queue.Count
-                    queue.Clear()
+        for delivery in active do
+            if
+                delivery.state = RoomDeliveryState.Pending
+                && store.HasDelivery delivery.inputId
+                && (delivery.batchId.IsNone || banterRooms.Add delivery.roomId)
+                && sessions.Add delivery.sessionId
+            then
+                dispatch delivery
 
-            if queue.Count = 0 then
-                pending.Remove session |> ignore
+        let used =
+            [ yield! active |> List.map _.relayId
+              yield! directRelays.Values |> Seq.map _.id
+              yield! turns.Values |> Seq.map (fun turn -> turn.delivery.relayId) ]
+            |> Set.ofList
+
+        for id in relayRemaining.Keys |> Seq.toArray do
+            if not (used.Contains id) then
+                relayRemaining.Remove id |> ignore
 
     let worker =
         task {
@@ -558,417 +455,161 @@ type internal ChannelRouter
                             pump ())
             with
             | :? OperationCanceledException when shutdown.IsCancellationRequested -> ()
-            // boundary: A routing worker fault stops the owning host so queued work cannot disappear silently.
+            // boundary: A failed delivery worker must stop its owning host so persisted work can recover.
             | failure -> failed failure
         }
 
-    let clearPending predicate =
-        for session in pending.Keys |> Seq.toArray do
-            let queue = pending[session]
-            let remaining = queue |> Seq.filter (predicate session >> not) |> Seq.toArray
-            pendingCount <- pendingCount - queue.Count + remaining.Length
+    let clearSession session deleteBinding =
+        match turns.TryGetValue session with
+        | true, turn ->
+            turn.failed <- true
+            finish turn
+        | _ -> ()
 
-            if remaining.Length = 0 then
-                pending.Remove session |> ignore
-            else
-                pending[session] <- Queue<Wake>(remaining)
+        store.RemoveSession(session, deleteBinding) |> List.iter publishRoom
+        directRelays.Remove session |> ignore
+        pulse ()
 
-    let revoke predicate =
-        clearPending predicate
-
-        for KeyValue(session, turn) in turns do
-            if predicate session turn.wake then
-                turn.state <- ChannelTurnState.revoke turn.state
-
-    let get channel =
-        store.Get channel |> ofOption "Channel is unavailable."
-
-    let newMembers existing prepared commit =
-        let additions =
-            prepared |> List.map (fun (entry: PreparedChannelMember) -> entry.memberInfo)
-
-        let validate () =
-            result {
-                do! check (not shutdown.IsCancellationRequested) "Channel routing is stopping."
-                let! existing = existing ()
-                do! ChannelRouting.validateMembers (existing @ additions)
-
-                for entry in prepared do
-                    let member_ = entry.memberInfo
-
-                    match entry with
-                    | ExistingMember _ when member_.actor_kind = ChannelActorKind.Session ->
-                        do!
-                            check
-                                (primaryHandle member_.actor_id |> Option.isSome)
-                                "Only open root Sessions can join a channel."
-                    | _ -> ()
-
-                    if member_.actor_kind = ChannelActorKind.Session then
-                        do!
-                            check
-                                ((store.SessionChannels member_.actor_id).Length < maximumMemberships)
-                                ("The Session is already in " + string<int> maximumMemberships + " channels.")
-            }
-
-        let provisional =
-            prepared
-            |> List.choose (function
-                | NewSession(member_, _) -> Some member_.actor_id
-                | ExistingMember _ -> None)
-
-        let releaseProvisional () =
-            for session in provisional do
-                provisionalSessions.Remove session |> ignore
-
-        let rec createSessions created =
-            function
-            | [] ->
-                let committed =
-                    try
-                        lock gate (fun () ->
-                            result {
-                                do! validate ()
-                                let! committed = commit additions
-                                releaseProvisional ()
-                                return committed
-                            })
-                    with _ ->
-                        created |> List.iter (fun entry -> entry.rollback ())
-                        reraise ()
-
-                match committed with
-                | Ok committed ->
-                    created |> List.rev |> List.iter (fun entry -> entry.publish ())
-                    Ok committed
-                | Error detail ->
-                    created |> List.iter (fun entry -> entry.rollback ())
-                    Error detail
-            | ExistingMember _ :: rest -> createSessions created rest
-            | NewSession(_, create) :: rest ->
-                let undo () =
-                    created |> List.iter (fun entry -> entry.rollback ())
-
-                let attempt =
-                    try
-                        create ()
-                    with _ ->
-                        undo ()
-                        reraise ()
-
-                match attempt with
-                | Ok entry -> createSessions (entry :: created) rest
-                | Error detail ->
-                    undo ()
-                    Error detail
-
+    let createMembers
+        room
+        existing
+        specs
+        (prepareMember: RoomMemberSpec -> Result<PreparedRoomMember, string>)
+        discard
+        commit
+        =
         result {
-            do!
-                lock gate (fun () ->
-                    result {
-                        do! validate ()
+            let! prepared = traverse prepareMember specs
+            let members = prepared |> List.map _.memberInfo
 
-                        for session in provisional do
-                            provisionalSessions.Add session |> ignore
-                    })
+            do! ChannelRouting.validateMembers (existing @ members)
+            do! check (existing.Length + members.Length <= RoomLimits.maximumMembers) "The room has too many members."
+
+            for member_ in members do
+                do! check ((store.SessionRooms member_.session_id).Length < 64) "A Session is already in 64 rooms."
+
+            let owned =
+                prepared
+                |> List.choose (function
+                    | NewSession(member_, create, publish) -> Some(member_.session_id, create, publish)
+                    | ExistingMember _ -> None)
+
+            let ids = List.map (fun (id, _, _) -> id) owned
+            store.Stage ids
+            let mutable completed = false
 
             try
-                return! createSessions [] prepared
-            finally
-                lock gate releaseProvisional
-        }
+                let! _ = owned |> traverse (fun (_, create, _) -> create ())
 
-    let clearSession session deleteBinding =
-        turns.Remove session |> ignore
-        directRelays.Remove session |> ignore
-        clearPending (fun id _ -> id = session)
-
-        for channel in store.RemoveSession(session, deleteBinding) do
-            match store.Get channel with
-            | Some row ->
-                if row.kind = ChannelKind.Dm then
-                    revoke (fun _ wake -> wake.channel = channel)
-
-                publishSnapshot row |> ignore
-            | None -> ()
-
-    let listChannels (after, limit) =
-        result {
-            let found = store.List(after, limit + 1)
-            let items = found |> List.truncate limit |> List.map snapshot
-
-            let next =
-                if found.Length > limit then
-                    Some((List.last items).channel_id)
-                else
-                    None
-
-            return ChannelReply.Listed(items, next)
-        }
-
-    let findChannel channel =
-        result {
-            let! row = get channel
-            return ChannelReply.Found(snapshot row)
-        }
-
-    let subscribe channel =
-        result {
-            let! row = traverseOption get channel
-            return ChannelReply.Subscribed(Option.map snapshot row)
-        }
-
-    let update (channel, title, ttl, archived, coordinator: string option option) =
-        result {
-            let! current = get channel
-            let! title = traverseOption ChannelLimits.title title
-            let! ttl = traverseOption ChannelLimits.ttl ttl
-
-            do!
-                check
-                    (current.kind = ChannelKind.Group || coordinator.IsNone)
-                    "Only group channels can have a coordinator."
-
-            let! coordinator =
-                coordinator
-                |> traverseOption (
-                    traverseOption (fun handle ->
+                let! reply =
+                    lock gate (fun () ->
                         result {
-                            let! handle = CollaborationChecks.handle "$.coordinator" handle
-                            let! member_ = ChannelRouting.coordinatorMember current.members handle
-
                             do!
                                 check
-                                    (live member_.actor_id)
-                                    "The coordinator must be an unmuted, open Session member."
+                                    (members |> List.forall (fun m -> openSession m.session_id))
+                                    "A new room member is unavailable."
 
-                            return member_.handle
+                            return! commit members ids
                         })
-                )
 
-            let row =
-                store.Update(channel, title, ttl, archived, coordinator)
-                |> Option.defaultWith (fun () -> invalidOp "Expected the channel being updated to exist.")
+                completed <- true
 
-            if row.archived then
-                revoke (fun _ wake -> wake.channel = channel)
+                for _, _, publish in owned do
+                    publish ()
 
-            return ChannelReply.Updated(publishSnapshot row)
+                return
+                    lock gate (fun () ->
+                        publishRoom room
+                        pulse ()
+                        RoomReply.Saved(snapshot reply))
+
+            finally
+                if not completed then
+                    try
+                        RoomCreation.rollback store discard ids
+                    // boundary: Incomplete rollback makes it unsafe for the service to accept more requests.
+                    with failure ->
+                        failed failure
+                        reraise ()
         }
 
-    let deleteChannel channel =
-        result {
-            let! _ = get channel
-            store.Delete channel
-            revoke (fun _ wake -> wake.channel = channel)
-            publish (Notification.ChannelDeleted channel)
-            return ChannelReply.Deleted channel
-        }
-
-    let removeMember (channel, handle) =
-        result {
-            let! row = get channel
-            let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
-
-            do!
-                check
-                    (not (ChannelRouting.isCoordinator member_.handle row))
-                    "Reassign or clear the channel coordinator first."
-
-            let remaining = store.Remove(channel, handle)
-
-            if remaining.kind = ChannelKind.Dm then
-                revoke (fun _ wake -> wake.channel = channel)
-            elif member_.actor_kind = ChannelActorKind.Session then
-                revoke (fun session wake -> session = member_.actor_id && wake.channel = channel)
-
-            return ChannelReply.MemberRemoved(publishSnapshot remaining)
-        }
-
-    let setMuted (channel, handle, muted) =
-        result {
-            let! row = get channel
-            let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
-
-            do!
-                check
-                    (not muted || not (ChannelRouting.isCoordinator member_.handle row))
-                    "Reassign or clear the channel coordinator first."
-
-            if muted && member_.actor_kind = ChannelActorKind.Session then
-                clearPending (fun session wake -> session = member_.actor_id && wake.channel = channel)
-
-            return ChannelReply.Muted(store.SetMuted(channel, handle, muted) |> publishSnapshot)
-        }
-
-    let postDigest (handle: string option) (content: string) =
-        use bytes = new MemoryStream()
-        use writer = new BinaryWriter(bytes, Encoding.UTF8)
-        writer.Write("channel_post")
-        writer.Write(handle.IsSome)
-        handle |> Option.iter (fun handle -> writer.Write(handle.ToUpperInvariant()))
-        writer.Write(content)
-        Convert.ToHexStringLower(SHA256.HashData(bytes.GetBuffer().AsSpan(0, int bytes.Length)))
-
-    let postChannel requestId (channel, handle, content) =
-        let sender (row: ChannelSnapshot) =
+    let serve id command =
+        match command with
+        | RoomRequest.List -> Ok(RoomReply.Listed(store.List()))
+        | RoomRequest.Subscribe room ->
+            traverseOption (get >> Result.map snapshot) room
+            |> Result.map RoomReply.Subscribed
+        | RoomRequest.Delete room ->
+            store.Delete room
+            |> Result.map (fun () ->
+                publish (Notification.RoomDeleted room)
+                pulse ()
+                RoomReply.Deleted room)
+        | RoomRequest.Post(room, content, delivery) ->
             result {
-                do! enabled row
-                do! ChannelLimits.content content
+                let client = request id command
+                let! previous = store.FindPost client
 
-                let humans =
-                    row.members
-                    |> List.filter (fun member_ -> member_.actor_kind = ChannelActorKind.Human)
-
-                match handle, humans with
-                | None, [ human ] -> return human
-                | None, _ -> return! Error "Choose a human member's handle for this post."
-                | Some handle, _ ->
-                    return!
-                        humans
-                        |> List.tryFind (fun human -> ChannelRouting.sameHandle human.handle handle)
-                        |> ofOption "The sender must be a human channel member."
+                match previous with
+                | Some message -> return RoomReply.Posted message
+                | None ->
+                    let! row = get room
+                    do! enabled row
+                    let! message = store.Post(client, room, content, plan row content delivery)
+                    emit message
+                    publishRoom room
+                    pulse ()
+                    return RoomReply.Posted message
             }
+        | RoomRequest.Continue room ->
+            result {
+                let! row = get room
+                do! enabled row
+                do! check (row.mode = RoomMode.Banter) "Continue requires a Banter room."
+                do! check (not (exchanging room)) "The room is already running or has queued deliveries."
+                let plan = plan row "" DeliveryIntent.Auto
+                do! check (not plan.members.IsEmpty) "There are no open unmuted members."
+                do! store.Continue(room, plan)
+                publishRoom room
+                pulse ()
+                return RoomReply.Continued room
+            }
+        | RoomRequest.History(room, after) ->
+            get room
+            |> Result.map (fun _ ->
+                let limit = RoomLimits.historyPageSize
+                let rows = store.Read(room, after, [], limit + 1)
+                let messages = List.truncate limit rows
 
-        result {
-            let client =
-                { id = requestId
-                  digest = postDigest handle content }
-
-            let! message, admitted = store.Post(channel, client, content, ChannelRouting.mentions content, sender)
-
-            admitted
-            |> Option.iter (fun (row, sender) -> publishMessage row sender (newRelay row) message)
-
-            return ChannelReply.Posted message
-        }
-
-    let trigger (channel, handle) =
-        result {
-            let! row = get channel
-            do! enabled row
-            let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
-            do! check (ChannelRouting.canWake member_ && live member_.actor_id) "The member cannot be woken."
-
-            let wake =
-                { channel = channel
-                  cause = None
-                  relay = newRelay row }
-
-            do! check (enqueue member_.actor_id wake false = WakeAdmission.Queued) "The member's wake queue is full."
-            return ChannelReply.Triggered(channel, member_.handle)
-        }
-
-    let history (channel, after, limit) =
-        result {
-            let! _ = get channel
-            let found = store.Read(channel, Some after, [], limit + 1)
-            let messages = List.truncate limit found
-
-            let next =
-                if found.Length > limit then
-                    Some((List.last messages).seq)
-                else
-                    None
-
-            return
-                ChannelReply.History
-                    { channel_id = channel
+                RoomReply.History
+                    { room_id = room
                       messages = messages
-                      next_after = next }
-        }
-
-    let requestWhileRunning run =
-        lock gate (fun () ->
-            if shutdown.IsCancellationRequested then
-                Error "Channel routing is stopping."
-            else
-                run ())
-
-    let createChannel kind title ttl members coordinator prepareMember =
-        result {
-            let members =
-                if kind = ChannelKind.Group && List.isEmpty members then
-                    [ ChannelMemberSpec.Human "user" ]
-                else
-                    members
-
-            do! ChannelLimits.title title |> Result.map ignore
-            let! ttl = ChannelLimits.ttl ttl
-            let! coordinator = traverseOption (ChannelLimits.coordinator kind) coordinator
-
-            do!
-                check
-                    (members.Length <= ChannelLimits.maximumMembers
-                     && (kind <> ChannelKind.Dm || members.Length = 2))
-                    "A group allows up to 16 members and a DM requires two."
-
-            let! (prepared: PreparedChannelMember list) = traverse prepareMember members
-
-            let validateCoordinator () =
-                coordinator
-                |> traverseOption (fun handle ->
-                    result {
-                        let! member_ = ChannelRouting.coordinatorMember (prepared |> List.map _.memberInfo) handle
-
-                        let openMember =
-                            prepared
-                            |> List.exists (function
-                                | NewSession(candidate, _) -> candidate = member_
-                                | ExistingMember candidate -> candidate = member_ && live candidate.actor_id)
-
-                        do! check openMember "The coordinator must be an unmuted, open Session member."
-                        return member_.handle
-                    })
-
-            let existing () =
-                validateCoordinator () |> Result.map (fun _ -> [])
-
-            let! committed =
-                newMembers existing prepared (fun additions ->
-                    result {
-                        let! coordinator = validateCoordinator ()
-                        return store.Create(kind, title, ttl, additions, coordinator)
-                    })
-
-            return lock gate (fun () -> ChannelReply.Created(publishSnapshot committed))
-        }
-
-    let addMember channel spec prepareMember =
-        result {
-            let! entry = prepareMember spec
-
-            let existing () =
-                result {
-                    let! row = get channel
-
-                    let capacity =
-                        if row.kind = ChannelKind.Dm then
-                            2
+                      next_after =
+                        if rows.Length > limit then
+                            Some((List.last messages).seq)
                         else
-                            ChannelLimits.maximumMembers
-
-                    do! check (row.members.Length < capacity) "The channel is full."
-                    return row.members
-                }
-
-            let! committed =
-                newMembers existing [ entry ] (fun additions ->
-                    result {
-                        let! row = get channel
-                        return store.Add(row, List.exactlyOne additions)
-                    })
-
-            return lock gate (fun () -> ChannelReply.MemberAdded(publishSnapshot committed))
-        }
+                            None })
+        | RoomRequest.Create _
+        | RoomRequest.Edit _ -> invalidOp "Room editing runs under the exclusive service gate."
 
     member _.Reconcile() =
         lock gate (fun () ->
-            for actor in store.MemberSessions() do
-                match driver.status actor with
-                | None -> clearSession actor true
-                | Some { state = SessionRunState.Closed } -> clearSession actor false
-                | _ -> ())
+            for delivery in store.ActiveDeliveries() do
+                match delivery.state with
+                | RoomDeliveryState.Dispatched through when driver.attached delivery.sessionId delivery.inputId ->
+                    store.MarkAttached(delivery.memberId, through)
+                    store.Settle(delivery, RoomTurnOutcome.Interrupted) |> ignore
+                | _ when (target delivery).IsNone -> store.Settle(delivery, RoomTurnOutcome.Cancelled) |> ignore
+                | RoomDeliveryState.Dispatched _ -> store.SetDispatch(delivery.inputId, None)
+                | RoomDeliveryState.Pending -> ()
+
+            for session in store.MemberSessions() do
+                if (driver.status session).IsNone then
+                    clearSession session true
+                elif not (openSession session) then
+                    clearSession session false
+
+            pulse ())
 
     member _.RemoveSession(session, deleteBinding) =
         lock gate (fun () -> clearSession session deleteBinding)
@@ -976,175 +617,262 @@ type internal ChannelRouter
     member _.OnEvent(session, event) =
         lock gate (fun () ->
             if not shutdown.IsCancellationRequested then
-                let settle =
+                match turns.TryGetValue session with
+                | true, turn ->
                     match event with
-                    | ChannelMemberEvent.Delta _ -> false
-                    | _ -> true
+                    | ChannelMemberEvent.Input receipt when receipt = turn.delivery.inputId ->
+                        turn.attached <- true
 
-                match event, activeTurn settle session with
-                | ChannelMemberEvent.Input receipt, Some turn when receipt = turn.receipt ->
-                    if not (ChannelTurnState.attached turn.state) then
-                        if ChannelTurnState.visible turn.state then
-                            store.Seen(turn.wake.channel, session, turn.seenThrough)
+                        match turn.delivery.state with
+                        | RoomDeliveryState.Dispatched through -> store.MarkAttached(turn.delivery.memberId, through)
+                        | RoomDeliveryState.Pending -> invalidOp "Attached room input was never dispatched."
+                    | ChannelMemberEvent.Assistant(id, text) when turn.attached ->
+                        turn.assistant <- Some id
+                        turn.finalText <- Option.map (fun text -> id, text) text
+                    | ChannelMemberEvent.Notice -> turn.failed <- true
+                    | ChannelMemberEvent.Delta text when
+                        turn.attached && not turn.posted && store.HasDelivery turn.delivery.inputId
+                        ->
+                        let text = UnicodeText.prefixUtf8Bytes RoomLimits.maximumContentBytes text
 
-                        turn.state <- ChannelTurnState.attach turn.state
-                | ChannelMemberEvent.Input _, Some turn -> finish session turn
-                | ChannelMemberEvent.Assistant(message, text), Some turn when ChannelTurnState.attached turn.state ->
-                    turn.state <- ChannelTurnState.assistant (Option.map (fun text -> message, text) text) turn.state
-                | ChannelMemberEvent.Notice, Some turn -> turn.state <- ChannelTurnState.assistant None turn.state
-                | ChannelMemberEvent.Delta text, Some turn when ChannelTurnState.streams turn.state ->
-                    let text = UnicodeText.prefixUtf8Bytes ChannelLimits.maximumContentBytes text
-                    publish (Notification.ChannelDelta(turn.wake.channel, session, turn.handle, text))
+                        publish (
+                            Notification.RoomDelta(
+                                turn.delivery.roomId,
+                                turn.memberInfo.member_id,
+                                turn.memberInfo.handle,
+                                text
+                            )
+                        )
+                    | _ -> ()
                 | _ -> ()
 
                 match event with
                 | ChannelMemberEvent.StateChanged ->
                     match driver.status session with
                     | Some { state = SessionRunState.Closed } -> clearSession session false
-                    | status ->
-                        if
-                            status
-                            |> Option.forall (fun state ->
-                                not state.stepping && state.state <> SessionRunState.Waiting)
-                        then
-                            directRelays.Remove session |> ignore
+                    | _ ->
+                        settle session
+                        store.SessionRooms session |> List.iter publishRoom
 
-                        store.SessionChannels session |> List.iter publishCurrent
+                    if Result.isOk (driver.admission session) then
+                        directRelays.Remove session |> ignore
 
                     pulse ()
-                | ChannelMemberEvent.Input _ ->
-                    directRelays.Remove session |> ignore
-                    store.SessionChannels session |> List.iter publishCurrent
+                | ChannelMemberEvent.Input receipt ->
+                    settle session
+
+                    if driver.isolatedInput session <> Some receipt then
+                        directRelays.Remove session |> ignore
+
+                    store.SessionRooms session |> List.iter publishRoom
+                    pulse ()
                 | ChannelMemberEvent.TaskChanged ->
-                    store.SessionChannels session |> List.iter publishCurrent
+                    store.SessionRooms session |> List.iter publishRoom
                     pulse ()
                 | _ -> ())
 
-    member _.Send(session, target: string, text) =
+    member _.Send(session, origin, target, content, targets) =
         lock gate (fun () ->
             result {
-                do! check (not shutdown.IsCancellationRequested) "Channel routing is stopping."
-
-                let turn =
-                    activeTurn true session
-                    |> Option.filter (fun turn -> ChannelTurnState.attached turn.state)
-
-                let! ownHandle =
-                    primaryHandle session
-                    |> ofOption "channel_send is available to open root Sessions."
-
-                let! target = ChannelRouting.target target
-
-                let! channel =
-                    match target with
-                    | ChannelTarget.Channel id -> get id
-                    | ChannelTarget.Handle handle ->
-                        result {
-
-                            let matches =
-                                store.FindHandle(handle, session) @ candidates handle
-                                |> List.distinct
-                                |> List.filter (fun other -> other <> session && (primaryHandle other).IsSome)
-
-                            let! other = ChannelRouting.resolveHandle session matches
-
-                            let! otherHandle =
-                                if ChannelRouting.sameHandle ownHandle handle then
-                                    CollaborationChecks.handle "$.target" other
-                                else
-                                    Ok handle
-
-                            let left = ChannelRouting.memberOf ChannelActorKind.Session session ownHandle
-                            let right = ChannelRouting.memberOf ChannelActorKind.Session other otherHandle
-
-                            let! channel, created = store.EnsureDm(left, right, maximumMemberships)
-
-                            if created then
-                                publishSnapshot channel |> ignore
-
-                            return channel
-                        }
-
-                do! enabled channel
+                do! check (not shutdown.IsCancellationRequested) "Room routing is stopping."
+                do! check (driver.head session = Some origin) "The calling turn is no longer active."
+                let! room = ChannelRouting.target target |> Result.bind get
+                do! enabled room
 
                 let! sender =
-                    ChannelRouting.findSession session channel
-                    |> ofOption "The Session is not a channel member."
+                    ChannelRouting.findSession session room
+                    |> Option.filter eligible
+                    |> ofOption "An open, unmuted room member is required to post."
+
+                let! members =
+                    targets
+                    |> traverse (fun target ->
+                        ChannelRouting.findMember target room
+                        |> Option.orElseWith (fun () ->
+                            room.members
+                            |> List.tryFind (fun m -> ChannelRouting.sameHandle m.handle target))
+                        |> Option.filter eligible
+                        |> ofOption ("Room member cannot be woken: " + target))
+                    |> Result.map (List.distinctBy _.member_id)
+
+                let input = driver.isolatedInput session
+
+                let turn =
+                    match turns.TryGetValue session with
+                    | true, turn when turn.assistant = Some origin && input = Some turn.delivery.inputId -> Some turn
+                    | _ -> None
+
+                do! check (input.IsNone || turn.IsSome) "The calling turn does not own this room delivery."
+
+                do!
+                    check
+                        (turn |> Option.forall (fun turn -> store.HasDelivery turn.delivery.inputId))
+                        "The room turn was cancelled."
 
                 let relay =
-                    match turn with
-                    | Some turn -> turn.wake.relay
-                    | None ->
-                        match directRelays.TryGetValue session with
-                        | true, relay -> relay
-                        | _ ->
-                            let relay = newRelay channel
-                            directRelays.Add(session, relay)
-                            relay
+                    match turn, directRelays.TryGetValue session with
+                    | Some turn, _ ->
+                        let delivery = turn.delivery
 
-                let message = append channel sender relay text (ChannelRouting.mentions text)
+                        let remaining =
+                            match relayRemaining.TryGetValue delivery.relayId with
+                            | true, remaining -> remaining
+                            | _ -> delivery.remaining
 
-                turn
-                |> Option.filter (fun turn -> turn.wake.channel = channel.channel_id)
-                |> Option.iter (fun turn -> turn.state <- ChannelTurnState.posted turn.state)
+                        { id = delivery.relayId
+                          remaining = remaining }
+                    | None, (true, relay) ->
+                        match relayRemaining.TryGetValue relay.id with
+                        | true, remaining -> { relay with remaining = remaining }
+                        | _ -> relay
+                    | None, _ -> newRelay ()
 
-                return message
+                let exhausted = members.Length > relay.remaining
+
+                let remaining =
+                    if exhausted then
+                        relay.remaining
+                    else
+                        relay.remaining - members.Length
+
+                let plan =
+                    { members = members
+                      serial = room.mode = RoomMode.Banter
+                      relay = { relay with remaining = remaining } }
+
+                let! message, notice = store.Send(room.room_id, sender, content, plan, exhausted)
+
+                match turn with
+                | Some turn ->
+                    turn.posted <- true
+
+                    if turn.delivery.roomId = room.room_id then
+                        turn.postedInRoom <- true
+                | None -> directRelays[session] <- { relay with remaining = remaining }
+
+                relayRemaining[relay.id] <- remaining
+
+                emit message
+                notice |> Option.iter emit
+                publishRoom room.room_id
+                pulse ()
+                return message, not exhausted && not members.IsEmpty
             })
 
-    member _.Read(session, target: string, after, seqs, limit) =
-        requestWhileRunning (fun () ->
+    member _.Read(session, target, after, seqs, limit) =
+        lock gate (fun () ->
             result {
-                do! check ((primaryHandle session).IsSome) "channel_read is available to open root Sessions."
-                do! check (target.StartsWith("#", StringComparison.Ordinal)) "The target must begin with #."
-                let! channel = RequestChecks.identity "$.target" (target.Substring 1) |> Result.bind get
+                let! room = ChannelRouting.target target |> Result.bind get
 
-                let! _ =
-                    ChannelRouting.findSession session channel
-                    |> ofOption "The Session is not a channel member."
+                do!
+                    check
+                        (openSession session && (ChannelRouting.findSession session room).IsSome)
+                        "Room membership is required."
 
                 return
                     match seqs with
                     | Some [] -> []
-                    | _ -> store.Read(channel.channel_id, after, defaultArg seqs [], limit)
+                    | _ -> store.Read(room.room_id, after, defaultArg seqs [], limit)
             })
 
-    member _.Request(requestId, request, prepareMember) =
-        match request with
-        | ChannelRequest.Create(kind, title, ttl, members, coordinator) ->
-            changeMembers (fun () -> createChannel kind title ttl members coordinator prepareMember)
-        | ChannelRequest.AddMember(channel, spec) -> changeMembers (fun () -> addMember channel spec prepareMember)
-        | ChannelRequest.List(after, limit) -> requestWhileRunning (fun () -> listChannels (after, limit))
-        | ChannelRequest.Get channel -> requestWhileRunning (fun () -> findChannel channel)
-        | ChannelRequest.Subscribe channel -> requestWhileRunning (fun () -> subscribe channel)
-        | ChannelRequest.Update(channel, title, ttl, archived, coordinator) ->
-            requestWhileRunning (fun () -> update (channel, title, ttl, archived, coordinator))
-        | ChannelRequest.Delete channel -> requestWhileRunning (fun () -> deleteChannel channel)
-        | ChannelRequest.RemoveMember(channel, handle) -> requestWhileRunning (fun () -> removeMember (channel, handle))
-        | ChannelRequest.SetMuted(channel, handle, muted) ->
-            requestWhileRunning (fun () -> setMuted (channel, handle, muted))
-        | ChannelRequest.Post(channel, handle, content) ->
-            requestWhileRunning (fun () -> postChannel requestId (channel, handle, content))
-        | ChannelRequest.Trigger(channel, handle) -> requestWhileRunning (fun () -> trigger (channel, handle))
-        | ChannelRequest.History(channel, after, limit) ->
-            requestWhileRunning (fun () -> history (channel, after, limit))
+    member _.Request(id, command, prepareMember, discard) =
+        let running () =
+            check (not shutdown.IsCancellationRequested) "Room routing is stopping."
 
-    member _.HasReadyWork = lock gate hasReadyWork
+        let create run =
+            let started =
+                lock gate (fun () ->
+                    running ()
+                    |> Result.map (fun () ->
+                        let completion =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    member _.TrySealIfDrained(hostBusy, seal) =
-        // Waiting turns belong to Host once send has handed them over under this gate.
-        lock gate (fun () -> not (hostBusy ()) && not (hasReadyWork ()) && seal ())
+                        creating <- Some completion
+                        completion))
+
+            match started with
+            | Error reason -> Error reason
+            | Ok completion ->
+                try
+                    run ()
+                finally
+                    lock gate (fun () ->
+                        creating <- None
+                        completion.SetResult())
+
+        match command with
+        | RoomRequest.Create(title, mode, specs) ->
+            create (fun () ->
+                result {
+                    do! store.CheckCapacity()
+                    let room = newId ()
+
+                    return!
+                        createMembers room [] specs prepareMember discard (fun members staged ->
+                            running ()
+                            |> Result.bind (fun () -> store.Create(room, title, mode, members, staged)))
+                })
+        | RoomRequest.Edit(room, changes) ->
+            create (fun () ->
+                result {
+                    let! row = get room
+                    let edited = changes.members |> List.map _.memberId |> Set.ofList
+                    let ids = row.members |> List.map _.member_id |> Set.ofList
+                    do! check (Set.isSubset edited ids) "Room member is unavailable."
+
+                    let affectsExchange =
+                        (changes.mode |> Option.exists ((<>) row.mode))
+                        || (changes.archived |> Option.exists ((<>) row.archived))
+                        || not changes.additions.IsEmpty
+                        || not changes.members.IsEmpty
+
+                    let canEdit () =
+                        check
+                            (not affectsExchange || not (exchanging room))
+                            "Finish the active room exchange before changing its pacing or membership."
+
+                    do! lock gate canEdit
+
+                    let removed =
+                        changes.members
+                        |> List.choose (function
+                            | RoomMemberEdit.Remove id -> Some id
+                            | _ -> None)
+                        |> Set.ofList
+
+                    let existing =
+                        row.members
+                        |> List.filter (fun member_ -> not (removed.Contains member_.member_id))
+
+                    return!
+                        createMembers room existing changes.additions prepareMember discard (fun members staged ->
+                            result {
+                                do! running ()
+                                do! canEdit ()
+                                return! store.Edit(room, changes, members, staged)
+                            })
+                })
+        | _ -> lock gate (fun () -> running () |> Result.bind (fun () -> serve id command))
+
+    member _.HasReadyWork =
+        lock gate (fun () -> creating.IsSome || turns.Count > 0 || not (store.ActiveDeliveries()).IsEmpty)
+
+    member this.TrySealIfDrained(hostBusy, seal) =
+        lock gate (fun () -> not this.HasReadyWork && not (hostBusy ()) && seal ())
 
     member _.Stop() =
-        lock gate (fun () ->
-            shutdown.Cancel()
+        let creation =
+            lock gate (fun () ->
+                shutdown.Cancel()
 
-            match memberChanges with
-            | MemberChanges.Idle -> Task.CompletedTask
-            | MemberChanges.Active(_, completion) -> completion.Task :> Task)
+                creating
+                |> Option.map (fun completion -> completion.Task :> Task)
+                |> Option.defaultValue Task.CompletedTask)
+
+        Task.WhenAll(creation, worker)
 
     interface IDisposable with
         member this.Dispose() =
             this.Stop().GetAwaiter().GetResult()
-            worker.GetAwaiter().GetResult()
             shutdown.Dispose()
             signal.Dispose()

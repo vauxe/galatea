@@ -75,17 +75,14 @@ let tests =
                 testCase "replaying a transition emits identical request IDs and bodies"
                 <| fun _ ->
                     let state = ClientState.create (TestPaths.absolutePath "/project") "draft"
-                    let action = ClientAction.OpenPanel PanelKind.Sessions
+                    let action = ClientAction.OpenPanel PanelKind.Workspace
                     let first, firstEffects = apply action state
                     let second, secondEffects = apply action state
                     Expect.equal first.requestSequence second.requestSequence "allocation is a state transition"
 
                     let signature effects =
                         requests effects
-                        |> List.map (fun request ->
-                            match request with
-                            | Request.Sessions(id, _) -> id, ClientProtocol.encode request
-                            | _ -> failtest "Expected session query")
+                        |> List.map (fun request -> Request.id request, ClientProtocol.encode request)
 
                     Expect.equal (signature firstEffects) (signature secondEffects) "wire request can be replayed"
                     Expect.equal state.requestSequence 0L "input state unchanged"
@@ -112,10 +109,11 @@ let tests =
                 <| fun _ ->
                     let run () =
                         ClientState.create (TestPaths.absolutePath "/project") "draft"
-                        |> apply (ClientAction.OpenPanel PanelKind.Sessions)
+                        |> apply (ClientAction.OpenPanel PanelKind.Workspace)
                         |> snd
                         |> requests
-                        |> List.exactlyOne
-                        |> Request.id
+                        |> List.pick (function
+                            | Request.Sessions(id, _) -> Some id
+                            | _ -> None)
 
                     Expect.notEqual (run ()) (run ()) "initialization creates the client namespace" ] ]

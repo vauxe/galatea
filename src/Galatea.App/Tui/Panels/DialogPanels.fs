@@ -24,7 +24,7 @@ module internal NoticePanel =
             hidden
             |> List.map (fun (_, draft) ->
                 match draft.surface with
-                | ActiveSurface.Channel cid -> "channel " + state.channels[cid].snapshot.title
+                | ActiveSurface.Channel cid -> "room " + state.channels[cid].snapshot.title
                 | ActiveSurface.Session _ -> "other chats")
             |> List.distinct
 

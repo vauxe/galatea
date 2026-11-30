@@ -190,7 +190,7 @@ type private CStringVector(values: string list) =
             strings |> List.iter Marshal.FreeCoTaskMem
             Marshal.FreeHGlobal vector
 
-let private startClientWith arguments repository agentDirectory (environmentOverrides: Map<string, string>) =
+let private startPty assembly arguments repository agentDirectory (environmentOverrides: Map<string, string>) =
     let mutable master = -1
     let mutable slave = -1
     checkedCall "openpty" (Linux.openpty (&master, &slave, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
@@ -247,7 +247,7 @@ let private startClientWith arguments repository agentDirectory (environmentOver
                               "-c"
                               "import fcntl, os, sys, termios\nfcntl.ioctl(0, termios.TIOCSCTTY, 0)\nos.execvp(sys.argv[1], sys.argv[1:])"
                               "dotnet"
-                              typeof<HostConfiguration>.Assembly.Location ]
+                              assembly ]
                             @ arguments
                         )
 
@@ -284,6 +284,7 @@ let private startClientWith arguments repository agentDirectory (environmentOver
 
         reraise ()
 
+let private startClientWith = startPty typeof<HostConfiguration>.Assembly.Location
 let private startClient = startClientWith [ "attach" ]
 
 let private requireText (item: JsonElement) (key: string) =
@@ -1100,7 +1101,13 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                 while not (condition ()) do
                     if DateTime.UtcNow > deadline then
-                        failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
+                        failtestf
+                            "timeout: %s. Received %d bytes, %d requests. Last output: %A. Screen:\n%s"
+                            description
+                            output.Length
+                            requests.Count
+                            (tail ())
+                            (String.Join("\n", screen.Rows))
 
                     pump false
 
@@ -1112,7 +1119,13 @@ let private runKeyboardWorkflow remoteClipboard () =
                       |> Option.exists (fun since -> DateTime.UtcNow - since >= duration)
                       |> not do
                     if DateTime.UtcNow > deadline then
-                        failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
+                        failtestf
+                            "timeout: %s. Received %d bytes, %d requests. Last output: %A. Screen:\n%s"
+                            description
+                            output.Length
+                            requests.Count
+                            (tail ())
+                            (String.Join("\n", screen.Rows))
 
                     if condition () then
                         if stableSince.IsNone then
@@ -1188,6 +1201,9 @@ let private runKeyboardWorkflow remoteClipboard () =
                                 return! expectRequest description matches
                             | "sessions" when sessionsResponse <> "" ->
                                 do! respond "sessions" (text "id" request) sessionsResponse
+                                return! expectRequest description matches
+                            | "room" when text "operation" request = "list" ->
+                                do! send (Notification.Room(text "id" request, RoomReply.Listed []))
                                 return! expectRequest description matches
                             | _ ->
                                 return
@@ -1481,7 +1497,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     parent = Some "workflow-session" }
 
             do! send (Notification.Session child)
-            write "\u0010sessions\r"
+            write "/resume\r"
             let! sessionList = expectRequest "session list" (fun request -> text "kind" request = "sessions")
 
             let sessionsBody =
@@ -2339,6 +2355,333 @@ printf 'edited PTY draft' > "$1"
                         })
         })
 
+let private spatialSessions =
+    let root =
+        { QueryResponseFixtures.snapshot "root" with
+            title = Some "Spatial root" }
+
+    let child id title =
+        { root with
+            session = id
+            selector = id
+            parent = Some root.session
+            root = root.session
+            title = Some title
+            state = SessionRunState.Running }
+
+    root, child "child-a" "Spatial alpha", child "child-b" "Spatial bravo"
+
+let private spatialRoom =
+    let member_ (handle: string) prompt : RoomMember =
+        { member_id = handle + "-member"
+          session_id = "room-" + handle
+          handle = handle
+          chat_only = false
+          muted = false
+          pending_wakes = 0
+          state = Some SessionRunState.Waiting
+          turn_active = Some true
+          question =
+            Some
+                { id = handle + "-approval"
+                  kind = QuestionKind.Approval
+                  text = prompt
+                  options = [ "Approve once"; "Deny" ] } }
+
+    { room_id = "spatial-room"
+      title = "Spatial review"
+      mode = RoomMode.Mention
+      archived = false
+      created_at = 0L
+      updated_at = 0L
+      latest_seq = 1L
+      members =
+        [ member_ "alpha" "Approve the alpha plan?"
+          member_ "bravo" "Approve the bravo plan?" ] }
+
+let private spatialRoomPost =
+    { room_id = spatialRoom.room_id
+      id = "spatial-post"
+      seq = 1L
+      sender_kind = RoomActorKind.User
+      member_id = None
+      session_id = None
+      handle = "You"
+      content = "Spatial room transcript"
+      created_at = 0L }
+
+let tryRunSpatialChild (argv: string array) =
+    task {
+        let roomJourney = argv = [| "--room-pty-child" |]
+
+        if not roomJourney && argv <> [| "--workspace-pty-child" |] then
+            return None
+        else
+            let device = TerminalDevice.console () |> Result.defaultWith failwith
+            use _device = device :?> IDisposable
+            use peer = new ClientConnectionFixture()
+            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+            let root, alpha, bravo = spatialSessions
+            let token = stop.Token
+
+            let members =
+                spatialRoom.members
+                |> List.map (fun member_ ->
+                    let snapshot = QueryResponseFixtures.snapshot member_.session_id
+
+                    { snapshot with
+                        title = Some("Private " + member_.handle)
+                        binding =
+                            { snapshot.binding with
+                                model = "private-" + member_.handle } })
+
+            let sessions =
+                if roomJourney then
+                    root :: members
+                else
+                    [ root; alpha; bravo ]
+
+            for session in sessions do
+                do! peer.Notify(Notification.Session session, token)
+
+            let page =
+                { entries =
+                    [ for snapshot in sessions do
+                          yield
+                              { snapshot = snapshot
+                                activity = ""
+                                priority = 2L
+                                last_activity = 0L } ]
+                  cursor = None }
+
+            let reply () =
+                task {
+                    while not token.IsCancellationRequested do
+                        let! request = peer.ReadRequest token
+
+                        let response =
+                            match request with
+                            | Request.Settings(id, SettingsRequest.Get _) ->
+                                Notification.Settings(id, SettingsFixtures.defaults)
+                            | Request.Sessions(id, _) -> Notification.Sessions(id, page)
+                            | Request.Room(id, RoomRequest.List) ->
+                                Notification.Room(
+                                    id,
+                                    RoomReply.Listed(
+                                        if roomJourney then
+                                            [ RoomSummary.ofSnapshot spatialRoom ]
+                                        else
+                                            []
+                                    )
+                                )
+                            | Request.Room(id, RoomRequest.Subscribe target) when roomJourney ->
+                                Notification.Room(id, RoomReply.Subscribed(target |> Option.map (fun _ -> spatialRoom)))
+                            | Request.Room(id, RoomRequest.History _) when roomJourney ->
+                                Notification.Room(
+                                    id,
+                                    RoomReply.History
+                                        { room_id = spatialRoom.room_id
+                                          messages = [ spatialRoomPost ]
+                                          next_after = None }
+                                )
+                            | Request.ReadHistory(id, _) ->
+                                Notification.History(id, HistoryResponseFixtures.page [] [] None)
+                            | _ -> failwithf "Unexpected spatial PTY request: %A" request
+
+                        do! peer.Notify(response, token)
+                }
+
+            let client =
+                TerminalClient.runWith
+                    device
+                    ignore
+                    (fun _ -> Ok())
+                    (Directory.GetCurrentDirectory())
+                    root.session
+                    peer.Connection
+                    token
+
+            let responses = reply ()
+            let! finished = Task.WhenAny(client, responses)
+            do! finished
+            stop.Cancel()
+            return Some 0
+    }
+
+let private runSpatialNavigation roomJourney () =
+    task {
+        let directory = TestPaths.temporaryPath "workspace-pty-"
+        Directory.CreateDirectory directory |> ignore
+
+        let pid, master =
+            startPty
+                typeof<WindowSize>.Assembly.Location
+                [ if roomJourney then
+                      "--room-pty-child"
+                  else
+                      "--workspace-pty-child" ]
+                directory
+                directory
+                Map.empty
+
+        use screen = new PtyScreen()
+        let buffer = Array.zeroCreate<byte> 65536
+        let output = StringBuilder()
+        let mutable queryOffset = 0
+        let mutable exited = false
+
+        let write (text: string) =
+            let bytes = Encoding.UTF8.GetBytes text
+            let written = Linux.write (master, bytes, nativeint bytes.Length)
+            Expect.equal written (nativeint bytes.Length) "real PTY writes the input bytes"
+
+        let pump () =
+            let mutable descriptor = PollDescriptor(master)
+            let ready = Linux.poll (&descriptor, 1n, 20)
+
+            if ready > 0 && descriptor.returned &&& 1s <> 0s then
+                let count = int (Linux.read (master, buffer, nativeint buffer.Length))
+
+                if count > 0 then
+                    screen.Write(buffer, count)
+                    output.Append(Encoding.UTF8.GetString(buffer, 0, count)) |> ignore
+
+                    let position =
+                        output.ToString().IndexOf("\u001b[6n", queryOffset, StringComparison.Ordinal)
+
+                    if position >= 0 then
+                        write "\u001b[1;1R"
+                        queryOffset <- position + 4
+
+            let mutable status = 0
+
+            if Linux.waitpid (pid, &status, 1) = pid then
+                exited <- true
+                failtestf "Spatial PTY exited with %d: %A" status (output.ToString())
+
+        let await label ready =
+            let deadline = DateTime.UtcNow.AddSeconds 7.
+
+            while not (ready ()) do
+                pump ()
+
+                if DateTime.UtcNow >= deadline then
+                    failtestf
+                        "Spatial PTY expected %s. Clipboard: %A. Screen:\n%s"
+                        label
+                        screen.Clipboard
+                        (String.Join("\n", screen.Rows))
+
+        let visible text =
+            await text (fun () -> screen.Contains text)
+
+        let horizon title =
+            await title (fun () ->
+                let rows = screen.Rows
+
+                rows
+                |> Array.tryFindIndexBack isComposerRow
+                |> Option.exists (fun index -> index > 0 && rows[index - 1].Contains(title, StringComparison.Ordinal)))
+
+        let textPosition (text: string) =
+            let row =
+                screen.Rows
+                |> Array.findIndex (fun line -> line.Contains(text, StringComparison.Ordinal))
+
+            let column = screen.Rows[row].IndexOf(text, StringComparison.Ordinal)
+            column + 1, row + 1
+
+        let mouse button x y action =
+            write (sprintf "\u001b[<%d;%d;%d%c" button x y action)
+
+        let click text =
+            clickStableText screen pump write 0 text
+
+        try
+            if roomJourney then
+                horizon "Spatial root"
+                write "/rooms\r"
+                visible "Spatial review · Roundtable"
+                write "\u001b[1;3C"
+                horizon "#Spatial review"
+                visible "Spatial room transcript"
+
+                write "xy\u001b[DX"
+                visible "❯ xXy"
+                write "\u001b[F\u0015"
+                await "a cleared room draft" (fun () -> not (screen.Contains "xXy") && not (screen.Contains "❯ y"))
+
+                let x, y = textPosition "Spatial room transcript"
+                mouse 0 x y 'M'
+                mouse 32 (x + 7) y 'M'
+                mouse 0 (x + 7) y 'm'
+                visible "Copy selection"
+                write "\u001b[D"
+                visible "Copy selection"
+                Expect.isFalse (screen.Contains "◇ Workspace") "selection cannot navigate the workspace"
+                click "Copy selection"
+
+                await "a copied and cleared selection" (fun () ->
+                    not (screen.Contains "Copy selection") && screen.Contains "Copied.")
+
+                write "\u001b[1;3C"
+                horizon "private-alpha"
+                visible "Return to room #Spatial review"
+                write "\u001b[1;3B"
+                horizon "private-bravo"
+                write "\u001b[1;3B"
+                horizon "private-alpha"
+                write "\u0012"
+                visible "Search history…"
+                write "\u001b[Dzz"
+                visible "⌕ zz"
+                visible "private-alpha"
+                write "\u001b"
+                await "closed prompt history" (fun () -> not (screen.Contains "⌕ zz"))
+                write "\u001b[1;3D"
+                horizon "#Spatial review"
+                write "\u001b[1;3D"
+                visible "◇ Workspace"
+                write "\u001b[1;3D"
+                horizon "#Spatial review"
+
+                click "▲ 2 pending"
+                visible "Approve the alpha plan?"
+                write "\u001b[C"
+                visible "Approve the bravo plan?"
+                write "\u001b[D"
+                visible "Approve the alpha plan?"
+            else
+                horizon "Spatial root"
+                write "xy\u001b[DX"
+                visible "❯ xXy"
+                write "\u001b[1;3D"
+                visible "◇ Workspace"
+                write "\u001b[1;3D"
+                visible "❯ xXy"
+                write "\u001b[F\u0015\u001b[D"
+                visible "◇ Workspace"
+                visible "Spatial root"
+                write "\u001b[1;3C"
+                horizon "Spatial root"
+                write "\u001b[1;3C"
+                horizon "Spatial alpha"
+                write "\u001b[1;3B"
+                horizon "Spatial bravo"
+                write "\u001b[1;3A"
+                horizon "Spatial alpha"
+                write "\u001b[D"
+                horizon "Spatial root"
+        finally
+            if not exited then
+                Linux.kill (pid, 9) |> ignore
+                let mutable status = 0
+                Linux.waitpid (pid, &status, 0) |> ignore
+
+            Linux.close master |> ignore
+            Directory.Delete directory
+    }
+
 // These scenarios synchronously pump a real PTY while their socket fixture runs on the pool.
 let private runPty (scenario: unit -> Task<unit>) =
     Task.Factory
@@ -2355,7 +2698,23 @@ let tests =
         "terminal PTY"
         [ testList
               "integration"
-              [ testCaseTask "real client preserves input across streaming, resize, and creation refusal"
+              [ testCaseTask "workspace spatial shortcuts route real PTY escape bytes"
+                <| fun () ->
+                    task {
+                        if not (OperatingSystem.IsLinux()) then
+                            skiptest "Linux PTY required"
+
+                        do! runPty (runSpatialNavigation false)
+                    }
+                testCaseTask "room member navigation, selection, history and approval focus work in a real PTY"
+                <| fun () ->
+                    task {
+                        if not (OperatingSystem.IsLinux()) then
+                            skiptest "Linux PTY required"
+
+                        do! runPty (runSpatialNavigation true)
+                    }
+                testCaseTask "real client preserves input across streaming, resize, and creation refusal"
                 <| fun () ->
                     task {
                         if not (OperatingSystem.IsLinux()) then

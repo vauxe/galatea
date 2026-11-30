@@ -70,17 +70,38 @@ type SessionDeletion =
     | Confirm of session: string * force: bool
     | ForceSubtree of session: string
 
+[<RequireQualifiedAccess>]
+type RoomTemplate =
+    | Roleplay
+    | Roundtable
+    | Blank
+
+[<RequireQualifiedAccess>]
+type WorkspaceRowId =
+    | Room of string
+    | Session of string
+    | NewRoom of RoomTemplate
+    | MoreSessions of string
+
+[<RequireQualifiedAccess>]
+type WorkspaceStart =
+    | Relevant
+    | Rooms
+    | Sessions
+
 type SessionBrowserState =
     { page: (string * SessionPage) option
       expandedSessions: Set<string>
-      focusedSessionId: string option
+      focusedRow: WorkspaceRowId option
+      workspaceStart: WorkspaceStart
       attentionOnly: bool
       deletion: SessionDeletion option }
 
     static member Empty =
         { page = None
           expandedSessions = Set.empty
-          focusedSessionId = None
+          focusedRow = None
+          workspaceStart = WorkspaceStart.Relevant
           attentionOnly = false
           deletion = None }
 
@@ -210,53 +231,69 @@ type ChannelStream =
       utf8Bytes: int64 }
 
 type ChannelView =
-    { snapshot: ChannelSnapshot
-      messages: Map<int64, ChannelMessage>
+    { snapshot: RoomSnapshot
+      messages: Map<int64, RoomMessage>
       streams: Map<string, ChannelStream>
       syncedThrough: int64
-      historyRequest: string option
-      sender: string option }
-
-type ChannelBrowser =
-    { ids: string list
-      next: string option }
+      historyRequest: string option }
 
 [<RequireQualifiedAccess>]
-type ChannelAddSource =
-    | Human
-    | Session
-    | Profile of profiles: string list
+type RoomEditorMode =
+    | Create
+    | Manage of RoomSnapshot
 
-    member this.kind =
-        match this with
-        | ChannelAddSource.Human -> ChannelMemberSource.Human
-        | ChannelAddSource.Session -> ChannelMemberSource.Session
-        | ChannelAddSource.Profile _ -> ChannelMemberSource.Profile
+[<RequireQualifiedAccess>]
+type RoomEditorSelection =
+    | Inline of int
+    | Member of string
+    | ExistingSessions
+
+type RoomEditor =
+    { mode: RoomEditorMode
+      selection: RoomEditorSelection option
+      drafts: int list
+      nextDraft: int
+      existing: string list
+      members: Map<string, RoomMemberEdit>
+      profiles: string list option
+      candidates: SessionListEntry list
+      nextSession: string option }
+
+    static member Empty mode =
+        { mode = mode
+          selection = None
+          drafts = []
+          nextDraft = 0
+          existing = []
+          members = Map.empty
+          profiles = None
+          candidates = []
+          nextSession = None }
 
 [<RequireQualifiedAccess>]
 type ChannelDetail =
-    | Create of ChannelKind * ChannelMemberSpec list * coordinator: int option
-    | Manage of baseline: ChannelSnapshot
-    | Add of channelId: string option * ChannelAddSource
-    | ConfirmDelete of string
+    | Edit of RoomEditor
+    | Loading of roomId: string
+    | ConfirmDelete of roomId: string * title: string
 
 [<RequireQualifiedAccess>]
 type ChannelAction =
-    | ListMore of string
     | Open of string
     | Manage of string
-    | Create of ChannelKind
+    | CreateTemplate of RoomTemplate
     | Add
-    | MemberSource of ChannelMemberSource
-    | ChooseDirectory
-    | RemoveDraftMember of index: int * expected: ChannelMemberSpec
-    | ToggleDraftCoordinator of index: int * expected: ChannelMemberSpec
-    | ToggleCoordinator of actorId: string * handle: string
+    | SelectInline of int
+    | ChooseDirectory of int
+    | LoadProfiles of int
+    | PrefillProfile of int * string
+    | RemoveDraftMember of int
+    | PickExisting of string option
+    | ToggleExisting of string
+    | SelectMember of string
     | Save
-    | ConfirmDelete of string
-    | RemoveMember of actorId: string * handle: string
-    | ToggleMuted of actorId: string * handle: string
-    | TriggerMember of actorId: string * handle: string
+    | ConfirmDelete
+    | RemoveMember of string
+    | ToggleMuted of string
 
 [<RequireQualifiedAccess>]
 type PanelState =
@@ -271,7 +308,6 @@ type PanelState =
     | BackdropDim
     | SettingsDetail of SettingsDetail * SettingsSnapshot option
     | Profiles of string list
-    | Channels of ChannelBrowser
     | ChannelDetail of ChannelDetail
     | ProfileDetail of ProfileDetail
     | PathPicker of PathPickerState
@@ -279,7 +315,7 @@ type PanelState =
     | Search of HistoryPage option
     | Rewind of TranscriptScrollState option
     | Question of QuestionSnapshot option
-    | Sessions of SessionBrowserState
+    | Workspace of SessionBrowserState
     | Status
     | Context of ContextBreakdownSnapshot option
     | Tools
@@ -299,8 +335,7 @@ type PanelState =
         | PanelState.Settings _ -> PanelKind.Settings
         | PanelState.SettingsDetail _ -> PanelKind.SettingsDetail
         | PanelState.Profiles _ -> PanelKind.Profiles
-        | PanelState.Channels _ -> PanelKind.Channels
-        | PanelState.ChannelDetail _ -> PanelKind.ChannelDetail
+        | PanelState.ChannelDetail _ -> PanelKind.RoomEditor
         | PanelState.ProfileDetail _ -> PanelKind.ProfileDetail
         | PanelState.ModelPicker _ -> PanelKind.ModelPicker
         | PanelState.ChoicePicker _ -> PanelKind.ChoicePicker
@@ -310,7 +345,7 @@ type PanelState =
         | PanelState.Search _ -> PanelKind.Search
         | PanelState.Rewind _ -> PanelKind.Rewind
         | PanelState.Question _ -> PanelKind.Question
-        | PanelState.Sessions _ -> PanelKind.Sessions
+        | PanelState.Workspace _ -> PanelKind.Workspace
         | PanelState.Status -> PanelKind.Status
         | PanelState.Context _ -> PanelKind.Context
         | PanelState.Tools -> PanelKind.Tools
@@ -330,9 +365,8 @@ module PanelState =
         | PanelKind.QuickSetup -> Some(PanelState.QuickSetup(None, Galatea.App.Common.ProviderPresets.anthropic))
         | PanelKind.Settings -> Some(PanelState.Settings None)
         | PanelKind.Profiles -> Some(PanelState.Profiles [])
-        | PanelKind.Channels -> Some(PanelState.Channels { ids = []; next = None })
         | PanelKind.Btw
-        | PanelKind.ChannelDetail
+        | PanelKind.RoomEditor
         | PanelKind.SettingsDetail
         | PanelKind.ChoicePicker
         | PanelKind.BackdropDim
@@ -343,7 +377,7 @@ module PanelState =
         | PanelKind.Search -> Some(PanelState.Search None)
         | PanelKind.Rewind -> Some(PanelState.Rewind None)
         | PanelKind.Question -> Some(PanelState.Question None)
-        | PanelKind.Sessions -> Some(PanelState.Sessions SessionBrowserState.Empty)
+        | PanelKind.Workspace -> Some(PanelState.Workspace SessionBrowserState.Empty)
         | PanelKind.Status -> Some(PanelState.Status)
         | PanelKind.Context -> Some(PanelState.Context None)
         | PanelKind.Tools -> Some(PanelState.Tools)
@@ -403,7 +437,7 @@ type ClientPanel =
 
     member this.sessions =
         match this.state with
-        | PanelState.Sessions browser -> Some browser
+        | PanelState.Workspace browser -> Some browser
         | _ -> None
 
     member this.sessionPage = this.sessions |> Option.bind _.page |> Option.map snd
@@ -430,9 +464,9 @@ module ClientPanel =
 
     let updateSessions update panel =
         match panel.state with
-        | PanelState.Sessions browser ->
+        | PanelState.Workspace browser ->
             { panel with
-                state = PanelState.Sessions(update browser) }
+                state = PanelState.Workspace(update browser) }
         | _ -> panel
 
     let acceptSettings settings panel =
@@ -479,7 +513,37 @@ module ClientPanel =
                 |> List.distinctBy _.snapshot.session
                 |> List.rev
 
+            let focusedRow, expanded =
+                match browser.focusedRow, query.cursor with
+                | Some(WorkspaceRowId.MoreSessions selected), Some cursor when selected = cursor ->
+                    let existing = previous |> List.map _.snapshot.session |> Set.ofList
+
+                    let firstNew =
+                        page.entries
+                        |> List.tryFind (fun entry -> not (existing.Contains entry.snapshot.session))
+
+                    match firstNew with
+                    | Some entry ->
+                        let parents =
+                            entries
+                            |> List.map (fun row -> row.snapshot.session, row.snapshot.parent)
+                            |> Map.ofList
+
+                        let rec ancestors id seen =
+                            match parents.TryFind id |> Option.flatten with
+                            | Some parent when parents.ContainsKey parent && not (Set.contains parent seen) ->
+                                ancestors parent (Set.add parent seen)
+                            | _ -> seen
+
+                        let id = entry.snapshot.session
+
+                        Some(WorkspaceRowId.Session id), Set.union browser.expandedSessions (ancestors id Set.empty)
+                    | None -> page.cursor |> Option.map WorkspaceRowId.MoreSessions, browser.expandedSessions
+                | _ -> browser.focusedRow, browser.expandedSessions
+
             { browser with
+                focusedRow = focusedRow
+                expandedSessions = expanded
                 page = Some(defaultArg query.query "", { page with entries = entries }) })
 
 [<RequireQualifiedAccess>]
@@ -489,7 +553,7 @@ type PanelAction =
     | SetPart of int option
     | ClearSelectedField
     | SelectList of PanelListKey * string
-    | SetFocusedSession of string option
+    | SetWorkspaceRow of WorkspaceRowId option
     | ToggleExpandedSession of string
 
 
@@ -514,9 +578,9 @@ module internal PanelInteraction =
                             { inspection with
                                 selectedPartIndex = index } }
             | _ -> panel
-        | PanelAction.SetFocusedSession id ->
+        | PanelAction.SetWorkspaceRow(Some row) ->
             panel
-            |> ClientPanel.updateSessions (fun browser -> { browser with focusedSessionId = id })
+            |> ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
         | PanelAction.ToggleExpandedSession id ->
             panel
             |> ClientPanel.updateSessions (fun browser ->
@@ -562,8 +626,9 @@ type RequestContext =
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
     | ConversationBody of displayId: string
+    | RoomCandidates of append: bool
+    | RoomProfile of draft: int
     | ChannelAnswer of channelId: string
-    | ChannelCancel
     | UnconfirmedChannelPost
     | QuickSetupSave of provider: string * model: string
     | SettingsRead of panel: PanelKind
@@ -590,7 +655,6 @@ type PendingRequest =
         | RequestContext.Configuration -> ClientOperation.Configuration
         | RequestContext.SessionMetadata -> ClientOperation.SessionMetadata
         | RequestContext.ChannelAnswer _ -> ClientOperation.ChannelAnswer
-        | RequestContext.ChannelCancel -> ClientOperation.ChannelManagement
         | _ -> ClientOperation.ofRequest this.request
 
     member this.messageOrigin =
@@ -956,11 +1020,19 @@ type SessionDestination =
     | Call of string
 
 [<RequireQualifiedAccess>]
+type SpatialNavigation =
+    | Back
+    | EmptyBack
+    | Forward
+    | Previous
+    | Next
+
+[<RequireQualifiedAccess>]
 type ClientAction =
     | SearchSessions of cursor: string option
-    | OpenBrowserSession of displayed: string option * initial: string option
+    | OpenBrowserSession of string
     | SearchHistory of cursor: string option
-    | AppendQuestionAnswer of question: string * text: string
+    | AppendQuestionAnswer of session: string * question: string * text: string
     | SubmitQuestionAnswer of session: string * question: string
     | SubmitSessionTitle
     | OpenLink of string
@@ -981,10 +1053,13 @@ type ClientAction =
     | Detail of DetailAction
     | Channel of ChannelAction
     | OpenChannelSession of string
-    | ReturnToChannel
-    | ChannelSender of string
+    | ReturnToRoomOrParent
+    | Navigate of SpatialNavigation
+    | PostRoomNote
+    | ChannelContinue
     | ChannelQuestion of int
-    | CancelChannelMember of string
+    | OpenRoomQuestion of session: string
+    | SelectRoomAnswer of session: string * question: string * optionId: string
     | BrowseTools
     | BrowseSetting of PanelField
     | PathPicker of PathPickerAction
@@ -998,6 +1073,8 @@ type ClientAction =
     | SelectSession of string
     | VisitSession of session: string * destination: SessionDestination
     | OpenPanel of PanelKind
+    | OpenWorkspaceRooms
+    | OpenWorkspaceSessions
     | OpenAttention
     | OpenCall of string
     | InspectConversationItem of id: string
@@ -1212,9 +1289,13 @@ type ClientSnapshot =
         lastSession: string
         channelReturn: ChannelReturn option
         channels: Map<string, ChannelView>
+        roomSummaries: RoomSummary list
+        roomListError: string option
+        deletedRooms: Set<string>
         subscribedChannel: string option
         channelOpenVersion: int64
-        channelQuestion: string option
+        channelQuestion: (string * string) option
+        roomAnswerOptions: Map<string * string * string, string>
         requestPrefix: string
         requestSequence: int64
         panelSequence: int64

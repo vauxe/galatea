@@ -3062,6 +3062,118 @@ let tests =
                                     return ()
                                 }
                     }
+                testCaseTask "host resets v2 before serving v3 room requests and keeps the profile binding"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "data")
+                            Directory.CreateDirectory data |> ignore
+                            File.WriteAllText(Path.Combine(data, "config.json"), "{}")
+                            let storeDirectory = Config.storeDirectory data
+
+                            do
+                                use store = Store.Open storeDirectory
+
+                                let settings: Settings =
+                                    { providerProfile = None
+                                      instructions = Some "Existing role"
+                                      model = ""
+                                      effort = None
+                                      directory = root
+                                      tools = Set.empty
+                                      mode = PermissionMode.Ask }
+
+                                store.CreateSession(
+                                    settings,
+                                    None,
+                                    None,
+                                    DateTimeOffset.UtcNow,
+                                    id = SessionId "existing"
+                                )
+                                |> Fixtures.ok
+                                |> ignore
+
+                                use rooms =
+                                    ChannelDatabase.connect
+                                        Microsoft.Data.Sqlite.SqliteOpenMode.ReadWriteCreate
+                                        (ChannelDatabase.path storeDirectory)
+
+                                rooms.Open()
+                                use command = rooms.CreateCommand()
+
+                                command.CommandText <-
+                                    """
+                                    CREATE TABLE channels(id TEXT PRIMARY KEY);
+                                    CREATE TABLE channel_members(channel_id TEXT);
+                                    CREATE TABLE channel_messages(channel_id TEXT);
+                                    CREATE TABLE session_profiles(session_id TEXT PRIMARY KEY, profile TEXT, raw_prompt INTEGER NOT NULL);
+                                    INSERT INTO channels VALUES('old-room');
+                                    INSERT INTO session_profiles VALUES('existing','editor',1);
+                                    PRAGMA user_version = 2;
+                                    """
+
+                                command.ExecuteNonQuery() |> ignore
+
+                            use host = start data root [ "host" ]
+                            let errors = host.StandardError.ReadToEndAsync()
+                            let output = host.StandardOutput.ReadToEndAsync()
+
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do!
+                                                waitUntil "room host listens" (fun () ->
+                                                    Fixtures.hasSharedHost data || host.HasExited)
+
+                                            if host.HasExited then
+                                                let! detail = errors
+                                                failtestf "Room host exited before listening: %s" detail
+
+                                            use client = new Client(data, root)
+                                            let! existing = client.Until(fun item -> text "kind" item = "session")
+
+                                            Expect.equal
+                                                (text "profile" (existing.GetProperty("snapshot")))
+                                                "editor"
+                                                "profile visible at attach"
+
+                                            client.SendRaw(
+                                                ClientProtocol.encode (Request.Room("rooms", RoomRequest.List))
+                                            )
+
+                                            let! listed = client.Until(hasId "rooms")
+                                            Expect.equal (text "kind" listed) "room" "new room envelope"
+
+                                            Expect.equal
+                                                (listed.GetProperty("items").GetProperty("rooms").GetArrayLength())
+                                                0
+                                                "old rooms are offline"
+
+                                            client.SendRaw """{"kind":"channel","id":"legacy","operation":"list"}"""
+                                            let! refused = client.Until(hasId "legacy")
+                                            Expect.equal (text "kind" refused) "problem" "legacy requests are refused"
+                                        })
+                                    (fun () -> stopHost host)
+
+                            let! detail = errors
+                            Expect.equal host.ExitCode 0 detail
+                            let! _ = output
+
+                            Expect.isFalse
+                                (File.Exists(Path.Combine(storeDirectory, "channels.v2.backup.sqlite")))
+                                "startup creates no legacy archive"
+
+                            use rooms = ChannelStore.Open storeDirectory
+
+                            Expect.equal
+                                (rooms.Profile "existing")
+                                (Some
+                                    { name = Some "editor"
+                                      rawPrompt = true })
+                                "binding remains exact"
+                        })
+
                 testCaseTask "consecutive list commands attach through background host retirement"
                 <| fun () ->
                     task {

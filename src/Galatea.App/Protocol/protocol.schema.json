@@ -12,440 +12,6 @@
     "internal"
   ],
   "$defs": {
-    "ChannelMemberSpec": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "human"
-            },
-            "handle": {
-              "type": "string",
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-              "not": {
-                "pattern": "^[aA][lL][lL](?![\\s\\S])"
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "handle"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "session"
-            },
-            "session_id": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            },
-            "handle": {
-              "type": "string",
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-              "not": {
-                "pattern": "^[aA][lL][lL](?![\\s\\S])"
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "session_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "profile"
-            },
-            "profile": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
-              "not": {
-                "const": "all"
-              }
-            },
-            "workdir": {
-              "type": "string",
-              "pattern": "\\S"
-            },
-            "handle": {
-              "type": "string",
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-              "not": {
-                "pattern": "^[aA][lL][lL](?![\\s\\S])"
-              }
-            },
-            "provider": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            },
-            "model": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            },
-            "reasoning_effort": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            }
-          },
-          "required": [
-            "kind",
-            "profile",
-            "workdir"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    },
-    "ChannelWire.AddMember": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        },
-        "member_spec": {
-          "$ref": "#/$defs/ChannelMemberSpec"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id",
-        "member_spec"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.Create": {
-      "type": "object",
-      "if": {
-        "properties": {
-          "channel_kind": {
-            "const": "dm"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "coordinator": false
-        }
-      },
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_kind": {
-          "type": "string",
-          "enum": [
-            "group",
-            "dm"
-          ]
-        },
-        "title": {
-          "type": "string"
-        },
-        "ttl_budget": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 128
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ChannelMemberSpec"
-          }
-        },
-        "coordinator": {
-          "type": "string",
-          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-          "not": {
-            "pattern": "^[aA][lL][lL](?![\\s\\S])"
-          }
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_kind",
-        "title"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.Handle": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        },
-        "handle": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id",
-        "handle"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.History": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        },
-        "after": {
-          "type": "integer"
-        },
-        "page_size": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.List": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "after": {
-          "type": "string"
-        },
-        "page_size": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.Post": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        },
-        "handle": {
-          "type": "string"
-        },
-        "content": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id",
-        "content"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.SetMuted": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        },
-        "handle": {
-          "type": "string"
-        },
-        "muted": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id",
-        "handle",
-        "muted"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.Subscribe": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": true
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.Target": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id"
-      ],
-      "additionalProperties": false
-    },
-    "ChannelWire.Update": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "channel_id": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "ttl_budget": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 128
-        },
-        "archived": {
-          "type": "boolean"
-        },
-        "coordinator": {
-          "anyOf": [
-            {
-              "type": "string",
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-              "not": {
-                "pattern": "^[aA][lL][lL](?![\\s\\S])"
-              }
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "channel_id"
-      ],
-      "additionalProperties": false
-    },
     "ControlWire.Bind": {
       "type": "object",
       "properties": {
@@ -1255,6 +821,496 @@
       ],
       "additionalProperties": false
     },
+    "RoomWire.Continue": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "room_id"
+      ],
+      "additionalProperties": false
+    },
+    "RoomMemberSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "existing_session"
+            },
+            "session_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "handle": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "pattern": "^[aA][lL][lL](?![\\s\\S])"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "session_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inline_agent"
+            },
+            "spec": {
+              "$ref": "#/$defs/InlineAgentSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "spec"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InlineAgentSpec": {
+      "type": "object",
+      "anyOf": [
+        {
+          "required": [
+            "profile"
+          ]
+        },
+        {
+          "required": [
+            "role_prompt"
+          ]
+        }
+      ],
+      "if": {
+        "properties": {
+          "chat_only": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "workdir"
+        ]
+      },
+      "properties": {
+        "handle": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "pattern": "^[aA][lL][lL](?![\\s\\S])"
+          }
+        },
+        "role_prompt": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 65536,
+          "description": "At most 64 KiB of UTF-8."
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "const": "all"
+          }
+        },
+        "chat_only": {
+          "type": "boolean"
+        },
+        "workdir": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "An absolute path on the host is required for coding members."
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "handle",
+        "chat_only"
+      ],
+      "additionalProperties": false
+    },
+    "RoomWire.Create": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "mention",
+            "banter"
+          ]
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoomMemberSpec"
+          },
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "title",
+        "mode",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "RoomWire.Delete": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "room_id"
+      ],
+      "additionalProperties": false
+    },
+    "RoomEdit": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "mention",
+            "banter"
+          ]
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "additions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoomMemberSpec"
+          },
+          "maxItems": 16
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoomMemberEdit"
+          },
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "additions",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "RoomMemberEdit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "remove"
+            },
+            "member_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            }
+          },
+          "required": [
+            "kind",
+            "member_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "set_muted"
+            },
+            "member_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "muted": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "member_id",
+            "muted"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RoomWire.Edit": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "changes": {
+          "$ref": "#/$defs/RoomEdit"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "room_id",
+        "changes"
+      ],
+      "additionalProperties": false
+    },
+    "RoomWire.History": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "room_id"
+      ],
+      "additionalProperties": false
+    },
+    "RoomWire.List": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "DeliveryIntent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "auto"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "note_only"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RoomWire.Post": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "content": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 16384,
+          "description": "At most 16 KiB of UTF-8."
+        },
+        "delivery": {
+          "$ref": "#/$defs/DeliveryIntent"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "room_id",
+        "content",
+        "delivery"
+      ],
+      "additionalProperties": false
+    },
+    "RoomWire.Subscribe": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
     "SessionsWire.Query": {
       "type": "object",
       "properties": {
@@ -2060,13 +2116,13 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "channel"
+              "const": "room"
             },
             "id": {
               "type": "string"
             },
             "items": {
-              "$ref": "#/$defs/ChannelReply"
+              "$ref": "#/$defs/RoomReply"
             }
           },
           "required": [
@@ -2081,10 +2137,10 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "channel_updated"
+              "const": "room_updated"
             },
             "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
+              "$ref": "#/$defs/RoomSnapshot"
             }
           },
           "required": [
@@ -2098,15 +2154,18 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "channel_deleted"
+              "const": "room_deleted"
             },
-            "channel_id": {
-              "type": "string"
+            "room_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
             }
           },
           "required": [
             "kind",
-            "channel_id"
+            "room_id"
           ],
           "additionalProperties": false
         },
@@ -2115,10 +2174,13 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "channel_message"
+              "const": "room_message"
             },
-            "channel_id": {
-              "type": "string"
+            "room_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
             },
             "session_id": {
               "type": "string"
@@ -2127,12 +2189,12 @@
               "type": "string"
             },
             "message": {
-              "$ref": "#/$defs/ChannelMessage"
+              "$ref": "#/$defs/RoomMessage"
             }
           },
           "required": [
             "kind",
-            "channel_id",
+            "room_id",
             "handle",
             "message"
           ],
@@ -2143,13 +2205,19 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "channel_delta"
+              "const": "room_delta"
             },
-            "channel_id": {
-              "type": "string"
+            "room_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
             },
-            "session_id": {
-              "type": "string"
+            "member_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
             },
             "handle": {
               "type": "string"
@@ -2160,8 +2228,8 @@
           },
           "required": [
             "kind",
-            "channel_id",
-            "session_id",
+            "room_id",
+            "member_id",
             "handle",
             "text"
           ],
@@ -4117,7 +4185,7 @@
         }
       ]
     },
-    "ChannelReply": {
+    "RoomReply": {
       "oneOf": [
         {
           "type": "object",
@@ -4126,19 +4194,17 @@
               "type": "string",
               "const": "listed"
             },
-            "channels": {
+            "rooms": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/ChannelSnapshot"
-              }
-            },
-            "next_after": {
-              "type": "string"
+                "$ref": "#/$defs/RoomSummary"
+              },
+              "maxItems": 128
             }
           },
           "required": [
             "kind",
-            "channels"
+            "rooms"
           ],
           "additionalProperties": false
         },
@@ -4147,44 +4213,10 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "created"
+              "const": "saved"
             },
             "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
-            }
-          },
-          "required": [
-            "kind",
-            "snapshot"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "found"
-            },
-            "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
-            }
-          },
-          "required": [
-            "kind",
-            "snapshot"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "updated"
-            },
-            "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
+              "$ref": "#/$defs/RoomSnapshot"
             }
           },
           "required": [
@@ -4200,64 +4232,16 @@
               "type": "string",
               "const": "deleted"
             },
-            "channel_id": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "channel_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
+            "room_id": {
               "type": "string",
-              "const": "member_added"
-            },
-            "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
             }
           },
           "required": [
             "kind",
-            "snapshot"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "member_removed"
-            },
-            "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
-            }
-          },
-          "required": [
-            "kind",
-            "snapshot"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "muted"
-            },
-            "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
-            }
-          },
-          "required": [
-            "kind",
-            "snapshot"
+            "room_id"
           ],
           "additionalProperties": false
         },
@@ -4269,7 +4253,7 @@
               "const": "posted"
             },
             "message": {
-              "$ref": "#/$defs/ChannelMessage"
+              "$ref": "#/$defs/RoomMessage"
             }
           },
           "required": [
@@ -4283,19 +4267,18 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "triggered"
+              "const": "continued"
             },
-            "channel_id": {
-              "type": "string"
-            },
-            "handle": {
-              "type": "string"
+            "room_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
             }
           },
           "required": [
             "kind",
-            "channel_id",
-            "handle"
+            "room_id"
           ],
           "additionalProperties": false
         },
@@ -4307,7 +4290,7 @@
               "const": "history"
             },
             "page": {
-              "$ref": "#/$defs/ChannelHistory"
+              "$ref": "#/$defs/RoomHistory"
             }
           },
           "required": [
@@ -4324,7 +4307,7 @@
               "const": "subscribed"
             },
             "snapshot": {
-              "$ref": "#/$defs/ChannelSnapshot"
+              "$ref": "#/$defs/RoomSnapshot"
             }
           },
           "required": [
@@ -4334,45 +4317,67 @@
         }
       ]
     },
-    "ChannelSnapshot": {
+    "RoomSummary": {
       "type": "object",
-      "if": {
-        "properties": {
-          "kind": {
-            "const": "dm"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "coordinator": false
-        }
-      },
       "properties": {
-        "channel_id": {
-          "type": "string"
-        },
-        "kind": {
+        "room_id": {
           "type": "string",
-          "enum": [
-            "group",
-            "dm"
-          ]
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         },
         "title": {
           "type": "string"
         },
-        "ttl_budget": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 128
-        },
-        "coordinator": {
+        "mode": {
           "type": "string",
-          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-          "not": {
-            "pattern": "^[aA][lL][lL](?![\\s\\S])"
-          }
+          "enum": [
+            "mention",
+            "banter"
+          ]
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "handles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16
+        },
+        "updated_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "room_id",
+        "title",
+        "mode",
+        "archived",
+        "handles",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "RoomSnapshot": {
+      "type": "object",
+      "properties": {
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "title": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "mention",
+            "banter"
+          ]
         },
         "archived": {
           "type": "boolean"
@@ -4389,15 +4394,14 @@
         "members": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/ChannelMember"
+            "$ref": "#/$defs/RoomMember"
           }
         }
       },
       "required": [
-        "channel_id",
-        "kind",
+        "room_id",
         "title",
-        "ttl_budget",
+        "mode",
         "archived",
         "created_at",
         "updated_at",
@@ -4406,31 +4410,26 @@
       ],
       "additionalProperties": false
     },
-    "ChannelMember": {
+    "RoomMember": {
       "type": "object",
       "properties": {
-        "actor_kind": {
+        "member_id": {
           "type": "string",
-          "enum": [
-            "human",
-            "session",
-            "system"
-          ]
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         },
-        "actor_id": {
+        "session_id": {
           "type": "string"
         },
         "handle": {
           "type": "string"
         },
-        "muted": {
+        "chat_only": {
           "type": "boolean"
         },
-        "last_seen_seq": {
-          "type": "integer"
-        },
-        "joined_at": {
-          "type": "integer"
+        "muted": {
+          "type": "boolean"
         },
         "state": {
           "type": "string",
@@ -4441,25 +4440,34 @@
             "closed"
           ]
         },
+        "pending_wakes": {
+          "type": "integer"
+        },
+        "turn_active": {
+          "type": "boolean"
+        },
         "question": {
           "$ref": "#/$defs/QuestionSnapshot"
         }
       },
       "required": [
-        "actor_kind",
-        "actor_id",
+        "member_id",
+        "session_id",
         "handle",
+        "chat_only",
         "muted",
-        "last_seen_seq",
-        "joined_at"
+        "pending_wakes"
       ],
       "additionalProperties": false
     },
-    "ChannelMessage": {
+    "RoomMessage": {
       "type": "object",
       "properties": {
-        "channel_id": {
-          "type": "string"
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         },
         "seq": {
           "type": "integer"
@@ -4470,13 +4478,16 @@
         "sender_kind": {
           "type": "string",
           "enum": [
-            "human",
-            "session",
+            "user",
+            "agent",
             "system"
           ]
         },
-        "sender_id": {
-          "type": "string"
+        "member_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         },
         "session_id": {
           "type": "string"
@@ -4487,47 +4498,43 @@
         "content": {
           "type": "string"
         },
-        "mentions": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
         "created_at": {
           "type": "integer"
         }
       },
       "required": [
-        "channel_id",
+        "room_id",
         "seq",
         "id",
         "sender_kind",
-        "sender_id",
         "handle",
         "content",
-        "mentions",
         "created_at"
       ],
       "additionalProperties": false
     },
-    "ChannelHistory": {
+    "RoomHistory": {
       "type": "object",
       "properties": {
-        "channel_id": {
-          "type": "string"
+        "room_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         },
         "messages": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/ChannelMessage"
-          }
+            "$ref": "#/$defs/RoomMessage"
+          },
+          "maxItems": 8
         },
         "next_after": {
           "type": "integer"
         }
       },
       "required": [
-        "channel_id",
+        "room_id",
         "messages"
       ],
       "additionalProperties": false

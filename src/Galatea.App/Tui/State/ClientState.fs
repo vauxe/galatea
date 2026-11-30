@@ -37,7 +37,7 @@ module internal ClientState =
                 match state.drafts.TryFind id with
                 | Some(PromptDraft.Submitted _) -> false
                 | _ -> true
-            | Request.Channel(_, ChannelRequest.Post _) -> pending.context = RequestContext.UnconfirmedChannelPost
+            | Request.Room(_, RoomRequest.Post _) -> pending.context = RequestContext.UnconfirmedChannelPost
             | _ -> false)
 
     let unconfirmedText (state: ClientSnapshot) id (pending: PendingRequest) =
@@ -46,7 +46,7 @@ module internal ClientState =
             pending.target = target && admissionUnknown id state
             ->
             Some message.text
-        | ActiveSurface.Channel active, Request.Channel(_, ChannelRequest.Post(channel, _, text)) when
+        | ActiveSurface.Channel active, Request.Room(_, RoomRequest.Post(channel, text, _)) when
             active = channel && admissionUnknown id state
             ->
             Some text
@@ -59,7 +59,8 @@ module internal ClientState =
     let private localAction =
         function
         | ClientAction.Channel _
-        | ClientAction.ChannelSender _ -> Some ClientOperation.ChannelManagement
+        | ClientAction.ChannelContinue -> Some ClientOperation.ChannelManagement
+        | ClientAction.PostRoomNote -> Some ClientOperation.ChannelPost
         | ClientAction.AnswerQuestion _
         | ClientAction.SubmitQuestionAnswer _ -> Some ClientOperation.Answer
         | ClientAction.SubmitSessionTitle -> Some ClientOperation.Rename
@@ -117,9 +118,13 @@ module internal ClientState =
           lastSession = selector
           channelReturn = None
           channels = Map.empty
+          roomSummaries = []
+          roomListError = None
+          deletedRooms = Set.empty
           subscribedChannel = None
           channelOpenVersion = 0L
           channelQuestion = None
+          roomAnswerOptions = Map.empty
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
           panelSequence = 0L
@@ -213,34 +218,28 @@ module internal ClientState =
         | ActiveSurface.Channel _ -> None
 
     let desiredChannelSubscription state =
-        match state.active with
-        | ActiveSurface.Session _ -> state.channelReturn |> Option.map _.channelId
-        | ActiveSurface.Channel cid -> Some cid
+        match state.panel with
+        | Some { state = PanelState.ChannelDetail(ChannelDetail.Loading room) } -> Some room
+        | _ ->
+            match state.active with
+            | ActiveSurface.Session _ -> state.channelReturn |> Option.map _.channelId
+            | ActiveSurface.Channel cid -> Some cid
 
     let channelQuestions (state: ClientSnapshot) =
         state.activeChannel
         |> Option.map (fun view ->
             view.snapshot.members
             |> List.choose (fun member_ ->
-                match member_.actor_kind, member_.state, member_.question with
-                | ChannelActorKind.Session, Some SessionRunState.Waiting, Some question ->
-                    Some(member_.actor_id, member_.handle, question)
+                match member_.state, member_.question with
+                | Some SessionRunState.Waiting, Some question when member_.turn_active = Some true ->
+                    Some(member_.session_id, member_.handle, question)
                 | _ -> None))
         |> Option.defaultValue []
 
-    let runningChannelMembers (state: ClientSnapshot) =
-        state.activeChannel
-        |> Option.map (fun view ->
-            view.snapshot.members
-            |> List.choose (fun member_ ->
-                if
-                    member_.actor_kind = ChannelActorKind.Session
-                    && member_.state = Some SessionRunState.Running
-                then
-                    Some member_.actor_id
-                else
-                    None))
-        |> Option.defaultValue []
+    let runningChannelMembers (view: ChannelView) =
+        view.snapshot.members
+        |> List.filter (fun m -> m.turn_active = Some true && m.state = Some SessionRunState.Running)
+        |> List.length
 
     let shellMode state =
         match state.active with
@@ -431,14 +430,6 @@ module internal ClientState =
         names
         |> List.filter (fun name -> name.Contains(query, StringComparison.OrdinalIgnoreCase))
 
-    let filteredChannels panel (channels: ChannelSnapshot list) =
-        let query = (ClientEditors.pageText panel PanelField.ChannelFilter "").Trim()
-
-        channels
-        |> List.filter (fun channel ->
-            channel.title.Contains(query, StringComparison.OrdinalIgnoreCase)
-            || channel.channel_id.Contains(query, StringComparison.OrdinalIgnoreCase))
-
     let rewindCandidates (state: ClientSnapshot) =
         let view = conversation state
 
@@ -507,11 +498,10 @@ module internal ClientState =
     let executionActive (state: ClientSnapshot) =
         let view = conversation state
 
-        if state.activeChannel.IsSome then
-            not (runningChannelMembers state).IsEmpty
-        elif view.shellMode then
-            view.shellRunning.IsSome || view.shellPending
-        else
+        match state.activeChannel with
+        | Some room -> runningChannelMembers room > 0
+        | None when view.shellMode -> view.shellRunning.IsSome || view.shellPending
+        | None ->
             hasPendingCancel state.selected state
             || selectedSession state |> Option.exists (fun session -> session.stepping)
 
@@ -523,15 +513,20 @@ module internal ClientState =
 
     let answerOwner session (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel _ -> session
-        | ActiveSurface.Session key -> key
+        | ActiveSurface.Channel room -> PanelOwner.RoomMember(room, session)
+        | ActiveSurface.Session key -> PanelOwner.Conversation key
+
+    let answerEditorKey session question (state: ClientSnapshot) =
+        match state.active with
+        | ActiveSurface.Channel room -> EditorKey.RoomAnswer(room, session, question)
+        | ActiveSurface.Session key -> EditorKey.Panel(key, PanelField.QuestionAnswer question)
 
     let pendingAnswers (state: ClientSnapshot) =
         state.pending
         |> Map.toList
         |> List.choose (fun (id, pending) ->
             match pending.request with
-            | Request.Answer(_, session, question, text) ->
+            | Request.AnswerPayload(session, question, text) ->
                 match pending.context, state.active with
                 | RequestContext.ChannelAnswer cid, ActiveSurface.Channel current when cid = current ->
                     Some(id, session, question, text)
@@ -562,7 +557,7 @@ module internal ClientState =
            | _ -> false
 
     let sessionQueryText panel =
-        (ClientEditors.pageText panel PanelField.SessionQuery "").Trim()
+        (ClientEditors.pageText panel PanelField.WorkspaceQuery "").Trim()
 
     let sessionQuery (panel: ClientPanel) =
         { SessionsQuery.empty with
@@ -677,6 +672,10 @@ module internal ClientState =
             | PanelState.SettingsDetail(detail, settings) ->
                 ConfigForms.fieldsFor settings (DetailForms.read panel) detail
                 |> List.filter (fun field -> ConfigForms.visible detail (DetailForms.read panel) field.id)
+            | PanelState.ChannelDetail(ChannelDetail.Edit { selection = Some(RoomEditorSelection.Inline index) }) ->
+                [ DetailForms.multiline
+                      (DetailFieldId.ChannelMember(index, ChannelMemberField.RolePrompt))
+                      "Role / Persona prompt" ]
             | PanelState.ProfileDetail ProfileDetail.New -> DetailForms.profileFields true
             | PanelState.ProfileDetail(ProfileDetail.Edit _) -> DetailForms.profileFields false
             | _ -> []
@@ -949,42 +948,16 @@ module internal ClientState =
         { state with
             feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.ChannelSubscription) state.feedback }
 
-    let private clearChannelAnswerErrors cid current (state: ClientSnapshot) =
-        let retained =
-            current
-            |> List.choose (fun (member_: ChannelMember) ->
-                member_.question |> Option.map (fun question -> member_.actor_id, question.id))
-            |> Set.ofList
-
-        let feedback =
-            state.feedback.conditions
-            |> Map.fold
-                (fun feedback owner _ ->
-                    match owner with
-                    | FeedbackOwner.Request(target,
-                                            ClientOperation.ChannelAnswer,
-                                            RequestSource.Answer(session, question)) when
-                        target = cid && not (retained.Contains(session, question))
-                        ->
-                        ClientFeedback.resolve owner feedback
-                    | _ -> feedback)
-                state.feedback
-
-        { state with feedback = feedback }
-
     let prepareEvent event (state: ClientSnapshot) =
         let state =
             match event with
-            | ClientEvent.Received(Notification.Channel(_, ChannelReply.Subscribed(Some snapshot))) when
-                desiredChannelSubscription state = Some snapshot.channel_id
+            | ClientEvent.Received(Notification.Room(_, RoomReply.Subscribed(Some snapshot))) when
+                desiredChannelSubscription state = Some snapshot.room_id
                 ->
-                clearChannelSubscriptionError snapshot.channel_id state
-            | ClientEvent.Received(Notification.ChannelUpdated snapshot) ->
-                clearChannelAnswerErrors snapshot.channel_id snapshot.members state
-            | ClientEvent.Received(Notification.ChannelDeleted cid) ->
-                clearChannelAnswerErrors cid [] state |> clearChannelSubscriptionError cid
-            | ClientEvent.Received(Notification.ChannelMessage(cid, _, _, _))
-            | ClientEvent.Received(Notification.ChannelDelta(cid, _, _, _)) when
+                clearChannelSubscriptionError snapshot.room_id state
+            | ClientEvent.Received(Notification.RoomDeleted cid) -> clearChannelSubscriptionError cid state
+            | ClientEvent.Received(Notification.RoomMessage(cid, _, _, _))
+            | ClientEvent.Received(Notification.RoomDelta(cid, _, _, _)) when
                 desiredChannelSubscription state = Some cid
                 ->
                 clearChannelSubscriptionError cid state
@@ -993,7 +966,7 @@ module internal ClientState =
             | ClientEvent.Received(Notification.History(id, _))
             | ClientEvent.Received(Notification.Sessions(id, _))
             | ClientEvent.Received(Notification.Capabilities(id, _))
-            | ClientEvent.Received(Notification.Channel(id, _))
+            | ClientEvent.Received(Notification.Room(id, _))
             | ClientEvent.Received(Notification.Profile(id, _))
             | ClientEvent.Received(Notification.HostStatus(id, _))
             | ClientEvent.Received(Notification.Deleted(id, _, _))
@@ -1030,7 +1003,7 @@ module internal ClientState =
             state.activeChannel.IsSome
             || state.channelReturn.IsSome
             || ClientPanels.exists
-                (fun panel -> panel.name = PanelKind.Channels || panel.name = PanelKind.ChannelDetail)
+                (fun panel -> panel.name = PanelKind.Workspace || panel.name = PanelKind.RoomEditor)
                 state
 
         let feedback =

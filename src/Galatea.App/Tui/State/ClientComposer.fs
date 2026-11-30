@@ -6,21 +6,34 @@ open Galatea.Terminal
 
 /// Snapshot queries shared by input routing, frame composition, and reader preparation.
 module ClientComposer =
+    let referenceMembers (state: ClientSnapshot) =
+        match state.activeChannel, state.panel |> Option.bind _.referenceSearch with
+        | Some view, Some search ->
+            [ yield!
+                  view.snapshot.members
+                  |> List.filter ClientChannels.eligible
+                  |> List.map _.handle
+              if view.snapshot.mode = RoomMode.Mention then
+                  yield "all" ]
+            |> List.distinct
+            |> List.filter (fun handle -> handle.StartsWith(search.query, System.StringComparison.OrdinalIgnoreCase))
+        | _ -> []
+
     let referencePaths (state: ClientSnapshot) =
         state.panel
         |> Option.bind _.referenceSearch
         |> Option.bind _.paths
         |> Option.defaultValue []
-
-    let referenceMembers (state: ClientSnapshot) =
-        match state.activeChannel, state.panel |> Option.bind _.referenceSearch with
-        | Some view, Some search ->
-            [ if view.snapshot.kind = ChannelKind.Group then
-                  yield "all"
-              yield! List.map (fun (member_: ChannelMember) -> member_.handle) view.snapshot.members ]
-            |> List.distinct
-            |> List.filter (fun handle -> handle.StartsWith(search.query, System.StringComparison.OrdinalIgnoreCase))
-        | _ -> []
+        |> List.map (fun path ->
+            match state.activeChannel with
+            | Some room when
+                path.Equals("all", System.StringComparison.OrdinalIgnoreCase)
+                || (room.snapshot.members
+                    |> List.exists (fun member_ ->
+                        member_.handle.Equals(path, System.StringComparison.OrdinalIgnoreCase)))
+                ->
+                "./" + path
+            | _ -> path)
 
     let referenceCandidates state =
         List.distinct (referenceMembers state @ referencePaths state)
@@ -79,11 +92,11 @@ module ClientComposer =
               if sendable then
                   yield (if shell then "Run" else "Send"), ClientAction.ComposerEnter
 
-              if ClientState.executionActive state then
-                  if state.activeChannel.IsSome then
-                      if state.connected && ClientActions.canInterruptChannel state then
-                          yield "Stop", ClientAction.HandleInterrupt
-                  elif shell && view.shellRunning.IsSome && not view.shellPending then
+                  if state.activeChannel.IsSome && state.interaction.historySearch.IsNone then
+                      yield "Send note", ClientAction.PostRoomNote
+
+              if state.activeChannel.IsNone && ClientState.executionActive state then
+                  if shell && view.shellRunning.IsSome && not view.shellPending then
                       yield "Stop", ClientAction.HandleInterrupt
                   elif
                       not shell

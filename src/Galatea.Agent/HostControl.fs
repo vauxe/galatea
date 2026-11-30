@@ -71,7 +71,7 @@ type internal HostControl(ports: HostControlPorts) =
                 ports.runtime.InstructionSnapshots.Remove id |> ignore
                 ports.store.DeleteRows id)
 
-        match ports.store.DeleteDirectories deleted with
+        match ports.store.DeleteDirectories(if List.isEmpty deleted then [ id ] else deleted) with
         | Ok() -> ()
         | Error failure -> raise failure
 
@@ -114,25 +114,44 @@ type internal HostControl(ports: HostControlPorts) =
 
                 stored))
 
-    /// Starts a channel turn once ordinary work has drained.
-    member _.SendIsolated(id, parts: Part list) =
+    member private _.CheckIsolated(id) =
+        ports.requireOpen id
+        |> Result.mapError IsolatedSendError.Unavailable
+        |> Result.bind (fun _ ->
+            if ports.shutdown.IsCancellationRequested then
+                Error(IsolatedSendError.Unavailable "The host is stopping.")
+            elif
+                ports.isStepping id
+                || ports.runtime.Suspended.ContainsKey id
+                || ports.runtime.IsolatedInputs.ContainsKey id
+            then
+                Error IsolatedSendError.Busy
+            elif ports.store.HasQueued(id, requiringStep = true) then
+                Error IsolatedSendError.OrdinaryQueued
+            else
+                Ok())
+
+    member this.IsolatedAdmission(id) =
+        ports.runtime.Run(fun () -> this.CheckIsolated id)
+
+    member this.WakeOrdinaryInput(id) =
         ports.runtime.Run(fun () ->
-            ports.requireOpen id
-            |> Result.mapError IsolatedSendError.Unavailable
-            |> Result.bind (fun _ ->
-                if ports.shutdown.IsCancellationRequested then
-                    Error(IsolatedSendError.Unavailable "The host is stopping.")
-                elif ports.isStepping id || ports.runtime.Suspended.ContainsKey id then
-                    Error IsolatedSendError.Busy
-                elif ports.store.HasQueued(id, requiringStep = true) then
-                    ports.wake id
-                    Error IsolatedSendError.Busy
-                else
-                    let stored = ports.store.QueueIsolated(id, parts, now ())
-                    ports.runtime.IsolatedInputs.Add(id, stored.message.id)
-                    ports.runtime.Update(HostState.resetStopBlocks id)
-                    ports.wake id
-                    Ok stored))
+            if this.CheckIsolated id = Error IsolatedSendError.OrdinaryQueued then
+                ports.wake id)
+
+    member this.SendIsolated(id, parts: Part list, receipt) =
+        ports.runtime.Run(fun () ->
+            match this.CheckIsolated id with
+            | Ok() ->
+                let stored = ports.store.QueueIsolated(id, parts, now (), ?receipt = receipt)
+                ports.runtime.IsolatedInputs.Add(id, stored.message.id)
+                ports.runtime.Update(HostState.resetStopBlocks id)
+                ports.wake id
+                Ok stored
+            | Error IsolatedSendError.OrdinaryQueued ->
+                ports.wake id
+                Error IsolatedSendError.OrdinaryQueued
+            | Error refusal -> Error refusal)
 
     member _.IsolatedInput(id: SessionId) =
         ports.runtime.Run(fun () ->

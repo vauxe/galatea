@@ -89,4 +89,11 @@ let main argv =
     // The process entry point owns this synchronous bridge; test bodies await their work.
     match AvatarWorkerTests.tryRun argv |> Async.AwaitTask |> Async.RunSynchronously with
     | Some code -> code
-    | None -> run argv
+    | None ->
+        match
+            TerminalPtyTests.tryRunSpatialChild argv
+            |> Async.AwaitTask
+            |> Async.RunSynchronously
+        with
+        | Some code -> code
+        | None -> run argv

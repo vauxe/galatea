@@ -1053,7 +1053,7 @@ let tests =
                                                                 ClientState.create root "draft"
                                                                 |> (ClientTransition.update 0L) (
                                                                     ClientEvent.Act(
-                                                                        ClientAction.OpenPanel PanelKind.Sessions
+                                                                        ClientAction.OpenPanel PanelKind.Workspace
                                                                     )
                                                                 )
 

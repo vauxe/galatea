@@ -289,7 +289,7 @@ module internal PanelControls =
 
         let listHeight =
             match panel.name with
-            | PanelKind.Sessions -> max 1 height
+            | PanelKind.Workspace -> max 1 height
             | PanelKind.Search -> max 1 (height - 6)
             | PanelKind.PathPicker -> max 1 (height - 3)
             | PanelKind.Settings -> max 1 height
@@ -298,7 +298,6 @@ module internal PanelControls =
             | PanelKind.Tools -> max 1 (height - 2)
             | _ -> max 1 (min 10 (height - 6))
 
-        let listSelections = panel.listSelections
         let rows = max 1 (min listHeight values.Length)
 
         if values.IsEmpty then
@@ -311,14 +310,6 @@ module internal PanelControls =
                         "No profiles saved yet."
                     else
                         "No matching profiles."
-                | PanelState.Channels _ ->
-                    if panel.request.IsSome then
-                        "Loading channels…"
-                    elif ClientEditors.pageText panel PanelField.ChannelFilter "" = "" then
-                        "No channels yet."
-                    else
-                        "No matching channels."
-                | PanelState.ChannelDetail(ChannelDetail.Create _) -> "No members added yet."
                 | _ -> "No matching items."
 
             let note = mutedNote frame message |> Ui.fixedHeight rows
@@ -328,8 +319,7 @@ module internal PanelControls =
                     panel.name
                     [ PanelKind.Tools
                       PanelKind.Profiles
-                      PanelKind.Channels
-                      PanelKind.ChannelDetail
+                      PanelKind.RoomEditor
                       PanelKind.PathPicker
                       PanelKind.Rewind ]
             then
@@ -370,8 +360,15 @@ module internal PanelControls =
                 else
                     actions |> List.findIndex Option.isSome
 
+            let selectedOption, select =
+                match slot with
+                | PanelListSlot.RoomQuestionChoices(session, question) ->
+                    frame.state.roomAnswerOptions.TryFind(frame.state.active.target, session, question),
+                    (fun value -> renderDispatch frame (ClientAction.SelectRoomAnswer(session, question, value)))
+                | _ -> panel.listSelections.TryFind key, (fun id -> changePage (PanelAction.SelectList(key, id)))
+
             let selected =
-                match listSelections.TryFind key with
+                match selectedOption with
                 | Some saved ->
                     actions
                     |> List.tryFindIndex (Option.exists (fst >> (=) saved))
@@ -390,11 +387,7 @@ module internal PanelControls =
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey slot)
                       Selected = selected
-                      OnFocus =
-                        fun index ->
-                            List.tryItem index actions
-                            |> Option.flatten
-                            |> Option.iter (fun (id, _) -> changePage (PanelAction.SelectList(key, id)))
+                      OnFocus = fun index -> List.tryItem index actions |> Option.flatten |> Option.iter (fst >> select)
                       OnActivate =
                         fun index ->
                             List.tryItem index actions
@@ -583,12 +576,6 @@ module internal PanelControls =
         let count =
             match frame.panel.state with
             | PanelState.Profiles names -> Some((ClientState.filteredProfiles frame.panel names).Length, names.Length)
-            | PanelState.Channels browser ->
-                let channels =
-                    browser.ids
-                    |> List.choose (fun id -> frame.state.channels.TryFind id |> Option.map _.snapshot)
-
-                Some((ClientState.filteredChannels frame.panel channels).Length, channels.Length)
             | _ -> None
 
         let count =
@@ -696,14 +683,12 @@ module internal PanelControls =
                     | SettingsDetail.SessionProfile _ -> "Choose a profile"
                     | SettingsDetail.Instructions -> "Draft instructions"
                 | _ -> "Config"
-            | PanelKind.Channels -> "Channels"
-            | PanelKind.ChannelDetail ->
+            | PanelKind.RoomEditor ->
                 match panel.state with
-                | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, _, _)) -> "New group"
-                | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Dm, _, _)) -> "New DM"
-                | PanelState.ChannelDetail(ChannelDetail.Add _) -> "Add channel member"
-                | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> "Delete channel"
-                | _ -> "Manage channel"
+                | PanelState.ChannelDetail(ChannelDetail.Edit { mode = RoomEditorMode.Create }) -> "New room"
+                | PanelState.ChannelDetail(ChannelDetail.Loading _) -> "Open room"
+                | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> "Delete room"
+                | _ -> "Manage room"
             | PanelKind.Profiles -> "Profiles"
             | PanelKind.ProfileDetail ->
                 match panel.state with
@@ -711,7 +696,7 @@ module internal PanelControls =
                 | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit(name, _) | ProfileDetail.ConfirmDelete name) ->
                     name
                 | _ -> "Profile"
-            | PanelKind.Sessions -> "Sessions"
+            | PanelKind.Workspace -> "Workspace"
             | PanelKind.Tools ->
                 let count =
                     ClientState.selectedSession state
@@ -773,39 +758,32 @@ module internal PanelControls =
                     + " usable)"
                 | _ -> "Context"
             | PanelKind.Question ->
-                let question =
-                    match panel.state with
-                    | PanelState.Question question -> question
-                    | _ -> None
+                match ClientChannels.currentQuestion state with
+                | Some(sid, handle, _) ->
+                    let waiting = ClientChannels.questions state
+                    let index = waiting |> List.findIndex (fun (id, _, _) -> id = sid)
+                    sprintf "@%s · %d/%d" handle (index + 1) waiting.Length
+                | None ->
+                    let question =
+                        match panel.state with
+                        | PanelState.Question question -> question
+                        | _ -> None
 
-                let visible =
-                    if state.activeChannel.IsSome then
-                        ClientChannels.currentQuestion state |> Option.map (fun (_, _, q) -> q)
-                    else
-                        question
+                    match question with
+                    | Some question when QuestionSnapshot.isApproval question ->
+                        let call = ClientState.userApprovalCall question.id state
 
-                match visible with
-                | Some question when QuestionSnapshot.isApproval question ->
-                    let call =
-                        match state.active with
-                        | ActiveSurface.Channel _ ->
-                            ClientChannels.currentQuestion state
-                            |> Option.bind (fun (sid, _, _) ->
-                                ClientState.blockedCalls sid state
-                                |> List.tryFind (fun call -> call.call = question.id))
-                        | ActiveSurface.Session _ -> ClientState.userApprovalCall question.id state
-
-                    "Approval required"
-                    + (call
-                       |> Option.map (fun c ->
-                           " · "
-                           + c.target.name
-                           + (c.summary
-                              |> Option.bind _.subject
-                              |> Option.map ((+) " · ")
-                              |> Option.defaultValue ""))
-                       |> Option.defaultValue "")
-                | _ -> "Question"
+                        "Approval required"
+                        + (call
+                           |> Option.map (fun c ->
+                               " · "
+                               + c.target.name
+                               + (c.summary
+                                  |> Option.bind _.subject
+                                  |> Option.map ((+) " · ")
+                                  |> Option.defaultValue ""))
+                           |> Option.defaultValue "")
+                    | _ -> "Question"
             | PanelKind.Notice -> "Alerts"
             | PanelKind.Btw -> "Side question"
             | PanelKind.Help -> "Shortcuts"

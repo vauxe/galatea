@@ -419,8 +419,8 @@ module internal ClientDrafts =
         | Some pending when state.connected ->
             match pending.request with
             | Request.Message _
-            | Request.Channel(_, ChannelRequest.Post _)
-            | Request.Answer _ ->
+            | Request.Room(_, RoomRequest.Post _)
+            | Request.AnswerPayload _ ->
                 { state with
                     feedback =
                         if pending.target = state.active.target then

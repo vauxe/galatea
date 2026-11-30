@@ -37,18 +37,6 @@ type HookGroup =
         | HookGroup.PostToolUse -> "post_tool_use"
         | HookGroup.Stop -> "stop"
 
-[<RequireQualifiedAccess>]
-type ChannelMemberSource =
-    | Human
-    | Session
-    | Profile
-
-    member this.key =
-        match this with
-        | ChannelMemberSource.Human -> "Human"
-        | ChannelMemberSource.Session -> "Session"
-        | ChannelMemberSource.Profile -> "Profile"
-
 /// Closed page identity. Keys are emitted only for terminal controls and display.
 [<RequireQualifiedAccess>]
 type PanelKind =
@@ -56,15 +44,14 @@ type PanelKind =
     | Settings
     | SettingsDetail
     | Profiles
-    | Channels
-    | ChannelDetail
+    | RoomEditor
     | ProfileDetail
     | ModelPicker
     | ChoicePicker
     | BackdropDim
     | PathPicker
     | Reference
-    | Sessions
+    | Workspace
     | Search
     | Status
     | Context
@@ -87,15 +74,14 @@ type PanelKind =
         | PanelKind.Settings -> "settings"
         | PanelKind.SettingsDetail -> "settings-detail"
         | PanelKind.Profiles -> "profiles"
-        | PanelKind.Channels -> "channels"
-        | PanelKind.ChannelDetail -> "channel-detail"
+        | PanelKind.RoomEditor -> "room-editor"
         | PanelKind.ProfileDetail -> "profile-detail"
         | PanelKind.ModelPicker -> "model-picker"
         | PanelKind.ChoicePicker -> "choice-picker"
         | PanelKind.BackdropDim -> "backdrop-dim"
         | PanelKind.PathPicker -> "path-picker"
         | PanelKind.Reference -> "reference"
-        | PanelKind.Sessions -> "sessions"
+        | PanelKind.Workspace -> "workspace"
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
         | PanelKind.Context -> "context"
@@ -133,6 +119,7 @@ type PanelListSlot =
     | SettingsFields
     | Capabilities
     | Completion
+    | RoomQuestionChoices of session: string * question: string
 
     member this.key =
         match this with
@@ -143,6 +130,7 @@ type PanelListSlot =
         | PanelListSlot.SettingsFields -> "settings-fields"
         | PanelListSlot.Capabilities -> "capabilities"
         | PanelListSlot.Completion -> "completion"
+        | PanelListSlot.RoomQuestionChoices(session, question) -> "answer:" + session + ":" + question
 
 type PanelListKey =
     { panel: PanelKind
@@ -314,19 +302,16 @@ type ToolSelectionField =
 [<RequireQualifiedAccess>]
 type ChannelField =
     | Title
-    | Ttl
+    | Mode
     | Archived
 
 
 [<RequireQualifiedAccess>]
 type ChannelMemberField =
     | Handle
-    | Session
-    | Profile
     | Workdir
-    | Provider
-    | Model
-    | Effort
+    | RolePrompt
+    | ChatOnly
 
 
 [<RequireQualifiedAccess>]
@@ -338,7 +323,7 @@ type DetailFieldId =
     | Profile of ProfileField
     | ProfileTools of ToolSelectionField
     | Channel of ChannelField
-    | ChannelMember of ChannelMemberField
+    | ChannelMember of draft: int * ChannelMemberField
     | Rules of RuleGroup
     | ShellPassEnv
     | Instructions
@@ -378,16 +363,19 @@ type DetailFieldId =
         | DetailFieldId.Profile ProfileField.PermissionMode -> "profile:permission-mode"
         | DetailFieldId.Profile ProfileField.RawPrompt -> "profile:raw-prompt"
         | DetailFieldId.Profile ProfileField.SystemPrompt -> "profile:system-prompt"
-        | DetailFieldId.Channel ChannelField.Title -> "channel:title"
-        | DetailFieldId.Channel ChannelField.Ttl -> "channel:ttl"
-        | DetailFieldId.Channel ChannelField.Archived -> "channel:archived"
-        | DetailFieldId.ChannelMember ChannelMemberField.Handle -> "channel-member:handle"
-        | DetailFieldId.ChannelMember ChannelMemberField.Session -> "channel-member:session"
-        | DetailFieldId.ChannelMember ChannelMemberField.Profile -> "channel-member:profile"
-        | DetailFieldId.ChannelMember ChannelMemberField.Workdir -> "channel-member:workdir"
-        | DetailFieldId.ChannelMember ChannelMemberField.Provider -> "channel-member:provider"
-        | DetailFieldId.ChannelMember ChannelMemberField.Model -> "channel-member:model"
-        | DetailFieldId.ChannelMember ChannelMemberField.Effort -> "channel-member:effort"
+        | DetailFieldId.Channel ChannelField.Title -> "room:title"
+        | DetailFieldId.Channel ChannelField.Mode -> "room:mode"
+        | DetailFieldId.Channel ChannelField.Archived -> "room:archived"
+        | DetailFieldId.ChannelMember(index, field) ->
+            let name =
+                match field with
+                | ChannelMemberField.Handle -> "handle"
+                | ChannelMemberField.Workdir -> "workdir"
+                | ChannelMemberField.RolePrompt -> "role"
+                | ChannelMemberField.ChatOnly -> "chat-only"
+
+            "room-member:" + string<int> index + ":" + name
+
         | DetailFieldId.ProfileTools ToolSelectionField.Mode -> "profile:tools-mode"
         | DetailFieldId.ProfileTools ToolSelectionField.Names -> "profile:tools"
         | DetailFieldId.Rules group -> "rules:" + group.key
@@ -445,10 +433,9 @@ type PanelField =
 
     | Query
     | SettingsFilter
-    | SessionQuery
+    | WorkspaceQuery
     | PathFilter
     | ProfileFilter
-    | ChannelFilter
 
     member this.key =
         match this with
@@ -468,19 +455,17 @@ type PanelField =
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
         | PanelField.SettingsFilter -> "settings-filter"
-        | PanelField.SessionQuery -> "session-query"
+        | PanelField.WorkspaceQuery -> "workspace-query"
         | PanelField.PathFilter -> "path-filter"
         | PanelField.ProfileFilter -> "profile-filter"
-        | PanelField.ChannelFilter -> "channel-filter"
 
     member this.searchLike =
         match this with
         | PanelField.Query
         | PanelField.CapabilityQuery
         | PanelField.SettingsFilter
-        | PanelField.SessionQuery
+        | PanelField.WorkspaceQuery
         | PanelField.ProfileFilter
-        | PanelField.ChannelFilter
         | PanelField.PathFilter -> true
         | _ -> false
 
@@ -488,6 +473,7 @@ type PanelField =
 type PanelOwner =
     | Active
     | Conversation of string
+    | RoomMember of room: string * session: string
 
 /// Composer state is scoped by conversation and input mode.
 [<RequireQualifiedAccess>]
@@ -496,6 +482,7 @@ type EditorKey =
     | ChannelMessage of channelId: string
     | Shell of conversation: string
     | Panel of conversation: string * field: PanelField
+    | RoomAnswer of room: string * session: string * question: string
 
     static member prompt =
         function
@@ -613,10 +600,7 @@ type PanelButton =
     | BrowseTools
     | FollowUp
     | VisitAttention
-    | ManageChannel
-    | Coordinator
     | MuteMember
-    | TriggerMember
     | RemoveMember
     | Fork
     | Submit
@@ -631,7 +615,6 @@ type PanelButton =
     | EditExternal
     | EditExternalField of DetailFieldId
     | ClearBudget
-    | SaveMember
     | Cancel
     | Delete
     | ConfirmDelete
@@ -642,13 +625,17 @@ type PanelButton =
     | MoveHook of direction: int
     | NewProfile
     | StartProfile of chooseDirectory: bool
-    | NewChannel of Galatea.Protocol.ChannelKind
     | AddMember
-    | MemberSource of ChannelMemberSource
-    | OpenChannel
+    | ExistingRoomSession of string
+    | EditRoomMember of int
+    | RemoveRoomDraft of int
+    | RoomMemberActions of string
+    | NewRoomAgent
+    | RoomProfile of string
+    | RoomProfiles
+    | RoomSessionMore
     | StepWaitingMember of session: string * direction: int
     | OpenMemberSession of session: string
-    | CancelMemberTurn of session: string
     | RefreshMetadata
     | CloseSession
     | MoreResults
@@ -691,10 +678,7 @@ type PanelButton =
         | PanelButton.BrowseTools -> "browse-tools"
         | PanelButton.FollowUp -> "follow-up"
         | PanelButton.VisitAttention -> "visit-attention"
-        | PanelButton.ManageChannel -> "manage-channel"
-        | PanelButton.Coordinator -> "member-coordinator"
         | PanelButton.MuteMember -> "member-mute"
-        | PanelButton.TriggerMember -> "member-trigger"
         | PanelButton.RemoveMember -> "member-remove"
         | PanelButton.Fork -> "fork"
         | PanelButton.Submit -> "submit"
@@ -709,7 +693,6 @@ type PanelButton =
         | PanelButton.EditExternal -> "detail:external-editor"
         | PanelButton.EditExternalField field -> "detail:external-editor:" + field.key
         | PanelButton.ClearBudget -> "detail:clear-budget"
-        | PanelButton.SaveMember -> "detail:save-member"
         | PanelButton.Cancel -> "detail:cancel"
         | PanelButton.Delete -> "detail:delete"
         | PanelButton.ConfirmDelete -> "detail:confirm-delete"
@@ -724,10 +707,15 @@ type PanelButton =
                 "detail:start-directory"
             else
                 "detail:start"
-        | PanelButton.NewChannel kind -> "detail:new-" + kind.key
         | PanelButton.AddMember -> "detail:add-member"
-        | PanelButton.MemberSource source -> "detail:source:" + source.key
-        | PanelButton.OpenChannel -> "detail:open-channel"
+        | PanelButton.ExistingRoomSession id -> "room-session:" + id
+        | PanelButton.EditRoomMember id -> "edit-room-member:" + string<int> id
+        | PanelButton.RemoveRoomDraft id -> "remove-room-draft:" + string<int> id
+        | PanelButton.RoomMemberActions id -> "room-member-actions:" + id
+        | PanelButton.NewRoomAgent -> "new-room-agent"
+        | PanelButton.RoomProfile name -> "room-profile:" + name
+        | PanelButton.RoomProfiles -> "room-profiles"
+        | PanelButton.RoomSessionMore -> "room-session-more"
         | PanelButton.StepWaitingMember(session, direction) ->
             (if direction < 0 then
                  "detail:previous-member:"
@@ -735,7 +723,6 @@ type PanelButton =
                  "detail:next-member:")
             + session
         | PanelButton.OpenMemberSession session -> "detail:open-member-session:" + session
-        | PanelButton.CancelMemberTurn session -> "detail:cancel-member-turn:" + session
         | PanelButton.RefreshMetadata -> "refresh-metadata"
         | PanelButton.CloseSession -> "close-session"
         | PanelButton.MoreResults -> "more-results"

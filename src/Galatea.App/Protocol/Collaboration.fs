@@ -1,7 +1,7 @@
 namespace Galatea.Protocol
 
 open System
-open System.Text.Json
+open System.IO
 open System.Text.Json.Serialization
 open System.Text.RegularExpressions
 open Galatea.App.Common
@@ -89,148 +89,151 @@ module ProfileRequest =
         | _ -> false
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type ChannelKind =
-    | Group
-    | Dm
+type RoomMode =
+    | Mention
+    | Banter
 
     member this.key = WireValues.key this
 
     static member parse value =
-        WireValues.tryParse<ChannelKind> value
-        |> ResultWorkflow.ofOption "is not a known channel kind."
+        WireValues.tryParse<RoomMode> value |> ofOption "Unknown room mode."
 
-    interface IWireValue<ChannelKind> with
+    interface IWireValue<RoomMode> with
         member this.key = this.key
-
-        static member parse value = ChannelKind.parse value
+        static member parse value = RoomMode.parse value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type ChannelActorKind =
-    | Human
-    | Session
+type RoomActorKind =
+    | User
+    | Agent
     | System
 
     member this.key = WireValues.key this
 
     static member parse value =
-        WireValues.tryParse<ChannelActorKind> value
-        |> ResultWorkflow.ofOption "is not a known channel actor kind."
+        WireValues.tryParse<RoomActorKind> value |> ofOption "Unknown room actor kind."
 
-    interface IWireValue<ChannelActorKind> with
+    interface IWireValue<RoomActorKind> with
         member this.key = this.key
+        static member parse value = RoomActorKind.parse value
 
-        static member parse value = ChannelActorKind.parse value
+type InlineAgentSpec =
+    { handle: string
+      role_prompt: string option
+      profile: string option
+      chat_only: bool
+      workdir: string option
+      provider: string option
+      model: string option
+      reasoning_effort: string option }
 
 [<RequireQualifiedAccess>]
-type ChannelMemberSpec =
-    | Human of handle: string
-    | Session of session_id: string * handle: string option
-    | Profile of
-        profile: string *
-        workdir: string *
-        handle: string option *
-        provider: string option *
-        model: string option *
-        reasoning_effort: string option
+type RoomMemberSpec =
+    | ExistingSession of session_id: string * handle: string option
+    | InlineAgent of spec: InlineAgentSpec
 
-type ChannelMember =
-    { actor_kind: ChannelActorKind
-      actor_id: string
+type RoomMember =
+    { member_id: string
+      session_id: string
       handle: string
+      chat_only: bool
       muted: bool
-      last_seen_seq: int64
-      joined_at: int64
       state: SessionRunState option
+      pending_wakes: int
+      turn_active: bool option
       question: QuestionSnapshot option }
 
-type ChannelSnapshot =
-    { channel_id: string
-      kind: ChannelKind
+type RoomSnapshot =
+    { room_id: string
       title: string
-      ttl_budget: int
-      coordinator: string option
+      mode: RoomMode
       archived: bool
       created_at: int64
       updated_at: int64
       latest_seq: int64
-      members: ChannelMember list }
+      members: RoomMember list }
 
-type ChannelMessage =
-    { channel_id: string
+type RoomSummary =
+    { room_id: string
+      title: string
+      mode: RoomMode
+      archived: bool
+      handles: string list
+      updated_at: int64 }
+
+module internal RoomSummary =
+    let ofSnapshot (snapshot: RoomSnapshot) =
+        { room_id = snapshot.room_id
+          title = snapshot.title
+          mode = snapshot.mode
+          archived = snapshot.archived
+          handles = List.map _.handle snapshot.members
+          updated_at = snapshot.updated_at }
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type DeliveryIntent =
+    | Auto
+    | NoteOnly
+
+type RoomMessage =
+    { room_id: string
       seq: int64
       id: string
-      sender_kind: ChannelActorKind
-      sender_id: string
+      sender_kind: RoomActorKind
+      member_id: string option
       session_id: string option
       handle: string
       content: string
-      mentions: string list
       created_at: int64 }
 
-type ChannelHistory =
-    { channel_id: string
-      messages: ChannelMessage list
+type RoomHistory =
+    { room_id: string
+      messages: RoomMessage list
       next_after: int64 option }
 
+[<RequireQualifiedAccess>]
+type RoomMemberEdit =
+    | Remove of member_id: string
+    | SetMuted of member_id: string * muted: bool
+
+    member this.memberId =
+        match this with
+        | RoomMemberEdit.Remove id
+        | RoomMemberEdit.SetMuted(id, _) -> id
+
+type RoomEdit =
+    { title: string option
+      mode: RoomMode option
+      archived: bool option
+      additions: RoomMemberSpec list
+      members: RoomMemberEdit list }
+
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
-type ChannelRequest =
-    | [<WireCase("list", "after", "page_size=16")>] List of after: string option * page_size: int
-    | [<WireCase("create", "channel_kind", "title", "ttl_budget=6", "members=[]", "coordinator")>] Create of
-        kind: ChannelKind *
-        title: string *
-        ttl_budget: int *
-        members: ChannelMemberSpec list *
-        coordinator: string option
-    | Get of channel_id: string
-    | Update of
-        channel_id: string *
-        title: string option *
-        ttl_budget: int option *
-        archived: bool option *
-        coordinator: WirePatch<string>
-    | Delete of channel_id: string
-    | AddMember of channel_id: string * member_spec: ChannelMemberSpec
-    | RemoveMember of channel_id: string * handle: string
-    | SetMuted of channel_id: string * handle: string * muted: bool
-    | Post of channel_id: string * handle: string option * content: string
-    | Trigger of channel_id: string * handle: string
-    | [<WireCase("history", "channel_id", "after=0", "page_size=16")>] History of
-        channel_id: string *
-        after: int64 *
-        page_size: int
-    | [<WireCase("subscribe", "channel_id?")>] Subscribe of channel_id: string option
+type RoomRequest =
+    | List
+    | Create of title: string * mode: RoomMode * members: RoomMemberSpec list
+    | Edit of room_id: string * changes: RoomEdit
+    | Delete of room_id: string
+    | Post of room_id: string * content: string * delivery: DeliveryIntent
+    | Continue of room_id: string
+    | [<WireCase("history", "room_id", "after?")>] History of room_id: string * after: int64 option
+    | [<WireCase("subscribe", "room_id?")>] Subscribe of room_id: string option
 
 [<RequireQualifiedAccess>]
-type ChannelReply =
-    | Listed of channels: ChannelSnapshot list * next_after: string option
-    | Created of snapshot: ChannelSnapshot
-    | Found of snapshot: ChannelSnapshot
-    | Updated of snapshot: ChannelSnapshot
-    | Deleted of channel_id: string
-    | MemberAdded of snapshot: ChannelSnapshot
-    | MemberRemoved of snapshot: ChannelSnapshot
-    | Muted of snapshot: ChannelSnapshot
-    | Posted of message: ChannelMessage
-    | Triggered of channel_id: string * handle: string
-    | History of page: ChannelHistory
-    | Subscribed of snapshot: ChannelSnapshot option
+type RoomReply =
+    | Listed of rooms: RoomSummary list
+    | Saved of snapshot: RoomSnapshot
+    | Deleted of room_id: string
+    | Posted of message: RoomMessage
+    | Continued of room_id: string
+    | History of page: RoomHistory
+    | Subscribed of snapshot: RoomSnapshot option
 
-module internal ChannelLimits =
+module internal RoomLimits =
     let maximumMembers = 16
-    let defaultTtl = 6
-    let defaultCoordinatorTtl = 24
-    let maximumTtl = 128
     let maximumContentBytes = 16_384L
-    let maximumPageSize = 16
-
-    let initialTtl coordinated =
-        if coordinated then defaultCoordinatorTtl else defaultTtl
-
-    let coordinator kind handle =
-        result {
-            do! check (kind = ChannelKind.Group) "Only group channels can have a coordinator."
-            return! CollaborationChecks.handle "$.coordinator" handle
-        }
+    let maximumRooms = 128
+    let historyPageSize = 8
 
     let content text =
         check
@@ -241,108 +244,94 @@ module internal ChannelLimits =
 
     let title text = RequestChecks.identity "$.title" text
 
-    let ttl value =
-        check (value >= 1 && value <= maximumTtl) "$.ttl_budget must be between 1 and 128."
-        |> Result.map (fun () -> value)
-
-module ChannelRequest =
-    let private identify = RequestChecks.identity "$.channel_id"
+module RoomRequest =
+    let private identify = RequestChecks.identity "$.room_id"
     let private handle = CollaborationChecks.handle "$.handle"
+    let private memberId = RequestChecks.identity "$.member_id"
 
     let private validateMember =
         function
-        | ChannelMemberSpec.Human name -> handle name |> Result.map ignore
-        | ChannelMemberSpec.Session(session, name) ->
+        | RoomMemberSpec.ExistingSession(session, name) ->
             result {
                 let! _ = RequestChecks.identity "$.session_id" session
                 let! _ = traverseOption handle name
                 return ()
             }
-        | ChannelMemberSpec.Profile(profile, workdir, name, provider, model, effort) ->
+        | RoomMemberSpec.InlineAgent spec ->
             result {
-                let! _ = RequestChecks.profileName "$.profile" profile
-                let! _ = RequestChecks.nonBlank "$.workdir" workdir
-                let! _ = traverseOption handle name
-                do! RequestChecks.modelOptions provider model effort
+                let! _ = handle spec.handle
+                let! _ = traverseOption (RequestChecks.profileName "$.profile") spec.profile
+
+                do!
+                    check
+                        (spec.profile.IsSome || spec.role_prompt.IsSome)
+                        "$.role_prompt is required without a profile."
+
+                let! _ = traverseOption (RequestChecks.nonBlank "$.workdir") spec.workdir
+
+                do!
+                    check
+                        (spec.chat_only || (spec.workdir |> Option.exists Path.IsPathFullyQualified))
+                        "$.workdir must be an absolute path for coding members."
+
+                let! _ =
+                    traverseOption
+                        (RequestChecks.boundedText "$.role_prompt" ClientLimits.maxInstructionsUtf8Bytes)
+                        spec.role_prompt
+
+                do! RequestChecks.modelOptions spec.provider spec.model spec.reasoning_effort
             }
 
     let validate request =
         result {
             match request with
-            | ChannelRequest.List(after, size) ->
-                let! _ = traverseOption identify after
-                let! _ = RequestChecks.size "$.page_size" 16 16 (Some(int64 size))
-                ()
-            | ChannelRequest.Create(kind, title, ttl, members, coordinator) ->
-                let! _ = ChannelLimits.title title
-                let! _ = traverseOption (ChannelLimits.coordinator kind) coordinator
-                let! _ = ChannelLimits.ttl ttl
-                do! check (members.Length <= ChannelLimits.maximumMembers) "$.members has too many entries."
+            | RoomRequest.List -> ()
+            | RoomRequest.Create(title, _, members) ->
+                let! _ = RoomLimits.title title
+                do! check (members.Length <= RoomLimits.maximumMembers) "$.members has too many entries."
                 let! _ = traverse validateMember members
                 ()
-            | ChannelRequest.Update(channel, title, ttl, archived, coordinator) ->
-                let! _ = identify channel
-                let! _ = traverseOption ChannelLimits.title title
-                let! _ = traverseOption ChannelLimits.ttl ttl
-                let! _ = traverseOption (traverseOption (CollaborationChecks.handle "$.coordinator")) coordinator
+            | RoomRequest.Edit(room, changes) ->
+                let! _ = identify room
+                let! _ = traverseOption RoomLimits.title changes.title
+                do! check (changes.additions.Length <= RoomLimits.maximumMembers) "$.additions has too many entries."
+                let ids = changes.members |> List.map _.memberId
 
                 do!
                     check
-                        (title.IsSome || ttl.IsSome || archived.IsSome || coordinator.IsSome)
-                        "$.update requires a change."
-            | ChannelRequest.Get channel
-            | ChannelRequest.Delete channel ->
-                let! _ = identify channel
+                        (ids.Length <= RoomLimits.maximumMembers && List.distinct ids = ids)
+                        "$.members must contain unique member IDs."
+
+                let! _ = traverse memberId ids
+                let! _ = traverse validateMember changes.additions
                 ()
-            | ChannelRequest.AddMember(channel, memberSpec) ->
-                let! _ = identify channel
-                do! validateMember memberSpec
-            | ChannelRequest.RemoveMember(channel, name)
-            | ChannelRequest.SetMuted(channel, name, _)
-            | ChannelRequest.Trigger(channel, name) ->
-                let! _ = identify channel
-                let! _ = handle name
+            | RoomRequest.Delete room
+            | RoomRequest.Continue room ->
+                let! _ = identify room
                 ()
-            | ChannelRequest.Post(channel, name, content) ->
-                let! _ = identify channel
-                let! _ = traverseOption handle name
-                do! ChannelLimits.content content
-            | ChannelRequest.History(channel, after, size) ->
-                let! _ = identify channel
-                let! _ = RequestChecks.nonnegative "$.after" (Some after)
-                let! _ = RequestChecks.size "$.page_size" 16 16 (Some(int64 size))
+            | RoomRequest.Post(room, content, _) ->
+                let! _ = identify room
+                do! RoomLimits.content content
+            | RoomRequest.History(room, after) ->
+                let! _ = identify room
+                let! _ = RequestChecks.nonnegative "$.after" after
                 ()
-            | ChannelRequest.Subscribe channel ->
-                let! _ = traverseOption identify channel
+            | RoomRequest.Subscribe room ->
+                let! _ = traverseOption identify room
                 ()
 
             return request
         }
 
-    let normalize (root: JsonElement) request =
-        (match request with
-         | ChannelRequest.Create(kind, title, _, members, coordinator) when not (fst (root.TryGetProperty "ttl_budget")) ->
-             ChannelRequest.Create(kind, title, ChannelLimits.initialTtl coordinator.IsSome, members, coordinator)
-         | request -> request)
-        |> validate
-
-    let decode root =
-        HostJson.decode<ChannelRequest> root |> Result.bind (normalize root)
-
     let matches request reply =
         match request, reply with
-        | ChannelRequest.List _, ChannelReply.Listed _
-        | ChannelRequest.Create _, ChannelReply.Created _ -> true
-        | ChannelRequest.Get id, ChannelReply.Found snapshot
-        | ChannelRequest.Update(id, _, _, _, _), ChannelReply.Updated snapshot
-        | ChannelRequest.AddMember(id, _), ChannelReply.MemberAdded snapshot
-        | ChannelRequest.RemoveMember(id, _), ChannelReply.MemberRemoved snapshot
-        | ChannelRequest.SetMuted(id, _, _), ChannelReply.Muted snapshot -> id = snapshot.channel_id
-        | ChannelRequest.Delete id, ChannelReply.Deleted deleted -> id = deleted
-        | ChannelRequest.Post(id, _, _), ChannelReply.Posted message -> id = message.channel_id
-        | ChannelRequest.Trigger(id, handle), ChannelReply.Triggered(channel, name) ->
-            id = channel && String.Equals(handle, name, StringComparison.OrdinalIgnoreCase)
-        | ChannelRequest.History(id, _, _), ChannelReply.History page -> id = page.channel_id
-        | ChannelRequest.Subscribe channel, ChannelReply.Subscribed snapshot ->
-            channel = Option.map (fun (snapshot: ChannelSnapshot) -> snapshot.channel_id) snapshot
+        | RoomRequest.List, RoomReply.Listed _
+        | RoomRequest.Create _, RoomReply.Saved _ -> true
+        | RoomRequest.Edit(id, _), RoomReply.Saved snapshot -> id = snapshot.room_id
+        | RoomRequest.Delete id, RoomReply.Deleted deleted
+        | RoomRequest.Continue id, RoomReply.Continued deleted -> id = deleted
+        | RoomRequest.Post(id, _, _), RoomReply.Posted message -> id = message.room_id
+        | RoomRequest.History(id, _), RoomReply.History page -> id = page.room_id
+        | RoomRequest.Subscribe room, RoomReply.Subscribed snapshot ->
+            room = Option.map (fun (row: RoomSnapshot) -> row.room_id) snapshot
         | _ -> false

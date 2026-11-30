@@ -97,11 +97,17 @@ module internal NotificationRouting =
 
     let detailChannel =
         function
-        | Notification.ChannelDelta(channel, _, _, _)
-        | Notification.ChannelMessage(channel, _, _, _)
-        | Notification.ChannelDeleted channel -> Some channel
-        | Notification.ChannelUpdated snapshot -> Some snapshot.channel_id
+        | Notification.RoomDelta(channel, _, _, _)
+        | Notification.RoomMessage(channel, _, _, _)
+        | Notification.RoomDeleted channel -> Some channel
+        | Notification.RoomUpdated snapshot -> Some snapshot.room_id
         | _ -> None
+
+
+    let isRoomDeletion =
+        function
+        | Notification.RoomDeleted _ -> true
+        | _ -> false
 
 module internal NotificationLine =
     /// Encodes a notification once for every receiver. An object over the client
@@ -255,8 +261,7 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
     member _.Complete response =
         target <-
             match response with
-            | Notification.Channel(_, ChannelReply.Subscribed snapshot) ->
-                snapshot |> Option.map (fun value -> value.channel_id)
+            | Notification.Room(_, RoomReply.Subscribed snapshot) -> snapshot |> Option.map (fun value -> value.room_id)
             | _ -> None
 
         capturing <- false

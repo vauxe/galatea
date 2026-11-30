@@ -8,276 +8,252 @@ module internal ClientChannelDetails =
     let private notice text state =
         ClientPanels.update (fun panel -> { panel with notice = Some text }) state, []
 
-    let hasRoom kind count =
-        count < (if kind = ChannelKind.Dm then
-                     2
-                 else
-                     ChannelLimits.maximumMembers)
+    let private edit editor (panel: ClientPanel) =
+        { panel with
+            state = PanelState.ChannelDetail(ChannelDetail.Edit editor) }
 
-    let canTrigger (snapshot: ChannelSnapshot) (member_: ChannelMember) =
-        not snapshot.archived
-        && (snapshot.kind <> ChannelKind.Dm || snapshot.members.Length = 2)
-        && member_.actor_kind = ChannelActorKind.Session
-        && not member_.muted
-        && member_.state <> Some SessionRunState.Closed
+    let private update editor = ClientPanels.update (edit editor)
 
-    let modeText (channel: ChannelSnapshot) =
-        match channel.kind, channel.coordinator with
-        | ChannelKind.Group, Some handle -> "group · coordinator @" + handle
-        | ChannelKind.Group, None -> "group · peer"
-        | ChannelKind.Dm, _ -> channel.kind.key
+    let private seed template (state: ClientSnapshot) =
+        let workdir = (ClientState.conversation state).workdir
 
-    let isCoordinator (snapshot: ChannelSnapshot) (member_: ChannelMember) =
-        snapshot.coordinator
-        |> Option.exists (fun handle ->
-            System.String.Equals(handle, member_.handle, System.StringComparison.OrdinalIgnoreCase))
+        let title, mode, members =
+            match template with
+            | RoomTemplate.Roleplay ->
+                "Roleplay Lounge",
+                RoomMode.Banter,
+                [ "alice", "You are Alice, a curious storyteller who builds on other characters' ideas."
+                  "bob", "You are Bob, a dry-witted skeptic who asks playful questions." ]
+            | RoomTemplate.Roundtable ->
+                "Tech Roundtable",
+                RoomMode.Mention,
+                [ "architect", "Propose practical designs grounded in the current codebase."
+                  "reviewer", "Review proposals for correctness and surface concrete risks." ]
+            | RoomTemplate.Blank -> "", RoomMode.Mention, []
 
-    let canSetCoordinator (snapshot: ChannelSnapshot) (member_: ChannelMember) =
-        snapshot.kind = ChannelKind.Group
-        && member_.actor_kind = ChannelActorKind.Session
-        && (isCoordinator snapshot member_
-            || (not member_.muted && member_.state <> Some SessionRunState.Closed))
+        let indexed = List.indexed members
 
-    let canMute snapshot (member_: ChannelMember) =
-        member_.actor_kind = ChannelActorKind.Session
-        && not (isCoordinator snapshot member_)
+        let editor =
+            { RoomEditor.Empty RoomEditorMode.Create with
+                drafts = List.map fst indexed
+                nextDraft = members.Length }
 
-    let canRemove snapshot member_ = not (isCoordinator snapshot member_)
+        let fields =
+            [ DetailFieldId.Channel ChannelField.Title, title
+              DetailFieldId.Channel ChannelField.Mode, mode.key ]
+            @ (indexed
+               |> List.collect (fun (index, (handle, role)) ->
+                   DetailForms.roomMemberSeed index handle role (mode = RoomMode.Banter) workdir))
 
-    let draftHandle (state: ClientSnapshot) =
-        function
-        | ChannelMemberSpec.Human _ -> None
-        | ChannelMemberSpec.Profile(profile, _, handle, _, _, _) -> Some(defaultArg handle profile)
-        | ChannelMemberSpec.Session(sid, handle) ->
-            state.sessions.TryFind sid
-            |> Option.filter (fun session -> session.parent.IsNone && session.state <> SessionRunState.Closed)
-            |> Option.map (fun session ->
-                defaultArg handle (CollaborationChecks.sessionHandle session.profile (Some session.selector) sid))
-
-    let private openDetail detail fields state =
-        ClientPanels.openPanel (PanelState.ChannelDetail detail) state
-        |> ClientPanels.update (DetailForms.seedValues fields)
-
-    let private add cid (state: ClientSnapshot) =
-        openDetail
-            (ChannelDetail.Add(cid, ChannelAddSource.Human))
-            (DetailForms.channelMemberSeed ChannelMemberSource.Human (ClientState.conversation state).workdir)
-            state
-
-    let private addDraftMember spec (state: ClientSnapshot) =
-        let next = ClientPanels.pop state
-
-        ClientPanels.update
-            (fun panel ->
-                match panel.state with
-                | PanelState.ChannelDetail(ChannelDetail.Create(kind, members, coordinator)) when
-                    hasRoom kind members.Length
-                    ->
-                    { panel with
-                        state = PanelState.ChannelDetail(ChannelDetail.Create(kind, members @ [ spec ], coordinator)) }
-                | _ -> panel)
-            next,
+        ClientPanels.openPanel (PanelState.ChannelDetail(ChannelDetail.Edit editor)) state
+        |> ClientPanels.update (DetailForms.seedValues fields),
         []
 
-    let private save detail panel state =
-        match detail with
-        | ChannelDetail.Create(kind, members, coordinator) ->
-            let selected =
-                coordinator
-                |> Option.bind (fun index -> List.tryItem index members |> Option.bind (draftHandle state))
+    let private currentMembers (editor: RoomEditor) =
+        match editor.mode with
+        | RoomEditorMode.Create -> []
+        | RoomEditorMode.Manage room ->
+            room.members
+            |> List.filter (fun member_ ->
+                editor.members.TryFind member_.member_id
+                <> Some(RoomMemberEdit.Remove member_.member_id))
 
-            let defaultTtl = ChannelLimits.initialTtl coordinator.IsSome
+    let canAdd editor =
+        (currentMembers editor).Length + editor.drafts.Length + editor.existing.Length < RoomLimits.maximumMembers
 
-            match DetailForms.channelValues (Some defaultTtl) panel with
-            | Error reason -> notice reason state
-            | Ok _ when kind = ChannelKind.Dm && members.Length <> 2 -> notice "A DM requires two members." state
-            | Ok _ when coordinator.IsSome && selected.IsNone -> notice "Choose an open Session as coordinator." state
-            | Ok(title, ttl, _) ->
-                ClientChannels.manage (ChannelRequest.Create(kind, title, ttl, members, selected)) state
-        | ChannelDetail.Manage baseline when not (state.channels.ContainsKey baseline.channel_id) ->
-            notice "This channel was deleted." state
-        | ChannelDetail.Manage baseline ->
-            match DetailForms.channelValues None panel with
-            | Error reason -> notice reason state
-            | Ok(title, ttl, archived) ->
-                let changed prior value =
-                    if prior = value then None else Some value
+    let private submit operation state =
+        match RoomRequest.validate operation with
+        | Ok request -> ClientChannels.manage request state
+        | Error reason -> notice reason state
 
-                let title = changed baseline.title title
-                let ttl = changed baseline.ttl_budget ttl
-                let archived = changed baseline.archived archived
+    let private save (editor: RoomEditor) panel (state: ClientSnapshot) =
+        let additions =
+            (editor.drafts |> List.map (fun i -> DetailForms.roomMember i panel))
+            @ (editor.existing
+               |> List.map (fun sid -> RoomMemberSpec.ExistingSession(sid, None)))
 
-                if title.IsNone && ttl.IsNone && archived.IsNone then
-                    state, []
+        match DetailForms.channelValues panel with
+        | Error reason -> notice reason state
+        | Ok(title, mode, archived) ->
+            match editor.mode with
+            | RoomEditorMode.Create -> submit (RoomRequest.Create(title, mode, additions)) state
+            | RoomEditorMode.Manage room when
+                (title, mode, archived) = (room.title, room.mode, room.archived)
+                && additions.IsEmpty
+                && editor.members.IsEmpty
+                ->
+                state, []
+            | RoomEditorMode.Manage room ->
+                let changed previous value =
+                    if previous = value then None else Some value
+
+                let changes =
+                    { title = changed room.title title
+                      mode = changed room.mode mode
+                      archived = changed room.archived archived
+                      additions = additions
+                      members = editor.members |> Map.values |> Seq.toList }
+
+                submit (RoomRequest.Edit(room.room_id, changes)) state
+
+    let private candidates cursor state =
+        let id, next = requestId state
+
+        let query =
+            { SessionsQuery.empty with
+                cursor = cursor }
+
+        ClientState.sendRequest (RequestContext.RoomCandidates cursor.IsSome) (Request.Sessions(id, query)) next
+
+    let private inlineSelected index (editor: RoomEditor) =
+        editor.selection = Some(RoomEditorSelection.Inline index)
+
+    let private actEditor action (editor: RoomEditor) panel state =
+        match action, editor.mode with
+        | ChannelAction.Save, _ -> save editor panel state
+        | ChannelAction.Add, _ when canAdd editor ->
+            let chatOnly =
+                DetailForms.read panel (DetailFieldId.Channel ChannelField.Mode) = "banter"
+
+            let index = editor.nextDraft
+
+            let fields =
+                DetailForms.roomMemberSeed index "" "" chatOnly (ClientState.conversation state).workdir
+
+            let next =
+                { editor with
+                    drafts = editor.drafts @ [ index ]
+                    nextDraft = index + 1
+                    selection = Some(RoomEditorSelection.Inline index)
+                    profiles = None }
+
+            ClientPanels.update (edit next >> DetailForms.mergeValues fields) state, []
+        | ChannelAction.SelectInline index, _ when List.contains index editor.drafts ->
+            let selection =
+                if inlineSelected index editor then
+                    None
                 else
-                    ClientChannels.manage (ChannelRequest.Update(baseline.channel_id, title, ttl, archived, None)) state
-        | ChannelDetail.Add(Some cid, source) ->
-            match state.channels.TryFind cid with
-            | None -> notice "This channel was deleted." state
-            | Some channel when not (hasRoom channel.snapshot.kind channel.snapshot.members.Length) ->
-                notice "This channel is full." state
-            | Some _ ->
-                match DetailForms.channelMember source.kind panel state.sessions with
-                | Error reason -> notice reason state
-                | Ok spec -> ClientChannels.manage (ChannelRequest.AddMember(cid, spec)) state
-        | ChannelDetail.Add(None, source) ->
-            match DetailForms.channelMember source.kind panel state.sessions with
-            | Error reason -> notice reason state
-            | Ok spec -> addDraftMember spec state
-        | ChannelDetail.ConfirmDelete cid ->
-            if state.channels.ContainsKey cid then
-                ClientChannels.manage (ChannelRequest.Delete cid) state
-            else
-                ClientChannels.closeDeletedDetail cid state, []
+                    Some(RoomEditorSelection.Inline index)
 
-    let private withMember cid sid handle (state: ClientSnapshot) action =
-        let request =
-            state.channels.TryFind cid
-            |> Option.bind (fun view ->
-                view.snapshot.members
-                |> List.tryFind (fun member_ -> member_.actor_id = sid && member_.handle = handle)
-                |> Option.bind (action view.snapshot))
+            update
+                { editor with
+                    selection = selection
+                    profiles = None }
+                state,
+            []
+        | ChannelAction.ChooseDirectory index, _ when inlineSelected index editor ->
+            ClientPathPicker.openSetting
+                (PanelField.Detail(DetailFieldId.ChannelMember(index, ChannelMemberField.Workdir)))
+                state
+        | ChannelAction.LoadProfiles index, _ when inlineSelected index editor ->
+            match editor.profiles with
+            | Some _ -> update { editor with profiles = None } state, []
+            | None -> ClientState.listProfiles state
+        | ChannelAction.PrefillProfile(index, profile), _ when
+            inlineSelected index editor
+            && (editor.profiles |> Option.exists (List.contains profile))
+            ->
+            let id, next = requestId state
 
-        match request with
-        | Some request -> ClientChannels.manage request state
-        | None -> state, []
+            ClientState.sendRequest
+                (RequestContext.RoomProfile index)
+                (Request.Profile(id, ProfileRequest.Get profile))
+                next
+        | ChannelAction.RemoveDraftMember index, _ when List.contains index editor.drafts ->
+            let next =
+                { editor with
+                    drafts = List.filter ((<>) index) editor.drafts }
 
-    let private manage cid (state: ClientSnapshot) =
-        match state.channels.TryFind cid with
-        | Some view ->
-            openDetail (ChannelDetail.Manage view.snapshot) (DetailForms.channelSeed (Some view.snapshot)) state
-            |> ClientChannels.manage (ChannelRequest.Get cid)
-        | None -> state, []
+            let next =
+                if inlineSelected index editor then
+                    { next with
+                        selection = None
+                        profiles = None }
+                else
+                    next
+
+            let removeFields (panel: ClientPanel) =
+                let editors =
+                    panel.editors
+                    |> Map.filter (fun field _ ->
+                        match field with
+                        | PanelField.Detail(DetailFieldId.ChannelMember(id, _)) -> id <> index
+                        | _ -> true)
+
+                edit next { panel with editors = editors }
+
+            ClientPanels.update removeFields state, []
+        | ChannelAction.PickExisting None, _ when editor.selection = Some RoomEditorSelection.ExistingSessions ->
+            update { editor with selection = None } state, []
+        | ChannelAction.PickExisting cursor, _ when cursor.IsNone || editor.nextSession = cursor ->
+            update
+                { editor with
+                    selection = Some RoomEditorSelection.ExistingSessions }
+                state
+            |> candidates cursor
+        | ChannelAction.ToggleExisting sid, _ ->
+            let memberExists =
+                currentMembers editor |> List.exists (fun member_ -> member_.session_id = sid)
+
+            let existing =
+                if List.contains sid editor.existing then
+                    List.filter ((<>) sid) editor.existing
+                elif
+                    not memberExists
+                    && canAdd editor
+                    && (editor.candidates |> List.exists (fun entry -> entry.snapshot.session = sid))
+                then
+                    editor.existing @ [ sid ]
+                else
+                    editor.existing
+
+            update { editor with existing = existing } state, []
+        | ChannelAction.SelectMember id, RoomEditorMode.Manage room when
+            room.members |> List.exists (fun m -> m.member_id = id)
+            ->
+            update
+                { editor with
+                    selection = Some(RoomEditorSelection.Member id) }
+                state,
+            []
+        | ChannelAction.ConfirmDelete, RoomEditorMode.Manage room ->
+            ClientPanels.openPanel
+                (PanelState.ChannelDetail(ChannelDetail.ConfirmDelete(room.room_id, room.title)))
+                state,
+            []
+        | (ChannelAction.RemoveMember id | ChannelAction.ToggleMuted id), RoomEditorMode.Manage room ->
+            match room.members |> List.tryFind (fun member_ -> member_.member_id = id) with
+            | Some member_ ->
+                let change staged =
+                    match action, staged with
+                    | ChannelAction.RemoveMember _, Some(RoomMemberEdit.Remove _) -> None
+                    | ChannelAction.RemoveMember _, _ -> Some(RoomMemberEdit.Remove id)
+                    | _, None -> Some(RoomMemberEdit.SetMuted(id, not member_.muted))
+                    | _ -> None
+
+                update
+                    { editor with
+                        members = Map.change id change editor.members }
+                    state,
+                []
+            | None -> state, []
+        | _ -> state, []
 
     let act action (state: ClientSnapshot) =
-        match state.panel with
-        | Some({ state = PanelState.Channels browser } as panel) ->
-            match action with
-            | ChannelAction.Create kind ->
-                openDetail (ChannelDetail.Create(kind, [], None)) (DetailForms.channelSeed None) state, []
-            | _ when panel.request.IsSome -> state, []
-            | ChannelAction.ListMore cursor when browser.next = Some cursor -> ClientChannels.list (Some cursor) state
-            | ChannelAction.Open cid when List.contains cid browser.ids -> ClientChannels.openChannel cid state
-            | ChannelAction.Manage cid when List.contains cid browser.ids -> manage cid state
+        match action, state.panel with
+        | ChannelAction.CreateTemplate template, Some { state = PanelState.Workspace _ } -> seed template state
+        | ChannelAction.Open cid, Some { state = PanelState.Workspace _ } when
+            state.roomSummaries |> List.exists (fun room -> room.room_id = cid)
+            ->
+            ClientChannels.openChannel cid state
+        | _,
+          Some({ state = PanelState.ChannelDetail(ChannelDetail.Edit editor)
+                 request = None } as panel) -> actEditor action editor panel state
+        | ChannelAction.Save,
+          Some { state = PanelState.ChannelDetail(ChannelDetail.ConfirmDelete(cid, _))
+                 request = None } -> submit (RoomRequest.Delete cid) state
+        | ChannelAction.Manage cid, None ->
+            match state.activeChannel with
+            | Some view when view.snapshot.room_id = cid -> ClientChannels.manageRoom view state
             | _ -> state, []
-        | Some({ state = PanelState.ChannelDetail detail
-                 request = None } as panel) ->
-            match action, detail with
-            | ChannelAction.Save, _ -> save detail panel state
-            | ChannelAction.Open cid, ChannelDetail.Manage current when cid = current.channel_id ->
-                ClientChannels.openChannel cid state
-            | ChannelAction.Add, ChannelDetail.Create(kind, members, _) when hasRoom kind members.Length ->
-                add None state, []
-            | ChannelAction.Add, ChannelDetail.Manage baseline ->
-                let cid = baseline.channel_id
-
-                match state.channels.TryFind cid with
-                | Some view when hasRoom view.snapshot.kind view.snapshot.members.Length -> add (Some cid) state, []
-                | Some _ -> notice "This channel is full." state
-                | None -> notice "This channel was deleted." state
-            | ChannelAction.RemoveDraftMember(index, expected), ChannelDetail.Create(kind, members, coordinator) when
-                List.tryItem index members = Some expected
-                ->
-                let coordinator =
-                    coordinator
-                    |> Option.bind (fun current ->
-                        if current = index then
-                            None
-                        else
-                            Some(if current > index then current - 1 else current))
-
-                ClientPanels.update
-                    (fun panel ->
-                        { panel with
-                            state =
-                                PanelState.ChannelDetail(
-                                    ChannelDetail.Create(kind, List.removeAt index members, coordinator)
-                                ) })
-                    state,
-                []
-            | ChannelAction.ToggleDraftCoordinator(index, expected),
-              ChannelDetail.Create(ChannelKind.Group, members, coordinator) when
-                List.tryItem index members = Some expected
-                && (coordinator = Some index || (draftHandle state expected).IsSome)
-                ->
-                let next = if coordinator = Some index then None else Some index
-
-                ClientPanels.update
-                    (fun panel ->
-                        { panel with
-                            state = PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, members, next)) })
-                    state,
-                []
-            | ChannelAction.MemberSource source, ChannelDetail.Add(cid, current) when source <> current.kind ->
-                let fields =
-                    DetailForms.channelMemberSeed source (ClientState.conversation state).workdir
-
-                let handleField = DetailFieldId.ChannelMember ChannelMemberField.Handle
-                let handle = DetailForms.read panel handleField
-
-                let addSource =
-                    match source with
-                    | ChannelMemberSource.Human -> ChannelAddSource.Human
-                    | ChannelMemberSource.Session -> ChannelAddSource.Session
-                    | ChannelMemberSource.Profile -> ChannelAddSource.Profile []
-
-                let next =
-                    ClientPanels.update
-                        (fun panel ->
-                            { panel with
-                                state = PanelState.ChannelDetail(ChannelDetail.Add(cid, addSource))
-                                notice = None }
-                            |> DetailForms.seedValues fields)
-                        state
-                    |> ClientPanelUpdate.update
-                        PanelOwner.Active
-                        (PanelAction.SetFieldText(PanelField.Detail handleField, handle))
-
-                if source = ChannelMemberSource.Profile then
-                    ClientState.listProfiles next
-                else
-                    next, []
-            | ChannelAction.ChooseDirectory, ChannelDetail.Add(_, ChannelAddSource.Profile _) ->
-                ClientPathPicker.openSetting
-                    (PanelField.Detail(DetailFieldId.ChannelMember ChannelMemberField.Workdir))
-                    state
-            | ChannelAction.ConfirmDelete cid, ChannelDetail.Manage current when
-                cid = current.channel_id && state.channels.ContainsKey cid
-                ->
-                openDetail (ChannelDetail.ConfirmDelete cid) [] state, []
-            | ChannelAction.ToggleCoordinator(sid, handle), ChannelDetail.Manage baseline ->
-                let cid = baseline.channel_id
-
-                withMember cid sid handle state (fun snapshot m ->
-                    if canSetCoordinator snapshot m then
-                        let next = if isCoordinator snapshot m then None else Some handle
-                        Some(ChannelRequest.Update(cid, None, None, None, Some next))
-                    else
-                        None)
-            | ChannelAction.RemoveMember(sid, handle), ChannelDetail.Manage baseline ->
-                withMember baseline.channel_id sid handle state (fun snapshot m ->
-                    if canRemove snapshot m then
-                        Some(ChannelRequest.RemoveMember(baseline.channel_id, handle))
-                    else
-                        None)
-            | ChannelAction.ToggleMuted(sid, handle), ChannelDetail.Manage baseline ->
-                let cid = baseline.channel_id
-
-                withMember cid sid handle state (fun snapshot m ->
-                    if canMute snapshot m then
-                        Some(ChannelRequest.SetMuted(cid, handle, not m.muted))
-                    else
-                        None)
-            | ChannelAction.TriggerMember(sid, handle), ChannelDetail.Manage baseline ->
-                let cid = baseline.channel_id
-
-                withMember cid sid handle state (fun snapshot m ->
-                    if canTrigger snapshot m then
-                        Some(ChannelRequest.Trigger(cid, handle))
-                    else
-                        None)
-            | _ -> state, []
-        | _ ->
-            match action, state.activeChannel with
-            | ChannelAction.Manage cid, Some view when view.snapshot.channel_id = cid -> manage cid state
-            | _ -> state, []
+        | _ -> state, []

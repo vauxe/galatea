@@ -200,11 +200,11 @@ let private bridgeTests =
           for panel in
               [ PanelState.Close
                 PanelState.Leave
-                PanelState.Sessions
+                PanelState.Workspace
                     { SessionBrowserState.Empty with
                         deletion = Some(SessionDeletion.Confirm("main", false)) }
                 PanelState.ProfileDetail(ProfileDetail.ConfirmDelete "p")
-                PanelState.ChannelDetail(ChannelDetail.ConfirmDelete "c") ] do
+                PanelState.ChannelDetail(ChannelDetail.ConfirmDelete("c", "Channel")) ] do
               testCase (sprintf "destructive %A" panel.kind)
               <| fun () ->
                   let input, _ =
@@ -357,21 +357,20 @@ let private bridgeTests =
               let snapshot = state false
 
               let member_ =
-                  { actor_kind = ChannelActorKind.Session
-                    actor_id = "claude"
+                  { member_id = "claude" + "-member"
+                    session_id = "claude"
+                    chat_only = false
+                    pending_wakes = 0
+                    turn_active = Some true
                     handle = "c"
                     muted = false
-                    last_seen_seq = 0L
-                    joined_at = 0L
                     state = Some SessionRunState.Running
                     question = None }
 
               let channel =
-                  { channel_id = "channel"
-                    kind = ChannelKind.Group
+                  { room_id = "channel"
+                    mode = RoomMode.Mention
                     title = "Team"
-                    ttl_budget = 10
-                    coordinator = None
                     archived = false
                     created_at = 0L
                     updated_at = 0L
@@ -383,8 +382,7 @@ let private bridgeTests =
                     messages = Map.empty
                     streams = Map.empty
                     syncedThrough = 0L
-                    historyRequest = None
-                    sender = None }
+                    historyRequest = None }
 
               let claude =
                   { session true with
@@ -586,39 +584,30 @@ let private outcomeTests =
           testCase "posting to the active Channel clears the member's cache age"
           <| fun () ->
               let member_ =
-                  { actor_kind = ChannelActorKind.Session
-                    actor_id = "main"
+                  { member_id = "main" + "-member"
+                    session_id = "main"
+                    chat_only = false
+                    pending_wakes = 0
+                    turn_active = Some true
                     handle = "agent"
                     muted = false
-                    last_seen_seq = 0L
-                    joined_at = 0L
                     state = Some SessionRunState.Running
                     question = None }
 
-              let human =
-                  { member_ with
-                      actor_kind = ChannelActorKind.Human
-                      actor_id = "human"
-                      handle = "human"
-                      state = None }
-
               let view =
                   { snapshot =
-                      { channel_id = "channel"
-                        kind = ChannelKind.Group
+                      { room_id = "channel"
+                        mode = RoomMode.Mention
                         title = "Team"
-                        ttl_budget = 10
-                        coordinator = None
                         archived = false
                         created_at = 0L
                         updated_at = 0L
                         latest_seq = 0L
-                        members = [ member_; human ] }
+                        members = [ member_ ] }
                     messages = Map.empty
                     streams = Map.empty
                     syncedThrough = 0L
-                    historyRequest = None
-                    sender = None }
+                    historyRequest = None }
 
               let running =
                   { state true with
@@ -633,8 +622,7 @@ let private outcomeTests =
                           { view.snapshot with
                               members =
                                   [ { member_ with
-                                        state = Some SessionRunState.Idle }
-                                    human ] } }
+                                        state = Some SessionRunState.Idle } ] } }
 
               let idle =
                   { settle running with
@@ -651,7 +639,7 @@ let private outcomeTests =
 
               let id =
                   match sending.pending |> Map.toList |> List.map (snd >> _.request) with
-                  | [ Request.Channel(id, ChannelRequest.Post("channel", _, "hello")) ] -> id
+                  | [ Request.Room(id, RoomRequest.Post("channel", "hello", _)) ] -> id
                   | requests -> failtestf "Expected one post to the active Channel, got %A" requests
 
               let admission, tracker = observe 242. sending tracker
@@ -660,18 +648,17 @@ let private outcomeTests =
               let acknowledged =
                   sending
                   |> receive (
-                      Notification.Channel(
+                      Notification.Room(
                           id,
-                          ChannelReply.Posted
-                              { channel_id = "channel"
+                          RoomReply.Posted
+                              { room_id = "channel"
                                 seq = 1L
                                 id = "post"
-                                sender_kind = ChannelActorKind.Human
-                                sender_id = "human"
+                                sender_kind = RoomActorKind.User
+                                member_id = None
                                 session_id = None
-                                handle = "human"
+                                handle = "You"
                                 content = "hello"
-                                mentions = []
                                 created_at = 0L }
                       )
                   )

@@ -23,14 +23,14 @@ module internal DetailPanels =
     let private cancel frame =
         renderButton frame PanelButton.Cancel "Cancel" (renderClose frame)
 
-    type private FieldBinding =
+    type internal FieldBinding =
         { key: PanelField
           value: string
           placeholder: string
           accept: unit -> unit
           choose: int -> string -> unit }
 
-    let private fieldView frame browse binding (field: DetailFieldSpec) =
+    let fieldView frame browse binding (field: DetailFieldSpec) =
         let key, value = binding.key, binding.value
 
         match field.input with

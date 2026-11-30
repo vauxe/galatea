@@ -113,12 +113,10 @@ let private subscriptionHandoff socket =
         task {
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-            let snapshot channel : ChannelSnapshot =
-                { channel_id = channel
-                  kind = ChannelKind.Group
+            let snapshot channel : RoomSnapshot =
+                { room_id = channel
+                  mode = RoomMode.Mention
                   title = channel
-                  ttl_budget = 6
-                  coordinator = None
                   archived = false
                   created_at = 0L
                   updated_at = 0L
@@ -126,19 +124,18 @@ let private subscriptionHandoff socket =
                   members = [] }
 
             let posted channel =
-                let message: ChannelMessage =
-                    { channel_id = channel
+                let message: RoomMessage =
+                    { room_id = channel
                       seq = 1L
                       id = "post"
-                      sender_kind = ChannelActorKind.Human
-                      sender_id = "user"
+                      sender_kind = RoomActorKind.User
+                      member_id = None
                       session_id = None
                       handle = "user"
                       content = "during handoff"
-                      mentions = []
                       created_at = 0L }
 
-                Notification.ChannelMessage(channel, None, "user", message)
+                Notification.RoomMessage(channel, None, "user", message)
 
             let connection =
                 TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -157,7 +154,7 @@ let private subscriptionHandoff socket =
             let handle request cancellation =
                 task {
                     match request with
-                    | Request.Channel(id, ChannelRequest.Subscribe(Some channel)) when channel <> "missing" ->
+                    | Request.Room(id, RoomRequest.Subscribe(Some channel)) when channel <> "missing" ->
                         let captured = snapshot channel
 
                         do!
@@ -166,19 +163,19 @@ let private subscriptionHandoff socket =
                                     transport.Publish(posted channel)
 
                                     transport.Publish(
-                                        Notification.ChannelUpdated
+                                        Notification.RoomUpdated
                                             { captured with
                                                 title = "updated"
                                                 latest_seq = 1L }
                                     )
 
-                                    transport.Publish(Notification.ChannelDeleted channel)),
+                                    transport.Publish(Notification.RoomDeleted channel)),
                                 cancellation
                             )
 
-                        return Notification.Channel(id, ChannelReply.Subscribed(Some captured))
-                    | Request.Channel(id, ChannelRequest.Subscribe None) ->
-                        return Notification.Channel(id, ChannelReply.Subscribed None)
+                        return Notification.Room(id, RoomReply.Subscribed(Some captured))
+                    | Request.Room(id, RoomRequest.Subscribe None) ->
+                        return Notification.Room(id, RoomReply.Subscribed None)
                     | _ ->
                         return
                             Notification.Problem
@@ -217,17 +214,17 @@ let private subscriptionHandoff socket =
                     }
 
                 for channel in [ "first"; "second" ] do
-                    let! sent = client.Send(Request.Channel("sub", ChannelRequest.Subscribe(Some channel)), stop.Token)
+                    let! sent = client.Send(Request.Room("sub", RoomRequest.Subscribe(Some channel)), stop.Token)
                     sent |> ok
 
                     for expected in
-                        [ Notification.Channel("sub", ChannelReply.Subscribed(Some(snapshot channel)))
+                        [ Notification.Room("sub", RoomReply.Subscribed(Some(snapshot channel)))
                           posted channel
-                          Notification.ChannelUpdated
+                          Notification.RoomUpdated
                               { snapshot channel with
                                   title = "updated"
                                   latest_seq = 1L }
-                          Notification.ChannelDeleted channel ] do
+                          Notification.RoomDeleted channel ] do
                         let mutable actual = None
 
                         while actual.IsNone do
@@ -243,17 +240,21 @@ let private subscriptionHandoff socket =
                             "snapshot precedes every handoff event in publication order"
 
                 for target in [ Some "missing"; None ] do
-                    let! sent = client.Send(Request.Channel("clear", ChannelRequest.Subscribe target), stop.Token)
+                    let! sent = client.Send(Request.Room("clear", RoomRequest.Subscribe target), stop.Token)
                     sent |> ok
                     do! reply "clear"
 
                     for channel in [ "first"; "second"; "missing" ] do
                         transport.Publish(posted channel)
 
-                    let marker = Notification.StartupNotice(transport.Instance, 0, "cleared")
-                    transport.Publish marker
-                    let! next = read ()
-                    Expect.equal next marker "refusal and unsubscribe clear the connection subscription"
+                    transport.Publish(Notification.RoomDeleted "cached-room")
+                    let! deleted = read ()
+
+                    Expect.equal
+                        deleted
+                        (Notification.RoomDeleted "cached-room")
+                        "unsubscribed workspaces invalidate deleted rooms"
+
 
                 do! client.Close()
             finally
@@ -437,7 +438,7 @@ let private integration =
                             close = fun () -> Task.CompletedTask }
 
                       use service =
-                          new AgentService(directory, configuration, store, transport, services, ignore)
+                          AgentService.Open(directory, configuration, store, transport, services, ignore)
 
                       let renaming =
                           TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously)

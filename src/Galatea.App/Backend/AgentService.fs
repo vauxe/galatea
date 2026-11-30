@@ -16,30 +16,37 @@ open Galatea.App.Common.ResultWorkflow
 /// Owns the core host and presentation state for one transport. The service gate orders observations.
 /// The transport gate pairs each prepared presentation with its notifications.
 type internal AgentService
+    private
     (
         directory: string,
         configuration: ClientSettings.State,
         store: Store,
+        channels: ChannelStore,
         transport: ClientTransport,
         services: Services,
         failed: exn -> unit
     ) as this =
-    let channels = ChannelStore.Open store.Directory
+    let roomSendTool =
+        ChannelTool.create (fun session turn target contents wake ->
+            this.SendChannel(session, turn, target, contents, wake))
 
-    let channelTool =
-        ChannelTool.create (fun session target contents -> this.SendChannel(session, target, contents))
-
-    let channelReadTool =
+    let roomReadTool =
         ChannelReadTool.create (fun session target after seqs limit ->
             this.ReadChannel(session, target, after, seqs, limit))
 
     let model = services.model ModelThinking.Configured
+    let instance = transport.Instance
     let gate = obj ()
     let profileGate = obj ()
-    let sessionChanges = new ReaderWriterLockSlim()
-    let stopping = new CancellationTokenSource()
-    let settingsChanges = AsyncResourceGate(stopping.Token)
+
+    let routingFailure =
+        TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
+
     let mutable presentation = Presentation.empty
+
+    let failRouting failure =
+        if routingFailure.TrySetResult failure then
+            failed failure
 
     let catalog adapters =
         [ for tool in adapters do
@@ -60,8 +67,8 @@ type internal AgentService
     let catalogWithChannels (snapshot: ToolSnapshot) =
         let snapshot =
             { snapshot with
-                tools = channelTool :: channelReadTool :: snapshot.tools
-                planTools = channelReadTool :: snapshot.planTools }
+                tools = roomSendTool :: roomReadTool :: snapshot.tools
+                planTools = roomReadTool :: snapshot.planTools }
 
         let root = catalog snapshot.tools
 
@@ -163,8 +170,11 @@ type internal AgentService
         |> excludeTools unavailable
 
     let instructions (settings: Settings) tools profile =
-        AgentInstructions.build directory settings.directory tools profile settings.instructions
-        |> AgentInstructions.forMode settings.mode
+        match profile with
+        | Some { rawPrompt = true } -> defaultArg settings.instructions ""
+        | _ ->
+            AgentInstructions.build directory settings.directory tools profile settings.instructions
+            |> AgentInstructions.forMode settings.mode
 
     let hostConfig =
         let snapshot = currentTools ()
@@ -208,11 +218,18 @@ type internal AgentService
 
     let agent = new Host(store, hostConfig)
 
+    let disposeAgent () =
+        try
+            (agent :> IDisposable).Dispose()
+        finally
+            while not (agent.WhenIdle(ResourceCleanup.timeout).GetAwaiter().GetResult()) do
+                ()
+
     let rootNames (_, _, names) =
         excludeNames (agent.UnavailableBuiltInTools()) names
 
     let context: ProjectionContext =
-        { instance = transport.Instance
+        { instance = instance
           profile = BackendProjection.sessionText >> channels.Profile >> Option.bind _.name
           // A display subject: the command or path exactly as the call wrote it.
           subject = fun _ arguments -> CallArguments.displaySubject arguments
@@ -248,57 +265,45 @@ type internal AgentService
                 | _ -> None
 
             { state = BackendProjection.runState state
-              stepping = agent.IsStepping id
-              isolatedInput = isolatedInput key
               question = question })
 
     let driver =
         { send =
-            fun session contents ->
-                agent.SendIsolated(SessionId session, [ Part.Text contents ])
-                |> Result.map (fun receipt -> BackendProjection.messageText receipt.message.id)
+            fun session receipt contents ->
+                agent.SendIsolated(SessionId session, [ Part.Text contents ], receipt = MessageId receipt)
+                |> Result.map ignore
           status = memberStatus
-          isolatedInput = isolatedInput }
-
-    let handleOf (session: Session) profile =
-        CollaborationChecks.sessionHandle profile session.selector (BackendProjection.sessionText session.id)
+          admission = SessionId >> agent.IsolatedAdmission
+          wakeOrdinary = SessionId >> agent.WakeOrdinaryInput
+          isolatedInput = isolatedInput
+          head =
+            fun session ->
+                store.Session(SessionId session)
+                |> Option.bind _.head
+                |> Option.map BackendProjection.messageText
+          attached = fun session receipt -> store.HasAttachedInput(SessionId session, MessageId receipt) }
 
     let primaryHandle (session: Session) =
         channels.Profile(BackendProjection.sessionText session.id)
         |> Option.bind _.name
-        |> handleOf session
+        |> fun profile ->
+            CollaborationChecks.sessionHandle profile session.selector (BackendProjection.sessionText session.id)
 
-    let candidates handle =
-        let roots = store.OpenRootSessions()
-
-        let profiles =
-            channels.Profiles(roots |> List.map (fun session -> BackendProjection.sessionText session.id))
-
-        roots
-        |> List.choose (fun session ->
-            let id = BackendProjection.sessionText session.id
-            let profile = profiles.TryFind id |> Option.bind _.name
-
-            if
-                ChannelRouting.sameHandle handle (handleOf session profile)
-                || Option.exists (ChannelRouting.sameHandle handle) session.selector
-            then
-                Some id
-            else
-                None)
+    let discardRoot id =
+        try
+            agent.DiscardNewSession id
+        finally
+            channels.RemoveSession(BackendProjection.sessionText id, true) |> ignore
 
     let router =
-        new ChannelRouter(
-            channels,
-            driver,
-            transport.Publish,
-            (fun id ->
-                store.Session(SessionId id)
-                |> Option.filter (fun session -> session.parent.IsNone && not session.closed)
-                |> Option.map primaryHandle),
-            candidates,
-            failed
-        )
+        try
+            RoomCreation.rollback channels (SessionId >> discardRoot) (channels.StagedSessions())
+
+            new ChannelRouter(channels, driver, transport.Publish, failRouting)
+        // boundary: Release the Host if channel recovery or router startup fails.
+        with _ ->
+            disposeAgent ()
+            reraise ()
 
     let snapshotRows includeClosed =
         let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
@@ -319,14 +324,25 @@ type internal AgentService
         |> List.sortBy (fun (_, row) -> -row.lastActivity, row.snapshot.session)
 
     do
-        presentation <-
-            { presentation with
-                presented =
-                    snapshotRows (Some false)
-                    |> List.map (fun (id, row) -> id, (row.snapshot, row.lastActivity))
-                    |> Map.ofList }
+        try
+            presentation <-
+                { presentation with
+                    presented =
+                        snapshotRows (Some false)
+                        |> List.map (fun (id, row) -> id, (row.snapshot, row.lastActivity))
+                        |> Map.ofList }
+        // boundary: Join the router and Host before releasing their shared channel store.
+        with _ ->
+            try
+                (router :> IDisposable).Dispose()
+            finally
+                disposeAgent ()
 
-        router.Reconcile()
+            reraise ()
+
+    let sessionChanges = new ReaderWriterLockSlim()
+    let stopping = new CancellationTokenSource()
+    let settingsChanges = AsyncResourceGate(stopping.Token)
 
     let publishSession id =
         lock gate (fun () ->
@@ -347,11 +363,7 @@ type internal AgentService
                         finally
                             router.Stop().GetAwaiter().GetResult()
 
-                            try
-                                (agent :> IDisposable).Dispose()
-                            finally
-                                while not (agent.WhenIdle(ResourceCleanup.timeout).GetAwaiter().GetResult()) do
-                                    ()
+                            disposeAgent ()
                     finally
                         try
                             (router :> IDisposable).Dispose()
@@ -404,14 +416,10 @@ type internal AgentService
             |> Option.iter (fun event -> router.OnEvent(BackendProjection.sessionText id, event)))
 
     member _.Compact(id, focus) =
-        focus
-        |> traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes)
-        |> Result.bind (fun value -> agent.Compact(id, ?focus = value))
-
-    member _.SideQuestion(id, question, cancellation) =
-        match RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question with
-        | Ok value -> agent.SideQuestion(SessionId id, value, cancellation)
-        | Error reason -> Task.FromResult(Error reason)
+        result {
+            let! focus = traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
+            return! agent.Compact(id, ?focus = focus)
+        }
 
     member _.Host = agent
 
@@ -441,14 +449,14 @@ type internal AgentService
 
     member _.PrimaryHandle session = primaryHandle session
 
-    member _.SendChannel(session, target, contents) : Result<ChannelMessage, string> =
-        router.Send(BackendProjection.sessionText session, target, contents)
+    member _.IsChatOnlyMember id =
+        channels.IsChatOnlyMember(BackendProjection.sessionText id)
+
+    member _.SendChannel(session, turn, target, contents, wake) =
+        router.Send(BackendProjection.sessionText session, BackendProjection.messageText turn, target, contents, wake)
 
     member _.ReadChannel(session, target, after, seqs, limit) =
         router.Read(BackendProjection.sessionText session, target, after, seqs, limit)
-
-    member _.ChannelRequest(id, request, prepareMember) =
-        router.Request(id, request, prepareMember)
 
     member _.ChannelWorkReady = router.HasReadyWork
 
@@ -507,7 +515,7 @@ type internal AgentService
         agent.Close id
         router.RemoveSession(BackendProjection.sessionText id, false)
 
-    member _.ChangeSession(write: unit -> 'T, ?exclusive: bool) =
+    member _.ChangeSession<'T>(write: unit -> 'T, ?exclusive: bool) : 'T =
         let exclusive = defaultArg exclusive false
 
         if exclusive then
@@ -516,12 +524,44 @@ type internal AgentService
             sessionChanges.EnterReadLock()
 
         try
+            if routingFailure.Task.IsCompletedSuccessfully then
+                invalidOp "Room routing failed. The host is stopping."
+
             write ()
         finally
             if exclusive then
                 sessionChanges.ExitWriteLock()
             else
                 sessionChanges.ExitReadLock()
+
+    member _.RoomRequest(id, request, prepareMember) =
+        let exclusive =
+            match request with
+            | RoomRequest.Create _
+            | RoomRequest.Edit _ -> true
+            | _ -> false
+
+        this.ChangeSession(
+            (fun () ->
+                RoomRequest.validate request
+                |> Result.bind (fun request -> router.Request(id, request, prepareMember, SessionId >> discardRoot))),
+            exclusive
+        )
+
+    member _.SideQuestion(id, question, cancellation) =
+        this.ChangeSession(fun () ->
+            let session = SessionId id
+
+            let prepared =
+                result {
+                    let! question = RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
+                    let! _ = store.Session session |> ofOption "Session is unavailable."
+                    return question
+                }
+
+            match prepared with
+            | Ok value -> agent.SideQuestion(session, value, cancellation)
+            | Error reason -> Task.FromResult(Error reason))
 
     member private this.PublishTools mounts retired snapshot replace =
         let next = catalogWithChannels snapshot
@@ -693,9 +733,10 @@ type internal AgentService
             |> Option.filter (HostFilePath.within directory)
             |> Option.bind BackendFiles.length
 
-        agent.PreviewRequest id
-        |> ofOption "Session is unavailable."
-        |> Result.bind (RequestInspection.page mediaLength offset)
+        result {
+            let! preview = agent.PreviewRequest id |> ofOption "Session is unavailable."
+            return! RequestInspection.page mediaLength offset preview
+        }
 
     member _.ContextBreakdown(id) =
         agent.ContextBreakdown id |> ofOption "Session is unavailable."
@@ -861,22 +902,39 @@ type internal AgentService
 
         create, publish
 
-    member _.DiscardNewRootSession id =
-        try
-            agent.DiscardNewSession id
-        finally
-            channels.RemoveSession(BackendProjection.sessionText id, true) |> ignore
+    member _.DiscardNewRootSession id = discardRoot id
 
-    /// Resolves a stored ID or derives the ID of a root selector, even before creation.
     member _.SubscriptionTarget(text: string) =
         match store.Session(SessionId text) with
         | Some session -> session.id
         | None -> Selectors.session text
 
-    member _.Resolve(text: string) =
-        match store.Session(SessionId text) with
-        | Some session -> Ok session
-        | None -> store.Session(Selectors.session text) |> ofOption "Session is unavailable."
+    member _.FindSession(id: SessionId) = store.Session id
+
+    member this.Resolve(text: string) =
+        this.FindSession(this.SubscriptionTarget text)
+        |> ofOption "Session is unavailable."
+
+    member private _.ReconcileRooms() = router.Reconcile()
+
+    static member Open(directory, configuration, store: Store, transport, services, failed) =
+        let channels = ChannelStore.Open store.Directory
+
+        let service =
+            try
+                new AgentService(directory, configuration, store, channels, transport, services, failed)
+            // boundary: A failed constructor cannot transfer ownership of the channel store.
+            with _ ->
+                (channels :> IDisposable).Dispose()
+                reraise ()
+
+        try
+            service.ReconcileRooms()
+            service
+        // boundary: Shut down the completed service if reconciliation fails before accepting clients.
+        with _ ->
+            (service :> IDisposable).Dispose()
+            reraise ()
 
     interface IDisposable with
         member _.Dispose() = close.Value.GetAwaiter().GetResult()

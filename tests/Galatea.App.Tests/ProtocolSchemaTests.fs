@@ -95,7 +95,7 @@ let private generate () =
             schema["const"] <- JsonValue.Create "context"
             Some schema
         | ("Profile" | "ProfileWire.Named"), "name"
-        | ("ChannelMemberSpec" | "RequestWire.Submit" | "SettingsWire.Capabilities"), "profile" ->
+        | ("InlineAgentSpec" | "RequestWire.Submit" | "SettingsWire.Capabilities"), "profile" ->
             let schema = valueSchema "string"
             schema["pattern"] <- JsonValue.Create RequestChecks.profileNamePattern
             let reserved = JsonObject()
@@ -103,27 +103,37 @@ let private generate () =
             schema["not"] <- reserved
             Some schema
         | "Profile", ("display_name" | "provider" | "model" | "reasoning_effort")
-        | "ChannelMemberSpec", ("session_id" | "provider" | "model" | "reasoning_effort") -> Some(identity ())
-        | "ChannelMemberSpec", "workdir" -> Some(nonBlankText ())
-        | ("ChannelWire.Create" | "ChannelWire.Update" | "ChannelSnapshot"), "ttl_budget" ->
-            let schema = valueSchema "integer"
-            schema["minimum"] <- JsonValue.Create 1
-            schema["maximum"] <- JsonValue.Create ChannelLimits.maximumTtl
+        | "InlineAgentSpec", ("provider" | "model" | "reasoning_effort")
+        | "RoomMemberSpec", "session_id"
+        | "RoomWire.Create", "title"
+        | "RoomEdit", "title"
+        | _, ("room_id" | "member_id") -> Some(identity ())
+        | "InlineAgentSpec", "workdir" ->
+            let schema = nonBlankText ()
+            schema["description"] <- JsonValue.Create "An absolute path on the host is required for coding members."
             Some schema
-        | "ChannelMemberSpec", "handle"
-        | ("ChannelWire.Create" | "ChannelWire.Update" | "ChannelSnapshot"), "coordinator" ->
+        | ("RoomMemberSpec" | "InlineAgentSpec"), "handle" ->
             let schema = valueSchema "string"
             schema["pattern"] <- JsonValue.Create @"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\s\S])"
             let reserved = JsonObject()
             reserved["pattern"] <- JsonValue.Create @"^[aA][lL][lL](?![\s\S])"
             schema["not"] <- reserved
-
-            match typeName with
-            | "ChannelWire.Update" ->
-                let nullable = JsonObject()
-                nullable["anyOf"] <- JsonArray(schema, valueSchema "null")
-                Some nullable
-            | _ -> Some schema
+            Some schema
+        | "InlineAgentSpec", "role_prompt" ->
+            let schema = nonBlankText ()
+            schema["maxLength"] <- JsonValue.Create ClientLimits.maxInstructionsUtf8Bytes
+            schema["description"] <- JsonValue.Create "At most 64 KiB of UTF-8."
+            Some schema
+        | "RoomWire.Post", "content" ->
+            let schema = nonBlankText ()
+            schema["maxLength"] <- JsonValue.Create RoomLimits.maximumContentBytes
+            schema["description"] <- JsonValue.Create "At most 16 KiB of UTF-8."
+            Some schema
+        | "RoomWire.History", "after" ->
+            let schema = valueSchema "integer"
+            schema["minimum"] <- JsonValue.Create 0
+            schema["maximum"] <- JsonValue.Create Int64.MaxValue
+            Some schema
         | "Profile", "system_prompt" ->
             let schema = valueSchema "string"
             schema["maxLength"] <- JsonValue.Create ClientLimits.maxInstructionsUtf8Bytes
@@ -244,6 +254,14 @@ let private generate () =
                 | None ->
                     let schema = shape target
 
+                    match typeName, name with
+                    | "RoomWire.Create", "members"
+                    | "RoomEdit", ("additions" | "members")
+                    | "RoomSummary", "handles" -> schema["maxItems"] <- JsonValue.Create RoomLimits.maximumMembers
+                    | "RoomReply", "rooms" -> schema["maxItems"] <- JsonValue.Create RoomLimits.maximumRooms
+                    | "RoomHistory", "messages" -> schema["maxItems"] <- JsonValue.Create RoomLimits.historyPageSize
+                    | _ -> ()
+
                     if typeName = "ContextBreakdownSnapshot" && name = "top_consumers" then
                         schema["maxItems"] <- JsonValue.Create 5
 
@@ -258,21 +276,19 @@ let private generate () =
             if not optional then
                 required.Add name
 
-        if typeName = "ChannelWire.Create" || typeName = "ChannelSnapshot" then
-            let kindField =
-                if typeName = "ChannelWire.Create" then
-                    "channel_kind"
-                else
-                    "kind"
+        let requires name =
+            let requirement = JsonObject()
+            requirement["required"] <- strings [ name ]
+            requirement
 
-            let dm = JsonObject()
-            dm["const"] <- JsonValue.Create "dm"
+        if typeName = "InlineAgentSpec" then
+            schema["anyOf"] <- JsonArray(requires "profile", requires "role_prompt")
             let condition = JsonObject()
-            condition["properties"] <- JsonObject([ KeyValuePair(kindField, dm :> JsonNode) ])
-            let restriction = JsonObject()
-            restriction["properties"] <- JsonObject([ KeyValuePair("coordinator", JsonValue.Create false :> JsonNode) ])
+            let chatOnly = JsonObject()
+            chatOnly["const"] <- JsonValue.Create false
+            condition["properties"] <- JsonObject([ KeyValuePair("chat_only", chatOnly :> JsonNode) ])
             schema["if"] <- condition
-            schema["then"] <- restriction
+            schema["then"] <- requires "workdir"
 
         let draftOnly =
             match typeName with
@@ -319,16 +335,14 @@ let private generate () =
           "ProfileWire.List", "profile", Some "list"
           "ProfileWire.Named", "profile", Some "get"
           "ProfileWire.Save", "profile", Some "save"
-          "ChannelWire.List", "channel", Some "list"
-          "ChannelWire.Create", "channel", Some "create"
-          "ChannelWire.Target", "channel", Some "get"
-          "ChannelWire.Update", "channel", Some "update"
-          "ChannelWire.AddMember", "channel", Some "add_member"
-          "ChannelWire.Handle", "channel", Some "remove_member"
-          "ChannelWire.SetMuted", "channel", Some "set_muted"
-          "ChannelWire.Post", "channel", Some "post"
-          "ChannelWire.History", "channel", Some "history"
-          "ChannelWire.Subscribe", "channel", Some "subscribe" ]
+          "RoomWire.List", "room", Some "list"
+          "RoomWire.Create", "room", Some "create"
+          "RoomWire.Edit", "room", Some "edit"
+          "RoomWire.Delete", "room", Some "delete"
+          "RoomWire.Post", "room", Some "post"
+          "RoomWire.Continue", "room", Some "continue"
+          "RoomWire.History", "room", Some "history"
+          "RoomWire.Subscribe", "room", Some "subscribe" ]
 
     let rec contractFields target selected =
         let contract = WireContract.describe target
@@ -449,6 +463,23 @@ let tests =
                       ""
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
+
+          testCase "room history has an optional bounded sequence and no page size"
+          <| fun () ->
+              use document = JsonDocument.Parse(generate ())
+              let definitions = document.RootElement.GetProperty "$defs"
+              let history = definitions.GetProperty "RoomWire.History"
+              let fields = history.GetProperty "properties"
+              let after = fields.GetProperty "after"
+              Expect.equal (after.GetProperty("type").GetString()) "integer" "cursor type"
+              Expect.equal (after.GetProperty("minimum").GetInt64()) 0L "first cursor"
+              Expect.equal (after.GetProperty("maximum").GetInt64()) Int64.MaxValue "last cursor"
+              Expect.isFalse (fields.TryGetProperty("page_size") |> fst) "fixed page size"
+
+              Expect.sequenceEqual
+                  (history.GetProperty("required").EnumerateArray() |> Seq.map _.GetString())
+                  [ "kind"; "id"; "operation"; "room_id" ]
+                  "initial history can omit the cursor"
 
           testCase "model discovery accepts only a configured provider name or the default registration"
           <| fun () ->
@@ -666,6 +697,15 @@ let tests =
 
               Expect.contains cases "startup_notice" "startup notices have a typed shape"
               Expect.contains cases "capabilities" "capabilities have a distinct reply shape"
+
+              let roomCases =
+                  cases
+                  |> Set.filter (fun name -> nonNull name |> _.StartsWith("room", StringComparison.Ordinal))
+
+              Expect.equal
+                  roomCases
+                  (set [ "room"; "room_updated"; "room_deleted"; "room_message"; "room_delta" ])
+                  "only new room notification kinds are emitted"
 
               let codes =
                   definitions.GetProperty("ProtocolProblem").GetProperty("properties").GetProperty("code")

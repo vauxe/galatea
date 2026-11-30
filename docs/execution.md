@@ -19,19 +19,19 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `agent_send`, `task_stop` | `Agent`, `Harness` | 10 s | Sends follow-up input to a child or stops a task. See [Delegation](agent.md#delegation). |
 | `todo` | `Harness` | inline | Replaces the Session's active checklist (`items`: 0–12 `{title, status}` entries). Runs inline in-process. See [Todo checklist](agent.md#todo-checklist). |
 | `session_query` | `Harness` | 10 s | Read-only SQL over `sessions`, `messages`, `messages_fts` and `tasks` with `$session_id`, `$workdir`, `contains_ci` and `REGEXP`. Each query gets 2 s and returns up to 200 rows within 30,000 characters by default. See [SQL examples](agent.md#session-query). |
-| `channel_send` | `Harness` | 3 s | Posts a message to a channel or DM. See [Channel messages](#channel-messages). |
-| `channel_read` | `Harness` | 3 s | Reads channel history. See [Channel messages](#channel-messages). |
+| `room_send` | `Harness` | 3 s | Posts a message to a room with optional explicit wakes. See [Room messages](#room-messages). |
+| `room_read` | `Harness` | 3 s | Reads room history. See [Room messages](#room-messages). |
 | `ask_user` | `Harness` | none | Opens a user prompt with `question` and up to 6 `options`. See [Questions](agent.md#questions). |
 
 The final tool batch of a model turn uses the inline waits above; earlier batches wait for inline adapters to finish before starting the next batch. An already admitted call that outlives its inline wait continues in the background, streaming output to `tasks/<task>.out` in the Session directory where `read` can inspect it live.
 
-### Channel messages
+### Room messages
 
-The root-only `channel_send` tool takes `target`, `message`, and optional `wait` (default `false`). Use `#<channel_id>` to post to a room the root belongs to or `@handle` to reuse or open a DM with another root. An ambiguous handle requires a channel ID. The tool returns after committing the message and queuing permitted wakes. With `wait: true`, an entirely successful tool turn yields after its paired results commit. The Session goes idle until it receives new input, such as a worker reply. A coordinator can make a tool-only turn to delegate work without sending assistant text to the user first.
+The root-only `room_send` tool takes `target` (`#<room_id>`), `message`, optional `wake` (up to 16 member IDs or handles in that room; omit or pass empty for `note_only`), and optional `wait` (default `false`). The caller must be an open, unmuted member of the room. The tool commits the message and any accepted wakes atomically under an internal per-relay budget. With `wait: true` and at least one accepted wake, an entirely successful tool turn yields after its paired results commit (including after permission approval resumption); calls that spill into the background past the 3-second inline wait confirm delivery without yielding. The Session goes idle until it receives new input.
 
-The root-only `channel_read` tool takes `target` as `#<channel_id>` and requires current membership. Use `after` for an exclusive sequence cursor or `seqs` for up to 64 explicit positive sequence numbers. Use `limit` from 1 to 64, with a default of 32. Output is limited to 64 KiB of UTF-8. Continue a truncated forward read using `next_after`. A truncated explicit lookup reports the number of matching messages omitted.
+The root-only `room_read` tool takes `target` as `#<room_id>` and requires current membership. Use `after` for an exclusive sequence cursor or `seqs` for up to 64 explicit positive sequence numbers. Use `limit` from 1 to 64, with a default of 32. Output is limited to 64 KiB of UTF-8. Continue a truncated forward read using `next_after`. A truncated explicit lookup reports the number of matching messages omitted.
 
-See [Channels](client.md#channels) for routing, relay budgets, and public reply scope.
+See [Rooms](client.md#rooms) for routing modes and public reply scope.
 
 ### File tools
 

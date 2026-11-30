@@ -7,36 +7,29 @@ open Galatea.Protocol
 open PanelControls
 
 module internal QuestionPanel =
-    type private Target =
-        | SessionQuestion of session: string * QuestionSnapshot
-        | ChannelQuestion of session: string * handle: string * QuestionSnapshot
-
-
     let view (frame: PanelRenderFrame) (question: QuestionSnapshot option) =
         let state = frame.state
         let dispatch = renderDispatch frame
-        let channelQuestion = ClientChannels.currentQuestion state
+        let button = renderButton frame
+        let display = renderDisplay frame
+        let room = state.activeChannel.IsSome
 
         let target =
-            match state.active with
-            | ActiveSurface.Channel _ ->
-                channelQuestion
-                |> Option.map (fun (sid, handle, value) -> ChannelQuestion(sid, handle, value))
-            | ActiveSurface.Session _ ->
-                (ClientState.conversation state).session
-                |> Option.bind (fun sid -> question |> Option.map (fun value -> SessionQuestion(sid, value)))
-
-        let button = renderButton frame
-        let listNamed = renderListNamed frame
-        let display = renderDisplay frame
+            if room then
+                ClientChannels.currentQuestion state
+                |> Option.map (fun (sid, _, question) -> sid, question)
+            else
+                Option.map2 (fun sid question -> sid, question) (ClientState.conversation state).session question
 
         let pending = ClientState.pendingAnswers state
         let waiting = ClientChannels.questions state
 
         let pendingDisplay =
-            match state.active with
-            | ActiveSurface.Channel _ -> []
-            | ActiveSurface.Session _ -> pending
+            pending
+            |> List.filter (fun (_, sid, id, _) ->
+                match target with
+                | Some(session, question) when room -> session = sid && question.id = id
+                | _ -> true)
 
         PanelContent.build {
 
@@ -55,42 +48,29 @@ module internal QuestionPanel =
                          button (PanelButton.ReconnectAnswer id) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
 
             match target with
-            | Some target ->
-                let session, question, active, channelHandle =
-                    match target with
-                    | ChannelQuestion(session, handle, question) -> session, question, true, Some handle
-                    | SessionQuestion(session, question) ->
-                        let active =
-                            ClientState.selectedSession state
-                            |> Option.bind _.question
-                            |> Option.exists (fun current -> current.id = question.id)
-
-                        session, question, active, None
+            | Some(session, question) ->
+                let active =
+                    room
+                    || (ClientState.selectedSession state
+                        |> Option.bind _.question
+                        |> Option.exists (fun current -> current.id = question.id))
 
                 let approval = QuestionSnapshot.isApproval question
 
-                for name in Option.toList channelHandle do
-                    if waiting.Length > 1 then
-                        let index = waiting |> List.findIndex (fun (sid, _, _) -> sid = session)
-
-                        yield
-                            buttons
-                                [ button (PanelButton.StepWaitingMember(session, -1)) "‹" (fun () ->
-                                      dispatch (ClientAction.ChannelQuestion -1))
-                                  text (sprintf "%d/%d" (index + 1) waiting.Length)
-                                  button (PanelButton.StepWaitingMember(session, 1)) "›" (fun () ->
-                                      dispatch (ClientAction.ChannelQuestion 1)) ]
-
-                    let label = "@" + name
-
-                    yield renderSectionHeader frame label
-
+                if room then
                     yield
                         buttons
-                            [ button (PanelButton.OpenMemberSession session) ("Open @" + name + " Session") (fun () ->
-                                  dispatch (ClientAction.OpenChannelSession session))
-                              button (PanelButton.CancelMemberTurn session) "Cancel turn" (fun () ->
-                                  dispatch (ClientAction.CancelChannelMember session)) ]
+                            [ if waiting.Length > 1 then
+                                  yield
+                                      button (PanelButton.StepWaitingMember(session, -1)) "‹" (fun () ->
+                                          dispatch (ClientAction.ChannelQuestion -1))
+
+                                  yield
+                                      button (PanelButton.StepWaitingMember(session, 1)) "›" (fun () ->
+                                          dispatch (ClientAction.ChannelQuestion 1))
+                              yield
+                                  button (PanelButton.OpenMemberSession session) "Open private chat" (fun () ->
+                                      dispatch (ClientAction.OpenChannelSession session)) ]
 
                 let choices =
                     question.options
@@ -131,18 +111,36 @@ module internal QuestionPanel =
                     let field = PanelField.QuestionAnswer question.id
 
                     let appendToAnswer typed =
-                        dispatch (ClientAction.AppendQuestionAnswer(question.id, typed))
+                        dispatch (ClientAction.AppendQuestionAnswer(session, question.id, typed))
 
                     if not question.options.IsEmpty then
-                        let listElement =
-                            listNamed
+                        let slot =
+                            if room then
+                                PanelListSlot.RoomQuestionChoices(session, question.id)
+                            else
                                 PanelListSlot.Main
+
+                        let listElement =
+                            renderListNamed
+                                frame
+                                slot
                                 (choices
                                  |> List.mapi (fun index option ->
                                      session + ":" + question.id + ":" + string<int> index,
                                      option,
                                      (fun () -> question.options |> List.tryItem index |> Option.iter submit)))
                             |> Ui.bind (fun bindings ->
+                                if room && waiting.Length > 1 then
+                                    bindings.Bind(
+                                        KeyPress.Of Key.Left,
+                                        fun () -> dispatch (ClientAction.ChannelQuestion -1)
+                                    )
+
+                                    bindings.Bind(
+                                        KeyPress.Of Key.Right,
+                                        fun () -> dispatch (ClientAction.ChannelQuestion 1)
+                                    )
+
                                 if approval then
                                     question.options
                                     |> List.truncate 9
@@ -168,18 +166,13 @@ module internal QuestionPanel =
                         dispatch (ClientAction.SubmitQuestionAnswer(session, question.id))
 
                     let entryElement =
-                        let answerFrame =
-                            { frame with
-                                panel =
-                                    { frame.panel with
-                                        owner = ClientState.answerOwner session state } }
+                        let editor =
+                            ClientEditors.editor (ClientState.answerEditorKey session question.id state) "" state
 
-                        renderEntryAccept
-                            answerFrame
-                            "Your answer"
-                            field
-                            (renderDraftFor answerFrame field)
-                            submitAnswer
+                        let owner = ClientState.answerOwner session state
+
+                        renderEditorRowWith frame (Some submitAnswer) field "Your answer" "" editor (fun next ->
+                            dispatch (ClientAction.UpdatePanel(owner, PanelAction.SetField(field, next))))
 
                     yield
                         Ui.horizontal
@@ -189,17 +182,14 @@ module internal QuestionPanel =
             | None when pendingDisplay.IsEmpty ->
                 yield
                     (text (
-                        if state.activeChannel.IsSome then
-                            "No channel members are waiting for an answer."
+                        if room then
+                            "No room members are waiting for an answer."
                         else
                             "There is no unanswered question in this Session."
                     ))
             | _ -> ()
 
-            let visible =
-                match target with
-                | Some(SessionQuestion(_, q) | ChannelQuestion(_, _, q)) -> Some q
-                | None -> None
+            let visible = Option.map snd target
 
             let hint =
                 match visible with

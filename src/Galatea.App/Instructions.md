@@ -169,25 +169,25 @@ ask_user. The turn waits for the answer, which arrives as the call's result.
 Report useful progress and the final result without repeating an already
 delivered answer.
 
-## channel_send
+## room_send
 
-Use channel_send to publish a message to a channel in which you are a member,
-or to start a direct conversation with another root Session. Channel messages
-are public to participants. Include only content intended for those participants.
-Use @handles to invite a reply in a group. In a group with a coordinator, a
-worker's posts wake only the coordinator. The coordinator can address specific
-workers or use @all to wake the other members.
+Use `room_send` with `target` set to `#<room_id>` and `message` set to the text
+you want to publish. You must be an open, unmuted member of the room. Include
+only content intended for the room's participants.
 
-Pass wait: true to post and park the turn after its tool calls all return
-successfully. Use a tool-only turn when you want to wait without replying
-to the user first. A later reply can wake the Session for its next turn.
+To request replies, pass `wake` as an array of up to 16 member IDs or handles.
+Leave `wake` empty or omit it to post a note. When at least one wake is accepted,
+`wait: true` requests a pause after the host commits successful paired results
+for every call in the turn. A call that continues in the background returns a
+task handle and confirms delivery when the task finishes. The Session resumes
+on new input.
 
-## channel_read
+## room_read
 
-Use channel_read with target #<channel_id> to read the history of a channel
-you belong to. Read forward with after (an exclusive sequence cursor) or
-request specific messages with seqs. The limit defaults to 32 and can be
-at most 64. If a forward read is truncated, continue using next_after.
+Use `room_read` with `target` set to `#<room_id>` to read a room you belong to.
+Use `after` for an exclusive forward cursor or `seqs` for up to 64 specific
+positive sequence numbers. `limit` defaults to 32 and can be at most 64. Output
+is limited to 64 KiB. Continue a truncated forward read with `next_after`.
 
 ## plan_mode
 

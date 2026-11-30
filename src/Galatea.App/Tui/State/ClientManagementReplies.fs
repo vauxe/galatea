@@ -37,10 +37,10 @@ module internal ClientManagementReplies =
                 complete
                     (fun panel ->
                         match panel.state with
-                        | PanelState.ChannelDetail(ChannelDetail.Add(cid, ChannelAddSource.Profile _)) ->
+                        | PanelState.ChannelDetail(ChannelDetail.Edit editor) ->
                             { panel with
                                 state =
-                                    PanelState.ChannelDetail(ChannelDetail.Add(cid, ChannelAddSource.Profile names)) }
+                                    PanelState.ChannelDetail(ChannelDetail.Edit { editor with profiles = Some names }) }
                         | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) ->
                             { panel with
                                 state = PanelState.SettingsDetail(SettingsDetail.SessionProfile names, None) }
@@ -49,6 +49,22 @@ module internal ClientManagementReplies =
                                 state = PanelState.Profiles names })
                     next,
                 []
+            | ProfileReply.Found profile when
+                (match pending.context with
+                 | RequestContext.RoomProfile _ -> true
+                 | _ -> false)
+                ->
+                let update (panel: ClientPanel) =
+                    match pending.context, panel.state with
+                    | RequestContext.RoomProfile index, PanelState.ChannelDetail(ChannelDetail.Edit editor) when
+                        List.contains index editor.drafts
+                        ->
+                        { panel with
+                            state = PanelState.ChannelDetail(ChannelDetail.Edit { editor with profiles = None }) }
+                        |> DetailForms.mergeValues (DetailForms.roomProfile index profile)
+                    | _ -> panel
+
+                complete update next, []
             | ProfileReply.Found profile ->
                 let active = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
 
@@ -188,7 +204,6 @@ module internal ClientManagementReplies =
                             { page with
                                 entries = List.filter (fun entry -> keepSession entry.snapshot.session) page.entries })
                     expandedSessions = Set.difference browser.expandedSessions ids
-                    focusedSessionId = Option.filter keepSession browser.focusedSessionId
                     deletion =
                         browser.deletion
                         |> Option.filter (function
@@ -228,7 +243,8 @@ module internal ClientManagementReplies =
 
         let keepEditor key _ =
             match key with
-            | EditorKey.ChannelMessage _ -> true
+            | EditorKey.ChannelMessage _
+            | EditorKey.RoomAnswer _ -> true
             | EditorKey.Message target
             | EditorKey.Shell target
             | EditorKey.Panel(target, _) -> keep target
@@ -336,7 +352,7 @@ module internal ClientManagementReplies =
                 feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback }
 
         match next.panel with
-        | Some({ state = PanelState.Sessions _
+        | Some({ state = PanelState.Workspace _
                  request = None } as panel) when next.connected ->
             let query = sessionQuery panel
             let id, next = requestId next

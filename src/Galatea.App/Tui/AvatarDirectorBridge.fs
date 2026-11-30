@@ -9,9 +9,8 @@ module internal AvatarDirectorBridge =
         match snapshot.activeChannel with
         | Some channel ->
             channel.snapshot.members
-            |> List.filter (fun member_ -> member_.actor_kind = ChannelActorKind.Session)
             |> List.sortBy (fun member_ ->
-                if channel.streams.ContainsKey member_.actor_id then
+                if channel.streams.ContainsKey member_.session_id then
                     0
                 elif member_.state = Some SessionRunState.Running then
                     1
@@ -21,12 +20,12 @@ module internal AvatarDirectorBridge =
                     3)
             |> List.tryPick (fun member_ ->
                 if
-                    channel.streams.ContainsKey member_.actor_id
+                    channel.streams.ContainsKey member_.session_id
                     || member_.state = Some SessionRunState.Running
                     || member_.state = Some SessionRunState.Waiting
                     || member_.question.IsSome
                 then
-                    snapshot.sessions.TryFind member_.actor_id
+                    snapshot.sessions.TryFind member_.session_id
                 else
                     None)
         | None -> ClientState.selectedSession snapshot
@@ -43,7 +42,7 @@ module internal AvatarDirectorBridge =
         match panel.state with
         | PanelState.Close
         | PanelState.Leave
-        | PanelState.Sessions { deletion = Some _ }
+        | PanelState.Workspace { deletion = Some _ }
         | PanelState.ProfileDetail(ProfileDetail.ConfirmDelete _)
         | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> true
         | _ -> false
@@ -55,9 +54,7 @@ module internal AvatarDirectorBridge =
             |> Option.bind (fun channel ->
                 snapshot.director.session
                 |> Option.filter (fun id ->
-                    channel.snapshot.members
-                    |> List.exists (fun member_ ->
-                        member_.actor_kind = ChannelActorKind.Session && member_.actor_id = id))
+                    channel.snapshot.members |> List.exists (fun member_ -> member_.session_id = id))
                 |> Option.bind snapshot.sessions.TryFind))
 
     let private conversationFor session (snapshot: ClientSnapshot) =
@@ -134,9 +131,9 @@ module internal AvatarDirectorBridge =
                         match message.target with
                         | MessageTarget.Session id -> id = current.session || pending.target = current.session
                         | MessageTarget.Selector(selector, _) -> current.parent.IsNone && selector = current.selector))
-            | Request.Channel(_, ChannelRequest.Post(cid, _, _)) ->
+            | Request.Room(_, RoomRequest.Post(cid, _, _)) ->
                 snapshot.activeChannel
-                |> Option.exists (fun channel -> channel.snapshot.channel_id = cid)
+                |> Option.exists (fun channel -> channel.snapshot.room_id = cid)
             | _ -> false)
 
     let private interrupted (item: ClientItem) =

@@ -2371,7 +2371,12 @@ let private e2eTests =
                               "profile disappears from its parent list on success"
                       | other -> failtestf "Expected profile deletion, got %A" other
 
-                      let! _ = act (ClientAction.OpenPanel PanelKind.Sessions) |> roundTrip
+                      let workspace = act (ClientAction.OpenPanel PanelKind.Workspace)
+                      Expect.hasLength workspace 2 "Workspace requests both groups"
+
+                      for effect in workspace do
+                          let! _ = roundTrip [ effect ]
+                          ()
 
                       Expect.isEmpty
                           (detail (DetailAction.ConfirmSessionDelete session))
@@ -4135,7 +4140,7 @@ let private delegationTests =
                           Expect.contains names "read" "children keep read"
                           Expect.contains names "web_fetch" "children keep web fetch"
 
-                          for name in [ "agent"; "agent_send"; "mcp_probe"; "channel_send"; "channel_read" ] do
+                          for name in [ "agent"; "agent_send"; "mcp_probe"; "room_send"; "room_read" ] do
                               Expect.isFalse (List.contains name names) $"{name} is unavailable to children"
 
                           let spec = request.tools |> List.find (fun tool -> tool.name = "shell")
@@ -4473,7 +4478,7 @@ let private summaryTests =
                         close = fun () -> Task.CompletedTask }
 
                   use service =
-                      new AgentService(
+                      AgentService.Open(
                           directory,
                           ClientSettings.State(directory, config),
                           store,
@@ -4630,7 +4635,7 @@ let private configTests =
                             close = fun () -> Task.CompletedTask }
 
                       use service =
-                          new AgentService(
+                          AgentService.Open(
                               directory,
                               ClientSettings.State(directory, config),
                               store,
@@ -5475,7 +5480,7 @@ let private asyncDeletionTests =
                             close = fun () -> Task.CompletedTask }
 
                       use service =
-                          new AgentService(
+                          AgentService.Open(
                               directory,
                               ClientSettings.State(directory, config),
                               store,
@@ -5495,33 +5500,34 @@ let private asyncDeletionTests =
                       let target = BackendProjection.sessionText deleting.id
 
                       let request id request =
-                          AgentRequests.handle service (Request.Channel(id, request)) CancellationToken.None
+                          AgentRequests.handle service (Request.Room(id, request)) CancellationToken.None
 
                       let! created =
                           request
                               "create"
-                              (ChannelRequest.Create(
-                                  ChannelKind.Group,
+                              (RoomRequest.Create(
                                   "Work",
-                                  2,
-                                  [ ChannelMemberSpec.Human "user"
-                                    ChannelMemberSpec.Session(target, Some "worker") ],
-                                  None
+                                  RoomMode.Mention,
+                                  [ RoomMemberSpec.ExistingSession(target, Some "worker") ]
                               ))
 
                       let channel =
                           match created with
-                          | Ok(Notification.Channel(_, ChannelReply.Created snapshot)) ->
-                              Expect.exists snapshot.members (fun member_ -> member_.actor_id = target) "worker joined"
-                              snapshot.channel_id
+                          | Ok(Notification.Room(_, RoomReply.Saved snapshot)) ->
+                              Expect.exists
+                                  snapshot.members
+                                  (fun member_ -> member_.session_id = target)
+                                  "worker joined"
+
+                              snapshot.room_id
                           | other -> failtestf "Expected created channel, got %A" other
 
                       let checkMembership id =
                           task {
-                              match! request id (ChannelRequest.Get channel) with
-                              | Ok(Notification.Channel(_, ChannelReply.Found snapshot)) ->
+                              match! request id (RoomRequest.Subscribe(Some channel)) with
+                              | Ok(Notification.Room(_, RoomReply.Subscribed(Some snapshot))) ->
                                   Expect.isFalse
-                                      (snapshot.members |> List.exists (fun member_ -> member_.actor_id = target))
+                                      (snapshot.members |> List.exists (fun member_ -> member_.session_id = target))
                                       "closed worker is absent from the channel"
                               | other -> failtestf "Expected channel, got %A" other
                           }
@@ -5793,25 +5799,22 @@ let private sideQuestionTransportTests =
 
             let! created =
                 send (
-                    Request.Channel(
+                    Request.Room(
                         "create",
-                        ChannelRequest.Create(
-                            ChannelKind.Group,
+                        RoomRequest.Create(
                             "Side question",
-                            4,
-                            [ ChannelMemberSpec.Human "user"
-                              ChannelMemberSpec.Session(session, Some "worker") ],
-                            None
+                            RoomMode.Mention,
+                            [ RoomMemberSpec.ExistingSession(session, Some "worker") ]
                         )
                     )
                 )
 
             let channel =
                 match created with
-                | Notification.Channel(_, ChannelReply.Created snapshot) -> snapshot.channel_id
+                | Notification.Room(_, RoomReply.Saved snapshot) -> snapshot.room_id
                 | other -> failtestf "expected a channel, got %A" other
 
-            let! _ = send (Request.Channel("channel-details", ChannelRequest.Subscribe(Some channel)))
+            let! _ = send (Request.Room("channel-details", RoomRequest.Subscribe(Some channel)))
 
             let entered, _, release = hold ()
             model.Reply("channel answer", [])
@@ -5820,10 +5823,11 @@ let private sideQuestionTransportTests =
 
             do! wait entered "second side question reaches the provider"
 
-            let! posted = send (Request.Channel("post", ChannelRequest.Post(channel, None, "@worker please reply")))
+            let! posted =
+                send (Request.Room("post", RoomRequest.Post(channel, "@worker please reply", DeliveryIntent.Auto)))
 
             match posted with
-            | Notification.Channel(_, ChannelReply.Posted _) -> ()
+            | Notification.Room(_, RoomReply.Posted _) -> ()
             | other -> failtestf "expected a correlated post receipt, got %A" other
 
             do! Task.Delay(100, requestTimeout.Token)
@@ -5838,7 +5842,7 @@ let private sideQuestionTransportTests =
             let! _ =
                 client.WaitFor(
                     (function
-                    | Notification.ChannelMessage(id, Some target, _, message) when
+                    | Notification.RoomMessage(id, Some target, _, message) when
                         id = channel && target = session && message.content = "channel answer"
                         ->
                         Some message
@@ -6919,7 +6923,7 @@ let private batchStorageTests =
                       close = fun () -> Task.CompletedTask }
 
                 use service =
-                    new AgentService(
+                    AgentService.Open(
                         directory,
                         ClientSettings.State(directory, config),
                         store,

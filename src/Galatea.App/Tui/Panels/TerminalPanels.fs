@@ -45,12 +45,11 @@ module internal TerminalPanels =
                       for text in Option.toList answer -> Ui.wrapped (DisplayText.sanitize true None text) ]
             | PanelState.Help -> PanelContent.empty
             | PanelState.Rename -> RenamePanel.view frame
-            | PanelState.Sessions browser -> SessionsPanel.view frame browser
+            | PanelState.Workspace browser -> WorkspacePanel.view frame browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
             | PanelState.Settings settings -> SettingsPanel.view frame settings
             | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
-            | PanelState.Channels browser -> ChannelPanels.browser frame browser
-            | PanelState.ChannelDetail detail -> ChannelPanels.detail frame detail
+            | PanelState.ChannelDetail detail -> RoomEditorPanel.view frame detail
             | PanelState.Profiles names -> DetailPanels.profiles frame names
             | PanelState.ProfileDetail detail -> DetailPanels.profile frame detail
             | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
@@ -73,7 +72,7 @@ module internal TerminalPanels =
                 []
             else
                 match panel.state with
-                | PanelState.Sessions _ ->
+                | PanelState.Workspace _ ->
                     let count =
                         panel.sessionPage
                         |> Option.map (fun page -> page.entries.Length)
@@ -81,9 +80,9 @@ module internal TerminalPanels =
 
                     [ renderFilterHeading
                           chrome
-                          "Sessions"
+                          "Workspace"
                           (Some(sprintf "%d items" count))
-                          PanelField.SessionQuery
+                          PanelField.WorkspaceQuery
                           "/ search"
                           (fun () ->
                               renderDispatchMany
@@ -120,15 +119,6 @@ module internal TerminalPanels =
                           "Profiles"
                           (Some(sprintf "%d items" names.Length))
                           PanelField.ProfileFilter
-                          "/ filter"
-                          (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main))
-                          PanelListSlot.Main ]
-                | PanelState.Channels browser ->
-                    [ renderFilterHeading
-                          chrome
-                          "Channels"
-                          (Some(sprintf "%d items" browser.ids.Length))
-                          PanelField.ChannelFilter
                           "/ filter"
                           (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelListSlot.Main))
                           PanelListSlot.Main ]
@@ -335,7 +325,7 @@ module internal TerminalPanels =
                     | PanelState.Rename ->
                         TerminalKeys.bind bindings "Ctrl+S" (fun () ->
                             renderDispatch frame ClientAction.SubmitSessionTitle)
-                    | PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _ | ChannelDetail.Add _) ->
+                    | PanelState.ChannelDetail(ChannelDetail.Edit _) ->
                         TerminalKeys.bind bindings "Ctrl+S" (fun () ->
                             renderDispatch frame (ClientAction.Channel ChannelAction.Save))
                     | PanelState.BackdropDim ->
@@ -351,13 +341,6 @@ module internal TerminalPanels =
                         TerminalKeys.bind bindings "Ctrl+S" (fun () ->
                             renderDispatch frame (ClientAction.Detail DetailAction.Save))
                     | _ -> ()
-
-                    if panel.name = PanelKind.Question && (ClientChannels.questions state).Length > 1 then
-                        for key, delta in [ Key.Left, -1; Key.Right, 1 ] do
-                            bindings.Bind(
-                                KeyPress.Of key,
-                                fun () -> renderDispatch frame (ClientAction.ChannelQuestion delta)
-                            )
 
                     if panel.name = PanelKind.PathPicker then
                         for key, action in

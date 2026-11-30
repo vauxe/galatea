@@ -24,7 +24,7 @@ host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
 agent/agent.sqlite           # Sessions, selectors, messages, tasks (SQLite WAL)
-agent/channels.sqlite        # channel timelines, memberships, and profile bindings (SQLite WAL)
+agent/channels.sqlite        # room timelines, memberships, deliveries, and profile bindings (SQLite WAL v3)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
@@ -308,7 +308,7 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The Session store uses SQLite WAL schema version 2 and the channel store uses schema version 2 (migrating v1 Session and channel stores automatically at startup; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
+The Session store uses SQLite WAL schema version 2 (migrating v1 Session stores automatically at startup) and the room store (`channels.sqlite`) uses schema version 3 (dropping legacy v1 or v2 channel tables before creating v3 room tables while preserving `session_profiles`, and rejecting unknown future versions; run `galatea backup` beforehand if you want an offline copy of legacy channel data; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, room database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, `provider-scope.key`, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.

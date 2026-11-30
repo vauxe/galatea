@@ -70,7 +70,8 @@ module internal StoreMessages =
         | MessageBody.Result(_, TaskReply.Started _) -> true
         | _ -> false
 
-    let insertMessage
+    let insertMessageWithId
+        (MessageId id)
         transaction
         (SessionId session)
         parent
@@ -80,7 +81,6 @@ module internal StoreMessages =
         body
         (at: DateTimeOffset)
         =
-        let id = newId ()
         let kind = MessageClassification.kind body
 
         let sequence =
@@ -130,6 +130,9 @@ module internal StoreMessages =
               at = at
               body = body } }
 
+    let insertMessage transaction session parent queued client origin body at =
+        insertMessageWithId (MessageId(newId ())) transaction session parent queued client origin body at
+
     let setHead transaction (SessionId session) (message: Message) dirty =
         let (MessageId head) = message.id
 
@@ -144,8 +147,9 @@ module internal StoreMessages =
               "@id", box session ]
         |> ignore
 
-    let queueMessage transaction (SessionId id as session) queued client origin body now =
-        let stored = insertMessage transaction session None queued client origin body now
+    let queueMessageWithId message transaction (SessionId id as session) queued client origin body now =
+        let stored =
+            insertMessageWithId message transaction session None queued client origin body now
 
         execute
             transaction
@@ -157,6 +161,9 @@ module internal StoreMessages =
         |> ignore
 
         stored
+
+    let queueMessage transaction session queued client origin body now =
+        queueMessageWithId (MessageId(newId ())) transaction session queued client origin body now
 
     let byClientId transaction (SessionId session) (clientId: string) =
         query

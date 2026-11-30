@@ -14,7 +14,8 @@ module private CommandResults =
         | ClientAction.CopyRecovered _
         | ClientAction.RetryPending _
         | ClientAction.Reconnect -> "Recovery"
-        | ClientAction.OpenPanel PanelKind.Channels -> "Channel"
+        | (ClientAction.OpenPanel PanelKind.Workspace | ClientAction.OpenWorkspaceRooms | ClientAction.OpenWorkspaceSessions) ->
+            "Workspace"
         | ClientAction.OpenPanel PanelKind.Profiles -> "Profile"
         | _ -> "Command"
 

@@ -106,7 +106,7 @@ type Request =
     | [<WireCase("history", "id", "")>] ReadHistory of id: string * request: HistoryRead
     | [<WireCase("rename", "id", "")>] Rename of id: string * request: RenameRequest
     | [<WireCase("profile", "id", "")>] Profile of id: string * request: ProfileRequest
-    | [<WireCase("channel", "id", "")>] Channel of id: string * request: ChannelRequest
+    | [<WireCase("room", "id", "")>] Room of id: string * request: RoomRequest
     | [<WireCase("subscribe", "id", "session_id?")>] Subscribe of id: string * session: string option
     | [<WireCase("host_status", "id")>] HostStatus of id: string
     | [<WireCase("delete_session", "id", "session_id", "force=false")>] DeleteSession of
@@ -116,6 +116,11 @@ type Request =
     | [<WireCase("btw", "id", "session_id", "question")>] Btw of id: string * session: string * question: string
 
 module Request =
+    let (|AnswerPayload|_|) =
+        function
+        | Request.Answer(_, session, question, text) -> Some(session, question, text)
+        | _ -> None
+
     let id =
         function
         | Request.Message message -> message.id
@@ -126,7 +131,7 @@ module Request =
         | Request.ReadHistory(id, _)
         | Request.Settings(id, _)
         | Request.Profile(id, _)
-        | Request.Channel(id, _)
+        | Request.Room(id, _)
         | Request.Subscribe(id, _)
         | Request.Btw(id, _, _)
         | Request.HostStatus id
@@ -188,11 +193,11 @@ type Notification =
     | ToolCatalogChanged
     | Renamed of id: string * session: string
     | Profile of id: string * items: ProfileReply
-    | Channel of id: string * items: ChannelReply
-    | ChannelUpdated of snapshot: ChannelSnapshot
-    | ChannelDeleted of channel_id: string
-    | ChannelMessage of channel_id: string * session_id: string option * handle: string * message: ChannelMessage
-    | ChannelDelta of channel_id: string * session_id: string * handle: string * text: string
+    | Room of id: string * items: RoomReply
+    | RoomUpdated of snapshot: RoomSnapshot
+    | RoomDeleted of room_id: string
+    | RoomMessage of room_id: string * session_id: string option * handle: string * message: RoomMessage
+    | RoomDelta of room_id: string * member_id: string * handle: string * text: string
     | Subscribed of id: string * session_id: string option
     | Btw of id: string * session: string * answer: string
     | HostStatus of id: string * status: HostStatusSnapshot
@@ -209,7 +214,7 @@ module Response =
         | Notification.Capabilities(id, _) -> Some id
         | Notification.Renamed(id, _) -> Some id
         | Notification.Profile(id, _) -> Some id
-        | Notification.Channel(id, _) -> Some id
+        | Notification.Room(id, _) -> Some id
         | Notification.Subscribed(id, _) -> Some id
         | Notification.Btw(id, _, _) -> Some id
         | Notification.HostStatus(id, _) -> Some id
@@ -238,7 +243,7 @@ module Response =
             | Request.Btw(_, session, _), Notification.Btw(_, target, _) -> target = session
             | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
             | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
-            | Request.Channel(_, req), Notification.Channel(_, reply) -> ChannelRequest.matches req reply
+            | Request.Room(_, req), Notification.Room(_, reply) -> RoomRequest.matches req reply
             | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
             | Request.Answer(_, _, question, _), Notification.Accepted(_, _, input, _) -> question = input
             | _ -> false
@@ -251,7 +256,7 @@ type IClientConnection =
     abstract Close: unit -> Task
 
 module Protocol =
-    let private validate (root: JsonElement) request =
+    let private validate request =
         result {
             match request with
             | Request.Message message ->
@@ -278,18 +283,7 @@ module Protocol =
 
                 return request
             | Request.Answer(_, session, question, text) ->
-                let! _ = RequestChecks.identity "$.session_id" session
-                let! _ = RequestChecks.identity "$.question_id" question
-
-                let fits =
-                    RequestChecks.utf8Length text
-                    |> Option.exists (fun length -> int64 length <= ClientLimits.maxMessageUtf8Bytes)
-
-                do!
-                    check
-                        (not (RequestChecks.isBlank text) && fits)
-                        "$.text must be nonempty and fit the message limit."
-
+                do! RequestChecks.answer session question text
                 return request
             | Request.Rename(id, rename) ->
                 let! session = RequestChecks.identity "$.session_id" rename.session_id
@@ -319,9 +313,9 @@ module Protocol =
             | Request.Profile(id, profile) ->
                 let! profile = ProfileRequest.validate profile
                 return Request.Profile(id, profile)
-            | Request.Channel(id, channel) ->
-                let! channel = ChannelRequest.normalize root channel
-                return Request.Channel(id, channel)
+            | Request.Room(id, room) ->
+                let! room = RoomRequest.validate room
+                return Request.Room(id, room)
             | Request.HostStatus _
             | Request.QuitAgent _ -> return request
         }
@@ -351,7 +345,7 @@ module Protocol =
             match readId root with
             | Error text -> problem None text
             | Ok id ->
-                match HostJson.decode<Request> root |> Result.bind (validate root) with
+                match HostJson.decode<Request> root |> Result.bind validate with
                 | Ok request -> Ok request
                 | Error text -> problem (Some id) text
 

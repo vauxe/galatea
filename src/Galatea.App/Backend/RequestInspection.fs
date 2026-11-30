@@ -22,8 +22,8 @@ let private builtins =
       "shell"
       "skill"
       "web_fetch"
-      "channel_send"
-      "channel_read" ]
+      "room_send"
+      "room_read" ]
     @ (Host.BuiltInTools |> List.map _.name)
     |> Set.ofList
 

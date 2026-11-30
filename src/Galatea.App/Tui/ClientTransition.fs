@@ -180,21 +180,12 @@ module ClientTransition =
                 ||> List.fold (fun current action -> thenAct action current)
             else
                 state, []
-        | ClientEvent.Act(ClientAction.OpenBrowserSession(displayed, initial)) ->
+        | ClientEvent.Act(ClientAction.OpenBrowserSession id) ->
             match state.panel with
-            | Some({ state = PanelState.Sessions browser } as panel) ->
-                match browser.focusedSessionId |> Option.orElse initial with
-                | Some id when
-                    displayed |> Option.forall ((=) id)
-                    && (panel.sessionPage
-                        |> Option.exists (fun page ->
-                            page.entries
-                            |> List.exists (fun entry ->
-                                entry.snapshot.session = id
-                                && ClientState.sessionSearchMatches (ClientState.sessionQueryText panel) entry state)))
-                    ->
-                    act (ClientAction.SelectSession id) state
-                | _ -> state, []
+            | Some({ state = PanelState.Workspace browser } as panel) when
+                WorkspacePanel.canOpenSession id state panel browser
+                ->
+                act (ClientAction.SelectSession id) state
             | _ -> state, []
         | ClientEvent.Act(ClientAction.AcceptOmni target) ->
             state.interaction.omniPalette
@@ -694,14 +685,15 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, Some cursor)) ->
             finish (requestCapabilities queryText (Some cursor))
         | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, None)) -> finish (refreshCapabilities queryText)
+        | ClientEvent.Act ClientAction.OpenWorkspaceRooms -> finish (actOpenWorkspace WorkspaceStart.Rooms)
+        | ClientEvent.Act ClientAction.OpenWorkspaceSessions -> finish (actOpenWorkspace WorkspaceStart.Sessions)
         | ClientEvent.Act(ClientAction.SearchSessions cursor) -> finish (actSearchSessions cursor)
         | ClientEvent.Act(ClientAction.SearchHistory cursor) -> finish (actSearchHistory cursor)
-        | ClientEvent.Act(ClientAction.AppendQuestionAnswer(question, text)) ->
-            finish (actAppendQuestionAnswer question text)
+        | ClientEvent.Act(ClientAction.AppendQuestionAnswer(session, question, text)) ->
+            finish (actAppendQuestionAnswer session question text)
         | ClientEvent.Act(ClientAction.SubmitQuestionAnswer(session, question)) ->
             finish (fun state ->
-                let text =
-                    ClientEditors.panelText (answerOwner session state) (PanelField.QuestionAnswer question) "" state
+                let text = ClientEditors.text (answerEditorKey session question state) "" state
 
                 actAnswerQuestion session question text state)
         | ClientEvent.Act ClientAction.SubmitSessionTitle -> finish actSubmitSessionTitle
@@ -713,10 +705,16 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.Detail action) -> finish (ClientDetails.act action)
         | ClientEvent.Act(ClientAction.Channel action) -> finish (ClientChannelDetails.act action)
         | ClientEvent.Act(ClientAction.OpenChannelSession sid) -> finish (ClientChannels.openSession sid)
-        | ClientEvent.Act ClientAction.ReturnToChannel -> finish ClientChannels.returnToChannel
-        | ClientEvent.Act(ClientAction.ChannelSender handle) -> finish (ClientChannels.selectSender handle)
+        | ClientEvent.Act ClientAction.ReturnToRoomOrParent -> finish ClientNavigation.back
+        | ClientEvent.Act(ClientAction.Navigate direction) -> finish (ClientNavigation.spatial direction)
+        | ClientEvent.Act ClientAction.PostRoomNote when panelFree state && state.interaction.historySearch.IsNone ->
+            finish (ClientChannels.post DeliveryIntent.NoteOnly)
+        | ClientEvent.Act ClientAction.PostRoomNote -> state, []
+        | ClientEvent.Act ClientAction.ChannelContinue -> finish ClientChannels.continueRoom
+        | ClientEvent.Act(ClientAction.OpenRoomQuestion sid) -> finish (ClientChannels.openQuestion sid)
+        | ClientEvent.Act(ClientAction.SelectRoomAnswer(sid, question, value)) ->
+            finish (ClientChannels.selectAnswer sid question value)
         | ClientEvent.Act(ClientAction.ChannelQuestion delta) -> finish (ClientChannels.stepQuestion delta)
-        | ClientEvent.Act(ClientAction.CancelChannelMember sid) -> finish (ClientChannels.cancelMember sid)
         | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
         | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
         | ClientEvent.Act ClientAction.RefreshAvailableModels ->

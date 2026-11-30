@@ -371,7 +371,7 @@ let tests =
 
               refuses
                   (Some "x")
-                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, profile, channel, subscribe, host_status, delete_session, btw"
+                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, profile, room, subscribe, host_status, delete_session, btw"
                   """{"kind":"nope","id":"x"}"""
 
               refuses

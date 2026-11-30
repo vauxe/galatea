@@ -7,6 +7,96 @@ open Galatea.Terminal
 module ClientNavigation =
     let origin (state: ClientSnapshot) = state.focusOrigin
 
+    let canEmptyBack (state: ClientSnapshot) =
+        let editor = ClientState.composerEditor state
+
+        ClientState.panelFree state
+        && ClientState.composerFocused state
+        && editor.Length = 0
+        && not editor.HasSelection
+        && (state.interaction.reader state.readerKey).Selection.IsNone
+        && state.interaction.historySearch.IsNone
+        && not (ClientState.shellMode state)
+
+    let private parent state =
+        ClientState.selectedSession state |> Option.bind _.parent
+
+    let back (state: ClientSnapshot) =
+        match state.active, state.channelReturn, parent state with
+        | ActiveSurface.Channel _, _, _ -> ClientActions.actOpenWorkspace WorkspaceStart.Rooms state
+        | _, Some _, _ -> ClientChannels.returnToChannel state
+        | _, None, Some id -> ClientState.selectSession true id state
+        | _ -> ClientActions.actOpenPanel PanelKind.Workspace state
+
+    let private children parent (state: ClientSnapshot) =
+        state.sessions
+        |> Map.values
+        |> Seq.filter (fun session -> session.parent = Some parent)
+        |> Seq.toList
+
+    let private adjacent delta selected values =
+        values
+        |> List.tryFindIndex ((=) selected)
+        |> Option.map (fun index -> values[(index + delta + values.Length) % values.Length])
+
+    let private openSibling delta (state: ClientSnapshot) =
+        let members (view: ChannelView) =
+            view.snapshot.members |> List.map _.session_id
+
+        match state.activeChannel with
+        | Some view ->
+            let endpoint = if delta < 0 then List.tryLast else List.tryHead
+
+            match view |> members |> endpoint with
+            | Some id -> ClientChannels.openSession id state
+            | None -> state, []
+        | None ->
+            let peers =
+                match state.channelReturn with
+                | Some returning -> members state.channels[returning.channelId]
+                | None ->
+                    parent state
+                    |> Option.map (fun id -> children id state |> List.map _.session)
+                    |> Option.defaultValue []
+
+            let current = (ClientState.conversation state).session
+
+            match current |> Option.bind (fun id -> adjacent delta id peers) with
+            | Some id when Some id <> current ->
+                let next, effects = ClientState.selectSession state.channelReturn.IsNone id state
+
+                { next with
+                    channelReturn = state.channelReturn },
+                effects
+            | _ -> state, []
+
+    let spatial direction (state: ClientSnapshot) =
+        match direction, state.panel with
+        | SpatialNavigation.Back, Some panel when panel.name = PanelKind.Workspace -> ClientState.closePanel state
+        | _, Some _ -> state, []
+        | _ when ClientState.omniPaletteVisible state -> state, []
+        | SpatialNavigation.EmptyBack, None when not (canEmptyBack state) -> state, []
+        | (SpatialNavigation.Back | SpatialNavigation.EmptyBack), None -> back state
+        | SpatialNavigation.Forward, None ->
+            match state.activeChannel with
+            | Some view ->
+                match List.tryHead view.snapshot.members with
+                | Some member_ -> ClientChannels.openSession member_.session_id state
+                | None -> state, []
+            | None when state.channelReturn.IsNone && (parent state).IsNone ->
+                match
+                    (ClientState.conversation state).session
+                    |> Option.bind (fun root ->
+                        children root state
+                        |> List.tryFind (fun child ->
+                            child.state = SessionRunState.Running || child.state = SessionRunState.Waiting))
+                with
+                | Some child -> ClientState.selectSession true child.session state
+                | None -> state, []
+            | None -> state, []
+        | SpatialNavigation.Previous, None -> openSibling -1 state
+        | SpatialNavigation.Next, None -> openSibling 1 state
+
     let private regionStart region (targets: FocusTarget list) =
         targets |> List.tryFind (FocusTarget.isRegionStart region)
 
@@ -91,17 +181,16 @@ module ClientNavigation =
                     |> List.tryHead
                     |> Option.map (fun field -> entry field.id)
                 | _ -> None)
-        | PanelKind.Channels -> Some(PanelControlKey.list PanelKind.Channels PanelListSlot.Main)
-        | PanelKind.ChannelDetail ->
+        | PanelKind.RoomEditor ->
             match state.panel |> Option.map _.state with
-            | Some(PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _)) ->
-                Some(PanelControlKey.list PanelKind.ChannelDetail PanelListSlot.Main)
-            | Some(PanelState.ChannelDetail(ChannelDetail.Add _)) ->
+            | Some(PanelState.ChannelDetail(ChannelDetail.Edit _)) ->
                 Some(
-                    PanelControlKey.button PanelKind.ChannelDetail (PanelButton.MemberSource ChannelMemberSource.Human)
+                    PanelControlKey.entry
+                        PanelKind.RoomEditor
+                        (PanelField.Detail(DetailFieldId.Channel ChannelField.Title))
                 )
             | Some(PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _)) ->
-                Some(PanelControlKey.button PanelKind.ChannelDetail PanelButton.CancelDelete)
+                Some(PanelControlKey.button PanelKind.RoomEditor PanelButton.CancelDelete)
             | _ -> None
         | PanelKind.Profiles -> Some(PanelControlKey.list PanelKind.Profiles PanelListSlot.Main)
         | PanelKind.ProfileDetail ->
@@ -132,19 +221,18 @@ module ClientNavigation =
         | PanelKind.Close -> Some(PanelControlKey.button PanelKind.Close PanelButton.CloseSession)
         | PanelKind.Leave -> Some(PanelControlKey.button PanelKind.Leave PanelButton.KeepWork)
         | PanelKind.Question ->
-            match
-                state.panel
-                |> Option.bind (fun panel ->
-                    match panel.state with
-                    | PanelState.Question question -> question
-                    | _ -> None)
-            with
-            | Some question when not question.options.IsEmpty ->
-                Some(PanelControlKey.list PanelKind.Question PanelListSlot.Main)
-            | Some question -> Some(PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer question.id))
-            | None -> Some(PanelControlKey.scroll PanelKind.Question PanelScroll.Content)
+            let focus slot (question: QuestionSnapshot) =
+                if question.options.IsEmpty then
+                    PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer question.id)
+                else
+                    PanelControlKey.list PanelKind.Question slot
+
+            match ClientChannels.currentQuestion state, state.panel with
+            | Some(sid, _, question), _ -> Some(focus (PanelListSlot.RoomQuestionChoices(sid, question.id)) question)
+            | None, Some { state = PanelState.Question(Some question) } -> Some(focus PanelListSlot.Main question)
+            | _ -> Some(PanelControlKey.scroll PanelKind.Question PanelScroll.Content)
         | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
-        | PanelKind.Sessions -> Some(PanelControlKey.list PanelKind.Sessions PanelListSlot.Main)
+        | PanelKind.Workspace -> Some(PanelControlKey.list PanelKind.Workspace PanelListSlot.Main)
         | PanelKind.PathPicker -> Some PathPicker.listKey.terminalKey
         | PanelKind.Tools -> Some toolsListKey
         | _ -> None
@@ -230,20 +318,14 @@ module ClientNavigation =
                 && (origin before).key = Some(PanelControlKey.scroll PanelKind.Status PanelScroll.Content)
                 ->
                 focusOpenedPanel PanelKind.Status result
-            | ClientEvent.Received(Galatea.Protocol.Notification.Channel _),
-              _,
-              Some { state = PanelState.ChannelDetail _ }
-            | ClientEvent.Received(Galatea.Protocol.Notification.ChannelUpdated _),
-              _,
-              Some { state = PanelState.ChannelDetail _ }
-            | ClientEvent.Received(Galatea.Protocol.Notification.ChannelDeleted _),
+            | ClientEvent.Received(Notification.Room _ | Notification.RoomUpdated _ | Notification.RoomDeleted _),
               _,
               Some { state = PanelState.ChannelDetail _ } -> setFocus true (origin result) result
             | ClientEvent.Received(Notification.Problem { code = ProblemCode.ActiveSubtree
                                                           id = Some id }),
               _,
               Some panel when
-                panel.name = PanelKind.Sessions
+                panel.name = PanelKind.Workspace
                 && (before.pending.TryFind id
                     |> Option.exists (fun pending ->
                         pending.panelScope = Some panel.scope
@@ -251,7 +333,7 @@ module ClientNavigation =
                             | Request.DeleteSession(_, _, false) -> true
                             | _ -> false)))
                 ->
-                panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
+                panelFocus (PanelControlKey.button PanelKind.Workspace PanelButton.CancelDelete) result
             | ClientEvent.PathPickerRead _,
               Some({ state = PanelState.PathPicker previous } as from),
               Some({ state = PanelState.PathPicker ready } as destination) when
@@ -323,7 +405,7 @@ module ClientNavigation =
                 | Some focus -> setFocus true focus result
                 | None -> region FocusRegion.Composer result
             | Some(ClientAction.Detail(DetailAction.ConfirmSessionDelete _)) ->
-                panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
+                panelFocus (PanelControlKey.button PanelKind.Workspace PanelButton.CancelDelete) result
             | Some(ClientAction.Detail(DetailAction.ConfirmProfileDelete | DetailAction.ConfirmProfileDeleteNamed _)) ->
                 panelFocus (PanelControlKey.button PanelKind.ProfileDetail PanelButton.CancelDelete) result
             | Some(ClientAction.OpenPanel name) when newPanel = Some name && (initialPanelKey result name).IsSome ->
@@ -358,10 +440,9 @@ module ClientNavigation =
 
                 match newPanel.Value with
                 | PanelKind.Settings
-                | PanelKind.Sessions
+                | PanelKind.Workspace
                 | PanelKind.Tools
                 | PanelKind.Profiles
-                | PanelKind.Channels
                 | PanelKind.PathPicker -> panelFocus (PanelControlKey.list newPanel.Value slot) result
                 | _ -> result
             | _ when jumpsToLatest && ClientState.panelFree before ->
@@ -405,10 +486,10 @@ module ClientNavigation =
         (if region = FocusRegion.Panel then
              match state.panel |> Option.map _.name with
              | Some PanelKind.Question ->
-                 let listKey = PanelControlKey.list PanelKind.Question PanelListSlot.Main
+                 let key = initialPanelKey state PanelKind.Question
 
                  targets
-                 |> List.tryFind (fun target -> target.Key = listKey)
+                 |> List.tryFind (fun target -> Some target.Key = key)
                  |> Option.orElseWith (fun () ->
                      targets
                      |> List.tryFind (fun target -> FocusTarget.inRegion FocusRegion.Panel target && target.IsEditor))
@@ -443,8 +524,8 @@ module ClientNavigation =
                          FocusTarget.inRegion FocusRegion.Panel target
                          && target.Key
                             <> PanelControlKey.scroll PanelKind.SettingsDetail PanelScroll.Content))
-             | Some PanelKind.Sessions ->
-                 let listKey = PanelControlKey.list PanelKind.Sessions PanelListSlot.Main
+             | Some PanelKind.Workspace ->
+                 let listKey = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
                  targets |> List.tryFind (fun target -> target.Key = listKey)
              | Some PanelKind.Rewind ->
                  let listKey = PanelControlKey.list PanelKind.Rewind PanelListSlot.Main

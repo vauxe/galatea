@@ -44,27 +44,18 @@ module ClientEditors =
         setText (EditorKey.Panel(target, field)) value state
 
 module ClientPanelUpdate =
-    let private conversation target action state =
+    let private updateEditor key action state =
         match action with
-        | PanelAction.SetField(field, editor) -> ClientEditors.set (EditorKey.Panel(target, field)) editor state
-        | PanelAction.SetFieldText(field, value) -> ClientEditors.setPanelText target field value state
+        | PanelAction.SetField(field, editor) -> ClientEditors.set (key field) editor state
+        | PanelAction.SetFieldText(field, value) -> ClientEditors.setText (key field) value state
         | _ -> state
 
     let update owner action state =
         match owner with
         | PanelOwner.Active ->
             let setEditor field (editor: TextEditor) (panel: ClientPanel) =
-                let next =
-                    { panel with
-                        editors = panel.editors.Add(field, editor) }
-
-                if
-                    field = PanelField.SessionQuery
-                    && editor.Text <> ClientEditors.pageText panel field ""
-                then
-                    ClientPanel.updateSessions (fun browser -> { browser with focusedSessionId = None }) next
-                else
-                    next
+                { panel with
+                    editors = panel.editors.Add(field, editor) }
 
             let update (panel: ClientPanel) =
                 match action with
@@ -82,6 +73,18 @@ module ClientPanelUpdate =
             let next = ClientPanels.update update state
 
             match next.panel, action with
+            | Some panel, PanelAction.SetWorkspaceRow _ when panel.name = PanelKind.Workspace ->
+                let terminal = next.interaction.terminal
+                let key = panel.listViewKey PanelListSlot.Main
+
+                { next with
+                    interaction =
+                        { next.interaction with
+                            terminal =
+                                { terminal with
+                                    View =
+                                        { terminal.View with
+                                            Lists = terminal.View.Lists.Remove key } } } }
             | Some panel,
               (PanelAction.SetField(PanelField.CustomModel, _) | PanelAction.SetFieldText(PanelField.CustomModel, _)) ->
                 { next with
@@ -106,4 +109,9 @@ module ClientPanelUpdate =
                                     false
                                 ) } }
             | _ -> next
-        | PanelOwner.Conversation target -> conversation target action state
+        | PanelOwner.Conversation target -> updateEditor (fun field -> EditorKey.Panel(target, field)) action state
+        | PanelOwner.RoomMember(room, session) ->
+            match action with
+            | PanelAction.SetField(PanelField.QuestionAnswer question, editor) ->
+                ClientEditors.set (EditorKey.RoomAnswer(room, session, question)) editor state
+            | _ -> state

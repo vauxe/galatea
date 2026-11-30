@@ -12,13 +12,29 @@ module internal ClientRuntimeEvents =
     open ClientDrafts
 
     let onSelectionCopied key snapshot (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    readers =
-                        state.interaction.readers
-                        |> Map.change key (Option.map (fun reader -> reader.ClearCopiedSelection snapshot)) } },
-        []
+        match state.interaction.readers.TryFind key with
+        | Some reader ->
+            let cleared = reader.ClearCopiedSelection snapshot
+
+            let focus =
+                if
+                    key = state.readerKey
+                    && panelFree state
+                    && state.focusOrigin.region = FocusRegion.Conversation
+                    && reader.Selection.IsSome
+                    && cleared.Selection.IsNone
+                then
+                    FocusIntent.Composer
+                else
+                    state.interaction.focusIntent
+
+            { state with
+                interaction =
+                    { state.interaction with
+                        readers = state.interaction.readers.Add(key, cleared)
+                        focusIntent = focus } },
+            []
+        | None -> state, []
 
     let onClipboardStarted operation target selection (state: ClientSnapshot) =
         let feedback =
@@ -113,14 +129,14 @@ module internal ClientRuntimeEvents =
                 |> Map.filter (fun _ request ->
                     match request.request, request.context with
                     | Request.Message _, _
-                    | Request.Answer _, _
-                    | Request.Channel(_, ChannelRequest.Post _), _
+                    | Request.AnswerPayload _, _
+                    | Request.Room(_, RoomRequest.Post _), _
                     | Request.Control(_, ControlRequest.Fork _), _
                     | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ -> true
                     | _ -> false)
                 |> Map.map (fun _ pending ->
                     match pending.request with
-                    | Request.Channel(_, ChannelRequest.Post _) ->
+                    | Request.Room(_, RoomRequest.Post _) ->
                         { pending with
                             context = RequestContext.UnconfirmedChannelPost }
                     | _ -> pending)
@@ -168,12 +184,12 @@ module internal ClientRuntimeEvents =
                              |> Map.fold
                                  (fun feedback id pending ->
                                      match pending.request, pending.context with
-                                     | Request.Channel(_, ChannelRequest.Post _), _ ->
+                                     | Request.Room(_, RoomRequest.Post _), _ ->
                                          ClientFeedback.report
                                              (requestOwner pending)
                                              id
                                              (Some pending.target)
-                                             "Connection dropped before the channel post was confirmed."
+                                             "Connection dropped before the room post was confirmed."
                                              feedback
                                      | _, RequestContext.SessionMetadata when pending.current ->
                                          ClientFeedback.report
@@ -262,7 +278,7 @@ module internal ClientRuntimeEvents =
                         ("Reconnected.")
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
-        let next, browser = ClientChannels.list None next
+        let next, browser = ClientChannels.list next
 
         let refreshed, effects =
             match next.panel with
@@ -273,8 +289,7 @@ module internal ClientRuntimeEvents =
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.HostStatus id) next
             | Some { state = PanelState.Context _ } -> requestContext next
-            | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) | PanelState.ChannelDetail(ChannelDetail.Add(_,
-                                                                                                                                                                ChannelAddSource.Profile _)) } ->
+            | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) } ->
                 listProfiles next
             | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading name) } ->
                 let id, next = requestId next

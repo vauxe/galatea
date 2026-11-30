@@ -461,6 +461,12 @@ type Host(store: Store, config: HostConfig) as this =
                                     if isOpen id then
                                         let isolated =
                                             match runtime.IsolatedInputs.TryGetValue id with
+                                            | true, input when
+                                                store.HasQueued(id, requiringStep = true)
+                                                && not (store.HasAttachedInput(id, input))
+                                                ->
+                                                releaseIsolatedInput id |> ignore
+                                                None
                                             | true, input -> Some input
                                             | _ -> None
 
@@ -676,7 +682,12 @@ type Host(store: Store, config: HostConfig) as this =
 
     /// Whether a Session is running or waiting for the user. A supervisor stays alive while true.
     member _.Busy() =
-        runtime.Run(fun () -> not runtime.State.stepping.IsEmpty || store.HasUnfinishedTasks())
+        runtime.Run(fun () ->
+            not runtime.State.stepping.IsEmpty
+            || runtime.StepPublications.Count > 0
+            || (runtime.Work.Values
+                |> Seq.exists (Seq.exists (fun work -> not work.IsCompleted)))
+            || store.HasUnfinishedTasks())
 
     member _.CreateSession(settings, ?title, ?id, ?selector, ?preparedInstructionLength, ?budget) =
         control.CreateSession(
@@ -696,7 +707,13 @@ type Host(store: Store, config: HostConfig) as this =
     member _.SendWhenIdle(id, source, parts, client, binding, budget) =
         control.SendWhenIdle(id, source, parts, client, binding, budget)
 
-    member _.SendIsolated(id, parts) = control.SendIsolated(id, parts)
+    member _.IsolatedAdmission(id) = control.IsolatedAdmission(id)
+
+    member _.WakeOrdinaryInput(id) = control.WakeOrdinaryInput(id)
+
+    member _.SendIsolated(id, parts, ?receipt) =
+        control.SendIsolated(id, parts, receipt)
+
     member _.IsolatedInput(id) = control.IsolatedInput(id)
 
     member _.SendContext(id, source, parts, ?client) =
@@ -719,6 +736,7 @@ type Host(store: Store, config: HostConfig) as this =
         control.Answer(id, allow, ?beforeApprove = beforeApprove)
 
     member _.Respond(id, text) = control.Respond(id, text)
+
     member _.StopTask(id) = control.StopTask(id)
     member _.Close(id) = control.Close(id)
 

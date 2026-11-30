@@ -232,7 +232,7 @@ module internal ClientDetails =
                                 else
                                     None })
                     state
-            | DetailAction.CancelSessionDelete, PanelState.Sessions _ when panel.request.IsNone ->
+            | DetailAction.CancelSessionDelete, PanelState.Workspace _ when panel.request.IsNone ->
                 setDeletion None state, []
             | DetailAction.NewProfile, PanelState.Profiles _ ->
                 ClientPanels.openPanel (PanelState.ProfileDetail ProfileDetail.New) state
@@ -262,7 +262,7 @@ module internal ClientDetails =
                     ClientPathPicker.openSetting (PanelField.ProfileDirectory name) state
                 else
                     startProfile name (conversation state).workdir state
-            | DetailAction.ConfirmSessionDelete id, PanelState.Sessions _ ->
+            | DetailAction.ConfirmSessionDelete id, PanelState.Workspace _ ->
                 let snapshot =
                     state.sessions.TryFind id
                     |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
@@ -274,7 +274,7 @@ module internal ClientDetails =
 
                     setDeletion (Some confirmation) state, []
                 | None -> state, []
-            | DetailAction.DeleteSession, PanelState.Sessions browser ->
+            | DetailAction.DeleteSession, PanelState.Workspace browser ->
                 match browser.deletion with
                 | Some(SessionDeletion.Confirm(session, force)) ->
                     send (fun id -> Request.DeleteSession(id, session, force)) state

@@ -265,12 +265,12 @@ module ClientChrome =
     let activity (state: ClientSnapshot) =
         match state.activeChannel with
         | Some view ->
-            match ClientState.runningChannelMembers state with
-            | [] -> None
+            match ClientState.runningChannelMembers view with
+            | 0 -> None
             | running ->
                 Some
-                    { id = view.snapshot.channel_id
-                      state = ActivityState.Channel running.Length
+                    { id = view.snapshot.room_id
+                      state = ActivityState.Channel running
                       additional = 0 }
         | None -> sessionActivity state
 

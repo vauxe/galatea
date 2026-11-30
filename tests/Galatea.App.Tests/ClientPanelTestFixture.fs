@@ -295,9 +295,9 @@ let child =
 
 let sessions () =
     initial ()
-    |> openPanel PanelKind.Sessions
+    |> openPanel PanelKind.Workspace
     |> panelState (
-        PanelState.Sessions
+        PanelState.Workspace
             { SessionBrowserState.Empty with
                 page =
                     Some(
@@ -339,22 +339,21 @@ let profiles () =
     |> openPanel PanelKind.Profiles
     |> panelState (PanelState.Profiles [ "reviewer" ])
 
-let worker: ChannelMember =
-    { actor_kind = ChannelActorKind.Session
-      actor_id = "worker"
+let worker: RoomMember =
+    { member_id = "worker" + "-member"
+      session_id = "worker"
+      chat_only = false
+      pending_wakes = 0
+      turn_active = None
       handle = "worker"
       muted = false
-      last_seen_seq = 0L
-      joined_at = 0L
       state = Some SessionRunState.Idle
       question = None }
 
-let room: ChannelSnapshot =
-    { channel_id = "room"
+let room: RoomSnapshot =
+    { room_id = "room"
       title = "Review"
-      kind = ChannelKind.Group
-      ttl_budget = 6
-      coordinator = None
+      mode = RoomMode.Mention
       archived = false
       created_at = 0L
       updated_at = 0L
@@ -362,17 +361,17 @@ let room: ChannelSnapshot =
       members = [ worker ] }
 
 let channelsWith snapshots =
-    let state, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Channels)
+    let state, effects = initial () |> act (ClientAction.OpenWorkspaceRooms)
 
     let id =
         effects
         |> List.pick (function
-            | ClientEffect.Send(Request.Channel(id, ChannelRequest.List _)) -> Some id
+            | ClientEffect.Send(Request.Room(id, RoomRequest.List)) -> Some id
             | _ -> None)
 
     ClientTransition.update
         0L
-        (ClientEvent.Received(Notification.Channel(id, ChannelReply.Listed(snapshots, Some "next"))))
+        (ClientEvent.Received(Notification.Room(id, RoomReply.Listed(List.map RoomSummary.ofSnapshot snapshots))))
         state
     |> fst
 
@@ -380,8 +379,12 @@ let channels () = channelsWith [ room ]
 
 let manage () =
     channels ()
-    |> apply (ClientAction.Channel(ChannelAction.Manage "room"))
+    |> apply (ClientAction.Channel(ChannelAction.Open "room"))
+    |> ClientTransition.update 0L (ClientEvent.Received(Notification.Room("runtime", RoomReply.Subscribed(Some room))))
+    |> fst
     |> ready
+    |> apply (ClientAction.Channel(ChannelAction.Manage "room"))
+    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.member_id))
 
 let picker () =
     let state, effects =

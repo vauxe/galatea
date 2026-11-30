@@ -374,6 +374,9 @@ let private expectRequest
                 | HistoryRequest(id, _) ->
                     do! sendQuery writer "history" id """{"entries":[]}""" cancellation
                     return! loop ()
+                | Request.Room(id, RoomRequest.List) ->
+                    do! writer.Notify(Notification.Room(id, RoomReply.Listed []), cancellation)
+                    return! loop ()
                 | other -> return failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
         }
 
@@ -392,7 +395,7 @@ let private completionTests =
                     { name = "Sessions"
                       description = "Sessions"
                       disabledReason = None
-                      action = ClientAction.OpenPanel PanelKind.Sessions } ]
+                      action = ClientAction.OpenPanel PanelKind.Workspace } ]
 
               let original = CommandCompletion.empty |> CommandCompletion.updateQuery "" choices
               let moved = original |> CommandCompletion.move 1
@@ -2569,6 +2572,17 @@ let tests =
                                     | Request.Sessions _ -> true
                                     | _ -> false)
 
+                            let! rooms =
+                                expectRequest reader writer presentation cancellation.Token "rooms" (function
+                                    | Request.Room(_, RoomRequest.List) -> true
+                                    | _ -> false)
+
+                            do!
+                                writer.Notify(
+                                    Notification.Room(Request.id rooms, RoomReply.Listed []),
+                                    cancellation.Token
+                                )
+
                             do! presentation.WaitForFocusedRegion("panel", cancellation.Token)
                             presentation.Resize(120, 30)
                             do! Task.Delay(80, cancellation.Token)
@@ -2753,10 +2767,10 @@ let tests =
 
                             do! sendQuery writer "sessions" (Request.id sessions) "{\"entries\":[]}" cancellation.Token
 
-                            do! presentation.WaitFor("◇ Sessions", cancellation.Token)
-                            do! waitName "sessions:list"
+                            do! presentation.WaitFor("◇ Workspace", cancellation.Token)
+                            do! waitName "workspace:list"
                             presentation.Push "/"
-                            do! waitName "sessions:entry:session-query"
+                            do! waitName "workspace:entry:workspace-query"
 
                             for hidden in [ "Directory (exact)"; "Alerts only"; "State: all"; "New session" ] do
                                 Expect.isFalse (presentation.ScreenContains hidden) ("Resume omits " + hidden)
@@ -2771,11 +2785,11 @@ let tests =
 
                             do! sendQuery writer "sessions" (Request.id filtered) "{\"entries\":[]}" cancellation.Token
 
-                            do! waitName "sessions:list"
+                            do! waitName "workspace:list"
                             do! presentation.WaitFor("⌕ src/project", cancellation.Token)
                             presentation.Push("\u001b")
                             do! presentation.WaitForAbsent("⌕ src/project", cancellation.Token)
-                            do! waitName "sessions:list"
+                            do! waitName "workspace:list"
                             presentation.Push("\u001b")
                             do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
@@ -3169,7 +3183,7 @@ let tests =
 
                                 do! sendQuery writer "sessions" (Request.id sessionList) sessionsBody cancellation.Token
 
-                                do! presentation.WaitFor("◇ Sessions", cancellation.Token)
+                                do! presentation.WaitFor("◇ Workspace", cancellation.Token)
 
                                 Expect.isFalse
                                     (presentation.ScreenContains "⌕ review"
@@ -3177,10 +3191,10 @@ let tests =
                                     "conversation search does not filter the Sessions list"
 
                                 do! presentation.WaitFor("▸ New session · Idle", cancellation.Token)
-                                do! focusByKeyboard "sessions:list" "\t"
+                                do! focusByKeyboard "workspace:list" "\t"
                                 presentation.Push("\u001b[C")
                                 do! presentation.WaitFor("Child analysis · Idle", cancellation.Token)
-                                do! focusByKeyboard "sessions:list" "\t"
+                                do! focusByKeyboard "workspace:list" "\t"
                                 presentation.Push("\u001b[B")
                                 do! Task.Delay(20, cancellation.Token)
                                 presentation.Push("\r")

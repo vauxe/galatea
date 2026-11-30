@@ -27,20 +27,21 @@ let private manage action = channel action >> fst
 let private baseState () =
     ClientState.create (Path.GetTempPath()) "private"
 
-let private human handle : ChannelMember =
-    { actor_kind = ChannelActorKind.Human
-      actor_id = handle
+let private memberFixture handle : RoomMember =
+    { member_id = handle + "-member"
+      session_id = handle
+      chat_only = false
+      pending_wakes = 0
+      turn_active = None
       handle = handle
       muted = false
-      last_seen_seq = 0L
-      joined_at = 0L
       state = None
       question = None }
 
 let private agent handle state =
-    { human handle with
-        actor_kind = ChannelActorKind.Session
-        actor_id = "session-" + handle
+    { memberFixture handle with
+        session_id = "session-" + handle
+        turn_active = Some(state = SessionRunState.Running || state = SessionRunState.Waiting)
         state = Some state }
 
 let private session sid : SessionSnapshot =
@@ -71,36 +72,35 @@ let private session sid : SessionSnapshot =
         { estimated_tokens = None
           window_tokens = 4096L } }
 
-let private room members : ChannelSnapshot =
-    { channel_id = "room"
+let private room members : RoomSnapshot =
+    { room_id = "room"
       title = "Review"
-      kind = ChannelKind.Group
-      ttl_budget = 6
-      coordinator = None
+      mode = RoomMode.Mention
       archived = false
       created_at = 0L
       updated_at = 0L
       latest_seq = 0L
       members = members }
 
-let private post (channel: ChannelSnapshot) seq sid handle content : ChannelMessage =
-    { channel_id = channel.channel_id
+let private post (channel: RoomSnapshot) seq sid handle content : RoomMessage =
+    { room_id = channel.room_id
       id = "post-" + string<int64> seq
       seq = seq
       sender_kind =
         if sid = None then
-            ChannelActorKind.Human
+            RoomActorKind.User
         else
-            ChannelActorKind.Session
-      sender_id = defaultArg sid handle
+            RoomActorKind.Agent
+      member_id = sid |> Option.map (fun _ -> handle + "-member")
       session_id = sid
       handle = handle
       content = content
-      mentions = []
       created_at = seq }
 
-let private live (message: ChannelMessage) =
-    Notification.ChannelMessage(message.channel_id, message.session_id, message.handle, message)
+let private receipt message = RoomReply.Posted message
+
+let private live (message: RoomMessage) =
+    Notification.RoomMessage(message.room_id, message.session_id, message.handle, message)
 
 let private sends =
     List.choose (function
@@ -108,23 +108,31 @@ let private sends =
         | _ -> None)
 
 let private channelRequest expected effects =
-    match sends effects with
-    | [ Request.Channel(id, request) ] ->
+    match
+        sends effects
+        |> List.filter (function
+            | Request.Room _ -> true
+            | _ -> false)
+    with
+    | [ Request.Room(id, request) ] ->
         Expect.equal request expected "emits the scoped channel request"
         id
     | actual -> failtestf "Expected %A, got %A" expected actual
 
-let private listed snapshots cursor state =
-    let drawer, effects = act (ClientAction.OpenPanel PanelKind.Channels) state
-    let id = channelRequest (ChannelRequest.List(None, 16)) effects
-    note (Notification.Channel(id, ChannelReply.Listed(snapshots, cursor))) drawer
+let private listed snapshots state =
+    let drawer, effects = act (ClientAction.OpenWorkspaceRooms) state
+    let id = channelRequest RoomRequest.List effects
+    note (Notification.Room(id, RoomReply.Listed(List.map RoomSummary.ofSnapshot snapshots))) drawer
+
+let private subscribe (snapshot: RoomSnapshot) =
+    receive (Notification.Room("runtime-request", RoomReply.Subscribed(Some snapshot)))
 
 let private enter snapshot state =
-    listed [ snapshot ] None state
-    |> channel (ChannelAction.Open snapshot.channel_id)
+    let loading, effects =
+        listed [ snapshot ] state |> channel (ChannelAction.Open snapshot.room_id)
 
-let private subscribe (snapshot: ChannelSnapshot) =
-    receive (Notification.Channel("runtime-request", ChannelReply.Subscribed(Some snapshot)))
+    let opened, received = subscribe snapshot loading
+    opened, effects @ received
 
 let private composer text (state: ClientSnapshot) =
     state
@@ -143,10 +151,10 @@ let private problem id text =
 let private refusal id text = note (problem id text)
 
 let private history cid posts cursor id =
-    Notification.Channel(
+    Notification.Room(
         id,
-        ChannelReply.History
-            { channel_id = cid
+        RoomReply.History
+            { room_id = cid
               messages = posts
               next_after = cursor }
     )
@@ -169,16 +177,11 @@ let private waiting handle prompt =
         question = Some prompt }
 
 let private manageRoom snapshot state =
-    let loading, effects =
-        listed [ snapshot ] None state
-        |> channel (ChannelAction.Manage snapshot.channel_id)
-
-    let id = channelRequest (ChannelRequest.Get snapshot.channel_id) effects
-    note (Notification.Channel(id, ChannelReply.Found snapshot)) loading
+    enter snapshot state |> fst |> manage (ChannelAction.Manage snapshot.room_id)
 
 let private browserIds (state: ClientSnapshot) =
     match state.panel |> Option.map _.state with
-    | Some(PanelState.Channels browser) -> browser.ids
+    | Some(PanelState.Workspace _) -> state.roomSummaries |> List.map _.room_id
     | other -> failtestf "Expected channel list, got %A" other
 
 let private withPrivateRecovery (state: ClientSnapshot) =
@@ -216,8 +219,8 @@ let private unitTests =
         [ testCase "a focused channel suppresses attention for its Session members"
           <| fun () ->
               let member_ = agent "worker" SessionRunState.Running
-              let human_ = human "reader"
-              let snapshot = room [ human_; member_ ]
+              let otherMember = memberFixture "reader"
+              let snapshot = room [ otherMember; member_ ]
 
               let emit sid =
                   let idle = session sid
@@ -240,7 +243,7 @@ let private unitTests =
                       |> subscribe snapshot
                       |> fst
 
-                  Expect.equal viewing.active (ActiveSurface.Channel snapshot.channel_id) "the channel is on screen"
+                  Expect.equal viewing.active (ActiveSurface.Channel snapshot.room_id) "the channel is on screen"
 
                   let blurred, _ =
                       ClientTransition.update
@@ -257,17 +260,17 @@ let private unitTests =
 
                   [ attention idle viewing; attention waiting viewing; attention idle blurred ]
 
-              Expect.equal (emit member_.actor_id) [ false; false; true ] "focus controls member notifications"
-              Expect.equal (emit human_.actor_id) [ false; false; true ] "focus gating applies across surfaces"
+              Expect.equal (emit member_.session_id) [ false; false; true ] "focus controls member notifications"
+              Expect.equal (emit otherMember.session_id) [ false; false; true ] "focus gating applies across surfaces"
 
           testCase "channel browser opens on its list and replies keep the current control"
           <| fun () ->
-              let snapshot = room [ human "me" ]
-              let drawer, effects = act (ClientAction.OpenPanel PanelKind.Channels) (baseState ())
-              let id = channelRequest (ChannelRequest.List(None, 16)) effects
-              let back = PanelControlKey.scroll PanelKind.Channels PanelScroll.Content
+              let snapshot = room [ memberFixture "me" ]
+              let drawer, effects = act (ClientAction.OpenWorkspaceRooms) (baseState ())
+              let id = channelRequest (RoomRequest.List) effects
+              let back = PanelControlKey.scroll PanelKind.Workspace PanelScroll.Content
 
-              let list = PanelControlKey.list PanelKind.Channels PanelListSlot.Main
+              let list = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
 
               let focus key (state: ClientSnapshot) =
                   { state with
@@ -282,25 +285,17 @@ let private unitTests =
 
               for initial in [ drawer; focus back drawer ] do
                   let browser =
-                      note (Notification.Channel(id, ChannelReply.Listed([ snapshot ], Some "room"))) initial
+                      note (Notification.Room(id, RoomReply.Listed [ RoomSummary.ofSnapshot snapshot ])) initial
 
                   Expect.equal browser.focusOrigin initial.focusOrigin "first page preserves focus"
 
-                  let loading, effects =
-                      browser |> focus back |> channel (ChannelAction.ListMore "room")
-
-                  let more = channelRequest (ChannelRequest.List(Some "room", 16)) effects
-                  let second = { snapshot with channel_id = "second" }
-
-                  let paged =
-                      note (Notification.Channel(more, ChannelReply.Listed([ second ], None))) loading
-
-                  Expect.equal (browserIds paged) [ "room"; "second" ] "pagination appends the next page"
-                  Expect.equal paged.focusOrigin.key (Some back) "pagination does not steal focus"
+                  Expect.equal (browserIds browser) [ "room" ] "the complete index is loaded"
+                  Expect.isFalse (browser.channels.ContainsKey "room") "the index does not populate room detail"
 
           testCase "idle channel Ctrl+C clears a draft and exits on an empty composer"
           <| fun () ->
-              let room, _ = enter (room [ human "me" ]) (baseState () |> composer "private draft")
+              let room, _ =
+                  enter (room [ memberFixture "me" ]) (baseState () |> composer "private draft")
 
               let cleared, effects =
                   room |> composer "channel draft" |> act ClientAction.HandleInterrupt
@@ -316,35 +311,40 @@ let private unitTests =
               let _, effects = act ClientAction.HandleInterrupt cleared
               Expect.contains effects ClientEffect.Quit "Ctrl+C on the idle empty channel requests exit"
 
-          testCase "deletion confirmation returns to the channel list after local or remote deletion"
+          testCase "Manage closes after confirmed local or remote room deletion"
           <| fun () ->
-              let snapshot = room [ human "me" ]
+              let snapshot = room [ memberFixture "me" ]
               let managed = manageRoom snapshot (baseState ())
-              let confirming = manage (ChannelAction.ConfirmDelete snapshot.channel_id) managed
+              let confirming = manage ChannelAction.ConfirmDelete managed
+
               let deleting, effects = channel ChannelAction.Save confirming
-              let id = channelRequest (ChannelRequest.Delete snapshot.channel_id) effects
-              let removed = note (Notification.ChannelDeleted snapshot.channel_id) deleting
+
+              let id = channelRequest (RoomRequest.Delete snapshot.room_id) effects
+
+              let removed = note (Notification.RoomDeleted snapshot.room_id) deleting
 
               let completed =
-                  note (Notification.Channel(id, ChannelReply.Deleted snapshot.channel_id)) removed
+                  note (Notification.Room(id, RoomReply.Deleted snapshot.room_id)) removed
 
               let remote, effects =
                   confirming
-                  |> note (Notification.ChannelDeleted snapshot.channel_id)
+                  |> note (Notification.RoomDeleted snapshot.room_id)
                   |> channel ChannelAction.Save
 
               Expect.isEmpty effects "already deleted channels do not send another deletion"
 
               let replyOnly =
-                  note (Notification.Channel(id, ChannelReply.Deleted snapshot.channel_id)) deleting
+                  note (Notification.Room(id, RoomReply.Deleted snapshot.room_id)) deleting
 
               for result in [ completed; remote; replyOnly ] do
-                  Expect.isEmpty (browserIds result) "the channel list is open and the deleted row is gone"
+                  Expect.isNone result.panel "the editor is closed"
+                  Expect.equal result.active (ActiveSurface.Session "private") "deletion returns to the private Session"
+                  Expect.isFalse (result.channels.ContainsKey snapshot.room_id) "the room is evicted"
                   Expect.isEmpty result.coveredPanels "the dead Manage page is removed"
 
           testCase "channel copies use the channel for clipboard status and errors"
           <| fun () ->
-              let snapshot = room [ human "me"; agent "reviewer" SessionRunState.Idle ]
+              let snapshot = room [ memberFixture "me"; agent "reviewer" SessionRunState.Idle ]
               let opened, _ = enter snapshot (baseState ())
               let channelView = opened.activeChannel.Value
               let message = post snapshot 1L (Some "session-reviewer") "reviewer" "copied reply"
@@ -397,12 +397,14 @@ let private unitTests =
 
           testCase "a refused channel post preserves newer typing and recovers the original"
           <| fun () ->
-              let opened, _ = enter (room [ human "me" ]) (baseState ())
+              let opened, _ = enter (room [ memberFixture "me" ]) (baseState ())
 
               let submitted, effects =
                   opened |> composer "original" |> act ClientAction.ComposerEnter
 
-              let id = channelRequest (ChannelRequest.Post("room", None, "original")) effects
+              let id =
+                  channelRequest (RoomRequest.Post("room", "original", DeliveryIntent.Auto)) effects
+
               let refused = submitted |> composer "newer draft" |> refusal id "Post refused."
               Expect.equal (ClientState.composerEditor refused).Text "newer draft" "new typing survives"
               let recoveryId, recovered = List.exactlyOne refused.recoveredDrafts
@@ -422,56 +424,121 @@ let private unitTests =
                   Expect.equal (ClientState.composerEditor restored).Text "original" "restore the original editor"
                   Expect.isEmpty restored.recoveredDrafts "restored draft no longer needs recovery"
 
-          testCase "an unconfirmed channel post keeps its original request for retry after reconnect"
+          for explicitWake in [ false; true ] do
+              let delivery = if explicitWake then "Auto" else "NoteOnly"
+
+              testCase $"an unconfirmed {delivery} post keeps its ID, content and delivery after reconnect"
+              <| fun () ->
+                  let worker = agent "worker" SessionRunState.Idle
+
+                  let snapshot =
+                      { room [ worker ] with
+                          mode = RoomMode.Banter }
+
+                  let opened, _ = enter snapshot (baseState ())
+
+                  let intent =
+                      if explicitWake then
+                          DeliveryIntent.Auto
+                      else
+                          DeliveryIntent.NoteOnly
+
+                  let submitted, effects =
+                      opened
+                      |> composer "original @worker"
+                      |> act (
+                          if explicitWake then
+                              ClientAction.ComposerEnter
+                          else
+                              ClientAction.PostRoomNote
+                      )
+
+                  let operation = RoomRequest.Post("room", "original @worker", intent)
+
+                  let id = channelRequest operation effects
+                  let original = Request.Room(id, operation)
+
+                  let disconnected, _ =
+                      submitted
+                      |> composer "newer draft"
+                      |> ClientTransition.update 0L (ClientEvent.Disconnected "went offline")
+
+                  Expect.isTrue (ClientChannels.canContinue opened opened.activeChannel.Value) "idle room can continue"
+
+                  Expect.isFalse
+                      (ClientChannels.canContinue submitted submitted.activeChannel.Value)
+                      "a post without its receipt blocks Continue"
+
+                  Expect.isEmpty (snd (act ClientAction.ChannelContinue submitted)) "shortcut cannot bypass admission"
+                  Expect.equal disconnected.pending[id].request original "request stayed frozen"
+                  Expect.isEmpty disconnected.recoveredDrafts "unknown delivery does not restore a draft"
+                  Expect.equal (ClientState.composerEditor disconnected).Text "newer draft" "new typing survives"
+                  let alerts, _ = disconnected |> composer "" |> act ClientAction.ComposerDelete
+                  Expect.equal (alerts.panel |> Option.map _.name) (Some PanelKind.Notice) "exit opens Alerts"
+
+                  let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
+
+                  let suggestions =
+                      CommandSuggestions.omni
+                          { OmniPaletteState.create () with
+                              editor = TextEditor "retry" }
+                          reconnected
+                      |> CommandCompletion.matches
+                      |> List.map _.action
+
+                  Expect.contains suggestions (ClientAction.RetryPending id) "Omni offers a retry in the room"
+                  let _, effects = act (ClientAction.RetryPending id) reconnected
+                  Expect.equal effects [ ClientEffect.Send original ] "retry sends the same ID, delivery and text"
+
+                  let accepted =
+                      reconnected
+                      |> note (Notification.Room(id, receipt (post snapshot 1L None "me" "original @worker")))
+
+                  Expect.isFalse (accepted.pending.ContainsKey id) "receipt settles the pending post"
+                  Expect.isFalse (accepted.drafts.ContainsKey id) "receipt retires its submitted draft"
+
+                  let refused = refusal id "Post refused." reconnected
+
+                  Expect.equal
+                      (List.exactlyOne refused.recoveredDrafts |> snd).editor.Text
+                      "original @worker"
+                      "confirmed refusal recovers the draft"
+
+          testCase "room deletion recovers an unconfirmed post in Alerts"
           <| fun () ->
-              let snapshot = room [ human "me"; human "other" ]
+              let snapshot = room [ memberFixture "me" ]
               let opened, _ = enter snapshot (baseState ())
 
-              let submitted, effects =
-                  opened |> composer "original @worker" |> act ClientAction.ComposerEnter
+              let sending, effects =
+                  opened |> composer "Waiting for admission" |> act ClientAction.ComposerEnter
 
-              let operation = ChannelRequest.Post("room", Some "me", "original @worker")
-              let id = channelRequest operation effects
-              let original = Request.Channel(id, operation)
+              let id =
+                  channelRequest (RoomRequest.Post("room", "Waiting for admission", DeliveryIntent.Auto)) effects
 
               let disconnected, _ =
-                  submitted
-                  |> composer "newer draft"
-                  |> ClientTransition.update 0L (ClientEvent.Disconnected "went offline")
-
-              Expect.equal disconnected.pending[id].request original "request stayed frozen"
-              Expect.isEmpty disconnected.recoveredDrafts "unknown delivery does not restore a draft"
-              Expect.equal (ClientState.composerEditor disconnected).Text "newer draft" "new typing survives"
-              let alerts, _ = disconnected |> composer "" |> act ClientAction.ComposerDelete
-              Expect.equal (alerts.panel |> Option.map _.name) (Some PanelKind.Notice) "exit opens Alerts"
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") sending
 
               let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
+              Expect.isTrue (ClientState.admissionUnknown id reconnected) "the post was unconfirmed before deletion"
 
-              let suggestions =
-                  CommandSuggestions.omni
-                      { OmniPaletteState.create () with
-                          editor = TextEditor "retry" }
-                      reconnected
-                  |> CommandCompletion.matches
-                  |> List.map _.action
+              for pending in [ sending; reconnected ] do
+                  let removed = note (Notification.RoomDeleted "room") pending
+                  Expect.isFalse (removed.pending.ContainsKey id) "the post can no longer be retried"
 
-              Expect.contains suggestions (ClientAction.RetryPending id) "Omni offers a retry in the room"
-              let _, effects = act (ClientAction.RetryPending id) reconnected
-              Expect.equal effects [ ClientEffect.Send original ] "retry sends the same ID, handle and text"
+                  match removed.drafts.TryFind id with
+                  | Some(PromptDraft.Recovered recovered) ->
+                      Expect.equal recovered.surface (ActiveSurface.Channel "room") "the draft keeps its source room"
+                      Expect.equal recovered.editor.Text "Waiting for admission" "the submitted text is preserved"
+                      Expect.equal recovered.admission AdmissionState.Unknown "deletion leaves admission unknown"
+                  | other -> failtestf "Expected a recovered draft, got %A" other
 
-              let accepted =
-                  reconnected
-                  |> note (Notification.Channel(id, ChannelReply.Posted(post snapshot 1L None "me" "original @worker")))
+                  let alerts = apply ClientAction.ComposerDelete removed
+                  Expect.equal alerts.panel.Value.name PanelKind.Notice "exit opens Alerts to review the draft"
 
-              Expect.isFalse (accepted.pending.ContainsKey id) "receipt settles the pending post"
-              Expect.isFalse (accepted.drafts.ContainsKey id) "receipt retires its submitted draft"
-
-              let refused = refusal id "Post refused." reconnected
-
-              Expect.equal
-                  (List.exactlyOne refused.recoveredDrafts |> snd).editor.Text
-                  "original @worker"
-                  "confirmed refusal recovers the draft"
+                  Expect.equal
+                      alerts.notice
+                      (Some "Recovered drafts remain. Review them before exiting, or use /quit.")
+                      "exit reports the recovered draft"
 
           testCase "channel prompts do not inherit a private approval with the same ID"
           <| fun () ->
@@ -514,7 +581,7 @@ let private unitTests =
                   (PanelControls.questionIsApproval (Some privateApproval) opened)
                   "the dock uses the active channel prompt even when the private approval shares its ID"
 
-          testCase "dismissed Question dock opens on a new member's question and keeps the answer footer"
+          testCase "incoming room questions stay in the footer until explicitly opened"
           <| fun () ->
               let alpha = waiting "alpha" (approval "shared")
               let beta = agent "beta" SessionRunState.Running
@@ -528,27 +595,46 @@ let private unitTests =
                   (Some FooterAction.Question)
                   "a group without humans still offers Answer question"
 
-              let unchanged = note (Notification.ChannelUpdated snapshot) closed
+              let unchanged = note (Notification.RoomUpdated snapshot) closed
               Expect.isNone unchanged.panel "existing questions stay dismissed"
 
               let beta = waiting "beta" (question "shared" "New question from beta" [])
 
               let incoming =
                   note
-                      (Notification.ChannelUpdated
+                      (Notification.RoomUpdated
                           { snapshot with
                               members = [ alpha; beta ] })
                       unchanged
 
-              Expect.equal incoming.channelQuestion (Some beta.actor_id) "new member becomes the selected question"
-              Expect.equal incoming.panel.Value.state (PanelState.Question beta.question) "new question opens the dock"
+              Expect.isNone incoming.panel "the incoming question does not open the dock"
+              Expect.equal (ClientChannels.questions incoming |> List.length) 2 "both questions remain accessible"
+              let selected = apply (ClientAction.OpenRoomQuestion beta.session_id) incoming
 
-          testCaseTask "a held Cancel turn cannot cancel a different waiting member"
+              Expect.equal
+                  selected.channelQuestion
+                  (Some(beta.session_id, "shared"))
+                  "clicking a member opens its question"
+
+              Expect.equal (selected.panel |> Option.map _.name) (Some PanelKind.Question) "the dock opens explicitly"
+
+              let question =
+                  ClientChannels.currentQuestion selected
+                  |> Option.map (fun (_, _, question) -> question)
+
+              Expect.equal question beta.question "the dock displays the selected member's question"
+
+          testCaseTask "a held Open private chat cannot open a different waiting member"
           <| fun () ->
               task {
                   let alpha = waiting "alpha" (question "alpha" "Alpha question" [])
                   let bravo = waiting "bravo" (question "bravo" "Bravo question" [])
-                  let mutable state = enter (room [ alpha; bravo ]) (baseState ()) |> fst
+
+                  let mutable state =
+                      enter (room [ alpha; bravo ]) (baseState ())
+                      |> fst
+                      |> apply (ClientAction.OpenRoomQuestion alpha.session_id)
+
                   let actions = System.Collections.Concurrent.ConcurrentQueue<ClientAction>()
                   let scope = state.panel.Value.scope
 
@@ -580,22 +666,22 @@ let private unitTests =
                   let app, running = startView terminal render token
 
                   let key sid =
-                      PanelControlKey.button PanelKind.Question (PanelButton.CancelMemberTurn sid)
+                      PanelControlKey.button PanelKind.Question (PanelButton.OpenMemberSession sid)
 
                   do!
                       withAsyncCleanup
                           (fun () ->
                               task {
-                                  let! before = terminal.WaitForBounds(key alpha.actor_id, token)
+                                  let! before = terminal.WaitForBounds(key alpha.session_id, token)
                                   let press = sprintf "\u001b[<0;%d;%dM" (before.X + 1) (before.Y + 1)
                                   let release = sprintf "\u001b[<0;%d;%dm" (before.X + 1) (before.Y + 1)
                                   terminal.Push press
-                                  do! terminal.WaitForFocusedMetric(key alpha.actor_id, token)
+                                  do! terminal.WaitForFocusedMetric(key alpha.session_id, token)
 
                                   app.Post(fun () -> state <- apply (ClientAction.ChannelQuestion 1) state)
                                   do! terminal.WaitFor("@bravo", token)
-                                  let! after = terminal.WaitForBounds(key bravo.actor_id, token)
-                                  Expect.equal after before "the new Cancel turn occupies the held coordinates"
+                                  let! after = terminal.WaitForBounds(key bravo.session_id, token)
+                                  Expect.equal after before "the new Open private chat occupies the held coordinates"
 
                                   terminal.Push(release + press + release + "\u001b[24~")
                                   do! handled.Task.WaitAsync token
@@ -604,7 +690,7 @@ let private unitTests =
                                       actions
                                       [ ClientAction.PanelGesture(
                                             scope,
-                                            [ ClientAction.CancelChannelMember bravo.actor_id ]
+                                            [ ClientAction.OpenChannelSession bravo.session_id ]
                                         ) ]
                                       "only the fresh click dispatches"
                               })
@@ -620,9 +706,10 @@ let private unitTests =
                   let mutable state =
                       enter (room [ alpha; bravo ]) { baseState () with connected = true }
                       |> fst
-                      |> apply (ClientAction.AppendQuestionAnswer("shared", "Alpha draft"))
+                      |> apply (ClientAction.OpenRoomQuestion alpha.session_id)
+                      |> apply (ClientAction.AppendQuestionAnswer(alpha.session_id, "shared", "Alpha draft"))
                       |> apply (ClientAction.ChannelQuestion 1)
-                      |> apply (ClientAction.AppendQuestionAnswer("shared", "Bravo draft"))
+                      |> apply (ClientAction.AppendQuestionAnswer(bravo.session_id, "shared", "Bravo draft"))
                       |> apply (ClientAction.ChannelQuestion -1)
 
                   let requests = System.Collections.Concurrent.ConcurrentQueue<Request>()
@@ -666,15 +753,15 @@ let private unitTests =
                       withAsyncCleanup
                           (fun () ->
                               task {
-                                  let! before = terminal.WaitForBounds(key alpha.actor_id, token)
+                                  let! before = terminal.WaitForBounds(key alpha.session_id, token)
                                   let press = sprintf "\u001b[<0;%d;%dM" (before.X + 1) (before.Y + 1)
                                   let release = sprintf "\u001b[<0;%d;%dm" (before.X + 1) (before.Y + 1)
                                   terminal.Push press
-                                  do! terminal.WaitForFocusedMetric(key alpha.actor_id, token)
+                                  do! terminal.WaitForFocusedMetric(key alpha.session_id, token)
 
                                   app.Post(fun () -> dispatch (ClientAction.ChannelQuestion 1))
                                   do! terminal.WaitFor("Bravo draft", token)
-                                  let! after = terminal.WaitForBounds(key bravo.actor_id, token)
+                                  let! after = terminal.WaitForBounds(key bravo.session_id, token)
                                   Expect.equal after before "the new Submit occupies the held coordinates"
 
                                   terminal.Push(release + "\u001b[24~")
@@ -682,11 +769,11 @@ let private unitTests =
                                   Expect.isEmpty requests "the stale release sends no answer"
 
                                   terminal.Push(press + release)
-                                  do! terminal.WaitFor("Alpha draft", token)
+                                  do! terminal.WaitFor("Answer awaiting confirmation", token)
 
                                   match requests.ToArray() with
                                   | [| Request.Answer(_, sid, "shared", "Bravo draft") |] ->
-                                      Expect.equal sid bravo.actor_id "a fresh click submits Bravo's saved draft"
+                                      Expect.equal sid bravo.session_id "a fresh click submits Bravo's saved draft"
                                   | actual -> failtestf "Expected one answer, got %A" actual
                               })
                           (fun () -> stopView app running)
@@ -694,7 +781,7 @@ let private unitTests =
 
           testCase "deleted or refused channels keep their drafts and notices after deleting the fallback Session"
           <| fun () ->
-              let snapshot = room [ human "me" ]
+              let snapshot = room [ memberFixture "me" ]
               let initial = baseState () |> note (Notification.Session(session "private"))
               let opened, _ = enter snapshot initial
               let drafted = composer "retained channel draft" opened
@@ -711,10 +798,10 @@ let private unitTests =
                       ))
                       drafted
 
-              let deleted = note (Notification.ChannelDeleted "room") drafted
+              let deleted = note (Notification.RoomDeleted "room") drafted
 
               for fallback, expected in
-                  [ deleted, "The channel was deleted. Draft preserved in Alerts."
+                  [ deleted, "The room was deleted. Draft preserved in Alerts."
                     refused, "Channel subscription refused." ] do
                   Expect.equal fallback.active initial.active "eviction returns to the fallback Session"
                   Expect.stringContains fallback.notice.Value expected "eviction feedback appears on the fallback"
@@ -733,28 +820,28 @@ let private unitTests =
 
           testCase "deleted channel alerts stay independent until each channel's last draft is restored"
           <| fun () ->
-              let first = room [ human "me" ]
-              let second = { first with channel_id = "other-room" }
+              let first = room [ memberFixture "me" ]
+              let second = { first with room_id = "other-room" }
               let opened, _ = enter first (baseState ())
 
               let submitted, effects =
                   opened |> composer "refused post" |> act ClientAction.ComposerEnter
 
               let refusedId =
-                  channelRequest (ChannelRequest.Post("room", None, "refused post")) effects
+                  channelRequest (RoomRequest.Post("room", "refused post", DeliveryIntent.Auto)) effects
 
               let deleted =
                   submitted
                   |> composer "unsent post"
                   |> refusal refusedId "Post refused."
-                  |> note (Notification.ChannelDeleted first.channel_id)
+                  |> note (Notification.RoomDeleted first.room_id)
 
               let opened, _ = enter second deleted
 
               let deleted =
                   opened
                   |> composer "another post"
-                  |> note (Notification.ChannelDeleted second.channel_id)
+                  |> note (Notification.RoomDeleted second.room_id)
 
               let owner cid =
                   FeedbackOwner.Local(cid, ClientOperation.Recovery)
@@ -769,14 +856,14 @@ let private unitTests =
                   |> apply (ClientAction.Copy "private text")
                   |> apply (ClientAction.CopyRecovered firstId)
 
-              for cid in [ first.channel_id; second.channel_id ] do
+              for cid in [ first.room_id; second.room_id ] do
                   Expect.isNone copied.feedback.conditions[owner cid].target "each Alert is visible globally"
 
               let restored = copied |> apply (ClientAction.RestoreRecovered firstId)
               Expect.equal (ClientState.composerEditor restored).Text "unsent post" "restores into the fallback Session"
 
               Expect.isTrue
-                  (restored.feedback.conditions.ContainsKey(owner first.channel_id))
+                  (restored.feedback.conditions.ContainsKey(owner first.room_id))
                   "a draft still needs recovery"
 
               let restored =
@@ -784,13 +871,9 @@ let private unitTests =
 
               Expect.equal (ClientState.composerEditor restored).Text "refused post" "the last draft was restored"
 
-              Expect.isFalse
-                  (restored.feedback.conditions.ContainsKey(owner first.channel_id))
-                  "the source Alert clears"
+              Expect.isFalse (restored.feedback.conditions.ContainsKey(owner first.room_id)) "the source Alert clears"
 
-              Expect.isTrue
-                  (restored.feedback.conditions.ContainsKey(owner second.channel_id))
-                  "the other Alert remains"
+              Expect.isTrue (restored.feedback.conditions.ContainsKey(owner second.room_id)) "the other Alert remains"
 
           testCase "deleting a Session releases staged attachments from pending, queued, and retained drafts"
           <| fun () ->
@@ -853,11 +936,11 @@ let private unitTests =
                   (set [ "pending.png"; "queued.png"; "retained.png"; "current.png" ])
                   "release the evicted clipboard images"
 
-          testCase "channel post, answer and cancellation errors outrank an older Session warning"
+          testCase "channel post and answer errors outrank an older Session warning"
           <| fun () ->
               let alpha = waiting "alpha" (question "ask" "Which option?" [ "North" ])
               let beta = waiting "beta" (approval "review")
-              let snapshot = room [ human "me"; alpha; beta ]
+              let snapshot = room [ memberFixture "me"; alpha; beta ]
               let initial = baseState () |> apply (ClientAction.Notice "Older Session warning.")
               let opened, _ = enter snapshot initial
               Expect.equal opened.notice initial.notice "prior warning still exists"
@@ -876,13 +959,12 @@ let private unitTests =
                   "Channel post failed."
                   (composer "first draft" (apply ClientAction.Escape opened))
 
-              check (ClientAction.AnswerQuestion(alpha.actor_id, "ask", "North")) "Channel answer failed." opened
-              check (ClientAction.CancelChannelMember beta.actor_id) "Channel cancellation failed." opened
+              check (ClientAction.AnswerQuestion(alpha.session_id, "ask", "North")) "Channel answer failed." opened
 
           testCase "channel commands cannot mutate the private Session and returning restores its composer"
           <| fun () ->
               let initial = baseState () |> composer "private draft"
-              let snapshot = room [ human "me" ]
+              let snapshot = room [ memberFixture "me" ]
               let openRoom, _ = enter snapshot initial
 
               Expect.equal openRoom.active (ActiveSurface.Channel "room") "channel is the active surface"
@@ -900,18 +982,18 @@ let private unitTests =
                     ClientAction.InsertComposerText "!" ] do
                   let refused, effects = act action openRoom
                   Expect.isEmpty effects "private action issues no effects"
-                  Expect.equal refused.notice (Some "Available in a private Session.") "clear refusal"
+                  Expect.equal refused.notice (Some "Available in a private session.") "clear refusal"
 
               let returned =
                   openRoom
                   |> apply (ClientAction.CompactContext None)
-                  |> note (Notification.ChannelDeleted "room")
+                  |> note (Notification.RoomDeleted "room")
 
               Expect.isNone returned.notice "channel conditions stay in Alerts after returning to a private Session"
 
               Expect.stringContains
                   (ClientState.noticeDetails returned)
-                  "Available in a private Session."
+                  "Available in a private session."
                   "the condition remains recoverable"
 
               let palette = TerminalTheme.createForBackground None
@@ -948,11 +1030,11 @@ let private unitTests =
           testCase "history pages advance through sparse global sequences across a reconnect"
           <| fun () ->
               let snapshot =
-                  { room [ human "me" ] with
+                  { room [ memberFixture "me" ] with
                       latest_seq = 80L }
 
               let opened, first = enter snapshot (baseState ())
-              let firstId = channelRequest (ChannelRequest.History("room", 0L, 16)) first
+              let firstId = channelRequest (RoomRequest.History("room", Some 0L)) first
               let subscribed, effects = subscribe snapshot opened
               Expect.isEmpty effects "subscribe does not duplicate an outstanding history request"
 
@@ -970,7 +1052,7 @@ let private unitTests =
                           firstId)
                       buffered
 
-              let secondId = channelRequest (ChannelRequest.History("room", 24L, 16)) effects
+              let secondId = channelRequest (RoomRequest.History("room", Some 24L)) effects
 
               let next, effects =
                   receive
@@ -1001,7 +1083,7 @@ let private unitTests =
               Expect.isNone disconnected.subscribedChannel "disconnect resets acknowledged subscription"
               let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
               let tracking, gap = subscribe { snapshot with latest_seq = 740L } reconnected
-              let id = channelRequest (ChannelRequest.History("room", 490L, 16)) gap
+              let id = channelRequest (RoomRequest.History("room", Some 490L)) gap
 
               let current =
                   note (history "room" [ post snapshot 740L None "me" "missed while disconnected" ] None id) tracking
@@ -1013,14 +1095,14 @@ let private unitTests =
           <| fun () ->
               let alpha = agent "alpha" SessionRunState.Running
               let beta = agent "beta" SessionRunState.Running
-              let snapshot = room [ human "me"; beta; alpha ]
+              let snapshot = room [ memberFixture "me"; beta; alpha ]
               let opened, _ = enter snapshot (baseState ())
               let opened, _ = subscribe snapshot opened
 
               let next =
                   opened
-                  |> note (Notification.ChannelDelta("room", beta.actor_id, beta.handle, String.replicate 5000 "😀"))
-                  |> note (Notification.ChannelDelta("room", alpha.actor_id, alpha.handle, "a **live** response"))
+                  |> note (Notification.RoomDelta("room", beta.member_id, beta.handle, String.replicate 5000 "😀"))
+                  |> note (Notification.RoomDelta("room", alpha.member_id, alpha.handle, "a **live** response"))
 
               let entries = (next.interaction.reader next.readerKey).Entries
 
@@ -1036,109 +1118,93 @@ let private unitTests =
 
               Expect.equal (Encoding.UTF8.GetByteCount entries[1].text) 16384 "caps whole Unicode scalars at 16 KiB"
 
+              let disconnected, _ =
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") next
+
+              Expect.isEmpty disconnected.channels["room"].streams "disconnect clears provisional replies"
+
               let settled =
                   next
-                  |> note (post snapshot 18L (Some alpha.actor_id) "alpha" "**final**" |> live)
+                  |> note (post snapshot 18L (Some alpha.session_id) "alpha" "**final**" |> live)
 
               Expect.equal
                   (Map.keys settled.channels["room"].streams |> Seq.toList)
-                  [ beta.actor_id ]
+                  [ beta.member_id ]
                   "commit retires only the matching stream"
 
               let reader = settled.interaction.reader settled.readerKey
               Expect.equal reader.Entries[0].text "**final**" "sender summary stays outside the Markdown"
 
               let states =
-                  [ [ human "me"; alpha ]
-                    [ human "me"; { beta with muted = true } ]
-                    [ human "me"
+                  [ [ memberFixture "me"; alpha ]
+                    [ memberFixture "me"; { beta with muted = true } ]
+                    [ memberFixture "me"; { beta with turn_active = None } ]
+                    [ memberFixture "me"
                       { beta with
                           state = Some SessionRunState.Idle } ]
-                    [ human "me"
+                    [ memberFixture "me"
                       { beta with
-                          state = Some SessionRunState.Closed } ]
-                    [ human "me"; waiting beta.handle (approval "beta-q") ] ]
+                          state = Some SessionRunState.Closed } ] ]
+
+              let waiting =
+                  settled
+                  |> note (
+                      Notification.RoomUpdated
+                          { snapshot with
+                              members = [ memberFixture "me"; waiting beta.handle (approval "beta-q") ] }
+                  )
+
+              Expect.isTrue
+                  (waiting.channels["room"].streams.ContainsKey beta.member_id)
+                  "approval pauses a stream without discarding it"
 
               for members in states do
                   let next =
-                      settled
-                      |> note (Notification.ChannelUpdated { snapshot with members = members })
+                      settled |> note (Notification.RoomUpdated { snapshot with members = members })
 
                   Expect.isEmpty next.channels["room"].streams "stale stream removed on member settlement"
 
-              let stopped, effects = act ClientAction.Escape opened
+                  let late =
+                      next
+                      |> note (Notification.RoomDelta("room", beta.member_id, beta.handle, "late delta"))
 
-              let cancelled =
-                  sends effects
-                  |> List.choose (function
-                      | Request.Control(_, ControlRequest.Cancel sid) -> Some sid
-                      | _ -> None)
+                  Expect.isEmpty late.channels["room"].streams "late deltas cannot reopen a settled stream"
 
-              Expect.sequenceEqual cancelled [ beta.actor_id; alpha.actor_id ] "Esc cancels running members"
-              Expect.isEmpty (snd (act ClientAction.HandleInterrupt stopped)) "duplicate cancels stay single-flight"
-              let _, effects = opened |> composer "typing" |> act ClientAction.HandleInterrupt
-              Expect.isEmpty effects "interrupt requires an empty channel composer"
-
-          testCase "channel Stop shares keyboard interrupt eligibility and cancellation"
-          <| fun () ->
-              let member_ = agent "alpha" SessionRunState.Running
-              let opened, _ = enter (room [ member_ ]) { baseState () with connected = true }
-
-              let stop state =
-                  ClientComposer.controls 80 state
-                  |> List.tryPick (fun (label, action) -> if label = "Stop" then Some action else None)
-
-              Expect.equal (stop opened) (Some ClientAction.HandleInterrupt) "Stop uses the keyboard action"
-
-              match snd (act (stop opened).Value opened) |> sends with
-              | [ Request.Control(_, ControlRequest.Cancel sid) ] ->
-                  Expect.equal sid member_.actor_id "an empty draft permits cancellation"
-              | effects -> failtestf "Expected one cancellation, got %A" effects
-
-              for draft in [ "typing"; " " ] do
-                  let drafted = composer draft opened
-                  Expect.isNone (stop drafted) "any draft text hides Stop"
-
-                  Expect.isEmpty
-                      (snd (act ClientAction.HandleInterrupt drafted))
-                      "a held Stop or keyboard interrupt still checks the draft"
+              let _, effects = act ClientAction.Escape opened
+              Expect.isEmpty (sends effects) "Escape never sends room-wide cancellation"
 
           testCase "question switcher and scoped replies retain the channel across a private drill"
           <| fun () ->
               let alpha = waiting "alpha" (approval "one")
               let beta = waiting "beta" (question "two" "Which direction?" [ "North" ])
-              let snapshot = room [ human "me"; alpha; beta ]
+              let snapshot = room [ memberFixture "me"; alpha; beta ]
               let opened, _ = enter snapshot (baseState ())
               let opened, _ = subscribe snapshot opened
-              let selected = opened |> apply (ClientAction.ChannelQuestion 1)
-              Expect.equal selected.channelQuestion (Some beta.actor_id) "switches member"
+
+              let selected =
+                  opened
+                  |> apply (ClientAction.OpenRoomQuestion alpha.session_id)
+                  |> apply (ClientAction.ChannelQuestion 1)
+
+              Expect.equal selected.channelQuestion (Some(beta.session_id, "two")) "switches member"
 
               let afterAnswer, effects =
-                  act (ClientAction.AnswerQuestion(beta.actor_id, "two", "North")) selected
+                  act (ClientAction.AnswerQuestion(beta.session_id, "two", "North")) selected
 
               let id =
                   match sends effects with
                   | [ Request.Answer(id, sid, "two", "North") ] ->
-                      Expect.equal sid beta.actor_id "answers the member"
+                      Expect.equal sid beta.session_id "answers the member"
                       id
                   | actual -> failtestf "Unexpected answer effects %A" actual
 
               Expect.equal
                   afterAnswer.channelQuestion
-                  (Some alpha.actor_id)
-                  "automatically selects the next unanswered member"
+                  (Some(beta.session_id, "two"))
+                  "submission keeps the active question selected until it settles"
 
               let settled =
-                  afterAnswer |> note (Notification.Accepted(id, beta.actor_id, "two", 1L))
-
-              let _, handles = act (ClientAction.CancelChannelMember alpha.actor_id) settled
-
-              Expect.isTrue
-                  (sends handles
-                   |> List.exists (function
-                       | Request.Control(_, ControlRequest.Cancel sid) -> sid = alpha.actor_id
-                       | _ -> false))
-                  "inline cancel targets the member"
+                  afterAnswer |> note (Notification.Accepted(id, beta.session_id, "two", 1L))
 
               let withHistory =
                   (settled, [ 1L .. 18L ])
@@ -1151,12 +1217,14 @@ let private unitTests =
               let scrolled =
                   withHistory |> apply (ClientAction.SetReader(withHistory.readerKey, reader))
 
-              let privateView = scrolled |> apply (ClientAction.OpenChannelSession alpha.actor_id)
-              Expect.equal privateView.active (ActiveSurface.Session alpha.actor_id) "opens member Session"
+              let privateView =
+                  scrolled |> apply (ClientAction.OpenChannelSession alpha.session_id)
+
+              Expect.equal privateView.active (ActiveSurface.Session alpha.session_id) "opens member Session"
 
               Expect.equal
                   (ClientState.desiredSubscription privateView)
-                  (Some alpha.actor_id)
+                  (Some alpha.session_id)
                   "subscribes to private records"
 
               Expect.equal (ClientState.desiredChannelSubscription privateView) (Some "room") "keeps channel subscribed"
@@ -1170,7 +1238,7 @@ let private unitTests =
                   privateView
                   |> note (post snapshot 700L None "me" "while in private Session" |> live)
 
-              let returned = keptLive |> apply ClientAction.ReturnToChannel
+              let returned = keptLive |> apply ClientAction.ReturnToRoomOrParent
               let restored = (returned.interaction.reader returned.readerKey).Layout(60, 4)
               Expect.equal (restored.Bookmark()) (reader.Bookmark()) "restores the scrolled position"
               Expect.equal restored.Entries.Length 19 "channel continued receiving commits"
@@ -1178,118 +1246,91 @@ let private unitTests =
               Expect.isNone unrelated.channelReturn "unrelated Session clears return link"
               Expect.isNone (ClientState.desiredChannelSubscription unrelated) "retires channel subscription"
 
-          testCase "member and path completions, human sender selection and post refusal stay scoped"
+          testCase "send note is one-shot and a refused post restores the draft"
           <| fun () ->
-              let snapshot =
-                  room [ human "first"; human "second"; agent "reviewer" SessionRunState.Idle ]
-
+              let reviewer = agent "reviewer" SessionRunState.Idle
+              let snapshot = room [ reviewer ]
               let opened, _ = enter snapshot (baseState ())
-              let references = opened |> apply (ClientAction.TypeComposerText "@")
-              let id = references.panel.Value.referenceSearch.Value.id
 
-              let candidates, _ =
-                  ClientTransition.update 0L (ClientEvent.PathsFound(id, [ "review.fs"; "main.fs" ])) references
+              let intent = DeliveryIntent.Auto
 
-              Expect.equal
-                  (ClientComposer.referenceCandidates candidates)
-                  [ "all"; "first"; "second"; "reviewer"; "review.fs"; "main.fs" ]
-                  "member choices precede paths"
+              let _, effects =
+                  opened |> composer "@reviewer please check" |> act ClientAction.ComposerEnter
 
-              let completed = candidates |> apply (ClientAction.CompleteReference "reviewer")
+              channelRequest (RoomRequest.Post("room", "@reviewer please check", intent)) effects
+              |> ignore
 
-              Expect.equal
-                  (ClientState.composerEditor completed).Text
-                  "@reviewer "
-                  "one literal token with trailing space"
+              let invalid =
+                  { snapshot with
+                      members = [ { reviewer with muted = true } ] }
 
-              let draft =
-                  completed
-                  |> composer "@reviewer please check"
-                  |> apply (ClientAction.ChannelSender "second")
+              let updated = opened |> note (Notification.RoomUpdated invalid)
 
-              let sending, effects = act ClientAction.ComposerEnter draft
+              let sending, effects =
+                  updated |> composer "@reviewer please check" |> act ClientAction.ComposerEnter
 
               let id =
-                  channelRequest (ChannelRequest.Post("room", Some "second", "@reviewer please check")) effects
+                  channelRequest (RoomRequest.Post("room", "@reviewer please check", intent)) effects
 
-              Expect.equal (ClientState.composerEditor sending).Text "" "clear the submitted revision"
-              let restored = refusal id "Could not post." sending
-              Expect.equal (ClientState.composerEditor restored).Text "@reviewer please check" "restore after refusal"
-              let newer = refusal id "Could not post." (sending |> composer "a newer draft")
-              Expect.equal (ClientState.composerEditor newer).Text "a newer draft" "do not overwrite newer typing"
+              let failed = refusal id "Room member cannot be woken." sending
 
               Expect.equal
-                  (newer.recoveredDrafts |> List.map (fun (_, draft) -> draft.editor.Text))
-                  [ "@reviewer please check" ]
-                  "Alerts retain the refused draft"
+                  (ClientState.composerEditor failed).Text
+                  "@reviewer please check"
+                  "the rejected draft is restored"
 
-              let own =
-                  { snapshot with
-                      members = [ human "first" ] }
+              let sent, effects = act ClientAction.PostRoomNote failed
 
-              let sent, effects =
-                  opened
-                  |> note (Notification.ChannelUpdated own)
-                  |> composer "hello"
-                  |> act ClientAction.ComposerEnter
+              channelRequest (RoomRequest.Post("room", "@reviewer please check", DeliveryIntent.NoteOnly)) effects
+              |> ignore
 
-              let request = channelRequest (ChannelRequest.Post("room", None, "hello")) effects
+              let noteId =
+                  channelRequest (RoomRequest.Post("room", "@reviewer please check", DeliveryIntent.NoteOnly)) effects
 
-              let sent =
-                  note (Notification.Channel(request, ChannelReply.Posted(post own 11L None "first" "hello"))) sent
+              let failed = refusal noteId "Note refused." sent
+              let _, effects = act ClientAction.ComposerEnter failed
 
-              for updated, reason in
-                  [ { own with archived = true }, "This channel is archived."
-                    { own with kind = ChannelKind.Dm }, "This DM needs both members." ] do
-                  let refused, effects =
-                      sent
-                      |> note (Notification.ChannelUpdated updated)
-                      |> composer "keep"
-                      |> act ClientAction.ComposerEnter
-
-                  Expect.isEmpty (sends effects) "refuses before host admission"
-                  Expect.equal refused.notice (Some reason) "explains unavailable sender"
-                  Expect.equal (ClientState.composerEditor refused).Text "keep" "preserves draft"
+              channelRequest (RoomRequest.Post("room", "@reviewer please check", DeliveryIntent.Auto)) effects
+              |> ignore
 
               let refused, effects =
-                  sent |> composer (String.replicate 8193 "é") |> act ClientAction.ComposerEnter
+                  opened
+                  |> composer (String.replicate 5000 "😀")
+                  |> act ClientAction.ComposerEnter
 
               Expect.isEmpty (sends effects) "UTF-8 byte limit is checked"
               Expect.stringContains refused.notice.Value "16 KiB" "byte limit appears in feedback"
 
           testCase "manage replies seed the current server fields and let the title change back"
           <| fun () ->
-              let snapshot = room [ human "me" ]
-
-              let loading, effects =
-                  listed [ snapshot ] None (baseState ()) |> channel (ChannelAction.Manage "room")
-
-              let id = channelRequest (ChannelRequest.Get "room") effects
+              let snapshot = room [ memberFixture "me" ]
 
               let found =
                   { snapshot with
                       title = "A"
-                      ttl_budget = 10
                       archived = true }
+
+              let opened, _ = enter found (baseState ())
+              let detail, effects = channel (ChannelAction.Manage "room") opened
+              Expect.isEmpty (sends effects) "the editor opens from the active room"
 
               let checkForm current (state: ClientSnapshot) =
                   let panel = state.panel.Value
 
                   Expect.equal
                       panel.state
-                      (PanelState.ChannelDetail(ChannelDetail.Manage current))
+                      (PanelState.ChannelDetail(ChannelDetail.Edit(RoomEditor.Empty(RoomEditorMode.Manage current))))
                       "server snapshot is baseline"
 
                   Expect.isNone panel.request "request completed"
 
                   Expect.equal
-                      (DetailForms.channelValues None panel)
-                      (Ok(current.title, current.ttl_budget, current.archived))
+                      (DetailForms.channelValues panel)
+                      (Ok(current.title, current.mode, current.archived))
                       "server values seed every field"
 
                   Expect.isEmpty (snd (channel ChannelAction.Save state)) "unchanged form does not send an update"
 
-              let detail = note (Notification.Channel(id, ChannelReply.Found found)) loading
               checkForm found detail
 
               let editing, effects =
@@ -1298,14 +1339,24 @@ let private unitTests =
                   |> channel ChannelAction.Save
 
               let id =
-                  channelRequest (ChannelRequest.Update("room", Some "B", None, None, None)) effects
+                  channelRequest
+                      (RoomRequest.Edit(
+                          "room",
+                          { title = Some "B"
+                            mode = None
+                            archived = None
+                            additions = []
+                            members = [] }
+                      ))
+                      effects
 
-              let updated =
-                  { found with
-                      title = "B"
-                      ttl_budget = 11 }
+              let updated = { found with title = "B" }
 
-              let saved = note (Notification.Channel(id, ChannelReply.Updated updated)) editing
+              let saved =
+                  editing
+                  |> note (Notification.RoomUpdated updated)
+                  |> note (Notification.Room(id, RoomReply.Saved updated))
+
               checkForm updated saved
 
               let _, effects =
@@ -1313,122 +1364,320 @@ let private unitTests =
                   |> field (DetailFieldId.Channel ChannelField.Title) "A"
                   |> channel ChannelAction.Save
 
-              channelRequest (ChannelRequest.Update("room", Some "A", None, None, None)) effects
+              channelRequest
+                  (RoomRequest.Edit(
+                      "room",
+                      { title = Some "A"
+                        mode = None
+                        archived = None
+                        additions = []
+                        members = [] }
+                  ))
+                  effects
               |> ignore
 
           testCase "a create reply adds the channel to the list after Escape"
           <| fun () ->
-              let snapshot = room [ human "me" ]
+              let snapshot = room [ memberFixture "me" ]
 
               let saving, effects =
-                  listed [ snapshot ] None (baseState ())
-                  |> manage (ChannelAction.Create ChannelKind.Group)
+                  listed [ snapshot ] (baseState ())
+                  |> manage (ChannelAction.CreateTemplate RoomTemplate.Blank)
                   |> field (DetailFieldId.Channel ChannelField.Title) "In flight"
-                  |> manage ChannelAction.Add
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Handle) "me"
-                  |> manage ChannelAction.Save
                   |> channel ChannelAction.Save
 
               let id =
-                  channelRequest
-                      (ChannelRequest.Create(ChannelKind.Group, "In flight", 6, [ ChannelMemberSpec.Human "me" ], None))
-                      effects
+                  channelRequest (RoomRequest.Create("In flight", RoomMode.Mention, [])) effects
 
               let browser = apply ClientAction.Escape saving
               Expect.equal (browserIds browser) [ "room" ] "Escape returns to the existing browser"
 
               let created =
                   { snapshot with
-                      channel_id = "created"
+                      room_id = "created"
                       title = "In flight" }
 
-              let updated = note (Notification.Channel(id, ChannelReply.Created created)) browser
-              Expect.equal (browserIds updated) [ "created"; "room" ] "the late create reply updates the browser"
+              let updated = note (Notification.Room(id, RoomReply.Saved created)) browser
+              Expect.equal (browserIds updated) [ "created"; "room" ] "the saved room joins the workspace"
+              Expect.isTrue (updated.channels.ContainsKey "created") "the room is cached after closing the form"
               Expect.equal updated.panel.Value.scope browser.panel.Value.scope "reply keeps the browser open"
 
-          testCase "management rejects stale trigger, add and save actions"
+          testCase "an edit refusal preserves the complete form"
           <| fun () ->
               let reviewer = agent "reviewer" SessionRunState.Idle
-              let snapshot = room [ human "me"; reviewer ]
-              let detail = manageRoom snapshot (baseState ())
-              let trigger = ChannelAction.TriggerMember(reviewer.actor_id, reviewer.handle)
+              let snapshot = room [ reviewer ]
 
-              for invalid in
-                  [ { snapshot with archived = true }
-                    { snapshot with
-                        kind = ChannelKind.Dm
-                        members = [ reviewer ] }
-                    { snapshot with
-                        members =
-                            [ human "me"
-                              { reviewer with
-                                  state = Some SessionRunState.Closed } ] } ] do
-                  let current = note (Notification.ChannelUpdated invalid) detail
-                  Expect.isEmpty (snd (channel trigger current)) "the trigger is checked against the live snapshot"
-
-              let adding =
-                  detail
-                  |> manage ChannelAction.Add
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Handle) "extra"
-
-              for full in
-                  [ { snapshot with kind = ChannelKind.Dm }
-                    { snapshot with
-                        members = List.init ChannelLimits.maximumMembers (string<int> >> human) } ] do
-                  let fullUpdate = note (Notification.ChannelUpdated full)
-                  let blocked, effects = detail |> fullUpdate |> channel ChannelAction.Add
-                  Expect.equal blocked.panel.Value.state detail.panel.Value.state "cannot open Add at capacity"
-                  Expect.isEmpty effects "a full channel issues no add effect"
-
-                  let blocked, effects = adding |> fullUpdate |> channel ChannelAction.Save
-
-                  Expect.equal
-                      blocked.panel.Value.notice
-                      (Some "This channel is full.")
-                      "capacity is checked again on Save"
-
-                  Expect.isEmpty effects "stale add form cannot submit"
-
-              let deleted = note (Notification.ChannelDeleted "room")
-
-              for page in
-                  [ detail |> field (DetailFieldId.Channel ChannelField.Title) "New title"
-                    adding ] do
-                  let blocked, effects = page |> deleted |> channel ChannelAction.Save
-
-                  Expect.equal
-                      blocked.panel.Value.notice
-                      (Some "This channel was deleted.")
-                      "removed channel is explained"
-
-                  Expect.isEmpty effects "deleted channel cannot be updated"
-
-          testCase "reconnect refreshes profiles in an open add-member form"
-          <| fun () ->
-              let adding =
-                  baseState ()
-                  |> manageRoom (room [ human "me" ])
-                  |> manage ChannelAction.Add
-                  |> manage (ChannelAction.MemberSource ChannelMemberSource.Profile)
-
-              let offline, _ =
-                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") adding
-
-              let loading, effects = ClientTransition.update 0L ClientEvent.Reconnected offline
+              let editing, effects =
+                  manageRoom snapshot (baseState ())
+                  |> field (DetailFieldId.Channel ChannelField.Title) "New title"
+                  |> manage (ChannelAction.ToggleMuted reviewer.member_id)
+                  |> channel ChannelAction.Save
 
               let id =
-                  sends effects
-                  |> List.pick (function
-                      | Request.Profile(id, ProfileRequest.List) -> Some id
-                      | _ -> None)
+                  match sends effects with
+                  | [ Request.Room(id, RoomRequest.Edit("room", changes)) ] ->
+                      Expect.equal changes.title (Some "New title") "only changed title sent"
 
-              let ready =
-                  note (Notification.Profile(id, ProfileReply.Listed [ "new profile" ])) loading
+                      Expect.equal
+                          changes.members
+                          [ RoomMemberEdit.SetMuted(reviewer.member_id, true) ]
+                          "staged mute sent"
+
+                      id
+                  | requests -> failtestf "Expected one edit, got %A" requests
+
+              let refused = refusal id "Finish the active exchange." editing
+              let _, effects = channel ChannelAction.Save refused
+
+              channelRequest
+                  (RoomRequest.Edit(
+                      "room",
+                      { title = Some "New title"
+                        mode = None
+                        archived = None
+                        additions = []
+                        members = [ RoomMemberEdit.SetMuted(reviewer.member_id, true) ] }
+                  ))
+                  effects
+              |> ignore
+
+          testCase "a starter seeds one editable draft with a title, mode and members"
+          <| fun () ->
+              let editing =
+                  listed [] (baseState ())
+                  |> manage (ChannelAction.CreateTemplate RoomTemplate.Roundtable)
+                  |> field (DetailFieldId.Channel ChannelField.Title) "My workspace"
+                  |> field (DetailFieldId.ChannelMember(0, ChannelMemberField.RolePrompt)) "Review new changes."
+                  |> field (DetailFieldId.ChannelMember(0, ChannelMemberField.Workdir)) "/tmp/room-draft"
+                  |> manage ChannelAction.Add
+                  |> field (DetailFieldId.ChannelMember(2, ChannelMemberField.Handle)) "planner"
+                  |> field (DetailFieldId.ChannelMember(2, ChannelMemberField.RolePrompt)) "Plan the next step."
+
+              let picking, effects = channel (ChannelAction.PickExisting None) editing
+              let id = sends effects |> List.exactlyOne |> Request.id
+
+              let candidate =
+                  { snapshot = session "existing"
+                    priority = 0L
+                    activity = ""
+                    last_activity = 0L }
+
+              let _, effects =
+                  picking
+                  |> note (
+                      Notification.Sessions(
+                          id,
+                          { entries = [ candidate ]
+                            cursor = None }
+                      )
+                  )
+                  |> manage (ChannelAction.ToggleExisting "existing")
+                  |> channel ChannelAction.Save
+
+              match sends effects with
+              | [ Request.Room(_,
+                               RoomRequest.Create("My workspace",
+                                                  RoomMode.Mention,
+                                                  [ RoomMemberSpec.InlineAgent architect
+                                                    RoomMemberSpec.InlineAgent reviewer
+                                                    RoomMemberSpec.InlineAgent planner
+                                                    RoomMemberSpec.ExistingSession("existing", None) ])) ] ->
+                  Expect.equal architect.role_prompt (Some "Review new changes.") "editing preserves the role"
+                  Expect.equal architect.workdir (Some "/tmp/room-draft") "editing preserves the directory"
+                  Expect.equal reviewer.handle "reviewer" "untouched template defaults are retained"
+                  Expect.equal planner.handle "planner" "new members share the draft"
+              | actual -> failtestf "Expected one create from the edited draft, got %A" actual
+
+          testCase "a late room subscription cannot restore a deleted room"
+          <| fun () ->
+              let snapshot = room [ memberFixture "me" ]
+
+              let loading =
+                  listed [ snapshot ] (baseState ())
+                  |> manage (ChannelAction.Open snapshot.room_id)
+
+              let removed = note (Notification.RoomDeleted snapshot.room_id) loading
+              let late, _ = subscribe snapshot removed
+              Expect.isFalse (late.channels.ContainsKey snapshot.room_id) "the room stays deleted"
+              Expect.isEmpty (browserIds late) "the summary stays deleted"
+
+          testCase "room deletion and reconnect refusal retire only the room's answers and drafts"
+          <| fun () ->
+              let worker = waiting "shared" (question "q" "Which direction?" [ "North" ])
+              let snapshot = room [ worker ]
+              let opened, _ = enter snapshot (baseState ())
+
+              let selected =
+                  opened
+                  |> apply (ClientAction.OpenRoomQuestion worker.session_id)
+                  |> apply (ClientAction.SelectRoomAnswer(worker.session_id, "q", "North"))
+
+              let submitted, effects =
+                  act (ClientAction.AnswerQuestion(worker.session_id, "q", "north draft")) selected
+
+              let answer =
+                  match sends effects with
+                  | [ Request.Answer(id, sid, "q", "north draft") ] when sid = worker.session_id -> id
+                  | requests -> failtestf "Expected a Session answer, got %A" requests
+
+              let other = EditorKey.RoomAnswer("other", worker.session_id, "q")
+              let privateKey = EditorKey.Panel(worker.session_id, PanelField.QuestionAnswer "q")
+
+              let state =
+                  submitted
+                  |> ClientEditors.setText other "other room"
+                  |> ClientEditors.setText privateKey "private"
+
+              let verify state =
+                  Expect.isFalse (state.pending.ContainsKey answer) "the room's answer submission is retired"
+                  Expect.isEmpty state.roomAnswerOptions "the room's option is cleared"
+
+                  Expect.isFalse
+                      (state.interaction.editors.ContainsKey(EditorKey.RoomAnswer("room", worker.session_id, "q")))
+                      "the room's answer text is cleared"
+
+                  Expect.equal (ClientEditors.text other "" state) "other room" "another room keeps its draft"
+                  Expect.equal (ClientEditors.text privateKey "" state) "private" "the private draft survives"
+                  Expect.isNone state.channelQuestion "the Dock selection is cleared"
+
+              verify (note (Notification.RoomDeleted "room") state)
+
+              let disconnected, _ =
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") state
+
+              let ready, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
+
+              let denied, _ =
+                  ClientTransition.update
+                      0L
+                      (ClientEvent.ChannelSubscriptionFailed(
+                          "room",
+                          { id = Some "sub"
+                            session = None
+                            code = ProblemCode.Refused
+                            text = "Gone" }
+                      ))
+                      ready
+
+              verify denied
+
+          testCase "a reconnect snapshot clears settled room answer refusals"
+          <| fun () ->
+              let worker = waiting "worker" (approval "review")
+              let snapshot = room [ worker ]
+              let opened, _ = enter snapshot (baseState ())
+              let dock = apply (ClientAction.OpenRoomQuestion worker.session_id) opened
+
+              let sending, effects =
+                  act (ClientAction.AnswerQuestion(worker.session_id, "review", "Deny")) dock
+
+              let id = sends effects |> List.exactlyOne |> Request.id
+              let refused = refusal id "Answer refused." sending
+              let owner = ClientRequests.requestOwner sending.pending[id]
+              Expect.isTrue (refused.feedback.conditions.ContainsKey owner) "the refusal is stored for the question"
+
+              let disconnected, _ =
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") refused
+
+              let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
+
+              let settled, _ =
+                  subscribe
+                      { snapshot with
+                          members = [ { worker with question = None } ] }
+                      reconnected
+
+              Expect.isNone settled.panel "the settled approval Dock closes"
+              Expect.isFalse (settled.feedback.conditions.ContainsKey owner) "the obsolete refusal is retired"
+
+          testCase "a retried automatic post lets the host use the current room mode"
+          <| fun () ->
+              let original =
+                  { room [ agent "worker" SessionRunState.Idle ] with
+                      mode = RoomMode.Banter }
+
+              let opened, _ = enter original (baseState ())
+
+              let sending, effects =
+                  opened |> composer "Restored post" |> act ClientAction.ComposerEnter
+
+              let id =
+                  channelRequest (RoomRequest.Post("room", "Restored post", DeliveryIntent.Auto)) effects
+
+              let refused = refusal id "Room busy." sending
+
+              let current =
+                  note
+                      (Notification.RoomUpdated
+                          { original with
+                              mode = RoomMode.Mention })
+                      refused
+
+              let _, retry = act ClientAction.ComposerEnter current
+
+              channelRequest (RoomRequest.Post("room", "Restored post", DeliveryIntent.Auto)) retry
+              |> ignore
+
+          testCase "a profile with a removed provider prefills the role prompt and the Room Editor saves"
+          <| fun () ->
+              let editing = manageRoom (room []) (baseState ()) |> manage ChannelAction.Add
+
+              let waiting, effects = channel (ChannelAction.LoadProfiles 0) editing
+              let id = sends effects |> List.exactlyOne |> Request.id
+
+              let listed =
+                  note (Notification.Profile(id, ProfileReply.Listed [ "Reviewer" ])) waiting
+
+              let loading, effects = channel (ChannelAction.PrefillProfile(0, "Reviewer")) listed
+              let id = sends effects |> List.exactlyOne |> Request.id
+
+              let profile =
+                  { name = "Reviewer"
+                    display_name = None
+                    provider = Some "removed-provider"
+                    model = Some "echo"
+                    reasoning_effort = Some "high"
+                    permission_mode = None
+                    tools = None
+                    raw_prompt = None
+                    system_prompt = "Review carefully." }
+
+              let ready = note (Notification.Profile(id, ProfileReply.Found profile)) loading
 
               Expect.equal
-                  ready.panel.Value.state
-                  (PanelState.ChannelDetail(ChannelDetail.Add(Some "room", ChannelAddSource.Profile [ "new profile" ])))
-                  "the profile reply reaches the reopened form"
+                  (DetailForms.read ready.panel.Value (DetailFieldId.ChannelMember(0, ChannelMemberField.RolePrompt)))
+                  profile.system_prompt
+                  "prompt is copied"
+
+              Expect.equal ready.panel.Value.scope editing.panel.Value.scope "there is one sheet"
+
+              let ready =
+                  ready
+                  |> field (DetailFieldId.ChannelMember(0, ChannelMemberField.Handle)) "reviewer"
+
+              let saving, effects = channel ChannelAction.Save ready
+
+              let id =
+                  match sends effects with
+                  | [ Request.Room(id, RoomRequest.Edit("room", { additions = [ RoomMemberSpec.InlineAgent spec ] })) ] ->
+                      Expect.equal spec.role_prompt (Some profile.system_prompt) "the save carries the visible prompt"
+                      Expect.isNone spec.profile "the member is independent of the source profile"
+                      Expect.isNone spec.provider "the member inherits its provider"
+                      Expect.isNone spec.model "the member inherits its model"
+                      Expect.isNone spec.reasoning_effort "the member inherits its reasoning effort"
+                      id
+                  | requests -> failtestf "Expected a room edit, got %A" requests
+
+              let snapshot = room [ memberFixture "reviewer" ]
+
+              let saved =
+                  saving
+                  |> note (Notification.RoomUpdated snapshot)
+                  |> note (Notification.Room(id, RoomReply.Saved snapshot))
+
+              Expect.isNone saved.panel.Value.request "the save completes"
+              Expect.isNone saved.panel.Value.notice "the editor has no save error"
+              Expect.equal saved.channels["room"].snapshot.members snapshot.members "the editor accepts the new member"
 
           testCase "the palette can jump to the fallback Session while keeping its recovery actions private"
           <| fun () ->
@@ -1437,7 +1686,7 @@ let private unitTests =
                   |> note (Notification.Session(session "private"))
                   |> withPrivateRecovery
 
-              let opened, _ = enter (room [ human "me" ]) initial
+              let opened, _ = enter (room [ memberFixture "me" ]) initial
 
               let choices (query: string) state =
                   CommandSuggestions.omni
@@ -1467,372 +1716,43 @@ let private unitTests =
                       ""
                       "hidden editor stays empty"
 
-          testCase "group drafts select a Session or Profile coordinator and restore the peer default when removed"
+          testCase "Banter template creates two chat-only agents and Continue stays in the room"
           <| fun () ->
-              let sid = "session-reviewer"
+              let snapshot =
+                  { room [ agent "alice" SessionRunState.Idle; agent "bob" SessionRunState.Idle ] with
+                      mode = RoomMode.Banter }
 
-              let reviewer =
-                  { session sid with
-                      profile = Some "reviewer" }
+              let editing =
+                  listed [] (baseState ())
+                  |> manage (ChannelAction.CreateTemplate RoomTemplate.Roleplay)
 
-              let workdir = Path.GetTempPath()
-              let title = DetailFieldId.Channel ChannelField.Title
-              let ttl = DetailFieldId.Channel ChannelField.Ttl
-              let handle = DetailFieldId.ChannelMember ChannelMemberField.Handle
-              let sessionField = DetailFieldId.ChannelMember ChannelMemberField.Session
-              let profileField = DetailFieldId.ChannelMember ChannelMemberField.Profile
-              let workdirField = DetailFieldId.ChannelMember ChannelMemberField.Workdir
-              let existing = ChannelMemberSpec.Session(sid, None)
-
-              let profile =
-                  ChannelMemberSpec.Profile("analyst", workdir, Some "lead", None, None, None)
-
-              let draft =
-                  baseState ()
-                  |> note (Notification.Session reviewer)
-                  |> listed [] None
-                  |> manage (ChannelAction.Create ChannelKind.Group)
-                  |> field title "Board"
-                  |> manage ChannelAction.Add
-                  |> field handle "user"
-                  |> manage ChannelAction.Save
-                  |> manage ChannelAction.Add
-                  |> manage (ChannelAction.MemberSource ChannelMemberSource.Session)
-                  |> field sessionField sid
-                  |> manage ChannelAction.Save
-                  |> manage (ChannelAction.ToggleDraftCoordinator(1, existing))
-
-              let user = ChannelMemberSpec.Human "user"
-
-              let expected budget members coordinator =
-                  ChannelRequest.Create(ChannelKind.Group, "Board", budget, members, coordinator)
-
-              channel ChannelAction.Save draft
-              |> snd
-              |> channelRequest (expected 24 [ user; existing ] (Some "reviewer"))
-              |> ignore
-
-              let adding, effects =
-                  draft
-                  |> manage ChannelAction.Add
-                  |> channel (ChannelAction.MemberSource ChannelMemberSource.Profile)
-
-              let profiles = sends effects |> List.exactlyOne |> Request.id
-
-              let draft =
-                  adding
-                  |> note (Notification.Profile(profiles, ProfileReply.Listed [ "analyst" ]))
-                  |> field profileField "analyst"
-                  |> field workdirField workdir
-                  |> field handle "lead"
-                  |> manage ChannelAction.Save
-                  |> manage (ChannelAction.ToggleDraftCoordinator(2, profile))
-
-              channel ChannelAction.Save draft
-              |> snd
-              |> channelRequest (expected 24 [ user; existing; profile ] (Some "lead"))
-              |> ignore
-
-              let removed = draft |> manage (ChannelAction.RemoveDraftMember(0, user))
-
-              channel ChannelAction.Save removed
-              |> snd
-              |> channelRequest (expected 24 [ existing; profile ] (Some "lead"))
-              |> ignore
-
-              let cleared = removed |> manage (ChannelAction.RemoveDraftMember(1, profile))
-
-              channel ChannelAction.Save cleared
-              |> snd
-              |> channelRequest (expected 6 [ existing ] None)
-              |> ignore
-
-              for accepted in [ 1; 128 ] do
-                  cleared
-                  |> field ttl (string<int> accepted)
-                  |> channel ChannelAction.Save
-                  |> snd
-                  |> channelRequest (expected accepted [ existing ] None)
-                  |> ignore
-
-              for refused in [ "0"; "129"; "bad" ] do
-                  let state, effects = cleared |> field ttl refused |> channel ChannelAction.Save
-                  Expect.isEmpty (sends effects) "bad TTL never sends a create request"
-                  Expect.isSome (state.panel |> Option.bind _.notice) "the field refusal is visible"
-
-          testCase "manage sets and clears coordinator while preserving unsaved fields"
-          <| fun () ->
-              let reviewer = agent "reviewer" SessionRunState.Idle
-              let snapshot = room [ human "me"; reviewer ]
-              let title = DetailFieldId.Channel ChannelField.Title
-              let form = manageRoom snapshot (baseState ()) |> field title "Unsaved title"
-              let action = ChannelAction.ToggleCoordinator(reviewer.actor_id, reviewer.handle)
-              let changed, effects = channel action form
+              let creating, effects = channel ChannelAction.Save editing
 
               let id =
-                  channelRequest (ChannelRequest.Update("room", None, None, None, Some(Some "reviewer"))) effects
+                  match sends effects with
+                  | [ Request.Room(id, RoomRequest.Create("Roleplay Lounge", RoomMode.Banter, members)) ] ->
+                      for member_ in members do
+                          match member_ with
+                          | RoomMemberSpec.InlineAgent spec ->
+                              Expect.isTrue spec.chat_only "roleplay members are chat-only"
+                              Expect.isNone spec.workdir "chat-only members need no workdir"
+                              Expect.isSome spec.role_prompt "each member has a persona"
+                          | _ -> failtest "Expected an inline character"
 
-              let coordinated =
-                  { snapshot with
-                      coordinator = Some "reviewer" }
+                      Expect.equal members.Length 2 "two template characters"
+                      id
+                  | actual -> failtestf "Unexpected create request %A" actual
 
-              let form = note (Notification.Channel(id, ChannelReply.Updated coordinated)) changed
+              let opened = note (Notification.Room(id, RoomReply.Saved snapshot)) creating
+              Expect.equal opened.active (ActiveSurface.Channel "room") "successful creation enters the room"
+              Expect.isNone opened.panel "the workspace and editor close"
+              let _, effects = opened |> act ClientAction.ChannelContinue
+              channelRequest (RoomRequest.Continue "room") effects |> ignore
 
-              Expect.stringContains
-                  (ChannelPanels.memberText coordinated reviewer)
-                  "[coord]"
-                  "coordinator is marked in the member strip"
+              let _, effects = opened |> composer "a line" |> act ClientAction.ComposerEnter
 
-              for blocked in
-                  [ ChannelAction.ToggleMuted(reviewer.actor_id, reviewer.handle)
-                    ChannelAction.RemoveMember(reviewer.actor_id, reviewer.handle) ] do
-                  Expect.isEmpty
-                      (channel blocked form |> snd |> sends)
-                      "an active coordinator cannot be muted or removed"
-
-              let changed, effects = channel action form
-
-              let id =
-                  channelRequest (ChannelRequest.Update("room", None, None, None, Some None)) effects
-
-              let form = note (Notification.Channel(id, ChannelReply.Updated snapshot)) changed
-
-              form
-              |> channel ChannelAction.Save
-              |> snd
-              |> channelRequest (ChannelRequest.Update("room", Some "Unsaved title", None, None, None))
-              |> ignore
-
-          testCase "channel drawer pages, creates groups and DMs, and manages a live snapshot"
-          <| fun () ->
-              let snapshot = room [ human "me"; agent "reviewer" SessionRunState.Idle ]
-              let browser = listed [ snapshot ] (Some "room") (baseState ())
-              let browser, effects = channel (ChannelAction.ListMore "room") browser
-              let id = channelRequest (ChannelRequest.List(Some "room", 16)) effects
-
-              let second =
-                  { snapshot with
-                      channel_id = "second"
-                      title = "Second" }
-
-              let browser =
-                  note (Notification.Channel(id, ChannelReply.Listed([ second ], None))) browser
-
-              let creating =
-                  browser
-                  |> manage (ChannelAction.Create ChannelKind.Group)
-                  |> field (DetailFieldId.Channel ChannelField.Title) "New group"
-                  |> field (DetailFieldId.Channel ChannelField.Ttl) "8"
-
-              let creating =
-                  creating
-                  |> manage ChannelAction.Add
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Handle) "me"
-                  |> manage ChannelAction.Save
-
-              let saving, effects = channel ChannelAction.Save creating
-
-              let id =
-                  channelRequest
-                      (ChannelRequest.Create(ChannelKind.Group, "New group", 8, [ ChannelMemberSpec.Human "me" ], None))
-                      effects
-
-              let created =
-                  { snapshot with
-                      channel_id = "new"
-                      title = "New group"
-                      ttl_budget = 8 }
-
-              let browser = note (Notification.Channel(id, ChannelReply.Created created)) saving
-
-              let creating =
-                  browser
-                  |> manage (ChannelAction.Create ChannelKind.Dm)
-                  |> field (DetailFieldId.Channel ChannelField.Title) "DM"
-
-              let creating, effects = channel ChannelAction.Save creating
-              Expect.isEmpty (sends effects) "DM requires exactly two members"
-
-              let creating =
-                  creating
-                  |> manage (ChannelAction.RemoveDraftMember(99, ChannelMemberSpec.Human "me"))
-
-              let adding =
-                  creating
-                  |> manage ChannelAction.Add
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Handle) "me"
-                  |> manage ChannelAction.Save
-                  |> manage ChannelAction.Add
-
-              let profile, effects =
-                  channel (ChannelAction.MemberSource ChannelMemberSource.Profile) adding
-
-              let profileID = sends effects |> List.exactlyOne |> Request.id
-
-              let profile =
-                  profile
-                  |> note (Notification.Profile(profileID, ProfileReply.Listed [ "reviewer" ]))
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Profile) "reviewer"
-
-              let picker, effects = channel ChannelAction.ChooseDirectory profile
-
-              let target =
-                  match picker.panel.Value.state with
-                  | PanelState.PathPicker value -> value
-                  | other -> failtestf "Expected directory picker, got %A" other
-
-              Expect.equal
-                  target.target.field
-                  (PanelField.Detail(DetailFieldId.ChannelMember ChannelMemberField.Workdir))
-                  "member directory belongs to the add form"
-
-              Expect.isTrue
-                  (effects
-                   |> List.exists (function
-                       | ClientEffect.ReadPathPicker _ -> true
-                       | _ -> false))
-                  "loads directory candidates"
-
-              let directory = Path.GetTempPath()
-
-              let creating =
-                  picker
-                  |> apply ClientAction.ClosePanel
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Workdir) directory
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Model) "override"
-                  |> manage ChannelAction.Save
-
-              let saving, effects = channel ChannelAction.Save creating
-
-              let id =
-                  channelRequest
-                      (ChannelRequest.Create(
-                          ChannelKind.Dm,
-                          "DM",
-                          6,
-                          [ ChannelMemberSpec.Human "me"
-                            ChannelMemberSpec.Profile("reviewer", directory, None, None, Some "override", None) ],
-                          None
-                      ))
-                      effects
-
-              let browser =
-                  note
-                      (Notification.Channel(
-                          id,
-                          ChannelReply.Created
-                              { snapshot with
-                                  channel_id = "dm"
-                                  kind = ChannelKind.Dm
-                                  title = "DM" }
-                      ))
-                      saving
-
-              let loading, effects = channel (ChannelAction.Manage "room") browser
-              let id = channelRequest (ChannelRequest.Get "room") effects
-              let detail = note (Notification.Channel(id, ChannelReply.Found snapshot)) loading
-
-              let _, effects =
-                  detail
-                  |> note (Notification.Session(session "existing"))
-                  |> manage ChannelAction.Add
-                  |> manage (ChannelAction.MemberSource ChannelMemberSource.Session)
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Session) "existing"
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Handle) "guest"
-                  |> channel ChannelAction.Save
-
-              channelRequest
-                  (ChannelRequest.AddMember("room", ChannelMemberSpec.Session("existing", Some "guest")))
-                  effects
-              |> ignore
-
-              let editing, effects =
-                  detail
-                  |> field (DetailFieldId.Channel ChannelField.Title) "Review renamed"
-                  |> field (DetailFieldId.Channel ChannelField.Ttl) "12"
-                  |> field (DetailFieldId.Channel ChannelField.Archived) "true"
-                  |> channel ChannelAction.Save
-
-              let id =
-                  channelRequest
-                      (ChannelRequest.Update("room", Some "Review renamed", Some 12, Some true, None))
-                      effects
-
-              let changed =
-                  { snapshot with
-                      title = "Review renamed"
-                      ttl_budget = 12
-                      archived = true }
-
-              let editing = note (Notification.Channel(id, ChannelReply.Updated changed)) editing
-              Expect.equal editing.channels["room"].snapshot changed "live cache updated"
-              let openSnapshot = { changed with archived = false }
-              let detail = editing |> note (Notification.ChannelUpdated openSnapshot)
-
-              let triggered, effects =
-                  channel (ChannelAction.TriggerMember("session-reviewer", "reviewer")) detail
-
-              let id = channelRequest (ChannelRequest.Trigger("room", "reviewer")) effects
-
-              let detail =
-                  triggered
-                  |> note (Notification.Channel(id, ChannelReply.Triggered("room", "reviewer")))
-
-              let muting, effects =
-                  channel (ChannelAction.ToggleMuted("session-reviewer", "reviewer")) detail
-
-              let id = channelRequest (ChannelRequest.SetMuted("room", "reviewer", true)) effects
-
-              let muted =
-                  { openSnapshot with
-                      members =
-                          [ human "me"
-                            { agent "reviewer" SessionRunState.Idle with
-                                muted = true } ] }
-
-              let detail = note (Notification.Channel(id, ChannelReply.Muted muted)) muting
-
-              let removing, effects =
-                  channel (ChannelAction.RemoveMember("session-reviewer", "reviewer")) detail
-
-              let id = channelRequest (ChannelRequest.RemoveMember("room", "reviewer")) effects
-              let removed = { muted with members = [ human "me" ] }
-
-              let detail =
-                  note (Notification.Channel(id, ChannelReply.MemberRemoved removed)) removing
-
-              Expect.isEmpty
-                  (snd (channel (ChannelAction.RemoveMember("session-reviewer", "reviewer")) detail))
-                  "stale member actions are inert"
-
-              let adding =
-                  detail
-                  |> manage ChannelAction.Add
-                  |> field (DetailFieldId.ChannelMember ChannelMemberField.Handle) "other"
-
-              let sending, effects = channel ChannelAction.Save adding
-
-              let id =
-                  channelRequest (ChannelRequest.AddMember("room", ChannelMemberSpec.Human "other")) effects
-
-              let detail =
-                  note
-                      (Notification.Channel(
-                          id,
-                          ChannelReply.MemberAdded
-                              { removed with
-                                  members = [ human "me"; human "other" ] }
-                      ))
-                      sending
-
-              let confirming, effects = channel (ChannelAction.ConfirmDelete "room") detail
-              Expect.isEmpty effects "confirmation is local"
-              let deleting, effects = channel ChannelAction.Save confirming
-              let id = channelRequest (ChannelRequest.Delete "room") effects
-              let deleted = note (Notification.Channel(id, ChannelReply.Deleted "room")) deleting
-              Expect.isFalse (deleted.channels.ContainsKey "room") "deleted channel disappears from the cache"
-
-              Expect.equal (browserIds deleted) [ "dm"; "new"; "second" ] "returns to the live channel list" ]
+              channelRequest (RoomRequest.Post("room", "a line", DeliveryIntent.Auto)) effects
+              |> ignore ]
 
 let private click (presentation: TestPresentation) cancellation key =
     task {
@@ -1871,7 +1791,7 @@ let private exitJourney =
                           let token = lifetime.Token
                           use peer = new ClientConnectionFixture(exposeSubscriptions = true)
                           let terminal = TestPresentation(108, 32)
-                          let snapshot = room [ human "me" ]
+                          let snapshot = room [ memberFixture "me" ]
 
                           let read label pick =
                               task {
@@ -1905,47 +1825,34 @@ let private exitJourney =
                                               )
 
                                           do! terminal.WaitFor("❯ ", token)
-                                          terminal.Push "/channels\r"
+                                          terminal.Push "/rooms\r"
 
                                           let! listId =
                                               read "list request" (function
-                                                  | Request.Channel(id, ChannelRequest.List _) -> Some id
+                                                  | Request.Room(id, RoomRequest.List) -> Some id
                                                   | _ -> None)
 
                                           do!
                                               peer.Notify(
-                                                  Notification.Channel(listId, ChannelReply.Listed([ snapshot ], None)),
+                                                  Notification.Room(
+                                                      listId,
+                                                      RoomReply.Listed [ RoomSummary.ofSnapshot snapshot ]
+                                                  ),
                                                   token
                                               )
 
-                                          do! terminal.WaitFor("Review · group", token)
-                                          do! terminal.TabToMetric("channels:list", token)
-                                          terminal.Push "m"
-
-                                          let! getId =
-                                              read "channel details" (function
-                                                  | Request.Channel(id, ChannelRequest.Get "room") -> Some id
-                                                  | _ -> None)
-
-                                          do!
-                                              peer.Notify(
-                                                  Notification.Channel(getId, ChannelReply.Found snapshot),
-                                                  token
-                                              )
-
-                                          do! terminal.WaitFor("Manage channel", token)
-                                          do! terminal.TabToMetric("channel-detail:button:detail:open-channel", token)
+                                          do! terminal.WaitFor("Review · Roundtable", token)
+                                          do! terminal.TabToMetric("workspace:list", token)
                                           terminal.Push "\r"
 
                                           let! subId =
                                               read "channel subscription" (function
-                                                  | Request.Channel(id, ChannelRequest.Subscribe(Some "room")) ->
-                                                      Some id
+                                                  | Request.Room(id, RoomRequest.Subscribe(Some "room")) -> Some id
                                                   | _ -> None)
 
                                           do!
                                               peer.Notify(
-                                                  Notification.Channel(subId, ChannelReply.Subscribed(Some snapshot)),
+                                                  Notification.Room(subId, RoomReply.Subscribed(Some snapshot)),
                                                   token
                                               )
 
@@ -1958,8 +1865,10 @@ let private exitJourney =
 
                                                   let! id =
                                                       read "post request" (function
-                                                          | Request.Channel(id,
-                                                                            ChannelRequest.Post("room", None, actual)) when
+                                                          | Request.Room(id,
+                                                                         RoomRequest.Post("room",
+                                                                                          actual,
+                                                                                          DeliveryIntent.Auto)) when
                                                               actual = text
                                                               ->
                                                               Some id
@@ -1990,11 +1899,7 @@ let private exitJourney =
                                           let! accepted = quitWhilePosting "leave on confirmation"
                                           let committed = post snapshot 1L None "me" "leave on confirmation"
 
-                                          do!
-                                              peer.Notify(
-                                                  Notification.Channel(accepted, ChannelReply.Posted committed),
-                                                  token
-                                              )
+                                          do! peer.Notify(Notification.Room(accepted, receipt committed), token)
 
                                           if mode = HostMode.Standalone then
                                               let! quit =
@@ -2042,31 +1947,60 @@ let private interactions =
                           first.Connection
                           token
 
+                  let read peer description pick =
+                      task {
+                          use deadline = CancellationTokenSource.CreateLinkedTokenSource token
+                          deadline.CancelAfter(TimeSpan.FromSeconds 5.)
+                          let seen = ResizeArray<Request>()
+
+                          try
+                              return!
+                                  readUntil peer deadline.Token (fun request ->
+                                      seen.Add request
+                                      pick request)
+                          with :? OperationCanceledException ->
+                              return
+                                  failtestf
+                                      "Expected %s. Requests: %A. Focus: %A. Screen:\n%s"
+                                      description
+                                      (List.ofSeq seen)
+                                      view.FocusedNode
+                                      view.Screen
+                      }
+
                   let sessionSubscription target =
                       function
                       | Request.Subscribe(id, actual) when actual = target -> Some id
                       | _ -> None
 
+                  let confirmSession peer target =
+                      task {
+                          let! id =
+                              read peer ("Session subscription " + sprintf "%A" target) (sessionSubscription target)
+
+                          do! peer.Notify(Notification.Subscribed(id, target), token)
+                      }
+
                   let channelSubscription target =
                       function
-                      | Request.Channel(id, ChannelRequest.Subscribe actual) when actual = target -> Some id
+                      | Request.Room(id, RoomRequest.Subscribe actual) when actual = target -> Some id
                       | _ -> None
 
                   let listRequest =
                       function
-                      | Request.Channel(id, ChannelRequest.List(None, 16)) -> Some id
+                      | Request.Room(id, RoomRequest.List) -> Some id
                       | _ -> None
 
                   let reviewer = agent "reviewer" SessionRunState.Running
                   let beta = agent "beta" SessionRunState.Running
-                  let snapshot = room [ human "me"; human "other"; reviewer; beta ]
+                  let snapshot = room [ memberFixture "me"; memberFixture "other"; reviewer; beta ]
 
                   do!
                       (withAsyncCleanup
 
                           (fun () ->
                               task {
-                                  let! _ = readUntil first token (sessionSubscription (Some "private"))
+                                  do! confirmSession first (Some "private")
 
                                   match! first.ReadRequest token with
                                   | Request.Settings(id, SettingsRequest.Get _) ->
@@ -2077,20 +2011,19 @@ let private interactions =
                                           request
 
                                   do! view.WaitFor("❯ ", token)
-                                  view.Push "/channels\r"
-                                  let! id = readUntil first token listRequest
+                                  view.Push "/rooms\r"
+                                  let! id = read first "initial Room list" listRequest
 
                                   do!
                                       first.Notify(
-                                          Notification.Channel(id, ChannelReply.Listed([ snapshot ], None)),
+                                          Notification.Room(id, RoomReply.Listed [ RoomSummary.ofSnapshot snapshot ]),
                                           token
                                       )
 
-                                  do! view.WaitFor("Review · group", token)
-                                  do! view.TabToMetric("channels:list", token)
+                                  do! view.WaitFor("Review · Roundtable", token)
+                                  do! view.TabToMetric("workspace:list", token)
                                   view.Push "\r"
-                                  let! _ = readUntil first token (sessionSubscription None)
-                                  let! id = readUntil first token (channelSubscription (Some "room"))
+                                  let! id = read first "Room subscription" (channelSubscription (Some "room"))
 
                                   do!
                                       first.Notify(
@@ -2103,44 +2036,46 @@ let private interactions =
                                       )
 
                                   do! view.WaitFor("Channel temporarily unavailable.", token)
-                                  view.Push "/channels\r"
-
-                                  let! listId =
-                                      readUntil first token (function
-                                          | Request.Channel(_, ChannelRequest.Subscribe(Some "room")) ->
-                                              failtest "Subscription retried before the channel was reopened."
-                                          | request -> listRequest request)
-
-                                  do!
-                                      first.Notify(
-                                          Notification.Channel(listId, ChannelReply.Listed([ snapshot ], None)),
-                                          token
-                                      )
-
-                                  do! view.TabToMetric("channels:list", token)
+                                  view.Push "\u001b[27u"
+                                  do! view.WaitFor("Review · Roundtable", token)
+                                  do! view.TabToMetric("workspace:list", token)
                                   view.Push "\r"
-                                  let! retry = readUntil first token (channelSubscription (Some "room"))
+                                  let! retry = read first "Room subscription" (channelSubscription (Some "room"))
                                   Expect.notEqual retry id "explicit reopening uses a fresh subscription request"
 
                                   do!
                                       first.Notify(
-                                          Notification.Channel(retry, ChannelReply.Subscribed(Some snapshot)),
+                                          Notification.Room(retry, RoomReply.Subscribed(Some snapshot)),
                                           token
                                       )
 
+                                  do! confirmSession first None
                                   do! view.WaitFor("#Review", token)
                                   do! view.WaitForAbsent("Channel temporarily unavailable.", token)
-                                  do! view.WaitFor("Members", token)
+                                  do! view.WaitFor("[Manage]", token)
                                   do! view.WaitFor("@reviewer", token)
-                                  do! view.WaitFor("As @me", token)
-                                  do! click view token "channel:sender"
-                                  do! view.WaitFor("As @other", token)
+                                  view.Push "note from the composer"
+                                  do! view.WaitFor("[Send note]", token)
+                                  do! click view token "composer:send note"
+
+                                  let! noteId =
+                                      read first "one-shot note" (function
+                                          | Request.Room(id,
+                                                         RoomRequest.Post("room",
+                                                                          "note from the composer",
+                                                                          DeliveryIntent.NoteOnly)) -> Some id
+                                          | _ -> None)
+
+                                  let note = post snapshot 1L None "me" "note from the composer"
+                                  do! first.Notify(live note, token)
+                                  do! first.Notify(Notification.Room(noteId, receipt note), token)
+                                  do! view.WaitForAbsent("[Send note]", token)
 
                                   do!
                                       first.Notify(
-                                          Notification.ChannelDelta(
+                                          Notification.RoomDelta(
                                               "room",
-                                              reviewer.actor_id,
+                                              reviewer.member_id,
                                               reviewer.handle,
                                               "reviewer live"
                                           ),
@@ -2149,7 +2084,7 @@ let private interactions =
 
                                   do!
                                       first.Notify(
-                                          Notification.ChannelDelta("room", beta.actor_id, beta.handle, "beta live"),
+                                          Notification.RoomDelta("room", beta.member_id, beta.handle, "beta live"),
                                           token
                                       )
 
@@ -2161,75 +2096,105 @@ let private interactions =
                                   do! view.TabToMetric("composer:editor", token)
 
                                   Expect.isFalse
-                                      (view.ScreenContains "Available in a private Session.")
+                                      (view.ScreenContains "Available in a private session.")
                                       "Enter on the channel timeline does not request private details"
 
 
                                   let pending =
                                       { snapshot with
                                           members =
-                                              [ human "me"
-                                                human "other"
+                                              [ memberFixture "me"
+                                                memberFixture "other"
                                                 waiting "reviewer" (approval "review")
                                                 waiting "beta" (question "review" "Choose a direction" [ "North" ]) ] }
 
-                                  do! first.Notify(Notification.ChannelUpdated pending, token)
+                                  do! first.Notify(Notification.RoomUpdated pending, token)
+                                  do! view.WaitFor("▲ 2 pending", token)
+
+                                  Expect.isFalse
+                                      (view.ScreenContains "Authorize shell?")
+                                      "room arrivals do not open the dock"
+
+                                  do! click view token "room:pending"
                                   do! view.WaitFor("Authorize shell?", token)
                                   do! view.WaitFor("echo review", token)
-                                  do! view.TabToMetric("question:list", token)
+
+                                  do!
+                                      view.WaitForFocusedMetric(
+                                          PanelControlKey.list
+                                              PanelKind.Question
+                                              (PanelListSlot.RoomQuestionChoices(reviewer.session_id, "review")),
+                                          token
+                                      )
+
                                   view.Push "\u001b[C"
                                   do! view.WaitFor("Choose a direction", token)
                                   let questionButton = PanelControlKey.button PanelKind.Question
 
-                                  do!
-                                      click
-                                          view
-                                          token
-                                          (questionButton (PanelButton.StepWaitingMember(beta.actor_id, -1)))
+                                  let pressQuestionButton button =
+                                      task {
+                                          let key = questionButton button
+                                          let! _ = view.WaitForBounds(key, token)
+                                          do! view.TabToMetric(key, token)
+                                          view.Push "\r"
+                                      }
+
+                                  do! pressQuestionButton (PanelButton.StepWaitingMember(beta.session_id, -1))
+
+                                  do! view.WaitFor("Authorize shell?", token)
+
+                                  do! pressQuestionButton (PanelButton.StepWaitingMember(reviewer.session_id, 1))
+
+                                  do! view.WaitFor("Choose a direction", token)
+
+                                  do! pressQuestionButton (PanelButton.StepWaitingMember(beta.session_id, -1))
 
                                   do! view.WaitFor("Authorize shell?", token)
 
                                   do!
-                                      click
-                                          view
+                                      view.WaitForFocusedMetric(
+                                          PanelControlKey.list
+                                              PanelKind.Question
+                                              (PanelListSlot.RoomQuestionChoices(reviewer.session_id, "review")),
                                           token
-                                          (questionButton (PanelButton.StepWaitingMember(reviewer.actor_id, 1)))
+                                      )
 
-                                  do! view.WaitFor("Choose a direction", token)
-                                  do! view.WaitFor("Choose a direction", token)
-
-                                  do!
-                                      click
-                                          view
-                                          token
-                                          (questionButton (PanelButton.StepWaitingMember(beta.actor_id, -1)))
-
-                                  do! view.TabToMetric("question:list", token)
                                   view.Push "\r"
 
                                   let! approvalId =
-                                      readUntil first token (function
-                                          | Request.Answer(id, sid, "review", _) when sid = reviewer.actor_id ->
+                                      read first "reviewer's approval answer" (function
+                                          | Request.Answer(id, sid, "review", _) when sid = reviewer.session_id ->
                                               Some id
                                           | _ -> None)
 
+                                  do! view.WaitFor("Answer awaiting confirmation", token)
+                                  do! pressQuestionButton (PanelButton.StepWaitingMember(reviewer.session_id, 1))
+
                                   do! view.WaitFor("Choose a direction", token)
-                                  do! view.TabToMetric("question:list", token)
+
+                                  do!
+                                      view.WaitForFocusedMetric(
+                                          PanelControlKey.list
+                                              PanelKind.Question
+                                              (PanelListSlot.RoomQuestionChoices(beta.session_id, "review")),
+                                          token
+                                      )
+
                                   view.Push "\r"
 
                                   let! id =
-                                      readUntil first token (function
-                                          | Request.Answer(id, sid, "review", "North") when sid = beta.actor_id ->
+                                      read first "beta's answer" (function
+                                          | Request.Answer(id, sid, "review", "North") when sid = beta.session_id ->
                                               Some id
                                           | _ -> None)
 
-                                  do! first.Notify(Notification.Accepted(id, beta.actor_id, "review", 1L), token)
+                                  do! first.Notify(Notification.Accepted(id, beta.session_id, "review", 1L), token)
 
                                   do!
                                       first.Notify(
                                           Notification.Problem
                                               { id = Some approvalId
-                                                session = Some reviewer.actor_id
+                                                session = Some reviewer.session_id
                                                 code = ProblemCode.Refused
                                                 text = "Approval could not be recorded." },
                                           token
@@ -2239,13 +2204,19 @@ let private interactions =
                                   do! view.WaitFor("! Approval could not be recorded.", token)
 
                                   do!
-                                      click
-                                          view
+                                      view.WaitForNoBounds(
+                                          questionButton (PanelButton.StepWaitingMember(reviewer.session_id, 1)),
                                           token
-                                          (questionButton (PanelButton.OpenMemberSession reviewer.actor_id))
+                                      )
 
-                                  let! _ = readUntil first token (sessionSubscription (Some reviewer.actor_id))
-                                  do! view.WaitFor("Back to #Review", token)
+                                  let openReviewer () =
+                                      task {
+                                          do! pressQuestionButton (PanelButton.OpenMemberSession reviewer.session_id)
+                                          do! confirmSession first (Some reviewer.session_id)
+                                          do! view.WaitFor("Return to room #Review", token)
+                                      }
+
+                                  do! openReviewer ()
 
                                   do!
                                       first.Notify(
@@ -2255,32 +2226,26 @@ let private interactions =
 
                                   view.Push "\u001b[1;3D"
                                   do! view.WaitFor("retained during private view", token)
+                                  do! click view token "room:pending"
                                   do! view.WaitFor("Authorize shell?", token)
 
-                                  do!
-                                      click
-                                          view
-                                          token
-                                          (questionButton (PanelButton.OpenMemberSession reviewer.actor_id))
-
-                                  do! view.WaitFor("Back to #Review", token)
+                                  do! openReviewer ()
 
                                   first.Disconnect()
                                   do! view.WaitFor("Connection dropped", token)
                                   view.Push "\u0010reconnect\r"
-                                  let! _ = readUntil second token (sessionSubscription (Some reviewer.actor_id))
-                                  let! id = readUntil second token (channelSubscription (Some "room"))
-                                  let latest = { snapshot with latest_seq = 76L }
-
-                                  do!
-                                      second.Notify(
-                                          Notification.Channel(id, ChannelReply.Subscribed(Some latest)),
-                                          token
-                                      )
+                                  do! confirmSession second (Some reviewer.session_id)
 
                                   let! id =
-                                      readUntil second token (function
-                                          | Request.Channel(id, ChannelRequest.History("room", 41L, 16)) -> Some id
+                                      read second "reconnected Room subscription" (channelSubscription (Some "room"))
+
+                                  let latest = { snapshot with latest_seq = 76L }
+
+                                  do! second.Notify(Notification.Room(id, RoomReply.Subscribed(Some latest)), token)
+
+                                  let! id =
+                                      read second "Room history after sequence 41" (function
+                                          | Request.Room(id, RoomRequest.History("room", Some 41L)) -> Some id
                                           | _ -> None)
 
                                   do!
@@ -2301,7 +2266,7 @@ let private interactions =
                                   view.Push "/resume\r"
 
                                   let! id =
-                                      readUntil second token (function
+                                      read second "Workspace Sessions" (function
                                           | Request.Sessions(id, _) -> Some id
                                           | _ -> None)
 
@@ -2322,11 +2287,12 @@ let private interactions =
                                       )
 
                                   do! view.WaitFor("unrelated", token)
-                                  do! view.TabToMetric("sessions:list", token)
+                                  do! view.TabToMetric("workspace:list", token)
                                   view.Push "\r"
-                                  let! _ = readUntil second token (sessionSubscription (Some "unrelated"))
-                                  let! _ = readUntil second token (channelSubscription None)
-                                  do! view.WaitForAbsent("Back to #Review", token)
+                                  do! confirmSession second (Some "unrelated")
+                                  let! cleared = read second "Room unsubscription" (channelSubscription None)
+                                  do! second.Notify(Notification.Room(cleared, RoomReply.Subscribed None), token)
+                                  do! view.WaitForAbsent("Return to room #Review", token)
                               })
 
                           (fun () ->
@@ -2338,238 +2304,102 @@ let private interactions =
 
 let private managementJourney =
     testList
-        "integration"
-        [ testCaseTask "channel forms pick a real profile directory and confirmation uses a fresh focus target"
+        "room editor/integration"
+        [ testCaseTask "the room editor edits a coding template and opens a scoped directory picker"
           <| fun () ->
-              Fixtures.withDirectory "channel-form-" (fun workdir ->
-                  task {
-                      use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                      use peer = new ClientConnectionFixture()
-                      let token = cancellation.Token
-                      let terminal = TestPresentation(100, 30)
+              task {
+                  let terminal = TestPresentation(80, 24)
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                  let token = deadline.Token
+                  use peer = new ClientConnectionFixture()
+                  let cwd = System.IO.Directory.GetCurrentDirectory()
 
-                      let running =
-                          TerminalClient.runWith
-                              terminal.Device
-                              terminal.Attach
-                              (fun _ -> Ok())
-                              workdir
-                              "main"
-                              peer.Connection
-                              token
+                  let running =
+                      TerminalClient.runWith
+                          terminal.Device
+                          terminal.Attach
+                          (fun _ -> Ok())
+                          cwd
+                          "private"
+                          peer.Connection
+                          token
 
-                      let snapshot = room [ human "me"; agent "reviewer" SessionRunState.Idle ]
+                  do!
+                      withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  do! terminal.WaitFor("❯ ", token)
+                                  terminal.Push "/rooms\r"
 
-                      let activate key =
-                          task {
-                              do! terminal.TabToMetric(key, token)
-                              terminal.Push "\r"
-                          }
+                                  let! query =
+                                      readUntil peer token (function
+                                          | Request.Room(id, RoomRequest.List) -> Some id
+                                          | _ -> None)
 
-                      let read label pick =
-                          task {
-                              use deadline = CancellationTokenSource.CreateLinkedTokenSource token
-                              deadline.CancelAfter(TimeSpan.FromSeconds 5.)
+                                  do! peer.Notify(Notification.Room(query, RoomReply.Listed []), token)
+                                  do! terminal.WaitFor("+ New: Tech Roundtable", token)
+                                  do! terminal.TabToMetric("workspace:list", token)
+                                  terminal.Push "\u001b[B\u001b[1;3C"
+                                  do! terminal.WaitFor("◇ New room", token)
 
-                              try
-                                  return! readUntil peer deadline.Token pick
-                              with :? OperationCanceledException ->
-                                  return failtestf "Timed out waiting for %s. Screen:\n%s" label terminal.Screen
-                          }
+                                  let button = PanelControlKey.button PanelKind.RoomEditor
+                                  do! click terminal token (button (PanelButton.EditRoomMember 0))
+                                  do! terminal.WaitFor("Role / Persona prompt", token)
+                                  let folder = DetailFieldId.ChannelMember(0, ChannelMemberField.Workdir)
+                                  do! terminal.TabToMetric(button (PanelButton.BrowseDetail folder), token)
+                                  terminal.Push "\r"
+                                  do! terminal.WaitFor("Choose Working directory", token)
+                                  do! terminal.WaitForAbsent("Reading local filesystem…", token)
 
-                      let request expected =
-                          read (sprintf "%A" expected) (function
-                              | Request.Channel(id, actual) when actual = expected -> Some id
-                              | Request.Channel(_, ChannelRequest.Delete cid) ->
-                                  failtestf "Unexpected delete of %s" cid
-                              | _ -> None)
+                                  let choose =
+                                      PanelControlKey.button PanelKind.PathPicker PanelButton.PathSelectFolder
 
-                      let respond id reply =
-                          peer.Notify(Notification.Channel(id, reply), token)
+                                  do! terminal.TabToMetric(choose, token)
+                                  terminal.Push "\r"
 
-                      do!
-                          (withAsyncCleanup
-                              (fun () ->
-                                  task {
-                                      do! terminal.WaitFor("❯ ", token)
-                                      terminal.Push "/channels\r"
-                                      let! id = request (ChannelRequest.List(None, 16))
-                                      do! respond id (ChannelReply.Listed([ snapshot ], None))
-                                      do! terminal.WaitFor("Review · group", token)
-                                      do! terminal.WaitForFocusedMetric("channels:list", token)
-                                      terminal.Push "m"
-                                      let! id = request (ChannelRequest.Get "room")
-                                      do! respond id (ChannelReply.Found snapshot)
-                                      do! terminal.WaitFor("Manage channel", token)
-                                      let memberList = "channel-detail:list"
-                                      let add = "channel-detail:button:detail:add-member"
-                                      do! terminal.WaitForFocusedMetric(memberList, token)
-                                      let! _ = terminal.WaitForBounds(add, token)
+                                  do!
+                                      terminal.WaitForFocusedMetric(
+                                          PanelControlKey.entry PanelKind.RoomEditor (PanelField.Detail folder),
+                                          token
+                                      )
 
-                                      do!
-                                          peer.Notify(
-                                              Notification.ChannelUpdated { snapshot with archived = true },
-                                              token
-                                          )
+                                  terminal.Push "\u0013"
 
-                                      do! terminal.WaitForFocusedMetric(memberList, token)
+                                  let! id, members =
+                                      readUntil peer token (function
+                                          | Request.Room(id,
+                                                         RoomRequest.Create("Tech Roundtable",
+                                                                            RoomMode.Mention,
+                                                                            members)) -> Some(id, members)
+                                          | _ -> None)
 
-                                      do!
-                                          peer.Notify(
-                                              Notification.ChannelUpdated { snapshot with kind = ChannelKind.Dm },
-                                              token
-                                          )
+                                  for member_ in members do
+                                      match member_ with
+                                      | RoomMemberSpec.InlineAgent spec ->
+                                          Expect.isFalse spec.chat_only "coding template can use its workdir"
 
-                                      do! terminal.WaitForNoBounds(add, token)
-                                      do! peer.Notify(Notification.ChannelUpdated snapshot, token)
-                                      let! _ = terminal.WaitForBounds(add, token)
+                                          Expect.equal
+                                              spec.workdir
+                                              (Some cwd)
+                                              "directory picker writes the corresponding inline field"
+                                      | _ -> failtest "Expected an inline coding member"
 
-                                      do! terminal.TabToMetric(memberList, token)
-                                      terminal.Push "\u001b[Bc"
+                                  let snapshot =
+                                      { room
+                                            [ agent "architect" SessionRunState.Idle
+                                              agent "reviewer" SessionRunState.Idle ] with
+                                          title = "Tech Roundtable" }
 
-                                      let! id =
-                                          request (
-                                              ChannelRequest.Update("room", None, None, None, Some(Some "reviewer"))
-                                          )
-
-                                      let coordinated =
-                                          { snapshot with
-                                              coordinator = Some "reviewer" }
-
-                                      do! respond id (ChannelReply.Updated coordinated)
-                                      do! terminal.WaitFor("@reviewer · idle · [coord]", token)
-                                      terminal.Push "c"
-                                      let! id = request (ChannelRequest.Update("room", None, None, None, Some None))
-                                      do! respond id (ChannelReply.Updated snapshot)
-
-                                      let! cleared =
-                                          TestWait.Until(
-                                              (fun () -> not (terminal.Screen.Contains "[coord]")),
-                                              TimeSpan.FromSeconds 3.
-                                          )
-
-                                      Expect.isTrue cleared "coordinator badge clears"
-                                      terminal.Push "x"
-                                      let! id = request (ChannelRequest.RemoveMember("room", "reviewer"))
-
-                                      let removed =
-                                          { snapshot with
-                                              members = [ human "me" ] }
-
-                                      do! respond id (ChannelReply.MemberRemoved removed)
-
-                                      let! removed =
-                                          TestWait.Until(
-                                              (fun () -> not (terminal.Screen.Contains "@reviewer")),
-                                              TimeSpan.FromSeconds 3.
-                                          )
-
-                                      Expect.isTrue removed "removed member leaves the list"
-
-                                      Expect.notEqual
-                                          (terminal.FocusedNode |> Option.map _.MetricName)
-                                          (Some "channel-detail:button:detail:delete")
-                                          "removed button cannot fall back to Delete"
-
-                                      do! activate "channel-detail:button:detail:delete"
-                                      do! terminal.WaitFor("private Sessions are preserved", token)
-
-                                      do!
-                                          terminal.WaitForFocusedMetric(
-                                              "channel-detail:button:detail:cancel-delete",
-                                              token
-                                          )
-
-                                      terminal.Push "\r"
-                                      do! terminal.WaitFor("Manage channel", token)
-                                      do! activate add
-                                      let saveMember = "channel-detail:button:detail:save-member"
-                                      let! _ = terminal.WaitForBounds(saveMember, token)
-                                      do! peer.Notify(Notification.ChannelDeleted "room", token)
-                                      do! terminal.WaitFor("This channel was deleted.", token)
-                                      do! terminal.WaitForNoBounds(saveMember, token)
-                                      terminal.Push "\u0003\u0003"
-                                      do! terminal.WaitForNoBounds("channel-detail:scroll:content", token)
-
-                                      do! activate "channels:button:detail:new-dm"
-
-                                      do! terminal.WaitForFocusedMetric("channel-detail:list", token)
-                                      do! terminal.TabToMetric("channel-detail:entry:detail:channel:title", token)
-                                      terminal.Push "Review privately"
-                                      do! activate "channel-detail:button:detail:add-member"
-
-                                      do!
-                                          terminal.TabToMetric(
-                                              "channel-detail:entry:detail:channel-member:handle",
-                                              token
-                                          )
-
-                                      terminal.Push "me\r"
-                                      let formTitle = "channel-detail:entry:detail:channel:title"
-                                      let! _ = terminal.WaitForBounds(formTitle, token)
-
-                                      do! activate "channel-detail:button:detail:add-member"
-                                      do! terminal.WaitFor("Add channel member", token)
-                                      do! activate "channel-detail:button:detail:source:Profile"
-
-                                      let! id =
-                                          read "profile list" (function
-                                              | Request.Profile(id, ProfileRequest.List) -> Some id
-                                              | _ -> None)
-
-                                      do!
-                                          peer.Notify(
-                                              Notification.Profile(id, ProfileReply.Listed [ "reviewer" ]),
-                                              token
-                                          )
-
-                                      do! terminal.WaitFor("reviewer", token)
-                                      do! activate "channel-detail:list"
-                                      do! activate "channel-detail:button:detail:browse:channel-member:workdir"
-                                      do! terminal.WaitFor("Select this folder", token)
-                                      do! activate "path-picker:button:path-select-folder"
-                                      do! terminal.WaitFor("Add channel member", token)
-                                      terminal.Push "\u0013"
-                                      let! _ = terminal.WaitForBounds(formTitle, token)
-                                      do! terminal.TabToMetric(formTitle, token)
-                                      terminal.Push "\r"
-
-                                      let! id =
-                                          request (
-                                              ChannelRequest.Create(
-                                                  ChannelKind.Dm,
-                                                  "Review privately",
-                                                  6,
-                                                  [ ChannelMemberSpec.Human "me"
-                                                    ChannelMemberSpec.Profile(
-                                                        "reviewer",
-                                                        workdir,
-                                                        None,
-                                                        None,
-                                                        None,
-                                                        None
-                                                    ) ],
-                                                  None
-                                              )
-                                          )
-
-                                      do!
-                                          respond
-                                              id
-                                              (ChannelReply.Created
-                                                  { snapshot with
-                                                      channel_id = "dm"
-                                                      title = "Review privately"
-                                                      kind = ChannelKind.Dm })
-
-                                      do! terminal.WaitFor("Review privately · dm", token)
-                                  })
-                              (fun () ->
-                                  task {
-                                      cancellation.Cancel()
-                                      do! running
-                                  }))
-                  }) ]
+                                  do! peer.Notify(Notification.Room(id, RoomReply.Saved snapshot), token)
+                                  do! terminal.WaitFor("Mention · @handle or @all · #Tech Roundtable", token)
+                                  do! terminal.WaitFor("No messages yet.", token)
+                              })
+                          (fun () ->
+                              task {
+                                  deadline.Cancel()
+                                  do! running
+                              })
+              } ]
 
 let private permissionFocusJourney =
     testList
@@ -2578,7 +2408,7 @@ let private permissionFocusJourney =
           <| fun () ->
               task {
                   let initial = baseState ()
-                  let snapshot = room [ human "me" ]
+                  let snapshot = room [ memberFixture "me" ]
                   let opened, _ = enter snapshot initial
 
                   let channelState =
@@ -2646,7 +2476,7 @@ let private noticeJourney =
                   use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                   let token = cancellation.Token
                   let initial = baseState () |> withPrivateRecovery
-                  let snapshot = room [ human "me" ]
+                  let snapshot = room [ memberFixture "me" ]
                   let opened, _ = enter snapshot initial
 
                   let opened =
@@ -2693,7 +2523,7 @@ let private noticeJourney =
 
                                   let id =
                                       channelRequest
-                                          (ChannelRequest.Post("room", None, "Channel recovery marker"))
+                                          (RoomRequest.Post("room", "Channel recovery marker", DeliveryIntent.Auto))
                                           effects
 
                                   state <- submitted |> composer "newer typing" |> refusal id "Post refused." |> notice
@@ -2707,7 +2537,7 @@ let private noticeJourney =
                                       |> apply ClientAction.HandleInterrupt
 
                                   app.Invalidate()
-                                  do! terminal.WaitFor("channel Review", token)
+                                  do! terminal.WaitFor("room Review", token)
                                   do! terminal.WaitForNoBounds("notice:button:restore-recovered:" + id, token)
                                   do! terminal.WaitForNoBounds("notice:button:copy-recovered:" + id, token)
                                   return ()
@@ -2724,259 +2554,423 @@ let private existingTests =
       exitJourney ]
 
 
-module private PanelInteraction =
+let private workspaceAndCockpit =
+    let sessionPage cursor ids : SessionPage =
+        { entries =
+            [ for id in ids do
+                  yield
+                      { snapshot = session id
+                        activity = "idle"
+                        priority = 2L
+                        last_activity = 0L } ]
+          cursor = cursor }
 
-    open System
-    open System.Collections.Generic
-    open Expecto
-    open Galatea.Protocol
-    open Galatea.Terminal
-    open Galatea.Tui
-    open Galatea.TestSupport
+    let sessionRequest effects =
+        sends effects
+        |> List.pick (function
+            | Request.Sessions(id, query) -> Some(id, query)
+            | _ -> None)
 
-    open Galatea.App.ClientPanelTestFixture
+    let editorText state = (ClientState.composerEditor state).Text
 
-    let tests =
-        testList
-            "channel gestures/unit"
-            [ for key, action in
-                  [ "Enter", ChannelAction.Open "room"
-                    "m", ChannelAction.Manage "room"
-                    "g", ChannelAction.Create ChannelKind.Group
-                    "d", ChannelAction.Create ChannelKind.Dm
-                    "l", ChannelAction.ListMore "next" ] do
-                  testCase ("Channels " + key + " dispatches distinct action")
-                  <| fun () -> expectAction key (main PanelKind.Channels) (ClientAction.Channel action) (channels ())
-              for key, action in
-                  [ "c", ChannelAction.ToggleCoordinator("worker", "worker")
-                    "m", ChannelAction.ToggleMuted("worker", "worker")
-                    "t", ChannelAction.TriggerMember("worker", "worker")
-                    "x", ChannelAction.RemoveMember("worker", "worker")
-                    "a", ChannelAction.Add ] do
-                  testCase ("member " + key + " binds only on the ListBox")
-                  <| fun () ->
-                      let state = manage ()
-                      expectAction key (main PanelKind.ChannelDetail) (ClientAction.Channel action) state
-                      let actions = ResizeArray<ClientAction>()
-                      let _, tree = frame 110 40 actions.Add state
+    let changeQuery query =
+        apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.WorkspaceQuery, query)))
 
-                      match (find (main PanelKind.ChannelDetail) tree).Element.Node with
-                      | ListBox _ -> ()
-                      | _ -> failtest "member list expected"
+    let render width height =
+        ClientPanelTestFixture.frame width height ignore
 
-                      for field in [ ChannelField.Title; ChannelField.Ttl ] do
-                          let input =
-                              PanelControlKey.entry
-                                  PanelKind.ChannelDetail
-                                  (PanelField.Detail(DetailFieldId.Channel field))
+    testList
+        "workspace and cockpit/unit"
+        [ testCase "empty workspace offers three typed template rows in a single grouped list"
+          <| fun () ->
+              let state = listed [] (baseState ())
+              let screen, tree = render 80 24 state
+              Expect.stringContains screen "+ New: Roleplay Lounge (Banter)" "roleplay template visible"
+              Expect.stringContains screen "+ New: Tech Roundtable (Mention)" "coding template visible"
+              Expect.stringContains screen "+ Custom room…" "custom template visible"
 
-                          Expect.isFalse
-                              (tryPressFocused key input tree)
-                              "letters inside scalar inputs never run member operations"
+              let key = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
 
-                      Expect.isEmpty actions "typing triggers no member actions"
-              for create, width, height in [ false, 80, 24; true, 80, 24; false, 40, 12; true, 40, 12 ] do
-                  testCase (
-                      sprintf
-                          "channel create=%b saves with Ctrl+S and pins scalar fields and actions at %dx%d"
-                          create
-                          width
-                          height
-                  )
-                  <| fun () ->
-                      let state =
-                          if create then
-                              channels ()
-                              |> apply (ClientAction.Channel(ChannelAction.Create ChannelKind.Group))
-                          else
-                              manage ()
+              match (ClientPanelTestFixture.find key tree).Element.Node with
+              | ListBox spec ->
+                  Expect.equal
+                      (spec.SectionHeaders |> Seq.map (fun i -> spec.Items[i]) |> Seq.toList)
+                      [ "Rooms"; "Sessions" ]
+                      "one list renders both headings"
+              | _ -> failtest "Expected the grouped list"
 
-                      let actions = ResizeArray<ClientAction>()
-                      let _, tree = frame width height actions.Add state
+              let editor, _ = ClientPanelTestFixture.routeFocused "Alt+Right" state
+              let screen, _ = render 80 24 editor
+              Expect.stringContains screen "@alice" "template has Alice"
+              Expect.stringContains screen "@bob" "template has Bob"
+              Expect.equal editor.panel.Value.name PanelKind.RoomEditor "activation enters the editor"
 
-                      let input =
-                          PanelControlKey.entry
-                              PanelKind.ChannelDetail
-                              (PanelField.Detail(DetailFieldId.Channel ChannelField.Title))
+          testCase "workspace filters room summaries locally while Sessions page on the Host"
+          <| fun () ->
+              let opened, effects = act ClientAction.OpenWorkspaceRooms (baseState ())
+              let roomId = channelRequest RoomRequest.List effects
+              let olderSession, _ = sessionRequest effects
 
-                      Expect.isTrue (tryPressFocused "Ctrl+S" input tree) "direct save from text input"
+              let first =
+                  { room [] with
+                      room_id = "first"
+                      title = "Review desk" }
 
-                      Expect.contains
-                          (actions |> Seq.toList |> List.collect actionsOnly)
-                          (ClientAction.Channel ChannelAction.Save)
-                          "save command"
+              let second =
+                  { room [ memberFixture "Reviewer" ] with
+                      room_id = "second"
+                      title = "Notes"
+                      updated_at = 1L }
 
-                      let keybar = find "channel-detail:keybar" tree
-                      Expect.isLessThan (find input tree).Bounds.Y keybar.Bounds.Y "scalar field above keybar"
-                      Expect.isGreaterThan (find input tree).Clip.Height 0 "field visible"
-              for kind in [ ChannelKind.Group; ChannelKind.Dm ] do
-                  for members in [ []; [ ChannelMemberSpec.Human "me" ] ] do
-                      testCase (
-                          sprintf "new %s with %d members puts scalar fields first at 84x24" kind.key members.Length
+              let third =
+                  { room [] with
+                      room_id = "third"
+                      title = "Planning" }
+
+              let loaded =
+                  note
+                      (Notification.Room(
+                          roomId,
+                          RoomReply.Listed(List.map RoomSummary.ofSnapshot [ first; second; third ])
+                      ))
+                      opened
+
+              let filtered, effects =
+                  loaded |> changeQuery "  review  " |> act (ClientAction.SearchSessions None)
+
+              let sessionId, query = sessionRequest effects
+              Expect.equal query.query (Some "review") "Sessions still use Host query"
+              Expect.hasLength (sends effects) 1 "rooms generate no wire request when filtering"
+
+              let filtered =
+                  filtered
+                  |> note (Notification.Sessions(sessionId, sessionPage (Some "s-next") [ "review-session" ]))
+                  |> note (Notification.Sessions(olderSession, sessionPage None [ "stale" ]))
+
+              Expect.equal (browserIds filtered) [ "first"; "second"; "third" ] "the complete summary list stays loaded"
+              let screen, _ = render 120 40 filtered
+              Expect.stringContains screen "Review desk" "a title matches"
+              Expect.stringContains screen "Notes" "a handle matches case-insensitively"
+              Expect.isLessThan (screen.IndexOf "Notes") (screen.IndexOf "Review desk") "matches sort by recency"
+              Expect.isFalse (screen.Contains "Planning") "unmatched rooms stay hidden"
+
+              let disconnected, _ =
+                  ClientTransition.update 0L (ClientEvent.Disconnected "offline") filtered
+
+              let _, effects = ClientTransition.update 0L ClientEvent.Reconnected disconnected
+              channelRequest RoomRequest.List effects |> ignore
+
+          testCase "Enter opens the visible fallback Session after the focused room is deleted"
+          <| fun () ->
+              let opened, effects = act ClientAction.OpenWorkspaceSessions (baseState ())
+              let sid, _ = sessionRequest effects
+              let cid = channelRequest RoomRequest.List effects
+              let snapshot = room []
+
+              let loaded =
+                  opened
+                  |> note (Notification.Sessions(sid, sessionPage None [ "session-a"; "session-b" ]))
+                  |> note (Notification.Room(cid, RoomReply.Listed [ RoomSummary.ofSnapshot snapshot ]))
+
+              let press key =
+                  ClientPanelTestFixture.routeFocused key >> fst
+
+              let onSession = press "Down" loaded
+
+              Expect.equal
+                  onSession.panel.Value.sessions.Value.focusedRow
+                  (Some(WorkspaceRowId.Session "session-b"))
+                  "Session B has focus first"
+
+              let onRoom = press "Home" onSession
+
+              Expect.equal
+                  onRoom.panel.Value.sessions.Value.focusedRow
+                  (Some(WorkspaceRowId.Room "room"))
+                  "focus moves to the Room"
+
+              let removed = note (Notification.RoomDeleted "room") onRoom
+              let _, tree = render 110 40 removed
+              let key = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
+
+              match (ClientPanelTestFixture.find key tree).Element.Node with
+              | ListBox spec -> Expect.stringContains spec.Items[spec.Selected] "session-a" "Session A is highlighted"
+              | _ -> failtest "Expected the grouped list"
+
+              let active = press "Enter" removed
+              Expect.equal active.active (ActiveSurface.Session "session-a") "Enter opens the highlighted Session"
+
+          testCase "live and subscribed snapshots refresh only matching local Workspace room summaries"
+          <| fun () ->
+              let original = room [ memberFixture "old-handle" ]
+
+              let other =
+                  { room [] with
+                      room_id = "other"
+                      title = "Other room"
+                      updated_at = 1L }
+
+              let opened, _ =
+                  listed [ original; other ] (baseState ())
+                  |> manage (ChannelAction.Open original.room_id)
+                  |> subscribe original
+
+              let updated =
+                  { original with
+                      title = "New title"
+                      updated_at = 2L }
+
+              let live, effects = receive (Notification.RoomUpdated updated) opened
+              Expect.isEmpty (sends effects) "live snapshots refresh the list locally"
+
+              let refreshed =
+                  { updated with
+                      members = [ memberFixture "new-handle" ] }
+
+              let subscribed, _ = subscribe refreshed live
+
+              Expect.equal
+                  live.roomSummaries
+                  (List.map RoomSummary.ofSnapshot [ updated; other ])
+                  "the live snapshot replaces the matching summary"
+
+              Expect.equal
+                  subscribed.roomSummaries
+                  (List.map RoomSummary.ofSnapshot [ refreshed; other ])
+                  "the subscription snapshot also refreshes the matching summary"
+
+              let workspace = apply ClientAction.OpenWorkspaceRooms subscribed
+              let screen, _ = render 110 40 workspace
+
+              Expect.isLessThan
+                  (screen.IndexOf "New title")
+                  (screen.IndexOf "Other room")
+                  "room rows use the new recency"
+
+              let filtered, _ = workspace |> changeQuery "new-handle" |> render 110 40
+              Expect.stringContains filtered "New title" "Workspace filters using the fresh handle"
+
+          testCase "more Sessions passes focus to the first new Session"
+          <| fun () ->
+              let opened, effects = act ClientAction.OpenWorkspaceSessions (baseState ())
+              let id, _ = sessionRequest effects
+
+              let first =
+                  opened
+                  |> note (Notification.Sessions(id, sessionPage (Some "more") [ "old" ]))
+                  |> apply (
+                      ClientAction.UpdatePanel(
+                          PanelOwner.Active,
+                          PanelAction.SetWorkspaceRow(Some(WorkspaceRowId.MoreSessions "more"))
                       )
-                      <| fun () ->
-                          let state =
-                              channels ()
-                              |> apply (ClientAction.Channel(ChannelAction.Create kind))
-                              |> panelState (PanelState.ChannelDetail(ChannelDetail.Create(kind, members, None)))
+                  )
 
-                          let screen, tree = frame 84 24 ignore state
+              let paging, effects = act (ClientAction.SearchSessions(Some "more")) first
+              let id, _ = sessionRequest effects
 
-                          let field field =
-                              find
-                                  (PanelControlKey.entry
-                                      PanelKind.ChannelDetail
-                                      (PanelField.Detail(DetailFieldId.Channel field)))
-                                  tree
+              let next =
+                  note (Notification.Sessions(id, sessionPage None [ "old"; "new" ])) paging
 
-                          let title = field ChannelField.Title
-                          let budget = field ChannelField.Ttl
-                          let list = find (main PanelKind.ChannelDetail) tree
-                          let actions = find "channel-detail:actions" tree
-                          let keybar = find "channel-detail:keybar" tree
+              Expect.equal
+                  next.panel.Value.sessions.Value.focusedRow
+                  (Some(WorkspaceRowId.Session "new"))
+                  "focus follows new entries"
 
-                          Expect.equal title.Bounds.Y ((find "channel-detail:heading" tree).Bounds.Y + 1) "title first"
+              let active, _ = ClientPanelTestFixture.routeFocused "Alt+Right" next
+              Expect.equal active.active (ActiveSurface.Session "new") "the new Session is actionable"
 
-                          Expect.equal budget.Bounds.Y (title.Bounds.Y + 1) "budget follows title"
-                          Expect.stringContains screen "Relay budget (1–128)" "complete budget label"
-                          Expect.equal list.Bounds.Y (budget.Bounds.Y + 1) "members follow scalar fields"
-                          Expect.equal list.Bounds.Height 1 "one member row without filler"
-                          Expect.isLessThan list.Bounds.Y actions.Bounds.Y "members above actions"
-                          Expect.equal actions.Bounds.Y (keybar.Bounds.Y - 1) "actions pinned above keybar"
-                          Expect.stringContains screen "Add member…" "add action visible"
-                          Expect.stringContains screen "Create channel" "create action visible"
+          testCase "room arrows never follow the previous child Session's tree"
+          <| fun () ->
+              let root = session "root"
 
-                          if members.IsEmpty then
-                              Expect.stringContains screen "No members added yet." "specific empty draft hint"
-                              Expect.isTrue list.Element.Focusable "empty members retain list focus"
+              let child id =
+                  { session id with
+                      parent = Some root.session
+                      root = root.session }
 
-                          expectAction "a" (main PanelKind.ChannelDetail) (ClientAction.Channel ChannelAction.Add) state
-              testCase "draft member c/x/a use one list"
-              <| fun () ->
-                  let spec = ChannelMemberSpec.Session("worker", Some "worker")
+              let member_ = agent "worker" SessionRunState.Idle
 
-                  let state =
-                      channels ()
-                      |> fun state ->
-                          { state with
-                              sessions = state.sessions.Add("worker", QueryResponseFixtures.snapshot "worker") }
-                      |> apply (ClientAction.Channel(ChannelAction.Create ChannelKind.Group))
-                      |> panelState (PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, [ spec ], None)))
+              let state =
+                  baseState ()
+                  |> note (Notification.Session root)
+                  |> note (Notification.Session(child "child-a"))
+                  |> note (Notification.Session(child "child-b"))
+                  |> apply (ClientAction.SelectSession "child-a")
 
-                  for key, action in
-                      [ "c", ChannelAction.ToggleDraftCoordinator(0, spec)
-                        "x", ChannelAction.RemoveDraftMember(0, spec)
-                        "a", ChannelAction.Add ] do
-                      expectAction key (main PanelKind.ChannelDetail) (ClientAction.Channel action) state
-              for loading in [ false; true ] do
-                  for key, kind in [ "g", ChannelKind.Group; "d", ChannelKind.Dm ] do
-                      testCase (sprintf "Channels loading=%b routes its first %s through the focused list" loading key)
-                      <| fun () ->
-                          let state =
-                              if loading then
-                                  initial () |> openPanel PanelKind.Channels
-                              else
-                                  channelsWith []
+              let opened, _ = enter (room [ member_ ]) state
 
-                          let focused = resolveFocused state
+              for direction in [ SpatialNavigation.Back; SpatialNavigation.EmptyBack ] do
+                  let next = apply (ClientAction.Navigate direction) opened
+                  Expect.equal next.active opened.active "back opens Workspace in the room surface"
+                  Expect.equal next.panel.Value.name PanelKind.Workspace "the room returns to Workspace"
 
-                          Expect.equal focused.focusOrigin.key (Some(main PanelKind.Channels)) "list owns initial focus"
+              let memberChat = apply (ClientAction.Navigate SpatialNavigation.Forward) opened
+              Expect.equal memberChat.selected member_.session_id "forward uses room members"
 
-                          let screen, tree = frame 110 40 ignore focused
+              for direction in [ SpatialNavigation.Previous; SpatialNavigation.Next ] do
+                  let memberChat = apply (ClientAction.Navigate direction) opened
+                  Expect.equal memberChat.selected member_.session_id "vertical navigation enters the room roster"
 
-                          if not loading then
-                              Expect.stringContains screen "No channels yet." "unfiltered empty note"
+          testCase "/back returns from an ordinary child Session to its parent"
+          <| fun () ->
+              let parent = session "parent"
 
-                          for kind in [ ChannelKind.Group; ChannelKind.Dm ] do
-                              find (PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel kind)) tree
-                              |> ignore
+              let child =
+                  { session "child" with
+                      parent = Some parent.session
+                      root = parent.session }
 
-                          let created, _ = routeFocused key focused
+              let opened =
+                  baseState ()
+                  |> note (Notification.Session parent)
+                  |> note (Notification.Session child)
+                  |> apply (ClientAction.SelectSession child.session)
 
-                          Expect.equal
-                              created.panel.Value.state
-                              (PanelState.ChannelDetail(ChannelDetail.Create(kind, [], None)))
-                              "first key creates"
+              Expect.isNone opened.channelReturn "the child has no Room return"
+              let typed = apply (ClientAction.TypeComposerText "/back") opened
+              let returned, _ = ClientPanelTestFixture.routeFocused "Enter" typed
+              Expect.equal returned.active (ActiveSurface.Session parent.session) "the slash command opens the parent"
 
-                          if loading then
-                              let replied, _ =
-                                  ClientTransition.update
-                                      0L
-                                      (ClientEvent.Received(
-                                          Notification.Channel(
-                                              state.panel.Value.request.Value,
-                                              ChannelReply.Listed([ room ], None)
-                                          )
-                                      ))
-                                      created
+          testCase "space navigation preserves drafts and returns through room siblings"
+          <| fun () ->
+              let a = agent "alpha" SessionRunState.Idle
+              let b = agent "beta" SessionRunState.Idle
+              let state, _ = enter (room [ a; b ]) (baseState ())
+              let state = composer "room draft" state
 
-                              Expect.equal replied.panel created.panel "late list reply preserves the channel form"
-              for kind, create, field, letters, emptyNote in
-                  [ PanelKind.Channels,
-                    (fun () ->
-                        channelsWith
-                            [ room
-                              { room with
-                                  channel_id = "second"
-                                  title = "mgdl" } ]),
-                    PanelField.ChannelFilter,
-                    "mgdl",
-                    "No matching channels." ] do
-                  for activate in [ "/"; "Up" ] do
-                      for accept in [ "Enter"; "Down" ] do
-                          testCase (
-                              sprintf
-                                  "%A %s filter consumes shortcut letters and %s returns to its list"
-                                  kind
-                                  activate
-                                  accept
-                          )
-                          <| fun () ->
-                              let state = create () |> resolveFocused
-                              let screen, tree = frame 110 40 ignore state
-                              Expect.stringContains screen "2 items" "heading counts loaded entries"
-                              let row = (find (main kind) tree).Bounds.Y
-                              let filtering, effects = routeFocused activate state
-                              Expect.isEmpty effects "filter opens locally"
+              let moved, _ = ClientPanelTestFixture.routeFocused "Left" state
+              Expect.isNone moved.panel "nonempty Left stays in the draft"
+              Expect.equal (editorText moved) "room draft" "Left does not clear text"
 
-                              Expect.equal
-                                  filtering.focusOrigin.key
-                                  (Some(PanelControlKey.entry kind field))
-                                  "filter receives focus"
+              let opened, _ = ClientPanelTestFixture.routeFocused "Alt+Left" moved
+              Expect.equal opened.panel.Value.name PanelKind.Workspace "Alt+Left opens Workspace with a draft"
+              let state, _ = ClientPanelTestFixture.routeFocused "Alt+Left" opened
+              Expect.equal (editorText state) "room draft" "Workspace closes back to the room"
 
-                              let filtered, effects = typeFocused letters filtering
-                              Expect.isEmpty effects "shortcut letters emit no requests"
+              let navigate value = apply (ClientAction.Navigate value)
+              let first = navigate SpatialNavigation.Forward state
+              Expect.equal first.selected a.session_id "Alt+Right enters the first member"
+              let next = first |> composer "private draft" |> navigate SpatialNavigation.Next
+              Expect.equal next.selected b.session_id "Alt+Down enters the next member"
+              let wrapped = navigate SpatialNavigation.Next next
+              Expect.equal wrapped.selected a.session_id "Alt+Down wraps in room order"
+              let prior = navigate SpatialNavigation.Previous next
+              Expect.equal (editorText prior) "private draft" "Alt+Up restores the member draft"
+              let returned = navigate SpatialNavigation.Back prior
+              Expect.equal (editorText returned) "room draft" "Alt+Left returns to the same room with its draft"
 
-                              Expect.equal
-                                  filtered.panel.Value.scope
-                                  state.panel.Value.scope
-                                  "no list operation opens a form"
+              let empty = composer "" returned
+              let browser, _ = ClientPanelTestFixture.routeFocused "Left" empty
+              Expect.equal browser.panel.Value.name PanelKind.Workspace "bare Left from empty room opens Workspace"
 
-                              Expect.equal
-                                  (ClientEditors.pageText filtered.panel.Value field "")
-                                  letters
-                                  "all letters insert text"
+          testCase "80-column member strip retains approval access and a compact empty hint"
+          <| fun () ->
+              let members =
+                  [ yield agent "running" SessionRunState.Running
+                    for i in 1..8 do
+                        yield waiting (sprintf "review-member-%d" i) (approval "same") ]
 
-                              let screen, tree = frame 110 40 ignore filtered
-                              Expect.stringContains screen "(1/2)" "heading counts matches"
-                              Expect.equal (find (main kind) tree).Bounds.Y row "filter does not move rows"
-                              let accepted, effects = routeFocused accept filtered
-                              Expect.isEmpty effects "local filter acceptance sends no request"
-                              Expect.equal accepted.focusOrigin.key (Some(main kind)) "returns to list"
-                              let cleared, _ = routeFocused "Esc" accepted
+              let state, _ = enter (room members) (baseState ())
+              let screen, _ = render 80 24 state
 
-                              Expect.equal
-                                  (ClientEditors.pageText cleared.panel.Value field "")
-                                  ""
-                                  "first Escape clears"
+              for label in
+                  [ "[Workspace]"
+                    "[Manage]"
+                    "▲ 8 pending"
+                    "Answer (8)"
+                    "Mention · @handle or @all"
+                    "No messages yet." ] do
+                  Expect.stringContains screen label label
 
-                              Expect.equal cleared.focusOrigin.key (Some(main kind)) "clear restores list focus"
-                              Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
+              Expect.isFalse (screen.Contains "Authorize shell?") "approval body waits for an explicit action"
 
-                              let unmatched = typeFocused "unmatched" filtering |> fst
-                              let screen, _ = frame 110 40 ignore unmatched
-                              Expect.stringContains screen emptyNote "filtered empty note is specific"
-                              Expect.stringContains screen "(0/2)" "zero matches retain total" ]
+              Expect.isFalse (screen.Contains "Ask everyone") "the empty hint is passive"
 
+          testCase "mention posts leave recipient parsing to the Host"
+          <| fun () ->
+              let coder = agent "coder" SessionRunState.Running
+              let review = agent "review" SessionRunState.Idle
+              let state, _ = enter (room [ coder; review ]) (baseState ())
+              let state = composer "@coder @review @coder/file" state
+              let screen, _ = render 80 24 state
 
-let tests = testList "client channels" (existingTests @ [ PanelInteraction.tests ])
+              Expect.stringContains screen "Mention · @handle or @all" "the horizon shows the mode"
+
+              let _, effects = act ClientAction.ComposerEnter state
+
+              channelRequest (RoomRequest.Post("room", editorText state, DeliveryIntent.Auto)) effects
+              |> ignore
+
+              let fileOnly = composer "@coder/file @review.fs" state
+              let _, effects = act ClientAction.ComposerEnter fileOnly
+
+              channelRequest (RoomRequest.Post("room", editorText fileOnly, DeliveryIntent.Auto)) effects
+              |> ignore
+
+          testCase "question navigation preserves the selected member, text and options until exact settlement"
+          <| fun () ->
+              let alpha = waiting "alpha" (question "shared" "Alpha?" [ "one"; "two" ])
+              let bravo = waiting "bravo" (question "shared" "Bravo?" [ "one"; "two" ])
+              let snapshot = room [ alpha; agent "bravo" SessionRunState.Running ]
+              let opened, _ = enter snapshot (baseState ())
+              let a = apply (ClientAction.OpenRoomQuestion alpha.session_id) opened
+              let a, _ = ClientPanelTestFixture.routeFocused "Down" a
+
+              Expect.isSome
+                  (a.roomAnswerOptions.TryFind("room", alpha.session_id, "shared"))
+                  "Alpha's selected choice is saved"
+
+              let a =
+                  apply (ClientAction.AppendQuestionAnswer(alpha.session_id, "shared", "Alpha text")) a
+
+              let concurrent =
+                  note
+                      (Notification.RoomUpdated
+                          { snapshot with
+                              members = [ alpha; bravo ] })
+                      a
+
+              Expect.equal concurrent.focusOrigin a.focusOrigin "arriving Bravo leaves focus alone"
+              Expect.equal concurrent.channelQuestion (Some(alpha.session_id, "shared")) "Alpha remains selected"
+              let b, _ = ClientPanelTestFixture.routeFocused "Right" concurrent
+              Expect.equal b.channelQuestion (Some(bravo.session_id, "shared")) "Right on choices switches members"
+
+              let b =
+                  apply (ClientAction.AppendQuestionAnswer(bravo.session_id, "shared", "Bravo text")) b
+
+              let answer =
+                  PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer "shared")
+
+              let b =
+                  { b with
+                      interaction =
+                          { b.interaction with
+                              terminal =
+                                  { b.interaction.terminal with
+                                      FocusedKey = answer
+                                      FocusedRegion = FocusRegion.Panel.key } } }
+
+              let same, _ = ClientPanelTestFixture.routeFocused "Left" b
+              Expect.equal same.channelQuestion b.channelQuestion "Left inside the answer editor moves only the cursor"
+
+              let remote =
+                  note
+                      (Notification.RoomUpdated
+                          { snapshot with
+                              members = [ { alpha with question = None }; bravo ] })
+                      same
+
+              let text =
+                  ClientEditors.text (EditorKey.RoomAnswer("room", bravo.session_id, "shared")) "" remote
+
+              Expect.equal text "Bravo text" "remote settlement only removes Alpha"
+
+              Expect.isFalse
+                  (remote.roomAnswerOptions.ContainsKey("room", alpha.session_id, "shared"))
+                  "Alpha choice is settled"
+
+              let closed, effects = act ClientAction.Escape remote
+              Expect.isNone closed.panel "Esc closes the dock"
+              Expect.isEmpty (sends effects) "Esc never cancels the member turn" ]
+
+let tests = testList "client rooms" (existingTests @ [ workspaceAndCockpit ])

@@ -1330,7 +1330,7 @@ let private existingTests =
                 let opened =
                     initial
                     |> step (ClientAction.SetEditor((EditorKey.Message "main"), TextEditor("unsent")))
-                    |> step (ClientAction.OpenPanel PanelKind.Sessions)
+                    |> step (ClientAction.OpenPanel PanelKind.Workspace)
 
                 let revealed =
                     opened
@@ -1346,7 +1346,7 @@ let private existingTests =
 
                 Expect.equal
                     (returned.panel |> Option.map _.name)
-                    (Some PanelKind.Sessions)
+                    (Some PanelKind.Workspace)
                     "return restores the source panel"
 
                 Expect.isNone (FocusReturns.search returned.interaction.focusReturns) "return state is consumed"
@@ -2146,13 +2146,13 @@ let private existingTests =
             <| fun _ ->
                 let initial = ClientState.create (absolutePath "/project") "main"
 
-                let initial, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
+                let initial, _ = apply (ClientAction.OpenPanel PanelKind.Workspace) initial
 
                 let initial =
                     initial
                     |> ClientPanelUpdate.update
                         PanelOwner.Active
-                        (PanelAction.SetFieldText(PanelField.SessionQuery, "keep"))
+                        (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "keep"))
 
                 let opened, effects = apply ClientAction.OpenAttention initial
 
@@ -2168,13 +2168,13 @@ let private existingTests =
                 let restored = reopened.panel.Value.sessions.Value
 
                 Expect.equal
-                    (ClientState.pageText PanelField.SessionQuery "" reopened)
+                    (ClientState.pageText PanelField.WorkspaceQuery "" reopened)
                     "keep"
                     "prior search is restored"
 
                 Expect.isFalse restored.attentionOnly "closing alert results restores the normal browser"
 
-                let normal, effects = apply (ClientAction.OpenPanel PanelKind.Sessions) opened
+                let normal, effects = apply (ClientAction.OpenPanel PanelKind.Workspace) opened
                 Expect.isFalse normal.panel.Value.sessions.Value.attentionOnly "/resume opens ordinary results"
 
                 Expect.isTrue
@@ -2392,7 +2392,7 @@ let private existingTests =
                                         FocusedKey = "conversation-item"
                                         FocusedRegion = "conversation" } } }
 
-                let loading, effects = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
+                let loading, effects = apply (ClientAction.OpenPanel PanelKind.Workspace) initial
 
                 let query =
                     effects
@@ -2477,7 +2477,7 @@ let private existingTests =
                                             FocusedKey = "conversation"
                                             FocusedRegion = "conversation" } } }
 
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
+                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Workspace) initial
                     let selected, _ = apply action opened
 
                     Expect.equal selected.selected target "the destination is selected"
@@ -2495,7 +2495,7 @@ let private existingTests =
                     next
 
                 let initial = ClientState.create (absolutePath "/project") "main"
-                let browser = step (ClientAction.OpenPanel PanelKind.Sessions) initial
+                let browser = step (ClientAction.OpenPanel PanelKind.Workspace) initial
 
                 let browser =
                     { browser with
@@ -2503,7 +2503,7 @@ let private existingTests =
                             { browser.interaction with
                                 terminal =
                                     { browser.interaction.terminal with
-                                        FocusedKey = "sessions:list"
+                                        FocusedKey = "workspace:list"
                                         FocusedRegion = "panel" } } }
 
                 let status = step (ClientAction.OpenPanel PanelKind.Status) browser
@@ -2531,11 +2531,14 @@ let private existingTests =
                     (restored.panel.Value.sessionRows.ContainsKey "retained-session")
                     "return reconciles the accepted background page"
 
-                Expect.equal (restored.panel |> Option.map _.name) (Some PanelKind.Sessions) "Back restores the browser"
+                Expect.equal
+                    (restored.panel |> Option.map _.name)
+                    (Some PanelKind.Workspace)
+                    "Back restores the browser"
 
                 Expect.equal
                     restored.interaction.terminal.FocusedKey
-                    "sessions:list"
+                    "workspace:list"
                     "identity focus survives inspection"
 
                 let settings = step (ClientAction.OpenPanel PanelKind.Settings) browser
@@ -2543,10 +2546,10 @@ let private existingTests =
 
                 Expect.equal
                     (restored.panel |> Option.map _.name)
-                    (Some PanelKind.Sessions)
+                    (Some PanelKind.Workspace)
                     "Settings Back restores actual origin"
 
-                Expect.equal restored.interaction.terminal.FocusedKey "sessions:list" "Settings restores focus"
+                Expect.equal restored.interaction.terminal.FocusedKey "workspace:list" "Settings restores focus"
                 let conversation = step ClientAction.JumpToLatest settings
                 Expect.isNone conversation.panel "explicit conversation destination does not restore a browser"
 
@@ -2574,7 +2577,7 @@ let private existingTests =
 
                 Expect.equal
                     (browserAgain.panel |> Option.map _.name)
-                    (Some PanelKind.Sessions)
+                    (Some PanelKind.Workspace)
                     "the prior browser return path is preserved"
 
                 let covered =
@@ -2608,7 +2611,7 @@ let private existingTests =
 
                 Expect.equal
                     (restored.panel |> Option.map _.name)
-                    (Some PanelKind.Sessions)
+                    (Some PanelKind.Workspace)
                     "the earlier return stack survives"
 
                 Expect.isTrue

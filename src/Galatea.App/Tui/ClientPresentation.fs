@@ -554,11 +554,11 @@ module ClientPresentation =
         let readers =
             match state.activeChannel with
             | Some view ->
-                let key = ReaderKey.Channel view.snapshot.channel_id
+                let key = ReaderKey.Channel view.snapshot.room_id
 
                 let old =
                     previous
-                    |> Option.bind (fun earlier -> earlier.channels.TryFind view.snapshot.channel_id)
+                    |> Option.bind (fun earlier -> earlier.channels.TryFind view.snapshot.room_id)
 
                 let changed =
                     (previous |> Option.forall (fun earlier -> earlier.active <> state.active))

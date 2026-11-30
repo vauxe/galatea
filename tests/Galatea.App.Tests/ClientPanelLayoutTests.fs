@@ -40,15 +40,14 @@ let private existingTests =
                         "strip sits above the transcript"
 
                     for key, action in
-                        [ "strip.sessions", ClientAction.OpenPanel PanelKind.Sessions
+                        [ "strip.workspace", ClientAction.OpenPanel PanelKind.Workspace
                           "strip.parent", ClientAction.SelectSession "root"
                           "strip.child:grandchild", ClientAction.SelectSession "grandchild" ] do
                         Expect.equal (clickActions width key selected) [ action ] "strip action"
-            testCase "wide channel uses the transcript width and member overflow preserves channel return"
+            testCase "wide room uses the transcript width and private drill preserves the room return"
             <| fun () ->
                 let visible =
                     { room with
-                        coordinator = Some worker.handle
                         members =
                             [ { worker with
                                   state = Some SessionRunState.Running } ] }
@@ -56,34 +55,41 @@ let private existingTests =
                 let state =
                     channelsWith [ visible ]
                     |> apply (ClientAction.Channel(ChannelAction.Open "room"))
+                    |> ClientTransition.update
+                        0L
+                        (ClientEvent.Received(Notification.Room("runtime", RoomReply.Subscribed(Some visible))))
+                    |> fst
 
                 let screen, tree = frame 140 40 ignore state
 
                 Expect.equal (find "conversation" tree).Bounds.Width 138 "channel timeline fills the work pane"
 
-                Expect.stringContains screen "@worker · running · [coord]" "member activity and coordinator are visible"
+                Expect.stringContains screen "● @worker" "member activity is visible"
 
                 Expect.equal
-                    (clickActions 140 "channel:member:worker" state)
+                    (clickActions 140 ("room:member:" + worker.member_id) state)
                     [ ClientAction.OpenChannelSession "worker" ]
                     "member opens the private Session"
 
-                for width in [ 20; 140 ] do
+                for width in [ 40; 140 ] do
                     Expect.equal
-                        (clickActions width "strip.members" state)
+                        (clickActions width "strip.manage" state)
                         [ ClientAction.Channel(ChannelAction.Manage "room") ]
                         "Members works at every usable width"
 
                 let detail =
-                    state |> apply (ClientAction.Channel(ChannelAction.Manage "room")) |> ready
+                    state
+                    |> apply (ClientAction.Channel(ChannelAction.Manage "room"))
+                    |> ready
+                    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.member_id))
 
                 let actions =
-                    clickActions 110 (inPanel PanelKind.ChannelDetail (PanelButton.OpenMemberSession "worker")) detail
+                    clickActions 110 (inPanel PanelKind.RoomEditor (PanelButton.OpenMemberSession "worker")) detail
 
                 Expect.equal
                     actions
                     [ ClientAction.OpenChannelSession "worker" ]
-                    "overflow opens the same Session action"
+                    "the editor opens the member in the same room"
 
                 let memberSession =
                     actions |> List.fold (fun snapshot action -> apply action snapshot) detail
@@ -182,18 +188,18 @@ let private existingTests =
                 let browser = sessions ()
                 let screen, _ = frame 110 40 ignore browser
                 Expect.stringContains screen "[Esc Close]" "top-level close"
-                Expect.equal (clickActions 110 "sessions:escape" browser) [ ClientAction.Escape ] "close action"
+                Expect.equal (clickActions 110 "workspace:escape" browser) [ ClientAction.Escape ] "close action"
 
                 Expect.equal
-                    (clickActions 110 "sessions:filter-hint" browser)
-                    [ ClientAction.FocusPanelFilter PanelField.SessionQuery ]
+                    (clickActions 110 "workspace:filter-hint" browser)
+                    [ ClientAction.FocusPanelFilter PanelField.WorkspaceQuery ]
                     "filter action"
 
-                let filtered = browser |> set PanelField.SessionQuery "root"
+                let filtered = browser |> set PanelField.WorkspaceQuery "root"
                 let screen, _ = frame 110 40 ignore filtered
                 Expect.stringContains screen "[Esc Clear filter]" "the first Escape clears the filter"
 
-                Expect.equal (clickActions 110 "sessions:escape" filtered) [ ClientAction.Escape ] "clear uses Escape"
+                Expect.equal (clickActions 110 "workspace:escape" filtered) [ ClientAction.Escape ] "clear uses Escape"
 
                 let covered =
                     initial ()
@@ -217,11 +223,10 @@ let private existingTests =
                       PanelButton.BrowseTools,
                       ClientAction.BrowseTools,
                       initial () |> openPanel PanelKind.Context
-                      PanelKind.Sessions,
+                      PanelKind.Workspace,
                       PanelButton.Delete,
                       ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"),
                       browser
-                      PanelKind.Sessions, PanelButton.MoreResults, ClientAction.SearchSessions(Some "older"), browser
                       PanelKind.Rewind, PanelButton.MoreResults, ClientAction.LoadHistory(Some "older", None), rewind ()
                       PanelKind.Question,
                       PanelButton.SubmitAnswer("root", "approval"),
@@ -244,8 +249,14 @@ let private existingTests =
 
                 let actions = ResizeArray<ClientAction>()
                 let _, tree = frame 110 40 actions.Add browser
-                let list = find (main PanelKind.Sessions) tree
-                clickAt (list.Bounds.X + 2) list.Bounds.Y tree browser |> ignore
+                let list = find (main PanelKind.Workspace) tree
+
+                let row =
+                    match list.Element.Node with
+                    | ListBox spec -> spec.Items |> List.findIndex (fun label -> label.Contains "▸")
+                    | _ -> failtest "Expected a workspace list"
+
+                clickAt (list.Bounds.X + 2) (list.Bounds.Y + row) tree browser |> ignore
 
                 Expect.contains
                     (actions |> List.ofSeq |> List.collect actionsOnly)
@@ -261,7 +272,7 @@ let private existingTests =
                     "clicking the marker does not open the Session"
             testCase "channel and path panel buttons use list key and history actions"
             <| fun () ->
-                let memberTarget = worker.actor_id, worker.handle
+                let memberTarget = worker.member_id
 
                 let history =
                     picker ()
@@ -280,27 +291,11 @@ let private existingTests =
                         | _ -> panel)
 
                 for kind, button, action, state in
-                    [ PanelKind.Channels,
-                      PanelButton.ManageChannel,
-                      ClientAction.Channel(ChannelAction.Manage "room"),
-                      channels ()
-                      PanelKind.Channels,
-                      PanelButton.MoreResults,
-                      ClientAction.Channel(ChannelAction.ListMore "next"),
-                      channels ()
-                      PanelKind.ChannelDetail,
-                      PanelButton.Coordinator,
-                      ClientAction.Channel(ChannelAction.ToggleCoordinator memberTarget),
-                      manage ()
-                      PanelKind.ChannelDetail,
+                    [ PanelKind.RoomEditor,
                       PanelButton.MuteMember,
                       ClientAction.Channel(ChannelAction.ToggleMuted memberTarget),
                       manage ()
-                      PanelKind.ChannelDetail,
-                      PanelButton.TriggerMember,
-                      ClientAction.Channel(ChannelAction.TriggerMember memberTarget),
-                      manage ()
-                      PanelKind.ChannelDetail,
+                      PanelKind.RoomEditor,
                       PanelButton.RemoveMember,
                       ClientAction.Channel(ChannelAction.RemoveMember memberTarget),
                       manage ()
@@ -311,11 +306,10 @@ let private existingTests =
                       history ] do
                     Expect.equal (clickActions 110 (inPanel kind button) state) [ action ] "panel shortcut action"
             for kind, create, slot, field in
-                [ PanelKind.Sessions, sessions, PanelListSlot.Main, PanelField.SessionQuery
+                [ PanelKind.Workspace, sessions, PanelListSlot.Main, PanelField.WorkspaceQuery
                   PanelKind.Tools, tools, PanelListSlot.Capabilities, PanelField.CapabilityQuery
                   PanelKind.PathPicker, picker, PanelListSlot.Main, PanelField.PathFilter
-                  PanelKind.Profiles, profiles, PanelListSlot.Main, PanelField.ProfileFilter
-                  PanelKind.Channels, channels, PanelListSlot.Main, PanelField.ChannelFilter ] do
+                  PanelKind.Profiles, profiles, PanelListSlot.Main, PanelField.ProfileFilter ] do
                 testCase (sprintf "%A opens on list and inline filter keeps rows stable through clear and close" kind)
                 <| fun () ->
                     let state = create ()
@@ -340,18 +334,17 @@ let private existingTests =
             testCase "inline top-rule editors stay visible at 40x12"
             <| fun () ->
                 for create, field in
-                    [ sessions, PanelField.SessionQuery
+                    [ sessions, PanelField.WorkspaceQuery
                       tools, PanelField.CapabilityQuery
                       picker, PanelField.PathFilter
-                      profiles, PanelField.ProfileFilter
-                      channels, PanelField.ChannelFilter ] do
+                      profiles, PanelField.ProfileFilter ] do
                     let state = create () |> apply (ClientAction.FocusPanelFilter field)
                     let _, tree = frame 40 12 ignore state
                     let input = find (PanelControlKey.entry state.panel.Value.name field) tree
                     Expect.isGreaterThan input.Clip.Width 0 "filter has visible input columns"
                     Expect.equal input.Bounds.Height 1 "filter remains a single row"
             for kind, create, field, expected in
-                [ PanelKind.Sessions, sessions, PanelField.SessionQuery, ClientAction.SearchSessions None
+                [ PanelKind.Workspace, sessions, PanelField.WorkspaceQuery, ClientAction.SearchSessions None
                   PanelKind.Tools, tools, PanelField.CapabilityQuery, ClientAction.SearchCapabilities ] do
                 testCase (sprintf "%A Enter submits inline search and returns to list" kind)
                 <| fun () ->

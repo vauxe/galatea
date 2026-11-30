@@ -875,6 +875,43 @@ module private PanelInteraction =
                       with
                       | Button _ -> ()
                       | _ -> failtest "folder selection must be enabled after loading"
+              testCase "PathPicker Alt arrows travel locally while its filter keeps bare Left"
+              <| fun () ->
+                  let picker =
+                      picker ()
+                      |> ClientPanels.update (fun panel ->
+                          match panel.state with
+                          | PanelState.PathPicker state ->
+                              let history =
+                                  { state with
+                                      back = [ { directory = "/"; highlighted = None } ]
+                                      forward =
+                                          [ { directory = "/project/src"
+                                              highlighted = None } ] }
+
+                              { panel with
+                                  state = PanelState.PathPicker history }
+                          | _ -> panel)
+
+                  for chord, expected in [ "Alt+Left", "/"; "Alt+Right", "/project/src" ] do
+                      let next, effects = routeFocused chord picker
+                      Expect.equal next.panel.Value.name PanelKind.PathPicker "the picker remains open"
+
+                      match effects with
+                      | [ ClientEffect.ReadPathPicker(_, PathPickerRead.List directory) ] ->
+                          Expect.equal directory expected "the picker travels to its history entry"
+                      | other -> failtestf "Expected a single path read, got %A" other
+
+                  let filtering = picker |> routeFocused "/" |> fst |> typeFocused "abc" |> fst
+                  let moved, effects = routeFocused "Left" filtering
+                  Expect.equal moved.panel.Value.name PanelKind.PathPicker "bare Left stays in the filter"
+
+                  Expect.equal
+                      (ClientEditors.pageEditor moved.panel.Value PanelField.PathFilter "").Cursor
+                      2
+                      "bare Left moves the filter cursor"
+
+                  Expect.isEmpty effects "caret motion sends no request"
               testCase "PathPicker Escape cancels an explicit path submission before its late selection"
               <| fun () ->
                   let filtering = picker () |> routeFocused "/" |> fst |> typeFocused "/chosen" |> fst

@@ -69,17 +69,16 @@ type ClientOperation =
         | Request.Profile _ -> ClientOperation.Profiles
         | Request.HostStatus _ -> ClientOperation.HostStatus
         | Request.DeleteSession _ -> ClientOperation.DeleteSession
-        | Request.Channel(_, ChannelRequest.List _) -> ClientOperation.ChannelList
-        | Request.Channel(_, ChannelRequest.History _) -> ClientOperation.ChannelHistory
-        | Request.Channel(_, ChannelRequest.Post _) -> ClientOperation.ChannelPost
-        | Request.Channel _ -> ClientOperation.ChannelManagement
+        | Request.Room(_, RoomRequest.List) -> ClientOperation.ChannelList
+        | Request.Room(_, RoomRequest.History _) -> ClientOperation.ChannelHistory
+        | Request.Room(_, RoomRequest.Post _) -> ClientOperation.ChannelPost
+        | Request.Room _ -> ClientOperation.ChannelManagement
         | Request.Subscribe _
         | Request.QuitAgent _ -> ClientOperation.Control
 
 [<RequireQualifiedAccess>]
 type RequestSource =
     | Answer of session: string * question: string
-    | ChannelCancel of session: string
     | Operation
     | SettingsPanel of PanelKind
     | RecordText of record: RecordId * entry: string * field: RecordField

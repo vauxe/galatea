@@ -45,7 +45,8 @@ module internal TerminalClientView =
         let button color key label action =
             clickChip color key label (fun () -> dispatch action)
 
-        [ yield button palette.SecondaryAccent "strip.sessions" "Sessions" (ClientAction.OpenPanel PanelKind.Sessions)
+        [ yield
+              button palette.SecondaryAccent "strip.workspace" "Workspace" (ClientAction.OpenPanel PanelKind.Workspace)
           for parentId in Option.toList parent do
               yield button palette.Accent "strip.parent" "↑ Parent" (ClientAction.SelectSession parentId)
           for (child: SessionSnapshot) in children do
@@ -68,36 +69,46 @@ module internal TerminalClientView =
         |> Ui.key "subagents.strip"
 
     let private memberStrip (palette: TerminalPalette) dispatch width (view: ChannelView) =
-        [ yield
-              clickChip palette.SecondaryAccent "strip.members" "Members" (fun () ->
-                  dispatch (ClientAction.Channel(ChannelAction.Manage view.snapshot.channel_id)))
-          for member_ in view.snapshot.members do
-              let label = safe (ChannelPanels.memberText view.snapshot member_)
+        let chip color key label action =
+            clickChip color key label (fun () -> dispatch action)
 
-              let tone =
+        let members = view.snapshot.members
+
+        let pending =
+            members |> List.filter (fun member_ -> member_.question.IsSome) |> List.length
+
+        let manage = ClientAction.Channel(ChannelAction.Manage view.snapshot.room_id)
+        let approvals = ClientAction.OpenPanel PanelKind.Question
+
+        [ yield chip palette.SecondaryAccent "strip.workspace" "Workspace" ClientAction.OpenWorkspaceRooms
+          yield chip palette.SecondaryAccent "strip.manage" "Manage" manage
+          if pending > 0 then
+              yield chip palette.Attention "room:pending" (sprintf "▲ %d pending" pending) approvals
+          for member_ in members do
+              let marker, color =
                   if member_.question.IsSome then
-                      palette.Attention
+                      "▲ ", palette.Attention
+                  elif member_.muted then
+                      "", palette.Muted
                   elif member_.state = Some SessionRunState.Running then
-                      palette.Accent
+                      "● ", palette.Accent
+                  elif member_.pending_wakes > 0 then
+                      "◌ ", palette.Foreground
                   else
-                      palette.Foreground
+                      "", palette.Foreground
 
-              let style = TerminalTheme.foreground tone
-
-              if member_.actor_kind = ChannelActorKind.Session then
-                  yield
-                      Ui.styledButton style label (fun () ->
-                          dispatch (ClientAction.OpenChannelSession member_.actor_id))
-                      |> Ui.key ("channel:member:" + member_.actor_id)
-                      |> Ui.fixedWidth (TextWidth.measure label + 2)
-                      |> Ui.bind TerminalKeys.configureControl
-              else
-                  yield
-                      Ui.spans Ellipsis [ [ Ui.span (" " + label + " ") style ] ]
-                      |> Ui.fixedWidth (TextWidth.measure label + 2) ]
+              yield
+                  chip
+                      color
+                      ("room:member:" + member_.member_id)
+                      (marker + ClientChrome.abbreviate 14 (safe ("@" + member_.handle)))
+                      (if member_.question.IsSome then
+                           ClientAction.OpenRoomQuestion member_.session_id
+                       else
+                           ClientAction.OpenChannelSession member_.session_id) ]
         |> fitRow width
         |> Ui.horizontal
-        |> Ui.key "channel.members"
+        |> Ui.key "room.members"
 
     let private composerWidget (palette: TerminalPalette) dispatch (snapshot: ClientSnapshot) =
         let shell = ClientState.shellMode snapshot
@@ -133,6 +144,10 @@ module internal TerminalClientView =
                 (fun () -> dispatch ClientAction.ComposerDelete)
                 (fun () -> dispatch ClientAction.ComposerDismiss)
                 bindings
+
+            if ClientNavigation.canEmptyBack snapshot then
+                bindAction bindings KeyActionId.EmptySpaceBack (fun () ->
+                    dispatch (ClientAction.Navigate SpatialNavigation.EmptyBack))
 
             bindings.Bind(KeyPress.Of Key.Backspace, fun () -> dispatch ClientAction.ComposerBackspace)
 
@@ -427,10 +442,7 @@ module internal TerminalClientView =
                 let parent = ClientState.selectedSession snapshot |> Option.bind _.parent
                 let children = ClientChrome.childSessions snapshot
 
-                if parent.IsSome || not children.IsEmpty then
-                    Some(sessionStrip inputs.palette inputs.dispatch width parent children)
-                else
-                    None
+                Some(sessionStrip inputs.palette inputs.dispatch width parent children)
 
         let padding = if conversationRows >= 8 then 1 else 0
         let padded = Ui.pad 1 1 0 padding conversation |> Ui.fill
@@ -440,7 +452,7 @@ module internal TerminalClientView =
         Ui.vertical
             [ for strip in Option.toList strip do
                   let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
-                  yield if occupied then row else scrim row
+                  yield row
               yield padded ]
         |> Ui.fill
         |> (if occupied then scrim else id)
@@ -563,7 +575,16 @@ module internal TerminalClientView =
         let cardSurface = if backdropActive then Some scrim else None
 
         let conversationWidget =
-            if emptyLanding && (ClientState.conversation snapshot).session.IsNone then
+            match snapshot.activeChannel with
+            | Some view when view.snapshot.latest_seq = 0L && reader.Entries.IsEmpty ->
+                Ui.wrapped (
+                    if view.snapshot.members.IsEmpty then
+                        "Use Manage to add members."
+                    else
+                        "No messages yet."
+                )
+                |> Ui.key "conversation"
+            | _ when emptyLanding && (ClientState.conversation snapshot).session.IsNone ->
                 let landing =
                     ConversationView.landing
                         inputs.palette
@@ -576,8 +597,7 @@ module internal TerminalClientView =
                     Ui.pointerTransparent landing
                 else
                     landing
-            else
-                conversationWidget inputs snapshot
+            | _ -> conversationWidget inputs snapshot
 
         let editorWidget = composerWidget inputs.palette dispatch snapshot
 
@@ -763,8 +783,16 @@ module internal TerminalClientView =
                     if backdrop.IsSome then
                         bindAction bindings KeyActionId.ToggleUiOverlay toggleUi
 
-                    if ClientState.panelFree snapshot && snapshot.channelReturn.IsSome then
-                        bindings.Bind("Alt+Left", fun () -> dispatch ClientAction.ReturnToChannel)
+                    if ClientState.panelFree snapshot then
+                        for key, direction in
+                            [ KeyActionId.SpaceBack, SpatialNavigation.Back
+                              KeyActionId.SpaceForward, SpatialNavigation.Forward
+                              KeyActionId.SpacePrevious, SpatialNavigation.Previous
+                              KeyActionId.SpaceNext, SpatialNavigation.Next ] do
+                            bindAction bindings key (fun () -> dispatch (ClientAction.Navigate direction))
+                    elif snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Workspace) then
+                        bindAction bindings KeyActionId.SpaceBack (fun () ->
+                            dispatch (ClientAction.Navigate SpatialNavigation.Back))
 
                     bindAction bindings KeyActionId.OpenModelPicker (fun () -> dispatch ClientAction.OpenModelSettings)
                     bindAction bindings KeyActionId.OmniPalette (fun () -> dispatch ClientAction.ToggleOmniPalette)

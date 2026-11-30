@@ -95,32 +95,39 @@ module internal AgentRequests =
 
         result {
             match spec with
-            | ChannelMemberSpec.Human handle ->
-                let! handle = validate handle
-
-                return ExistingMember(ChannelRouting.memberOf ChannelActorKind.Human (handle.ToLowerInvariant()) handle)
-            | ChannelMemberSpec.Session(id, requested) ->
-                let! session =
-                    service.Store.Session(SessionId id)
-                    |> ofOption "The root Session is unavailable."
-
-                do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a channel."
+            | RoomMemberSpec.ExistingSession(id, requested) ->
+                let! session = service.FindSession(SessionId id) |> ofOption "The root Session is unavailable."
+                do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a room."
                 let! handle = validate (defaultArg requested (service.PrimaryHandle session))
-                return ExistingMember(ChannelRouting.memberOf ChannelActorKind.Session id handle)
-            | ChannelMemberSpec.Profile(profile, workdir, requested, provider, model, effort) ->
-                let! handle = validate (defaultArg requested profile)
+
+                let chatOnly =
+                    session.settings.tools.IsEmpty
+                    && (service.SessionProfile session.id |> Option.exists _.rawPrompt)
+
+                return ExistingMember(ChannelRouting.memberOf (text session.id) handle chatOnly)
+
+            | RoomMemberSpec.InlineAgent spec ->
+                let workdir =
+                    if spec.chat_only then
+                        spec.workdir |> Option.defaultValue service.Store.Directory
+                    else
+                        spec.workdir |> Option.defaultValue ""
 
                 let setup =
                     { SessionSetup.empty with
-                        profile = Some profile
+                        profile = spec.profile
+                        instructions = spec.role_prompt
                         workdir = Some workdir
-                        provider = provider
-                        model = model
-                        reasoning_effort = effort }
+                        tools = if spec.chat_only then Some [] else None
+                        raw_prompt = if spec.chat_only then Some true else None
+                        provider = spec.provider
+                        model = spec.model
+                        reasoning_effort = spec.reasoning_effort }
 
                 let! settings, binding, title = prepareSession service setup
-                let selector = handle + "-" + Guid.NewGuid().ToString("N")
+                let selector = spec.handle + "-" + Guid.NewGuid().ToString("N")
                 let id = Selectors.session selector
+                do! check (service.Store.Session(id).IsNone) "The generated root selector is already in use."
 
                 let create, publish =
                     service.PrepareRootSession(
@@ -128,18 +135,16 @@ module internal AgentRequests =
                         binding,
                         id,
                         selector,
-                        title |> Option.orElse (Some handle),
+                        title |> Option.orElse (Some spec.handle),
                         (fun _ -> Error "The generated root selector is already in use."),
                         publishImmediately = false
                     )
 
                 return
                     NewSession(
-                        ChannelRouting.memberOf ChannelActorKind.Session (text id) handle,
-                        create
-                        >> Result.map (fun _ ->
-                            { publish = publish
-                              rollback = fun () -> service.DiscardNewRootSession id })
+                        ChannelRouting.memberOf (text id) spec.handle spec.chat_only,
+                        create >> Result.map ignore,
+                        publish
                     )
         }
 
@@ -214,6 +219,13 @@ module internal AgentRequests =
 
     let private prepareBinding (service: AgentService) (session: Session) (change: BindingRequest) =
         result {
+            let chatOnly = service.IsChatOnlyMember session.id
+
+            do!
+                check
+                    (not chatOnly || (change.tools |> Option.forall List.isEmpty))
+                    "Chat-only room members cannot enable tools."
+
             let! directory = change.workdir |> traverseOption existingDirectory
 
             let! applyBinding =
@@ -235,6 +247,12 @@ module internal AgentRequests =
 
             let apply current =
                 let updated = applyBinding current
+
+                let updated =
+                    if chatOnly then
+                        { updated with tools = Set.empty }
+                    else
+                        updated
 
                 match provider with
                 | None -> Ok updated
@@ -634,24 +652,15 @@ module internal AgentRequests =
             | Request.Rename(id, request) -> return! service.ChangeSession(fun () -> rename service id request)
             | Request.Sessions(id, query) -> return service.ChangeSession(fun () -> sessions service id query)
             | Request.Subscribe(id, target) ->
-                return Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text))
+                return
+                    service.ChangeSession(fun () ->
+                        Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text)))
             | Request.Profile(id, request) ->
                 let! reply = service.ProfileRequest request
                 return Notification.Profile(id, reply)
-            | Request.Channel(id, request) ->
-                let exclusive =
-                    match request with
-                    | ChannelRequest.Create _
-                    | ChannelRequest.AddMember _ -> true
-                    | _ -> false
-
-                let! reply =
-                    service.ChangeSession(
-                        (fun () -> service.ChannelRequest(id, request, prepareMember service)),
-                        exclusive
-                    )
-
-                return Notification.Channel(id, reply)
+            | Request.Room(id, request) ->
+                let! reply = service.RoomRequest(id, request, prepareMember service)
+                return Notification.Room(id, reply)
             | Request.HostStatus id ->
                 let! status = service.ChangeSession(fun () -> service.HostStatus cancellation)
                 return Notification.HostStatus(id, status)
@@ -661,18 +670,19 @@ module internal AgentRequests =
             | Request.ReadHistory(id, request) -> return! service.ChangeSession(fun () -> history service id request)
             | Request.Settings(id, SettingsRequest.Capabilities query) ->
                 let! page =
-                    match query.session_id with
-                    | Some target ->
-                        service.Resolve target
-                        |> Result.bind (fun session ->
-                            Capabilities.page
-                                (service.ToolCatalog session)
-                                session.settings.tools
-                                { query with
-                                    session_id = Some(text session.id) })
-                    | None ->
-                        service.DraftToolCatalog query.profile
-                        |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)
+                    service.ChangeSession(fun () ->
+                        match query.session_id with
+                        | Some target ->
+                            service.Resolve target
+                            |> Result.bind (fun session ->
+                                Capabilities.page
+                                    (service.ToolCatalog session)
+                                    session.settings.tools
+                                    { query with
+                                        session_id = Some(text session.id) })
+                        | None ->
+                            service.DraftToolCatalog query.profile
+                            |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query))
 
                 return Notification.Capabilities(id, page)
             | Request.Settings(id, SettingsRequest.Get workdir) ->
@@ -860,7 +870,7 @@ module internal AgentBackend =
                             let routingFailure = TaskCompletionSource<exn>()
 
                             use service =
-                                new AgentService(
+                                AgentService.Open(
                                     directory,
                                     configuration,
                                     store,

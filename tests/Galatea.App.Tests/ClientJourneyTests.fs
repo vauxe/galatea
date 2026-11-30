@@ -928,7 +928,7 @@ let tests =
                                         do! respond writer "sessions" id "{\"entries\":[]}" cancellation
                                     | request -> failtestf "Expected attention Sessions query, got %A" request
 
-                                    do! presentation.WaitFor("No matching Sessions.", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("No matching sessions.", cancellation) |> waitUnit
 
                                     presentation.Push("\u001b")
                                     do! presentation.WaitFor("keep this draft", cancellation) |> waitUnit
@@ -2022,18 +2022,24 @@ let tests =
                             | other -> failtestf "Expected Sessions query, got %A" other
 
                             do! presentation.WaitFor("Archived session", cancellation)
-                            do! presentation.WaitForFocusedMetric("sessions:list", cancellation)
+                            do! presentation.WaitForFocusedMetric("workspace:list", cancellation)
                             presentation.Push "d"
-                            do! presentation.WaitForFocusedMetric("sessions:button:detail:cancel-delete", cancellation)
-                            do! presentation.TabToMetric("sessions:list", cancellation)
+
+                            do!
+                                presentation.WaitForFocusedMetric(
+                                    "workspace:button:detail:cancel-delete",
+                                    cancellation
+                                )
+
+                            do! presentation.TabToMetric("workspace:list", cancellation)
                             presentation.Push "/"
-                            do! presentation.WaitForFocusedMetric("sessions:entry:session-query", cancellation)
+                            do! presentation.WaitForFocusedMetric("workspace:entry:workspace-query", cancellation)
                             presentation.Push "no matching sessions"
                             do! presentation.WaitForEditorCursor("no matching sessions".Length, cancellation)
 
-                            do! presentation.TabToMetric("sessions:button:detail:cancel-delete", cancellation)
+                            do! presentation.TabToMetric("workspace:button:detail:cancel-delete", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForNoBounds("sessions:button:detail:confirm-delete", cancellation)
+                            do! presentation.WaitForNoBounds("workspace:button:detail:confirm-delete", cancellation)
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Permanently delete")

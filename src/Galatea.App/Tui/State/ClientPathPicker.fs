@@ -39,6 +39,19 @@ module internal ClientPathPicker =
                   showAllFiles = false }
 
             let next = ClientPanels.openPanel (PanelState.PathPicker picker) state
+
+            let next =
+                match field, next.coveredPanels with
+                | PanelField.Detail(DetailFieldId.ChannelMember(_, ChannelMemberField.Workdir)),
+                  ({ state = PanelState.ChannelDetail(ChannelDetail.Edit _) } as editor, _) :: rest ->
+                    let focus =
+                        { key = Some(PanelControlKey.entry PanelKind.RoomEditor field)
+                          region = FocusRegion.Panel }
+
+                    { next with
+                        coveredPanels = (editor, focus) :: rest }
+                | _ -> next
+
             let read = PathPickerRead.Start(target.kind, current, workdir)
             request (PathTravel.Open None) read picker next
 
@@ -49,8 +62,7 @@ module internal ClientPathPicker =
             List.contains name names
             ->
             openPicker target workdir state
-        | Some({ state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add(_,
-                                                                                                  ChannelAddSource.Profile _))
+        | Some({ state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Edit _)
                  request = None } as origin),
           Some target,
           PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") state
@@ -83,7 +95,7 @@ module internal ClientPathPicker =
             let next, configured = ClientState.startProfile name value next
             next, effects @ configured
         | PanelField.Detail _,
-          Some { state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add _) } ->
+          Some { state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Edit _) } ->
             ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(picker.target.field, value)) next,
             effects
         | field, _ ->

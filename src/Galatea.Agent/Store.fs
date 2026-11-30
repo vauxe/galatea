@@ -489,9 +489,23 @@ type Store
                         queueMessage transaction session 1L (Some client) None body now, Some(current, next)))
 
     // An unmounted channel receipt cannot attach as ordinary input, including after restart.
-    member internal _.QueueIsolated(session, parts, now) =
+    member internal _.QueueIsolated(session, parts, now, ?receipt) =
         write (fun transaction ->
-            queueMessage transaction session 2L None None (MessageBody.Input(Source.User, parts)) now)
+            let body = MessageBody.Input(Source.User, parts)
+
+            match receipt with
+            | Some id -> queueMessageWithId id transaction session 2L None None body now
+            | None -> queueMessage transaction session 2L None None body now)
+
+    member _.HasAttachedInput(SessionId session, MessageId message) =
+        read (fun transaction ->
+            query
+                transaction
+                "SELECT 1 FROM messages WHERE session_id = @session AND id = @message AND queued = 0 AND kind = 'user';"
+                [ "@session", box session; "@message", box message ]
+                ignore
+            |> List.isEmpty
+            |> not)
 
     member internal _.DiscardIsolatedInputs(?receipt: MessageId) =
         write (fun transaction ->

@@ -13,6 +13,7 @@ type internal CallReply =
 
 type internal SuspendedTurn =
     { replies: (string * CallReply) list
+      yieldRequested: int ref
       interrupted: bool
       settled: TaskCompletionSource<unit> }
 
@@ -31,6 +32,7 @@ type DeleteSessionError =
 [<RequireQualifiedAccess>]
 type IsolatedSendError =
     | Busy
+    | OrdinaryQueued
     | Unavailable of string
 
 /// Lock order is lifecycle, scheduling, task runner, Store. Callbacks publish after scheduling is released.

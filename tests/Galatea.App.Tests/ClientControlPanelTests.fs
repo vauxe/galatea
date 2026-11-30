@@ -1347,7 +1347,7 @@ let private existingTests =
                                last_activity = 1
                                binding = {| workdir = "/report" |} |}
 
-                    let state = initial PanelKind.Sessions
+                    let state = initial PanelKind.Workspace
 
                     let state =
                         { state with
@@ -1356,9 +1356,9 @@ let private existingTests =
                                 Some
                                     { state.panel.Value with
                                         state =
-                                            PanelState.Sessions
+                                            PanelState.Workspace
                                                 { SessionBrowserState.Empty with
-                                                    focusedSessionId = Some "root"
+                                                    focusedRow = Some(WorkspaceRowId.Session "root")
                                                     page =
                                                         Some(
                                                             "",
@@ -1371,7 +1371,7 @@ let private existingTests =
                             task {
                                 return!
                                     task {
-                                        do! presentation.TabToMetric("sessions:list", token)
+                                        do! presentation.TabToMetric("workspace:list", token)
                                         presentation.Push "a"
 
                                         do! shown presentation token "Session details are loading"

@@ -282,11 +282,9 @@ let tests =
                             empty
 
                     let channel =
-                        { channel_id = "room"
-                          kind = ChannelKind.Group
+                        { room_id = "room"
+                          mode = RoomMode.Mention
                           title = "Room"
-                          ttl_budget = 4
-                          coordinator = None
                           archived = false
                           created_at = 0L
                           updated_at = 0L
@@ -303,8 +301,7 @@ let tests =
                                         messages = Map.empty
                                         streams = Map.empty
                                         syncedThrough = 0L
-                                        historyRequest = None
-                                        sender = None } ] }
+                                        historyRequest = None } ] }
 
                     let imageReading =
                         { empty with

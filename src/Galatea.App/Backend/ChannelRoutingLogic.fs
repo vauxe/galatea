@@ -7,158 +7,111 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.Protocol
 
-[<RequireQualifiedAccess>]
-type internal ChannelTarget =
-    | Channel of string
-    | Handle of string
-
-[<RequireQualifiedAccess>]
-type internal WakeAdmission =
-    | Queued
-    | Coalesced
-    | Full
-    | Exhausted
-
 module internal ChannelRouting =
     let private mention =
-        Regex(@"(?<![\p{L}\p{N}_@-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_-])")
+        Regex(@"(?<![\p{L}\p{N}_@/.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_/-]|\.[a-zA-Z0-9])")
 
-    let mentionsThrough length text =
-        mention.Matches(text: string)
-        |> Seq.filter (fun item -> item.Index + item.Length <= length)
-        |> Seq.map (fun item -> item.Groups[1].Value.ToLowerInvariant())
-        |> Seq.distinct
+    let mentioned (members: RoomMember list) (text: string) =
+        mention.Matches text
+        |> Seq.collect (fun hit ->
+            let name = hit.Groups[1].Value
+
+            if String.Equals(name, "all", StringComparison.OrdinalIgnoreCase) then
+                members
+            else
+                members
+                |> List.filter (fun member_ -> String.Equals(member_.handle, name, StringComparison.OrdinalIgnoreCase)))
+        |> Seq.distinctBy _.member_id
         |> Seq.toList
 
-    let mentions (text: string) = mentionsThrough text.Length text
+    let sequential (members: RoomMember list) eligible lastSpeaker text =
+        let rotated =
+            match
+                lastSpeaker
+                |> Option.bind (fun id -> members |> List.tryFindIndex (fun m -> m.member_id = id))
+            with
+            | Some index -> List.skip (index + 1) members @ List.take (index + 1) members
+            | None -> members
+
+        mentioned (List.filter eligible members) text @ List.filter eligible rotated
+        |> List.distinctBy _.member_id
+        |> List.truncate 2
+
 
     let sameHandle left right =
         String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
-    let canWake (member_: ChannelMember) =
-        member_.actor_kind = ChannelActorKind.Session && not member_.muted
-
-    let targets (channel: ChannelSnapshot) (message: ChannelMessage) =
-        let mentions = Set.ofList message.mentions
-        let sessionPost = message.sender_kind = ChannelActorKind.Session
-
-        let eligible =
-            channel.members
-            |> List.filter (fun member_ ->
-                canWake member_ && (not sessionPost || member_.actor_id <> message.sender_id))
-
-        let mentioned fanOut =
-            eligible
-            |> List.filter (fun member_ -> fanOut || mentions.Contains(member_.handle.ToLowerInvariant()))
-
-        let all = mentions.Contains "all"
-
-        match channel.kind, channel.coordinator with
-        | ChannelKind.Dm, _ -> eligible
-        | ChannelKind.Group, None -> mentioned (message.sender_kind = ChannelActorKind.Human && all)
-        | ChannelKind.Group, Some coord ->
-            let coordinator () =
-                eligible |> List.filter (fun member_ -> sameHandle member_.handle coord)
-
-            match message.sender_kind with
-            | ChannelActorKind.Human ->
-                match mentioned all with
-                | [] -> coordinator ()
-                | targets -> targets
-            | ChannelActorKind.Session when sameHandle message.handle coord -> mentioned all
-            | ChannelActorKind.Session -> coordinator ()
-            | ChannelActorKind.System -> []
-
-    let isCoordinator handle (channel: ChannelSnapshot) =
-        channel.coordinator |> Option.exists (sameHandle handle)
-
-    let memberOf kind actor handle =
-        { actor_kind = kind
-          actor_id = actor
+    let memberOf session handle chatOnly =
+        { member_id = Guid.NewGuid().ToString("N")
+          session_id = session
           handle = handle
+          chat_only = chatOnly
           muted = false
-          last_seen_seq = 0L
-          joined_at = 0L
           state = None
+          pending_wakes = 0
+          turn_active = None
           question = None }
 
-    let findHandle handle (channel: ChannelSnapshot) =
-        channel.members
-        |> List.tryFind (fun member_ -> sameHandle member_.handle handle)
+    let findSession id (room: RoomSnapshot) =
+        room.members |> List.tryFind (fun member_ -> member_.session_id = id)
 
-    let findSession id (channel: ChannelSnapshot) =
-        channel.members
-        |> List.tryFind (fun member_ -> member_.actor_kind = ChannelActorKind.Session && member_.actor_id = id)
+    let findMember id (room: RoomSnapshot) =
+        room.members |> List.tryFind (fun member_ -> member_.member_id = id)
 
-    let quote (message: ChannelMessage) =
+    let validateMembers (members: RoomMember list) =
+        result {
+            let handles =
+                members
+                |> List.map (fun member_ -> member_.handle.ToLowerInvariant())
+                |> Set.ofList
+
+            let sessions = members |> List.map _.session_id |> Set.ofList
+            do! check (handles.Count = members.Length) "A room cannot have duplicate handles."
+            do! check (sessions.Count = members.Length) "A room cannot have duplicate Sessions."
+        }
+
+    let target (value: string) =
+        if value.StartsWith("#", StringComparison.Ordinal) then
+            RequestChecks.identity "$.target" (value.Substring 1)
+        else
+            Error "The target must be #<room_id>."
+
+    let quote (message: RoomMessage) =
         let lines = message.content.ReplaceLineEndings("\n").Replace("\n", "\n> ")
-
-        let sender =
-            if message.sender_kind = ChannelActorKind.System then
-                "System notice"
-            else
-                "@" + message.handle
-
-        sender
-        + " ("
-        + message.sender_kind.key
-        + ", "
-        + string<int64> message.seq
-        + "):\n> "
-        + lines
+        $"%s{message.handle} (%s{message.sender_kind.key}, %d{message.seq}):\n> %s{lines}"
 
     let maximumWakeMessages = 64
-    let maximumReadBytes = 4L * ChannelLimits.maximumContentBytes
+    let maximumReadBytes = 4L * RoomLimits.maximumContentBytes
 
-    let input (channel: ChannelSnapshot) (member_: ChannelMember) cause messages =
+    let input (room: RoomSnapshot) (member_: RoomMember) (messages: RoomMessage list) =
+        let natural = room.mode = RoomMode.Banter || member_.chat_only
+
         let participants =
-            channel.members
-            |> List.map (fun participant ->
-                let state =
-                    if participant.muted then
-                        " [muted]"
-                    else
-                        participant.state
-                        |> Option.map (fun state -> " [" + state.key + "]")
-                        |> Option.defaultValue ""
-
-                "@" + participant.handle + " (" + participant.actor_kind.key + ")" + state)
+            room.members
+            |> List.map (fun m ->
+                if natural then
+                    m.handle
+                else
+                    $"@%s{m.handle} (member_id %s{m.member_id})")
             |> String.concat ", "
 
         let header =
-            [ yield "Channel " + HostJson.serialize channel.title + " (#" + channel.channel_id + ")"
-              match channel.kind, channel.coordinator with
-              | ChannelKind.Dm, _ -> ()
-              | ChannelKind.Group, None -> yield "Mode: peer"
-              | ChannelKind.Group, Some coord -> yield "Mode: coordinator (@" + coord + ")"
-              yield "You are @" + member_.handle + ". Members: " + participants
-              match channel.coordinator with
-              | Some coord when sameHandle member_.handle coord ->
-                  yield "Backstage update from #" + channel.channel_id + "."
+            if natural then
+                $"You are %s{member_.handle} in %s{room.title}. Around the table: %s{participants}.\nContinue the conversation as %s{member_.handle}."
+            else
+                $"Room %s{room.title} (#%s{room.room_id}). You are @%s{member_.handle}. Members: %s{participants}.\nThe messages below are the unread timeline. Use room_read for earlier messages and room_send with explicit wake targets to ask members to respond. Your final text is posted here if you do not use room_send."
 
-                  yield
-                      "Your normal final assistant text goes only to the user in your main 1-on-1 Session. It is never posted automatically to this channel."
+        let omission =
+            if natural then
+                "Earlier conversation omitted."
+            else
+                "Earlier unread room messages exceeded the input limit."
 
-                  yield
-                      "Use channel_send to post backstage. Pass wait: true to park this turn and wait for worker replies without sending text to the user. Use channel_read to inspect older messages or specific sequence numbers."
-              | Some coord ->
-                  yield
-                      "You are @"
-                      + member_.handle
-                      + " working under coordinator @"
-                      + coord
-                      + ". Your final text goes to this channel and automatically returns to @"
-                      + coord
-                      + ". Keep private conversation, tool calls, and child work private."
-              | None ->
-                  yield
-                      "Your final text goes to this channel. Keep private conversation, tool calls, and child work private."
-              match cause with
-              | Some seq -> yield "This wake follows channel message " + string<int64> seq + "."
-              | None -> yield "The human requested a response from you." ]
-            |> String.concat "\n\n"
-
-        let omission = "\n\nEarlier unread channel messages exceeded the input limit."
+        let format (message: RoomMessage) =
+            if natural then
+                $"%s{message.handle}: %s{message.content}"
+            else
+                quote message
 
         let mutable remaining =
             int maximumReadBytes - Encoding.UTF8.GetByteCount(header + omission)
@@ -167,7 +120,7 @@ module internal ChannelRouting =
             messages
             |> List.rev
             |> Seq.truncate maximumWakeMessages
-            |> Seq.map quote
+            |> Seq.map format
             |> Seq.takeWhile (fun text ->
                 remaining <- remaining - Encoding.UTF8.GetByteCount text - 2
                 remaining >= 0)
@@ -176,133 +129,18 @@ module internal ChannelRouting =
 
         [ yield header
           if messages.Length > included.Length then
-              yield omission.TrimStart()
+              yield omission
           yield! included ]
-        |> String.concat "\n\n"
+        |> String.concat (if natural then "\n" else "\n\n")
 
-    let validateMembers (members: ChannelMember list) =
-        let handles =
-            members
-            |> List.map (fun member_ -> member_.handle.ToLowerInvariant())
-            |> Set.ofList
-
-        let actors =
-            members
-            |> List.map (fun member_ -> member_.actor_kind, member_.actor_id)
-            |> Set.ofList
-
-        result {
-            do! check (handles.Count = members.Length) "A channel cannot have duplicate handles."
-            do! check (actors.Count = members.Length) "A channel cannot have duplicate members."
-        }
-
-    let coordinatorMember (members: ChannelMember list) handle =
-        members
-        |> List.tryFind (fun member_ -> sameHandle handle member_.handle && canWake member_)
-        |> ofOption "The coordinator must be an unmuted, open Session member."
-
-    let resolveHandle session candidates =
-        match candidates |> List.distinct |> List.filter (fun other -> other <> session) with
-        | [ other ] -> Ok other
-        | [] -> Error "No other open root Session has that handle."
-        | _ -> Error "That handle is ambiguous. Specify a channel ID."
-
-    let target (value: string) =
-        if value.StartsWith("#", StringComparison.Ordinal) then
-            RequestChecks.identity "$.target" (value.Substring 1)
-            |> Result.map ChannelTarget.Channel
-        elif value.StartsWith("@", StringComparison.Ordinal) then
-            CollaborationChecks.handle "$.target" (value.Substring 1)
-            |> Result.map ChannelTarget.Handle
+    let truncateReply session message (text: string) =
+        if int64 (Encoding.UTF8.GetByteCount text) <= RoomLimits.maximumContentBytes then
+            text
         else
-            Error "The target must begin with @ or #."
+            let suffix =
+                $"\n\n[Truncated at 16 KiB; full reply in Session %s{session}, message %s{message}.]"
 
-    let admitWake coalesced charge remaining pending queue =
-        if coalesced then WakeAdmission.Coalesced
-        elif charge && remaining = 0 then WakeAdmission.Exhausted
-        elif pending >= 256 || queue >= 32 then WakeAdmission.Full
-        else WakeAdmission.Queued
+            let remaining =
+                RoomLimits.maximumContentBytes - int64 (Encoding.UTF8.GetByteCount suffix)
 
-    let coalesceCause left right =
-        match left, right with
-        | Some left, Some right -> Some(max left right)
-        | _ -> None
-
-[<RequireQualifiedAccess>]
-type internal ReplyAudience =
-    | Channel
-    | Coordinator
-
-[<RequireQualifiedAccess>]
-type internal TurnReply =
-    | Pending
-    | Final of (string * string)
-    | Posted
-
-[<RequireQualifiedAccess>]
-type internal TurnAttachment =
-    | Pending
-    | Attached
-
-[<RequireQualifiedAccess>]
-type internal ChannelTurnState =
-    | Pending of ReplyAudience
-    | Public of TurnReply
-    | Private
-    | Revoked of TurnAttachment
-
-module internal ChannelTurnState =
-    let attached =
-        function
-        | ChannelTurnState.Public _
-        | ChannelTurnState.Private
-        | ChannelTurnState.Revoked TurnAttachment.Attached -> true
-        | _ -> false
-
-    let visible =
-        function
-        | ChannelTurnState.Revoked _ -> false
-        | _ -> true
-
-    let attach =
-        function
-        | ChannelTurnState.Pending ReplyAudience.Channel -> ChannelTurnState.Public TurnReply.Pending
-        | ChannelTurnState.Pending ReplyAudience.Coordinator -> ChannelTurnState.Private
-        | ChannelTurnState.Revoked _ -> ChannelTurnState.Revoked TurnAttachment.Attached
-        | state -> state
-
-    let assistant text =
-        function
-        | ChannelTurnState.Public TurnReply.Posted as state -> state
-        | ChannelTurnState.Public _ ->
-            ChannelTurnState.Public(text |> Option.map TurnReply.Final |> Option.defaultValue TurnReply.Pending)
-        | state -> state
-
-    let posted =
-        function
-        | ChannelTurnState.Public _ -> ChannelTurnState.Public TurnReply.Posted
-        | state -> state
-
-    let revoke state =
-        ChannelTurnState.Revoked(
-            if attached state then
-                TurnAttachment.Attached
-            else
-                TurnAttachment.Pending
-        )
-
-    let streams =
-        function
-        | ChannelTurnState.Public(TurnReply.Pending | TurnReply.Final _) -> true
-        | _ -> false
-
-    let reply =
-        function
-        | ChannelTurnState.Public(TurnReply.Final reply) -> Some reply
-        | _ -> None
-
-    let needsReply =
-        function
-        | ChannelTurnState.Pending ReplyAudience.Channel
-        | ChannelTurnState.Public(TurnReply.Pending | TurnReply.Final _) -> true
-        | _ -> false
+            UnicodeText.prefixUtf8Bytes remaining text + suffix

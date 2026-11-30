@@ -56,10 +56,10 @@ Product features that build on these facts—the terminal client, avatar, shared
                                        v
 +=============================================================================+
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
-|   - agent/agent.sqlite (WAL, split R/W conns, schema v1):                   |
+|   - agent/agent.sqlite (WAL, split R/W conns, schema v2):                   |
 |       sessions, messages, tasks, trigram search index                       |
-|   - agent/channels.sqlite (WAL, schema v2):                                 |
-|       channels, members, messages, bindings                                |
+|   - agent/channels.sqlite (WAL, schema v3):                                 |
+|       rooms, members, messages, deliveries, session_profiles                |
 |   - agent/sessions/<id>/: attachments, saved results, task output files     |
 +=============================================================================+
 ```
@@ -91,11 +91,11 @@ A **task** represents one tool invocation or child agent, recording its call, pe
 
 ## Collaboration
 
-A **profile** is a reusable role template, while each root Session owns its own model context, working directory, tool set, and private child tree. One root Session can join multiple channels without losing its context, and direct user input always goes to that Session. A **channel** is a separate append-only timeline shared by a group or DM pair. Groups use peer routing by default; assigning one root member as the **coordinator** turns that Session into the frontstage conversation while the channel serves as the backstage workspace. The user controls membership and coordinator assignment.
+A **profile** is a reusable role template, while each root Session owns its own model context, working directory, tool set, and private child tree. Hub-and-spoke coding delegation runs directly in a root Session through child agents (`agent` and `agent_send`). A **room** is a separate append-only timeline shared by one or more root Sessions—either existing root Sessions (including across separate working directories while keeping each Session's sandbox isolated) or inline agents created directly with the room (with `chat_only` roles defaulting to `tools: []`, `raw_prompt: true`, and no required working directory). Each membership gets a stable `MemberId`.
 
-The App owns the channel database and drives member turns, while the core Host handles cancellation and user prompts through the same Session controls used in private chat. Each Session runs at most one channel turn at a time: the Host admits the newest unread messages within the input bound, notes any omitted older unread messages, advances the member's cursor once queued, and defers later private client input until that turn settles.
+The App owns the room database (`channels.sqlite`, schema v3; opening a v1 or v2 store drops legacy channel tables before creating v3 room tables while preserving `session_profiles`, and unknown future versions are rejected) and drives member turns against the Host's actual isolated-admission state (`Ready`, `Busy`, `OrdinaryQueued`, or `Unavailable`). Cross-store inline creation records a per-Session staging marker cleared atomically on room commit and discarded on failure or startup recovery. Each Session runs at most one room turn at a time, advancing its internal read watermark once the isolated input attaches in `agent.sqlite` and deferring later private input until that turn settles.
 
-Message visibility is separate from wakes. Human posts and explicit triggers start a relay with a bounded budget; agent-to-agent wakes (including those triggered by `channel_send` across channels) spend from the same relay budget, while pending wakes for the same member, channel, and relay coalesce. Peer and worker turns publish their final assistant reply to the channel unless they already posted there via `channel_send`, whereas a coordinator streams and replies in its private Session and writes to the channel explicitly. See [Channels](docs/client.md#channels) for the routing and relay rules.
+Message visibility is separate from wakes. Rooms support two pacing modes: **Mention** (technical roundtable, where `auto` posts wake explicit `@handle` or `@all` targets, `note_only` posts record without waking, and `room_send` wakes specific `MemberId`s or handles; prose `@mentions` from agents never implicitly trigger wakes) and **Banter** (sequential roleplay/chitchat, where `auto` posts or `continue` schedule 1–2 eligible characters strictly one in-flight wake at a time per room so each sees the previous reply, rendered in clean script format). Pending room deliveries persist with stable input `MessageId`s so startup recovery checks `agent.sqlite` attachment without replaying external side effects. See [Rooms](docs/client.md#rooms) for wire operations and isolation rules.
 
 ## Loop
 

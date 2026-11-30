@@ -91,7 +91,7 @@ module internal ClientActions =
 
     let actSearchSessions cursor (state: ClientSnapshot) =
         match state.panel with
-        | Some({ state = PanelState.Sessions browser } as panel) when
+        | Some({ state = PanelState.Workspace browser } as panel) when
             browser.deletion.IsNone
             && (cursor
                 |> Option.forall (fun value -> sessionSearchCursor panel browser = Some value))
@@ -164,15 +164,12 @@ module internal ClientActions =
 
         let page =
             if name = PanelKind.Question then
-                let question =
-                    match state.active with
-                    | ActiveSurface.Channel _ ->
-                        channelQuestions state
-                        |> List.tryHead
-                        |> Option.map (fun (_, _, question) -> question)
-                    | ActiveSurface.Session _ -> selectedSession state |> Option.bind _.question
-
-                PanelState.Question question
+                PanelState.Question(
+                    if state.activeChannel.IsSome then
+                        None
+                    else
+                        selectedSession state |> Option.bind _.question
+                )
             elif name = PanelKind.Rewind then
                 PanelState.Rewind(Some((state.interaction.reader state.readerKey).ScrollState()))
             elif name = PanelKind.Diagnostics then
@@ -199,9 +196,10 @@ module internal ClientActions =
         | None -> next, []
         | Some panel ->
             match name with
-            | PanelKind.Sessions ->
-                let query = sessionQuery panel
-                actQuerySessions query next
+            | PanelKind.Workspace ->
+                let next, sessions = actSearchSessions None next
+                let next, rooms = ClientChannels.list next
+                next, sessions @ rooms
             | PanelKind.QuickSetup
             | PanelKind.Settings
             | PanelKind.ModelPicker when next.connected ->
@@ -211,7 +209,6 @@ module internal ClientActions =
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.HostStatus id) next
             | PanelKind.Context -> requestContext next
-            | PanelKind.Channels when next.connected -> ClientChannels.list None next
             | PanelKind.Profiles -> listProfiles next
             | PanelKind.Rewind ->
                 let key =
@@ -237,7 +234,7 @@ module internal ClientActions =
         | Some page ->
             let state =
                 match state.panel with
-                | Some { state = PanelState.Sessions browser } when name = PanelKind.Sessions && browser.attentionOnly ->
+                | Some { state = PanelState.Workspace browser } when name = PanelKind.Workspace && browser.attentionOnly ->
                     ClientPanels.openPanel page state
                 | _ -> state
 
@@ -249,6 +246,29 @@ module internal ClientActions =
                 | _ -> ClientPanels.openPanel
 
             openPanel openPage page state
+
+    let actOpenWorkspace start (state: ClientSnapshot) =
+        let focused =
+            match start, state.active with
+            | (WorkspaceStart.Rooms | WorkspaceStart.Relevant), ActiveSurface.Channel cid ->
+                Some(WorkspaceRowId.Room cid)
+            | _ -> None
+
+        let browser =
+            { SessionBrowserState.Empty with
+                workspaceStart = start
+                focusedRow = focused }
+
+        let state =
+            state
+            |> ClientPanels.update (
+                ClientPanel.updateSessions (fun current ->
+                    { current with
+                        workspaceStart = start
+                        focusedRow = focused })
+            )
+
+        openPanel ClientPanels.openPanel (PanelState.Workspace browser) state
 
     let actOpenModelSettings state =
         let settings =
@@ -278,10 +298,10 @@ module internal ClientActions =
     let actOpenAttention (state: ClientSnapshot) =
         match state.panel |> Option.bind _.sessions with
         | Some browser when browser.attentionOnly ->
-            openPanel ClientPanels.openPanel (PanelState.Sessions browser) state
+            openPanel ClientPanels.openPanel (PanelState.Workspace browser) state
         | _ ->
             let page =
-                PanelState.Sessions
+                PanelState.Workspace
                     { SessionBrowserState.Empty with
                         attentionOnly = true }
 
@@ -475,21 +495,11 @@ module internal ClientActions =
                     desiredHistoryTarget = None }),
             []
 
-    let actAppendQuestionAnswer question text (state: ClientSnapshot) =
-        let field = PanelField.QuestionAnswer question
+    let actAppendQuestionAnswer session question text (state: ClientSnapshot) =
+        let key = answerEditorKey session question state
+        let editor = ClientEditors.editor key "" state
 
-        let owner =
-            ClientChannels.currentQuestion state
-            |> Option.map (fun (sid, _, _) -> sid)
-            |> Option.defaultValue state.selected
-
-        let editor = ClientEditors.panelEditor owner field "" state
-
-        ClientPanelUpdate.update
-            (PanelOwner.Conversation owner)
-            (PanelAction.SetField(field, editor.Replace(editor.Text + text)))
-            state,
-        []
+        ClientEditors.set key (editor.Replace(editor.Text + text)) state, []
 
     let actAnswerQuestion session question text (state: ClientSnapshot) =
         let current =
@@ -521,23 +531,21 @@ module internal ClientActions =
                 feedback = localFeedback operation "Enter a nonempty answer within the message size limit." state },
             []
         elif
-            state.pending
-            |> Map.exists (fun _ pending ->
-                match pending.request with
-                | Request.Answer(_, sid, number, _) -> sid = session && number = question
-                | _ -> false)
+            pendingAnswers state
+            |> List.exists (fun (_, sid, number, _) -> sid = session && number = question)
         then
             state, []
         else
             let state =
-                ClientEditors.setPanelText (answerOwner session state) (PanelField.QuestionAnswer question) text state
+                ClientEditors.setText (answerEditorKey session question state) text state
 
             let id, next = requestId state
-            let request = Request.Answer(id, session, question, text)
 
             match state.active with
-            | ActiveSurface.Session _ -> sendRequest RequestContext.Default request next
-            | ActiveSurface.Channel cid -> sendAs cid None (RequestContext.ChannelAnswer cid) request next
+            | ActiveSurface.Session _ ->
+                sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
+            | ActiveSurface.Channel cid ->
+                sendAs cid None (RequestContext.ChannelAnswer cid) (Request.Answer(id, session, question, text)) next
 
     let actInspectConversationItem id (state: ClientSnapshot) =
         let reader = state.interaction.reader (ReaderKey.Conversation state.selected)
@@ -872,7 +880,7 @@ module internal ClientActions =
             && state.interaction.historySearch.IsNone
         then
             match state.active with
-            | ActiveSurface.Channel _ -> actNotice "Available in a private Session." state
+            | ActiveSurface.Channel _ -> actNotice "Available in a private session." state
             | ActiveSurface.Session _ -> actSetShellMode true state
         else
             let inserted = editor.Insert part
@@ -989,7 +997,8 @@ module internal ClientActions =
 
     let actSubmitComposer (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel _ -> ClientChannels.post (resolveLocal ClientOperation.ChannelPost state)
+        | ActiveSurface.Channel _ ->
+            ClientChannels.post DeliveryIntent.Auto (resolveLocal ClientOperation.ChannelPost state)
         | ActiveSurface.Session _ -> submitSessionComposer state
 
     let actSideQuestion question (state: ClientSnapshot) =
@@ -1039,22 +1048,17 @@ module internal ClientActions =
 
     let actStopAgent (state: ClientSnapshot) =
         if state.activeChannel.IsSome then
-            ClientChannels.cancelRunning state
+            state, []
         elif (conversation state).session.IsSome && hasPendingCancel state.selected state then
             state, []
         else
             actSessionControl ControlRequest.Cancel state
 
-    let canInterruptChannel state = (composerEditor state).Length = 0
-
     let actInterrupt (state: ClientSnapshot) =
         let view = conversation state
 
         if state.activeChannel.IsSome then
-            if canInterruptChannel state then
-                ClientChannels.cancelRunning state
-            else
-                state, []
+            state, []
         elif shellMode state then
             match view.shellRunning with
             | Some id when not view.shellPending ->
@@ -1070,10 +1074,9 @@ module internal ClientActions =
             | PanelKind.Settings -> Some PanelField.SettingsFilter, true
             | PanelKind.Tools -> Some PanelField.CapabilityQuery, true
             | PanelKind.Search -> Some PanelField.Query, false
-            | PanelKind.Sessions -> Some PanelField.SessionQuery, true
+            | PanelKind.Workspace -> Some PanelField.WorkspaceQuery, true
             | PanelKind.PathPicker -> Some PanelField.PathFilter, true
             | PanelKind.Profiles -> Some PanelField.ProfileFilter, true
-            | PanelKind.Channels -> Some PanelField.ChannelFilter, true
             | _ -> None, false
 
         filter
@@ -1084,7 +1087,7 @@ module internal ClientActions =
 
     let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
         match panel.state with
-        | PanelState.Sessions { deletion = Some _ } when panel.request.IsNone -> "Esc Back"
+        | PanelState.Workspace { deletion = Some _ } when panel.request.IsNone -> "Esc Back"
         | PanelState.ProfileDetail(ProfileDetail.ConfirmDelete _) when panel.request.IsNone -> "Esc Back"
         | _ when (panelDismissFilter state panel).IsSome -> "Esc Clear filter"
         | _ when
@@ -1107,7 +1110,7 @@ module internal ClientActions =
                 []
             )
         | None,
-          Some { state = PanelState.Sessions { deletion = Some _ }
+          Some { state = PanelState.Workspace { deletion = Some _ }
                  request = None } -> Some(ClientDetails.act DetailAction.CancelSessionDelete state)
         | None,
           Some { state = PanelState.ProfileDetail(ProfileDetail.ConfirmDelete _)
@@ -1122,7 +1125,7 @@ module internal ClientActions =
 
                 Some(
                     match currentPanel.name with
-                    | PanelKind.Sessions -> actSearchSessions None cleared
+                    | PanelKind.Workspace -> actSearchSessions None cleared
                     | PanelKind.Search -> actSearchHistory None cleared
                     | PanelKind.Tools -> refreshCapabilities "" cleared
                     | PanelKind.PathPicker ->
@@ -1179,7 +1182,7 @@ module internal ClientActions =
                 if pendingHistoryChange then
                     "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
                 elif pendingChannelPost then
-                    "An unconfirmed channel post remains. Retry it before exiting, or use /quit."
+                    "An unconfirmed room post remains. Retry it before exiting, or use /quit."
                 else
                     "Recovered drafts remain. Review them before exiting, or use /quit."
 
@@ -1272,7 +1275,7 @@ module internal ClientActions =
     let finish before next effects =
         let next =
             next
-            |> ClientChannels.reconcileQuestion before
+            |> ClientChannels.reconcileQuestion
             |> selectFeedback
             |> invalidateWorkspace before
 

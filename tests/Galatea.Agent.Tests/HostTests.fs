@@ -2289,7 +2289,12 @@ let private lifecycleRegressions =
               Expect.isNone (f.host.IsolatedInput s.id) "released the cancelled scope"
               Expect.hasLength (f.store.Log s.id |> List.filter _.queued) 1 "only ordinary input stays queued"
               f.model.Reply(fun _ -> turn "ordinary response" [])
-              Expect.equal (isolated "retry this wake") (Error IsolatedSendError.Busy) "ordinary work starts first"
+
+              Expect.equal
+                  (isolated "retry this wake")
+                  (Error IsolatedSendError.OrdinaryQueued)
+                  "ordinary work starts first"
+
               do! settle f
               f.model.Reply(fun _ -> turn "channel response" [])
               Expect.isOk (isolated "next channel input") "the channel can wake the Session again"
@@ -2304,6 +2309,87 @@ let private lifecycleRegressions =
                   [ MessageBody.Input(Source.User, [ Part.Text "ordinary input" ])
                     MessageBody.Input(Source.User, [ Part.Text "next channel input" ]) ]
                   "cancelled input never attaches"
+          }
+
+      testCaseTask "ordinary input admitted before attachment takes priority over an isolated receipt"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let receipt = MessageId "stable-room-input"
+              Expect.equal (f.host.IsolatedAdmission s.id) (Ok()) "idle open Session is ready"
+              f.model.Reply(fun _ -> turn "ordinary response" [])
+
+              f.host.Bind(
+                  s.id,
+                  fun settings ->
+                      let input =
+                          f.host.SendIsolated(s.id, [ Part.Text "room context" ], receipt = receipt)
+                          |> Result.defaultWith (sprintf "%A" >> failtest)
+
+                      Expect.equal input.message.id receipt "the caller chose the stable receipt"
+
+                      Expect.equal
+                          (f.host.IsolatedAdmission s.id)
+                          (Error IsolatedSendError.Busy)
+                          "accepted input owns the slot"
+
+                      send f s.id "ordinary text"
+                      Ok settings
+              )
+              |> Result.defaultWith failtest
+
+              do! settle f
+              Expect.isFalse (f.store.HasAttachedInput(s.id, receipt)) "the unstarted receipt can be retried"
+
+              Expect.equal
+                  (f.model.Requests.Head.messages |> List.last |> _.body)
+                  (MessageBody.Input(Source.User, [ Part.Text "ordinary text" ]))
+                  "user text runs first"
+
+              f.model.Reply(fun _ -> turn "room response" [])
+
+              Expect.isOk
+                  (f.host.SendIsolated(s.id, [ Part.Text "room context" ], receipt = receipt))
+                  "same receipt works on retry"
+
+              do! settle f
+              Expect.isTrue (f.store.HasAttachedInput(s.id, receipt)) "attached stable input is queryable"
+          }
+
+      testCaseTask "a background tool can report Running while isolated admission is ready"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "starting" [ call "slow" "slow" "" ])
+              f.model.Reply(fun _ -> turn "ordinary finished" [])
+              f.model.Reply(fun _ -> turn "isolated finished" [])
+              f.model.Reply(fun _ -> turn "background finished" [])
+              send f s.id "start a background tool"
+
+              try
+                  let! stepsIdle = f.host.WhenStepsIdle within
+                  Expect.isTrue stepsIdle "ordinary model work drains"
+
+                  Expect.equal
+                      (f.host.State s.id)
+                      (Some SessionState.Running)
+                      "the detached background tool is still running"
+
+                  Expect.equal (f.host.IsolatedAdmission s.id) (Ok()) "the display state does not control admission"
+
+                  Expect.isOk
+                      (f.host.SendIsolated(s.id, [ Part.Text "another room turn" ]))
+                      "shared predicate permits dispatch"
+
+                  let! stepsIdle = f.host.WhenStepsIdle within
+                  Expect.isTrue stepsIdle "isolated model work finishes while the tool runs"
+                  Expect.hasLength f.model.Requests 3 "third step is the isolated input"
+              finally
+                  f.release.TrySetResult() |> ignore
+
+              do! settle f
           }
 
       testCaseTask "the isolated completion event reaches subscribers before the private rerun"
@@ -2351,6 +2437,7 @@ let private lifecycleRegressions =
                   Expect.hasLength f.model.Requests 1 "the next model request waits for the event"
                   let! stepsIdle = f.host.WhenStepsIdle TimeSpan.Zero
                   Expect.isFalse stepsIdle "publication is still in progress"
+                  Expect.isTrue (f.host.Busy()) "idle shutdown counts completion callbacks"
               finally
                   releasePublication.SetResult()
 
@@ -3136,37 +3223,71 @@ let private yieldTests =
                               body)
                           "the exact sibling outcome was attached"
               }
-          testCaseTask "a permission suspension resumes with both results despite a sibling's yield"
-          <| fun () ->
-              task {
-                  use f =
-                      fixture (fun c ->
-                          { c with
-                              toolSnapshot =
-                                  fun () ->
-                                      { c.toolSnapshot () with
-                                          tools = [ park; run ] } })
+          for permission in [ true; false ] do
+              let sibling = if permission then "approval" else "ask_user"
 
-                  let s = createdIn f (settings PermissionMode.Ask)
-                  f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; call "approval" "run" "external" ])
-                  f.model.Reply(fun _ -> turn "resumed" [])
-                  send f s.id "coordinate"
-                  do! settle f
-                  Expect.hasLength f.model.Requests 1 "the permission request suspends the turn"
+              testCaseTask $"a successful sibling yield survives %s{sibling} suspension"
+              <| fun () ->
+                  task {
+                      use f =
+                          fixture (fun c ->
+                              { c with
+                                  toolSnapshot =
+                                      fun () ->
+                                          { c.toolSnapshot () with
+                                              tools = [ park; run ] } })
 
-                  let permission = f.store.Tasks s.id |> List.find (fun t -> t.callId = "approval")
-                  Expect.equal permission.state (TaskState.WaitingForPermission "/work") "approval is still pending"
-                  f.host.Answer(permission.id, true) |> Result.defaultWith failtest
+                      let s = createdIn f (settings PermissionMode.Ask)
 
-                  do! settle f
-                  Expect.hasLength f.model.Requests 2 "approval resumes the model"
-                  let bodies = f.model.Requests[1].messages |> List.map _.body
+                      let blocking =
+                          if permission then
+                              call "sibling" "run" "external"
+                          else
+                              call "sibling" "ask_user" """{"question":"Continue?"}"""
 
-                  for id, text in [ "park", "posted"; "approval", "approved" ] do
+                      f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; blocking ])
+
+                      f.host.SendIsolated(s.id, [ Part.Text "coordinate" ])
+                      |> Result.defaultWith (fun error -> failtestf "Could not send isolated input: %A" error)
+                      |> ignore
+
+                      do! settle f
+                      Expect.hasLength f.model.Requests 1 "the sibling suspends the tool turn"
+
+                      let waiting = f.store.Tasks s.id |> List.find (fun t -> t.callId = "sibling")
+
+                      if permission then
+                          Expect.equal waiting.state (TaskState.WaitingForPermission "/work") "approval is pending"
+                          f.host.Answer(waiting.id, true) |> Result.defaultWith failtest
+                      else
+                          Expect.equal waiting.state TaskState.WaitingForAnswer "the question is pending"
+                          f.host.Respond(waiting.id, "approved") |> Result.defaultWith failtest
+
+                      do! settle f
+                      Expect.hasLength f.model.Requests 1 "settlement yields without a second model request"
+                      Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the Session becomes idle"
+                      Expect.isNone (f.host.IsolatedInput s.id) "isolated input is released"
+
+                      let bodies = f.Bodies s.id
+
                       Expect.isTrue
-                          (hasResult id ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text text ]))) bodies)
-                          "the resumed model sees both paired results"
-              } ]
+                          (hasResult "park" ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text "posted" ]))) bodies)
+                          "the yielding tool's paired result is durable"
+
+                      Expect.isTrue
+                          (hasResult
+                              "sibling"
+                              (function
+                              | TaskReply.Finished(Outcome.Returned parts) ->
+                                  parts
+                                  |> List.exists (function
+                                      | Part.Text text -> text.Contains "approved"
+                                      | _ -> false)
+                              | _ -> false)
+                              bodies)
+                          "the sibling's paired result is durable"
+                  } ]
+
 
 
 let private retirementTests =

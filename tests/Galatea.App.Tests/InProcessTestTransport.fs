@@ -74,7 +74,7 @@ module internal InProcessTransport =
         let respond (current: ClientHandlers) request cancellation =
             task {
                 match request with
-                | Request.Channel(_, ChannelRequest.Subscribe target) ->
+                | Request.Room(_, RoomRequest.Subscribe target) ->
                     lock gate (fun () -> channelSubscription.Start target)
                 | _ -> ()
 
@@ -82,7 +82,7 @@ module internal InProcessTransport =
 
                 lock gate (fun () ->
                     match request, result with
-                    | Request.Channel(_, ChannelRequest.Subscribe _), _ -> channelSubscription.Complete result
+                    | Request.Room(_, RoomRequest.Subscribe _), _ -> channelSubscription.Complete result
                     | _, Notification.Accepted(_, session, _, _) ->
                         admitted.Add session |> ignore
                         publish result
@@ -189,13 +189,10 @@ module internal InProcessTransport =
                 let channel = NotificationRouting.detailChannel notification
 
                 lock gate (fun () ->
-                    if
-                        (session.IsNone || subscribed = session)
-                        && (channel.IsNone || channelSubscription.Target = channel)
-                    then
-                        if channel.IsSome then
+                    if session.IsNone || subscribed = session then
+                        if channel.IsSome && channelSubscription.Target = channel then
                             channelSubscription.Publish notification
-                        else
+                        elif channel.IsNone || NotificationRouting.isRoomDeletion notification then
                             publish notification)
 
             member _.Run(current, cancellation) =

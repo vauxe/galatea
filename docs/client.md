@@ -145,59 +145,45 @@ A profile object requires `name` and `system_prompt`. Optional fields are boolea
 {"kind":"profile","id":"p1","operation":"save","profile":{"name":"reviewer","system_prompt":"Review the evidence.","raw_prompt":false,"tools":["read"]}}
 ```
 
-## Channels
+## Rooms
 
-Send `kind: "channel"` with an `operation` and `id`. The reply carries the same `id` and an `items` object with its own `kind`. Operations on one room use the canonical `channel_id` returned at creation.
+Send `kind: "room"` with an `operation` and `id`. The reply carries the same `id` and an `items` object with its own `kind`. Operations on one room use the canonical `room_id` returned at creation.
 
 | `operation` | additional fields | reply `items.kind` and fields |
 |---|---|---|
-| `list` | Optional `after` channel ID and `page_size` | `listed` with `channels` and optional `next_after` |
-| `create` | `channel_kind` (`group` or `dm`), `title`, optional `ttl_budget`, `members`, and `coordinator` | `created` with `snapshot` |
-| `get` | `channel_id` | `found` with `snapshot` |
-| `update` | `channel_id` and at least one of `title`, `ttl_budget`, `archived`, and `coordinator` | `updated` with `snapshot` |
-| `delete` | `channel_id` | `deleted` with `channel_id` |
-| `add_member` | `channel_id`, `member_spec` | `member_added` with `snapshot` |
-| `remove_member` | `channel_id`, `handle` | `member_removed` with `snapshot` |
-| `set_muted` | `channel_id`, `handle`, `muted` | `muted` with `snapshot` |
-| `post` | `channel_id`, `content`, optional human `handle` | `posted` with `message` |
-| `trigger` | `channel_id`, Session member `handle` | `triggered` with `channel_id` and `handle` |
-| `history` | `channel_id`, optional exclusive `after` sequence and `page_size` | `history` with `page` containing `channel_id`, `messages`, and optional `next_after` |
-| `subscribe` | `channel_id`, omitted or `null` to cancel | `subscribed` with `snapshot` when subscribed |
+| `list` | | `listed` with compact `rooms` (`RoomSummary` entries, capped at 128 retained rooms) |
+| `create` | `title`, `mode` (`mention` or `banter`), and `members` | `saved` with `snapshot` |
+| `edit` | `room_id` and `changes` (`title`, `mode`, `archived`, `additions`, `members` remove/mute edits) | `saved` with `snapshot` |
+| `delete` | `room_id` | `deleted` with `room_id` |
+| `post` | `room_id`, `content`, `delivery` (`auto` or `note_only`) | `posted` with `message` |
+| `continue` | `room_id` (valid in `banter` mode when idle) | `continued` with `room_id` |
+| `history` | `room_id` and optional exclusive `after` sequence | `history` with `page` (`room_id`, up to 8 `messages`, optional `next_after`) |
+| `subscribe` | `room_id`, omitted or `null` to cancel | `subscribed` with `snapshot` when subscribed |
 
 Member specs (`member_spec`) declare their own `kind`:
 
-- **`human`**: Supplies `handle`.
-- **`session`**: Supplies an open root's canonical `session_id` and optionally overrides its default `handle`.
-- **`profile`**: Supplies `profile` and an existing absolute `workdir` to create a fresh root, with optional `handle`, `provider`, `model`, and `reasoning_effort` overrides.
+- **`existing_session`**: Supplies an open root's canonical `session_id` and optionally overrides its display `handle`.
+- **`inline_agent`**: Supplies `handle`, optional `profile` (resolved once at creation as a prefill baseline), `role_prompt` (required without `profile`), `chat_only` (when `true`, creates a `tools: []`, `raw_prompt: true` root without requiring `workdir` and rejects tool re-enablement on later bindings; when `false`, requires an absolute existing `workdir`), and optional `provider`, `model`, and `reasoning_effort` overrides.
 
-Handles match case-insensitively within a room, and `all` is reserved. Malformed member specs return `invalid_request`, and the host validates Session, profile, and working-directory availability. A group created with an empty or omitted member list starts with human `user`, whereas a DM starts with two members (posting to an incomplete DM requires adding a second member).
+Each membership receives a stable `member_id` (removing and re-adding allocates a fresh `member_id`, invalidating stale drafts and queues). Handles are unique case-insensitively within a room, and `all` is reserved. `edit` applies field patches atomically in one transaction (last write wins per field, rejecting edits referencing removed `member_id`s or pacing/membership changes while a Banter exchange is active). Inline member creation runs under the exclusive service gate with per-Session staging markers cleared on room commit and discarded on failure or startup recovery while preserving existing Sessions.
 
 ```json
-{"kind":"channel","id":"c1","operation":"create","channel_kind":"group","title":"Review","members":[{"kind":"human","handle":"user"},{"kind":"profile","profile":"reviewer","workdir":"/work/project"}]}
-{"kind":"channel","id":"c2","operation":"post","channel_id":"<channel-id>","content":"@reviewer Please review the change."}
+{"kind":"room","id":"r1","operation":"create","title":"FE/BE Sync","mode":"mention","members":[{"kind":"inline_agent","handle":"backend","role_prompt":"Own backend API changes.","chat_only":false,"workdir":"/work/backend"}]}
+{"kind":"room","id":"r2","operation":"post","room_id":"<room-id>","content":"@backend Check /api/login schema.","delivery":"auto"}
 ```
 
-- **Snapshots and members**: A snapshot contains `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, creation and update timestamps (Unix ms), `latest_seq`, `members`, and (for coordinated groups) the canonical `coordinator` handle. Each member carries `actor_kind`, `actor_id`, `handle`, `muted`, `last_seen_seq`, `joined_at`, and live `state` for Session members; new memberships start with an unread timeline. An active channel turn exposes any pending `question` (`id`, `kind`, `text`, `options`) only in the originating channel—settle or cancel it with `answer` or `control: "cancel"` targeting that member's Session ID.
-- **Messages and limits**: Messages carry `channel_id`, a strictly increasing `seq` (gaps are expected across rooms), `id`, `sender_kind` (`human`, `session`, or `system`), `sender_id`, optional `session_id`, `handle`, `content`, recognized `mentions`, and `created_at`. History pages hold at most 16 messages and advance with `next_after`. Content is capped at 16 KiB and groups at 16 members; a `post` without `handle` uses the sole human member. `post` honors request `id` idempotency within each channel: retrying the same `id` with matching handle and content returns the original `posted` receipt without duplicating the message, relay, or wakes (even if room state changed), while reusing `id` with different payload is refused.
-- **Subscriptions**: Each connection can follow one channel independently of its Session subscription. Subscribed connections receive `channel_message`, `channel_delta`, `channel_updated`, and `channel_deleted`; query `history` after the latest held `seq` on reconnect or selection change to repair gaps. Channel deltas carry provisional assistant text from the active channel turn, while later private continuations (such as background tool or child reports) stay in the Session.
+- **Snapshots, summaries, and members**: `list` returns compact `RoomSummary` objects (`room_id`, `title`, `mode`, `archived`, `handles`, `updated_at`) bounded by a 128-room ceiling so replies fit comfortably within the 1 MiB wire limit. A `RoomSnapshot` contains `room_id`, `title`, `mode` (`mention` or `banter`), `archived`, `created_at`, `updated_at`, `latest_seq`, and `members`. Each `RoomMember` carries `member_id`, `session_id`, `handle`, `chat_only`, `muted`, optional live `state`, `pending_wakes`, optional `turn_active`, and optional `question`. A pending `question` is exposed only when it belongs to this room's attached turn and isolated receipt (capped at a 4 KiB UTF-8 preview so multi-member snapshots stay within the wire limit, with full details in the Session view), and answers submit through the existing Session `answer` request (matching the exact `question_id`). Member turn cancellation uses Session `control` `cancel`.
+- **Messages, delivery, and limits**: Messages carry `room_id`, strictly increasing `seq`, `id`, `sender_kind` (`user`, `agent`, or `system`), optional `member_id` and `session_id`, `handle`, `content`, and `created_at`. Content is capped at 16 KiB, rooms at 16 members and 128 retained rooms total, and `history` returns fixed 8-message pages within the wire limit. Human `post` deduplicates retries durably by client request ID and payload digest directly on the message row without double-enqueueing wakes.
+- **Subscriptions**: Each connection can follow one room independently of its Session subscription. Subscribed connections receive `room_message`, `room_delta`, `room_updated`, and `room_deleted`.
 
-### Routing, coordinators, and relays
+### Routing modes and deliveries
 
-A group without a coordinator runs in **Peer** mode; setting `coordinator` to an open, unmuted root Session member's handle switches it to **Single-Coordinator** mode. Omit `coordinator` in `update` to keep the current assignment, send `null` to clear it, and clear or reassign it before muting or removing that member.
+Rooms support two explicit pacing modes and never trigger wakes implicitly from `@mentions` in agent prose:
 
-| mode | sender | who wakes |
-|---|---|---|
-| DM | either member | The other unmuted Session member |
-| Peer group | any member | Explicitly mentioned unmuted Sessions (humans may also use `@all`) |
-| Coordinated group | human | Explicitly mentioned members, `@all` for all eligible members, or the coordinator when no eligible member is mentioned |
-| Coordinated group | coordinator | Explicitly mentioned workers, or all other eligible members with `@all` (unmentioned posts wake nobody) |
-| Coordinated group | worker | Only the coordinator, even if the post mentions other members |
+- **`mention` (technical roundtable)**: `post` accepts `auto` (waking eligible unmuted `@handle` or `@all` targets named in the user post, or recording without waking when none are named) or `note_only` (recording without waking). The host validates every target atomically (enrolled, open, unmuted, room active, queue capacity available), refusing the post if any target is invalid. Agents trigger cross-member handoffs explicitly through [`room_send`](execution.md#room-messages) bound to their originating turn under an internal bounded relay budget. Unposted final assistant turns publish automatically to the room as notes (truncating past 16 KiB with a plain-text Session locator).
+- **`banter` (sequential roleplay/chitchat)**: `post` accepts `auto` or `note_only`, and `continue` starts the next sequential beat when the room has no active or pending deliveries. `auto` and `continue` select up to 2 eligible unmuted members (explicit `@handle` matches first, filled round-robin after the last speaking agent) and execute strictly one in-flight wake per room so speaker 2 wakes only after speaker 1 commits its reply to `room_messages`. Cancelling, interrupting, or failing speaker 1 aborts the remaining batch. `banter` and `chat_only` members receive clean script-formatted shared dialogue (`You: ...`, `<handle>: ...`) without engineering harness headers.
 
-The coordinator streams and finishes its normal assistant replies in its private Session, posting to the backstage channel via [channel tools](execution.md#channel-messages). Other Session members publish their final replies directly to the channel; replies exceeding 16 KiB reserve room within the limit for a plain-text truncation locator (`[Truncated at 16 KiB; full reply in Session <session_id>, message <message_id>.]`) and route only `@mentions` whose full span fits inside the retained prefix. If a non-coordinator turn with public reply scope ends without a publishable reply, the channel posts `"@<handle> ended its turn without a reply."` (which also wakes an eligible coordinator in the same relay).
-
-Each human post or explicit `trigger` starts a relay with the channel's `ttl_budget` (1–128; default 6 for DMs and peer groups, 24 for coordinated groups). Each newly queued agent-to-agent wake spends one step, including wakes triggered by posts across channels during the same turn, while wakes for the same member, channel, and relay coalesce without spending extra steps. Busy members keep pending wakes (later reads can cover an earlier wake, though `trigger` still requests a reply), and a channel receives one system notice per relay when the budget first blocks an automatic wake.
-
-Channels persist in `channels.sqlite` (schema v2, migrating v1 automatically on startup). A member's `last_seen_seq` advances only once its isolated turn durably attaches in `agent.sqlite` (never on enqueue), so cancellations or restarts before attachment leave messages unread for the next wake. Closing or deleting a Session removes its memberships and clears any coordinator assignment; removing a DM member revokes its pending wakes and active public reply scope. Archiving stops new posts and wakes, while deleting removes the timeline and memberships without touching member Sessions.
+Rooms persist in `channels.sqlite` (schema v3; opening a legacy v1 or v2 store resets old channel tables while preserving `session_profiles`, and unknown future schema versions are rejected). The room router aligns scheduling with the Host's actual isolated-admission state (`Ready`, `Busy`, `OrdinaryQueued`, or `Unavailable`), prioritizing ordinary queued input and persisting pending/dispatched wakes with stable input `MessageId`s (deleted on settlement) so startup recovery checks `agent.sqlite` attachment without replaying external side effects.
 
 ## Notifications
 
@@ -217,11 +203,11 @@ Channels persist in `channels.sqlite` (schema v2, migrating v1 automatically on 
 | `host_status` | Reply to `host_status`: `id` and `status`. |
 | `deleted` | Reply to `delete_session`: `id`, canonical `session_id`, and `deleted_count`. |
 | `sessions`, `history`, `settings`, `available_models`, `capabilities` | Query replies with `id` and typed `items`. |
-| `profile`, `channel` | Correlated replies with `id` and typed `items`. |
-| `channel_updated` | Updated channel `snapshot`. |
-| `channel_deleted` | Removed `channel_id`. The host sends it only to connections subscribed to that channel. |
-| `channel_message` | Committed channel `message` with top-level `channel_id`, optional `session_id`, and `handle`. |
-| `channel_delta` | Provisional assistant `text` with `channel_id`, `session_id`, and `handle`. |
+| `profile`, `room` | Correlated replies with `id` and typed `items`. |
+| `room_updated` | Updated room `snapshot`. |
+| `room_deleted` | Removed `room_id`. The host sends it to connections subscribed to that room. |
+| `room_message` | Committed room `message` with top-level `room_id`, optional `session_id`, and `handle`. |
+| `room_delta` | Provisional assistant `text` with `room_id`, `session_id`, and `handle`. |
 | `renamed` | Reply to `rename`: `id` and `session`. |
 
 Problem codes (`problem.code`):

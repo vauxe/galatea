@@ -73,6 +73,18 @@ module internal RequestChecks =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
 
+    let answer session question text =
+        result {
+            let! _ = identity "$.session_id" session
+            let! _ = identity "$.question_id" question
+
+            let fits =
+                utf8Length text
+                |> Option.exists (fun length -> int64 length <= ClientLimits.maxMessageUtf8Bytes)
+
+            do! check (not (isBlank text) && fits) "$.text must be nonempty and fit the message limit."
+        }
+
     let boundedText path maximum text =
         if
             not (isBlank text)

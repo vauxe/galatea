@@ -26,6 +26,11 @@ type KeyActionId =
     | ToggleUiOverlay
     | OpenModelPicker
     | PromptHistory
+    | SpaceBack
+    | EmptySpaceBack
+    | SpaceForward
+    | SpacePrevious
+    | SpaceNext
 
 [<RequireQualifiedAccess>]
 type KeyScope =
@@ -55,6 +60,8 @@ module ClientKeys =
 
     let private alt character =
         KeyPress.Of(Key.Character character, Modifiers.Alt)
+
+    let private altKey key = KeyPress.Of(key, Modifiers.Alt)
 
     let actions =
         [ action KeyActionId.ComposerSend KeyScope.Composer "Send or execute" [ KeyPress.Of Key.Enter ]
@@ -95,7 +102,12 @@ module ClientKeys =
           action KeyActionId.OmniPalette KeyScope.Global "Open command palette" [ ctrl "P" ]
           action KeyActionId.ToggleUiOverlay KeyScope.Global "Toggle avatar UI overlay" [ alt "V" ]
           action KeyActionId.OpenModelPicker KeyScope.Global "Open model picker" [ alt "P" ]
-          action KeyActionId.PromptHistory KeyScope.Composer "Search prompt history" [ ctrl "R" ] ]
+          action KeyActionId.PromptHistory KeyScope.Composer "Search prompt history" [ ctrl "R" ]
+          action KeyActionId.SpaceBack KeyScope.Global "Back or open Workspace" [ altKey Key.Left ]
+          action KeyActionId.EmptySpaceBack KeyScope.Composer "Back from an empty composer" [ KeyPress.Of Key.Left ]
+          action KeyActionId.SpaceForward KeyScope.Global "Open selection or enter child" [ altKey Key.Right ]
+          action KeyActionId.SpacePrevious KeyScope.Global "Previous room, session, or sibling" [ altKey Key.Up ]
+          action KeyActionId.SpaceNext KeyScope.Global "Next room, session, or sibling" [ altKey Key.Down ] ]
 
     let private actionsById =
         actions |> List.map (fun item -> item.id, item) |> Map.ofList
@@ -109,7 +121,7 @@ module ClientKeys =
 
     let composerPresses =
         actions
-        |> List.filter (fun item -> item.scope = KeyScope.Composer)
+        |> List.filter (fun item -> item.scope = KeyScope.Composer && item.id <> KeyActionId.EmptySpaceBack)
         |> List.collect _.presses
         |> List.distinct
 

@@ -412,15 +412,15 @@ let tests =
 
                     let settingsId = settings.panel.Value.scope
 
-                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) settings
-                    Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Sessions) "picker covers settings"
+                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Workspace) settings
+                    Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Workspace) "picker covers settings"
 
                     let receivedWhileCovered =
                         reply "settings" requestId (json {| version = "1" |}) picker
 
                     Expect.equal
                         (receivedWhileCovered.panel |> Option.map _.name)
-                        (Some PanelKind.Sessions)
+                        (Some PanelKind.Workspace)
                         "late response does not steal active panel"
 
                     let restored, _ = act ClientAction.ClosePanel receivedWhileCovered

@@ -528,9 +528,8 @@ module internal ClientNotifications =
                     saveChatDefault pending.target true version section next
                 | _ -> next, []
             | Request.Control(_, ControlRequest.Budget _) -> next, []
-            | Request.Answer(_, _, question, _) -> acceptedAnswer session question pending next
-            | Request.Control(_, ControlRequest.Cancel _) when pending.context = RequestContext.ChannelCancel ->
-                next, []
+            | Request.AnswerPayload(_, question, _) -> acceptedAnswer session question pending next
+            | Request.Control(_, ControlRequest.Cancel _) -> next, []
             | _ ->
                 { next with
                     feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback },
@@ -616,7 +615,7 @@ module internal ClientNotifications =
                     next
 
             match request.request with
-            | Request.Channel(_, operation) -> ClientChannels.fail problemId operation next, []
+            | Request.Room(_, operation) -> ClientChannels.fail problemId operation problem.text next, []
             | Request.Message message ->
                 let waiting =
                     if message.target.IsSelector then
@@ -1183,8 +1182,38 @@ module internal ClientNotifications =
                             []
                         | Some snapshot -> receivedSession false snapshot next
             else
-                match pending.request with
-                | Request.Sessions(_, query) when pending.current ->
+                match pending.request, pending.current with
+                | Request.Sessions _, true when
+                    (match pending.context with
+                     | RequestContext.RoomCandidates _ -> true
+                     | _ -> false)
+                    ->
+                    let apply (panel: ClientPanel) =
+                        match pending.context, panel.state with
+                        | RequestContext.RoomCandidates append, PanelState.ChannelDetail(ChannelDetail.Edit editor) ->
+                            let previous = if append then editor.candidates else []
+
+                            let candidates =
+                                previous
+                                @ (data.entries
+                                   |> List.filter (fun row ->
+                                       row.snapshot.parent.IsNone && row.snapshot.state <> SessionRunState.Closed))
+                                |> List.distinctBy (fun entry -> entry.snapshot.session)
+
+                            { panel with
+                                state =
+                                    PanelState.ChannelDetail(
+                                        ChannelDetail.Edit
+                                            { editor with
+                                                candidates = candidates
+                                                nextSession = data.cursor }
+                                    )
+                                request = None
+                                notice = None }
+                        | _ -> panel
+
+                    ClientPanels.reply pending id apply next, []
+                | Request.Sessions(_, query), true ->
                     ClientPanels.reply
                         pending
                         id
@@ -1428,11 +1457,11 @@ module internal ClientNotifications =
         | Notification.Profile(id, reply) -> ClientManagementReplies.profileReply id reply state
         | Notification.HostStatus(id, status) -> ClientManagementReplies.hostStatus id status state
         | Notification.Deleted(id, session, count) -> ClientManagementReplies.deleted id session count state
-        | Notification.Channel _
-        | Notification.ChannelUpdated _
-        | Notification.ChannelDeleted _
-        | Notification.ChannelMessage _
-        | Notification.ChannelDelta _ -> ClientChannels.receive notification state
+        | Notification.Room _
+        | Notification.RoomUpdated _
+        | Notification.RoomDeleted _
+        | Notification.RoomMessage _
+        | Notification.RoomDelta _ -> ClientChannels.receive notification state
         | Notification.Subscribed _ -> state, []
         | Notification.Quitting _ ->
             { state with

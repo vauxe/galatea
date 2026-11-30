@@ -56,6 +56,26 @@ let tests =
               Expect.isTrue (has Key.Left none target) "ordinary arrow editing retained"
               TerminalKeys.configureEditorAccept ignore target
               Expect.isTrue (has Key.Enter none target) "panel accept rebound to editor"
+          testCase "spatial shortcuts register modified arrows without reserving bare Left in editors"
+          <| fun () ->
+              for id, key in
+                  [ KeyActionId.SpaceBack, Key.Left
+                    KeyActionId.SpaceForward, Key.Right
+                    KeyActionId.SpacePrevious, Key.Up
+                    KeyActionId.SpaceNext, Key.Down ] do
+                  Expect.equal
+                      (ClientKeys.pressesFor id)
+                      [ KeyPress.Of(key, Modifiers.Alt) ]
+                      "help lists the actual chord"
+
+              Expect.equal
+                  (ClientKeys.pressesFor KeyActionId.EmptySpaceBack)
+                  [ KeyPress.Of Key.Left ]
+                  "help lists the empty-composer chord"
+
+              Expect.isFalse
+                  (List.contains (KeyPress.Of Key.Left) ClientKeys.composerPresses)
+                  "ordinary text fields retain Left"
           testCase "legacy terminal aliases bind the keys those terminals send"
           <| fun () ->
               for chord, key in

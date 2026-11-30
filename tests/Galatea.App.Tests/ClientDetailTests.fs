@@ -1307,8 +1307,13 @@ let private existingTests =
             <| fun () ->
                 let draft = ClientState.create "/work" "draft"
                 let root = session "root" None "root" SessionRunState.Closed
-                let opened, effects = act (ClientAction.OpenPanel PanelKind.Sessions) draft
-                let id = sent effects |> List.exactlyOne |> Request.id
+                let opened, effects = act (ClientAction.OpenPanel PanelKind.Workspace) draft
+
+                let id =
+                    sent effects
+                    |> List.pick (function
+                        | Request.Sessions(id, _) -> Some id
+                        | _ -> None)
 
                 let browsing, _ =
                     receive
@@ -1350,8 +1355,13 @@ let private existingTests =
                             shellRunning = Some "local-shell" }
                          |> ConversationState.bind ("child")))
 
-                let loading, effects = act (ClientAction.OpenPanel PanelKind.Sessions) start
-                let id = sent effects |> List.exactlyOne |> Request.id
+                let loading, effects = act (ClientAction.OpenPanel PanelKind.Workspace) start
+
+                let id =
+                    sent effects
+                    |> List.pick (function
+                        | Request.Sessions(id, _) -> Some id
+                        | _ -> None)
 
                 let browsing, _ =
                     receive
@@ -1572,7 +1582,7 @@ module private PanelInteraction =
     let tests =
         testList
             "dialog gestures/unit"
-            [ for kind, create in [ PanelKind.Sessions, sessions; PanelKind.Profiles, profiles ] do
+            [ for kind, create in [ PanelKind.Workspace, sessions; PanelKind.Profiles, profiles ] do
                   testCase (sprintf "%A delete confirmation focuses Cancel and Enter cancels" kind)
                   <| fun () ->
                       let confirmation, _ = routeFocused "d" (create ())
@@ -1599,7 +1609,7 @@ module private PanelInteraction =
                       Expect.isEmpty effects "Enter on Cancel sends no delete"
                       Expect.equal cancelled.panel.Value.name kind "returns to browser"
 
-                      if kind = PanelKind.Sessions then
+                      if kind = PanelKind.Workspace then
                           Expect.isNone cancelled.panel.Value.sessions.Value.deletion "session confirmation cleared"
               for count, digitHint in [ 0, ""; 1, "1 choose"; 2, "1–2 choose"; 9, "1–9 choose"; 10, "1–9 choose" ] do
                   testCase (sprintf "approval with %d choices advertises only bound digits" count)

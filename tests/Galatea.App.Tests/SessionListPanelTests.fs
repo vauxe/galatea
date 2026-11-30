@@ -77,7 +77,7 @@ let private withSessionPanel entries check =
                 ClientPanel.create
                     (PanelId 0L)
                     initial.selected
-                    (PanelState.Sessions
+                    (PanelState.Workspace
                         { SessionBrowserState.Empty with
                             page = Some("", panelResponse entries) })
 
@@ -135,7 +135,7 @@ let private withSessionPanel entries check =
         try
             match entries with
             | first :: _ -> do! presentation.WaitFor(first.snapshot.selector, cancellation.Token)
-            | [] -> do! presentation.WaitFor("No matching Sessions.", cancellation.Token)
+            | [] -> do! presentation.WaitFor("No matching sessions.", cancellation.Token)
 
             return! check presentation selected updateRows updateStatus cancellation.Token
         finally
@@ -143,7 +143,7 @@ let private withSessionPanel entries check =
     }
 
 let private focusSessionList (presentation: TestPresentation) (cancellation: CancellationToken) =
-    presentation.TabToMetric("sessions:list", cancellation)
+    presentation.TabToMetric("workspace:list", cancellation)
 
 let private waitForFocusedSession (presentation: TestPresentation) (shown: string) (cancellation: CancellationToken) =
     task {
@@ -290,7 +290,7 @@ let private existingTests =
                       palette = TerminalTheme.createForBackground None }
 
                 for name in
-                    [ PanelKind.Sessions
+                    [ PanelKind.Workspace
                       PanelKind.Search
                       PanelKind.Reference
                       PanelKind.Settings
@@ -637,7 +637,7 @@ let private existingTests =
             <| fun () ->
                 let opened, _ =
                     (ClientTransition.update 0L)
-                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
+                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Workspace))
                         (ClientState.create (absolutePath "/project") "draft")
 
                 let firstId = opened.panel.Value.request.Value
@@ -684,7 +684,7 @@ let private existingTests =
             <| fun () ->
                 let opened, _ =
                     (ClientTransition.update 0L)
-                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
+                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Workspace))
                         (ClientState.create (absolutePath "/project") "a")
 
                 let requestId = opened.panel.Value.request.Value
@@ -732,7 +732,7 @@ let private existingTests =
                         |> update (
                             ClientAction.SetEditor(EditorKey.Message parent.session, TextEditor "Parent draft. ")
                         )
-                        |> update (ClientAction.OpenPanel PanelKind.Sessions)
+                        |> update (ClientAction.OpenPanel PanelKind.Workspace)
 
                     let mutable invalidate = ignore
 
@@ -895,7 +895,7 @@ let private existingTests =
                                 do! presentation.WaitFor("compare retry behavior", cancellation)
                                 do! focusSessionList presentation cancellation
                                 presentation.Push "/"
-                                do! presentation.TabToMetric("sessions:entry:session-query", cancellation)
+                                do! presentation.TabToMetric("workspace:entry:workspace-query", cancellation)
 
                                 for query in [ "shared"; "PROJECT"; "second"; "retry" ] do
                                     presentation.Push("\u0001\u000b" + query)
@@ -908,14 +908,14 @@ let private existingTests =
                                         do! presentation.WaitForAbsent("investigate startup timing", cancellation)
 
                                 presentation.Push("\u0001\u000bmissing")
-                                do! presentation.WaitFor("No matching Sessions.", cancellation)
+                                do! presentation.WaitFor("No matching sessions.", cancellation)
                                 presentation.Push("\u0001\u000b")
                                 do! presentation.WaitFor("investigate startup timing", cancellation)
                                 presentation.Resize(40, 12)
                                 do! focusSessionList presentation cancellation
                                 do! waitForFocusedSession presentation "Shared work" cancellation
 
-                                let listBounds = presentation.Bounds "sessions:list" |> Option.get
+                                let listBounds = presentation.Bounds "workspace:list" |> Option.get
 
                                 Expect.isGreaterThanOrEqual
                                     listBounds.Height
@@ -931,10 +931,10 @@ let private existingTests =
                         withSessionPanel [] (fun presentation _ _ updateStatus cancellation ->
                             task {
                                 updateStatus (Some "pending") None
-                                do! (presentation.WaitFor("Loading Sessions", cancellation))
+                                do! (presentation.WaitFor("Loading sessions", cancellation))
 
                                 Expect.isFalse
-                                    (presentation.ScreenContains "No matching Sessions.")
+                                    (presentation.ScreenContains "No matching sessions.")
                                     "loading is not an empty result"
 
                                 updateStatus None (Some "Backend unavailable")
@@ -946,11 +946,11 @@ let private existingTests =
                                     "the query error stays visible"
 
                                 Expect.isFalse
-                                    (presentation.ScreenContains "No matching Sessions.")
+                                    (presentation.ScreenContains "No matching sessions.")
                                     "failure is not an empty result"
 
                                 updateStatus None None
-                                do! (presentation.WaitFor("No matching Sessions.", cancellation))
+                                do! (presentation.WaitFor("No matching sessions.", cancellation))
 
                                 return
                                     Expect.isFalse
@@ -1039,8 +1039,13 @@ let private existingTests =
                                 do! focusSessionList presentation cancellation
                                 presentation.Push "\u001b[C"
                                 do! presentation.WaitFor("Inspect", cancellation)
+                                Expect.isEmpty (selected.ToArray()) "showing children does not open a Session"
+                                presentation.Push "\u001b[B"
+                                do! waitForFocusedSession presentation "Inspect" cancellation
+                                presentation.Push "\r"
+                                do! waitForSelection selected cancellation
 
-                                return Expect.isEmpty (selected.ToArray()) "showing children does not open a Session"
+                                return Expect.equal (selected.ToArray()) [| "child" |] "Enter opens the focused child"
                             })
 
                 }
@@ -1105,16 +1110,16 @@ module private PanelInteraction =
             [ testCase "Sessions Enter opens and Right expands without opening a childless row"
               <| fun () ->
                   let state = sessions ()
-                  let expanded, effects = invoke "Right" (main PanelKind.Sessions) state
+                  let expanded, effects = invoke "Right" (main PanelKind.Workspace) state
                   Expect.isEmpty effects "expansion starts no request"
                   Expect.isTrue (expanded.panel.Value.sessions.Value.expandedSessions.Contains "root") "expanded"
-                  let collapsed, _ = invoke "Left" (main PanelKind.Sessions) expanded
+                  let collapsed, _ = invoke "Left" (main PanelKind.Workspace) expanded
                   Expect.isEmpty collapsed.panel.Value.sessions.Value.expandedSessions "collapsed"
 
                   let only =
                       state
                       |> panelState (
-                          PanelState.Sessions
+                          PanelState.Workspace
                               { SessionBrowserState.Empty with
                                   page =
                                       Some(
@@ -1128,22 +1133,17 @@ module private PanelInteraction =
                                       ) }
                       )
 
-                  let unchanged, effects = invoke "Right" (main PanelKind.Sessions) only
+                  let unchanged, effects = invoke "Right" (main PanelKind.Workspace) only
                   Expect.equal unchanged.panel only.panel "childless Right is a no-op"
                   Expect.isEmpty effects "childless Right starts no request"
 
-                  expectAction
-                      "Enter"
-                      (main PanelKind.Sessions)
-                      (ClientAction.OpenBrowserSession(Some "root", Some "root"))
-                      state
-              testCase "Sessions d confirms deletion and m requests the cursor"
+                  expectAction "Enter" (main PanelKind.Workspace) (ClientAction.OpenBrowserSession "root") state
+              testCase "Workspace d confirms session deletion"
               <| fun () ->
-                  let deleted, _ = invoke "d" (main PanelKind.Sessions) (sessions ())
+                  let deleted, _ = invoke "d" (main PanelKind.Workspace) (sessions ())
                   Expect.isSome deleted.panel.Value.sessions.Value.deletion "inline confirmation opens"
                   let screen, _ = frame 110 40 ignore deleted
-                  Expect.stringContains screen "[Force delete]" "confirmation action retained"
-                  expectAction "m" (main PanelKind.Sessions) (ClientAction.SearchSessions(Some "older")) (sessions ()) ]
+                  Expect.stringContains screen "[Force delete]" "confirmation action retained" ]
 
 
 let tests =

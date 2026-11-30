@@ -157,10 +157,10 @@
     <Compile Include="Tui/Panels/DialogPanels.fs" />
     <Compile Include="Tui/Panels/StatusPanel.fs" />
     <Compile Include="Tui/Panels/ContextPanel.fs" />
-    <Compile Include="Tui/Panels/SessionsPanel.fs" />
+    <Compile Include="Tui/Panels/WorkspacePanel.fs" />
     <Compile Include="Tui/Panels/SettingsPanel.fs" />
     <Compile Include="Tui/Panels/DetailPanels.fs" />
-    <Compile Include="Tui/Panels/ChannelPanels.fs" />
+    <Compile Include="Tui/Panels/RoomEditorPanel.fs" />
     <Compile Include="Tui/Panels/PathPickerPanel.fs" />
     <Compile Include="Tui/Panels/RewindPanel.fs" />
     <Compile Include="Tui/Panels/CallPanel.fs" />
@@ -215,6 +215,7 @@
     <Compile Include="ClientSettings.fs" />
 
     <Compile Include="Backend/Profiles.fs" />
+    <Compile Include="Backend/ChannelDatabase.fs" />
     <Compile Include="Backend/ChannelStore.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="Backend/AgentInstructions.fs" />
