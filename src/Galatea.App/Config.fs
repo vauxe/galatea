@@ -67,7 +67,8 @@ type ProviderProfile =
     { name: string
       definition: ProviderDto
       max_tokens: int64
-      context_window: int64 }
+      context_window: int64
+      reasoning_summary: string option }
 
 module Config =
     open ResultWorkflow
@@ -128,22 +129,22 @@ module Config =
                 | _, Some _, None -> fail (path + ".key_env") "must name an environment variable."
                 | _, None, None -> fail (path + ".key_env") "is required."
 
-            let baseUrl = defaultArg provider.base_url (ProviderKinds.defaultBaseUrl kind)
-
-            do!
-                require
-                    (path + ".base_url")
-                    "must be an HTTP(S) endpoint without credentials, query, or fragment."
-                    (httpUri baseUrl
-                     |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""))
-
-            let baseUrl = baseUrl.TrimEnd('/')
+            let! baseUrl =
+                match provider.base_url with
+                | None -> Ok(ProviderKinds.defaultBaseUrl kind)
+                | Some endpoint ->
+                    ProviderKinds.normalizeEndpoint endpoint
+                    |> ofOption (
+                        path
+                        + ".base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
+                    )
 
             do!
                 require
                     (path + ".base_url")
                     "must be https://api.openai.com/v1 for chatgpt."
-                    (not (ProviderKinds.isSubscription kind) || baseUrl = ChatGptOAuth.resource)
+                    (not (ProviderKinds.isSubscription kind)
+                     || ProviderKinds.isDefaultEndpoint kind baseUrl)
 
             return
                 { kind = kind
@@ -154,13 +155,23 @@ module Config =
     let private provider path name (providers: Map<string, ProviderDefinition>) =
         providers.TryFind name |> ofOption (path + " must name a configured provider.")
 
-    let private modelConfiguration name (definition: ProviderDefinition) model effort contextWindow maxTokens =
+    let private validateSummary path kind =
+        function
+        | None -> Ok None
+        | Some key ->
+            ReasoningSummary.allowed kind
+            |> List.tryFind (fun value -> value.key = key)
+            |> Option.map Some
+            |> ofOption (path + " is not supported by provider kind " + kind.key + ".")
+
+    let private modelConfiguration name (definition: ProviderDefinition) model effort summary contextWindow maxTokens =
         { provider = name
           definition = definition
           model = model
           maxOutputTokens = maxTokens
           contextWindow = contextWindow
           reasoningEffort = effort
+          reasoningSummary = summary
           maxResponseBytes = HostLimits.providerResponseBytes }
 
     let private validateModel providers path (model: ModelDto) =
@@ -168,6 +179,7 @@ module Config =
             let! definition = provider (path + ".provider") model.provider providers
             let! _ = validateSetting (path + ".model") (Some model.model)
             let! effort = validateSetting (path + ".reasoning_effort") model.reasoning_effort
+            let! summary = validateSummary (path + ".reasoning_summary") definition.kind model.reasoning_summary
             let! maxTokens = positive (path + ".max_tokens") model.max_tokens 8192L
             let! contextWindow = positive (path + ".context_window") model.context_window 128_000L
 
@@ -177,7 +189,7 @@ module Config =
                     "must leave room for input within context_window."
                     (maxTokens < contextWindow)
 
-            return modelConfiguration model.provider definition model.model effort contextWindow maxTokens
+            return modelConfiguration model.provider definition model.model effort summary contextWindow maxTokens
         }
 
     let snapshotModel =
@@ -190,12 +202,16 @@ module Config =
                       key_env = model.keyEnvironment
                       auth_file = model.authFile }
                   max_tokens = model.maxOutputTokens
-                  context_window = model.contextWindow }
+                  context_window = model.contextWindow
+                  reasoning_summary = model.reasoningSummary |> Option.map _.key }
 
             HostJson.serialize profile)
 
     let private profiles =
-        ConditionalWeakTable<string, Lazy<Result<ProviderProfile * ProviderDefinition, string>>>()
+        ConditionalWeakTable<
+            string,
+            Lazy<Result<ProviderProfile * ProviderDefinition * ReasoningSummary option, string>>
+         >()
 
     let private readProfile raw =
         profiles
@@ -206,7 +222,11 @@ module Config =
                         (result {
                             let! profile = StrictJson.decode<ProviderProfile> raw
                             let! definition = validateProvider "$.provider" profile.definition
-                            return profile, definition
+
+                            let! summary =
+                                validateSummary "$.reasoning_summary" definition.kind profile.reasoning_summary
+
+                            return profile, definition, summary
                         })
             )
             .Value
@@ -215,12 +235,13 @@ module Config =
         settings.providerProfile
         |> traverseOption (fun raw ->
             readProfile raw
-            |> Result.map (fun (profile, definition) ->
+            |> Result.map (fun (profile, definition, summary) ->
                 modelConfiguration
                     profile.name
                     definition
                     settings.model
                     settings.effort
+                    summary
                     profile.context_window
                     profile.max_tokens))
 
@@ -490,7 +511,14 @@ module Config =
             let effort = defaultArg effort (defaults |> Option.bind _.reasoningEffort)
             let window = defaults |> Option.map _.contextWindow |> Option.defaultValue 128_000L
             let output = defaults |> Option.map _.maxOutputTokens |> Option.defaultValue 8192L
-            return modelConfiguration name definition model effort window output
+
+            let summary =
+                [ fallback; config.model ]
+                |> List.choose id
+                |> List.tryFind (fun model -> model.provider = name && model.kind = definition.kind)
+                |> Option.bind _.reasoningSummary
+
+            return modelConfiguration name definition model effort summary window output
         }
 
     let selectModel config (fallback: ProviderConfiguration option) selection model effort =

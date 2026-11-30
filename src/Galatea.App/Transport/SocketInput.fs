@@ -202,7 +202,8 @@ module internal SocketInput =
                                     unavailable request
                                 else
                                     match request with
-                                    | Request.Btw _ ->
+                                    | Request.Btw _
+                                    | Request.Settings(_, SettingsRequest.AvailableModels _) ->
                                         // Admission reserves the Session in order. The reply can arrive after later requests.
                                         if
                                             not (

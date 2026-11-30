@@ -279,6 +279,7 @@ let private existingTests =
                                     model = "review"
                                     reasoning_effort = Some "high"
                                     context_window = Some 4096L
+                                    reasoning_summary = None
                                     max_tokens = Some 1024L }
                           ) ]
                         "complete model"
@@ -304,9 +305,71 @@ let private existingTests =
                                         model = "review"
                                         reasoning_effort = Some "high"
                                         context_window = expectedWindow
+                                        reasoning_summary = None
                                         max_tokens = expectedTokens }
                               ) ]
                             "an omitted limit is resolved against the host model catalog"
+
+            testCase "reasoning summary follows the selected dialect and round-trips both model forms"
+            <| fun () ->
+                let providers =
+                    [ "openai",
+                      { kind = "openai"
+                        base_url = None
+                        key_env = Some "OPENAI_API_KEY"
+                        auth_file = None }
+                      "chatgpt",
+                      { kind = "chatgpt"
+                        base_url = None
+                        key_env = None
+                        auth_file = None }
+                      "anthropic",
+                      { kind = "anthropic"
+                        base_url = None
+                        key_env = Some "ANTHROPIC_API_KEY"
+                        auth_file = None } ]
+                    |> Map.ofList
+
+                let summary = DetailFieldId.Model ModelField.ReasoningSummary
+                let provider = DetailFieldId.Model ModelField.Provider
+
+                for classifier in [ false; true ] do
+                    let section = ConfigForms.modelSection classifier
+                    let selected = example.config.model.Value
+
+                    let snapshot =
+                        snapshotWith
+                            [ ConfigurationSection.Providers(Some providers)
+                              section (
+                                  Some
+                                      { selected with
+                                          reasoning_summary = Some "detailed" }
+                              ) ]
+                            example
+
+                    let target = SettingsDetail.Model classifier
+                    let form = config snapshot |> openDetail target
+
+                    let read (state: ClientSnapshot) =
+                        DetailForms.read state.panel.Value summary
+
+                    Expect.equal (read form) "detailed" "seed from saved settings"
+
+                    let compatible = field provider "chatgpt" form
+                    Expect.equal (read compatible) "detailed" "compatible dialect retains summary"
+                    let changed = field provider "anthropic" compatible
+                    Expect.equal (read changed) "" "incompatible dialect clears summary in place"
+                    let edited = field summary "omitted" changed
+                    let _, (_, _, patch) = save edited
+                    let updated = snapshotWith patch snapshot
+                    Expect.equal (config updated |> openDetail target |> read) "omitted" "reopened after save"
+
+                    let _, (_, _, cleared) = field summary "" edited |> save
+
+                    Expect.equal
+                        (snapshotWith cleared snapshot |> config |> openDetail target |> read)
+                        ""
+                        "default clears optional field"
 
             testCase "permissions and shell preserve other settings and submit line lists"
             <| fun () ->

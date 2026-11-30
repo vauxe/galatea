@@ -2333,7 +2333,7 @@ let tests =
 
                                     for credentials, state, nextAction in
                                         [ None, "Signed out", "login"
-                                          Some { tokens with scopes = [] }, "disabled", "consent"
+                                          Some { tokens with scopes = [] }, "permission is missing", "consent"
                                           Some
                                               { tokens with
                                                   expiresAt = DateTimeOffset.UtcNow.AddHours -1.
@@ -2365,7 +2365,8 @@ let tests =
                                             "command identifies the selected registration"
 
                                         Expect.isFalse
-                                            ((output + errors).Contains "fixture-secret")
+                                            ((output + errors).Contains "fixture-secret"
+                                             || (output + errors).Contains registration.clientId)
                                             "credentials stay out of diagnostics"
 
                                     return
@@ -2377,134 +2378,78 @@ let tests =
 
                     }
 
-                testCaseTask "CLI status waits for credential transactions before diagnosing interrupted refreshes"
+                testCaseTask "CLI status reads a refresh marker without taking the credential lock"
                 <| fun () ->
-                    task {
-                        for completed in [ true; false ] do
+                    withDirectory (fun root ->
+                        task {
+                            let path = Path.Combine(root, "account.json")
+                            let marker = path + ".refreshing"
+
+                            let tokens: ChatGptOAuth.Tokens =
+                                { accessToken = "fixture-access"
+                                  refreshToken = Some "fixture-refresh"
+                                  idToken = "fixture-id"
+                                  expiresAt = DateTimeOffset.UtcNow.AddHours -1.
+                                  scopes = [ ChatGptOAuth.permission ] }
+
+                            let registration: ChatGptOAuth.Registration =
+                                { clientId = "oaiapp_fixture"
+                                  subject = "fixture-subject"
+                                  email = None
+                                  tokens = Some tokens }
+
+                            ChatGptCredentials.write path registration
+                            let before = File.ReadAllBytes path
+
                             do!
-                                withDirectory (fun root ->
-                                    task {
-                                        let path = Path.Combine(root, "account.json")
-                                        let marker = path + ".refreshing"
+                                task {
+                                    use! _held = ChatGptCredentials.acquire path CancellationToken.None
+                                    ChatGptCredentials.writeText marker "Refresh in progress."
 
-                                        let tokens: ChatGptOAuth.Tokens =
-                                            { accessToken = "fixture-access"
-                                              refreshToken = Some "fixture-refresh"
-                                              idToken = "fixture-id"
-                                              expiresAt = DateTimeOffset.UtcNow.AddHours -1.
-                                              scopes = [ ChatGptOAuth.permission ] }
+                                    let! code, text, errors =
+                                        (command root root [ "auth"; "status"; path ])
+                                            .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                        let registration: ChatGptOAuth.Registration =
-                                            { clientId = "oaiapp_fixture"
-                                              subject = "fixture-subject"
-                                              email = None
-                                              tokens = Some tokens }
+                                    Expect.equal code 0 errors
 
-                                        ChatGptCredentials.write path registration
-                                        let! awaited20 = ChatGptCredentials.acquire path CancellationToken.None
-                                        use held = awaited20
-                                        ChatGptCredentials.writeText marker "Refresh in progress."
-                                        use child = start root root [ "auth"; "status"; path ]
-                                        let output = child.StandardOutput.ReadToEndAsync()
-                                        let awaited21 = child.StandardInput.Close()
-                                        awaited21
+                                    Expect.stringContains
+                                        text
+                                        "refresh is in progress or did not finish"
+                                        "read-only refresh status"
 
-                                        do!
-                                            (Galatea.TestSupport.withAsyncCleanup
-                                                (fun () ->
-                                                    task {
-                                                        let! announced =
-                                                            child.StandardError
-                                                                .ReadLineAsync()
-                                                                .WaitAsync(TimeSpan.FromSeconds 5.)
+                                    Expect.isFalse
+                                        (text.Contains "galatea auth login")
+                                        "status cannot diagnose abandonment under an active lock"
 
+                                    Expect.sequenceEqual (File.ReadAllBytes path) before "credentials unchanged"
+                                    Expect.isTrue (File.Exists marker) "refresh marker unchanged"
+                                }
 
-                                                        Expect.stringContains
-                                                            (nonNull announced)
-                                                            path
-                                                            "the status command has started"
+                            let source = (ChatGptAuth.createSource path |> ChatGptOAuth.orRaise).Value
 
-                                                        let errors = child.StandardError.ReadToEndAsync()
+                            match! source.authorize CancellationToken.None with
+                            | Error(error, _) ->
+                                Expect.stringContains
+                                    error.message
+                                    "galatea auth login"
+                                    "authorization diagnoses an abandoned refresh under the lock"
+                            | Ok _ -> failtest "An abandoned credential refresh cannot authorize."
 
-                                                        let! awaited8 =
-                                                            Galatea.TestSupport.TestWait.ForExit(child, 500)
+                            ChatGptCredentials.write
+                                path
+                                { registration with
+                                    email = Some "refreshed@example.test"
+                                    tokens =
+                                        Some
+                                            { tokens with
+                                                expiresAt = DateTimeOffset.UtcNow.AddHours 1. } }
 
-                                                        Expect.isFalse
-                                                            (awaited8)
-                                                            "status waits for the credential lock"
-
-                                                        if completed then
-                                                            ChatGptCredentials.write
-                                                                path
-                                                                { registration with
-                                                                    email = Some "refreshed@example.test"
-                                                                    tokens =
-                                                                        Some
-                                                                            { tokens with
-                                                                                expiresAt =
-                                                                                    DateTimeOffset.UtcNow.AddHours 1. } }
-
-                                                            File.Delete marker
-
-                                                        let saved = File.ReadAllBytes path
-                                                        let awaited23 = held.Dispose()
-                                                        awaited23
-
-                                                        let! awaited9 =
-                                                            Galatea.TestSupport.TestWait.ForExit(child, 10000)
-
-                                                        Expect.isTrue
-                                                            (awaited9)
-                                                            "status completes after the transaction releases its lock"
-
-                                                        let! awaited24 = errors
-                                                        Expect.equal child.ExitCode 0 (awaited24)
-                                                        let! text = output
-
-                                                        if completed then
-                                                            Expect.stringContains
-                                                                text
-                                                                "refreshed@example.test"
-                                                                "status reads the committed registration"
-
-                                                            Expect.isFalse
-                                                                (text.Contains "interrupted")
-                                                                "a completed refresh needs no recovery"
-
-                                                            Expect.isFalse
-                                                                (text.Contains "expired")
-                                                                "status reads the committed token expiry"
-                                                        else
-                                                            Expect.stringContains
-                                                                text
-                                                                "refresh was interrupted"
-                                                                "an abandoned journal requires recovery"
-
-                                                            Expect.stringContains
-                                                                text
-                                                                "galatea auth login"
-                                                                "status explains recovery"
-
-                                                        Expect.sequenceEqual
-                                                            (File.ReadAllBytes path)
-                                                            saved
-                                                            "status does not change credentials"
-
-                                                        return
-                                                            Expect.equal
-                                                                (File.Exists marker)
-                                                                (not completed)
-                                                                "status does not clear recovery evidence"
-                                                    })
-                                                (fun () ->
-                                                    task {
-                                                        if not child.HasExited then
-                                                            child.Kill(true)
-                                                            return! Galatea.TestSupport.TestWait.Exit(child)
-                                                    }))
-                                    })
-
-                    }
+                            File.Delete marker
+                            let! code, text, errors = command root root [ "auth"; "status"; path ]
+                            Expect.equal code 0 errors
+                            Expect.stringContains text "refreshed@example.test" "read committed registration"
+                            Expect.stringContains text "ready locally" "refresh completed"
+                        })
 
                 testCaseTask "CLI guidance formats authentication failures without exception internals"
                 <| fun () ->

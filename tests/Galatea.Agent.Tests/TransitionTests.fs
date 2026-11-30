@@ -358,4 +358,40 @@ let tests =
                                 retryAfter = Some(TimeSpan.FromMinutes 5.) }
                             delay)
                         (Some(TimeSpan.FromSeconds 60.))
-                        "Retry-After is capped" ] ]
+                        "Retry-After is capped"
+
+                testCase "retry jitter preserves immediate retries and server-directed waits"
+                <| fun () ->
+                    let delay = TimeSpan.FromSeconds 10.
+
+                    let retry =
+                        { kind = ProviderErrorKind.RateLimit
+                          message = ""
+                          started = false
+                          retryAfter = None }
+
+                    Expect.equal (Loop.jitteredRetryWait 0. retry delay) (Some(TimeSpan.FromSeconds 7.5)) "low sample"
+                    Expect.equal (Loop.jitteredRetryWait 0.5 retry delay) (Some delay) "midpoint"
+
+                    Expect.equal
+                        (Loop.jitteredRetryWait 0.99 retry (TimeSpan.FromSeconds 60.))
+                        (Some(TimeSpan.FromSeconds 60.))
+                        "cap"
+
+                    Expect.equal (Loop.jitteredRetryWait 0. retry TimeSpan.Zero) (Some TimeSpan.Zero) "immediate"
+                    let after = TimeSpan.FromSeconds 11.
+
+                    Expect.equal
+                        (Loop.jitteredRetryWait 0. { retry with retryAfter = Some after } delay)
+                        (Some after)
+                        "Retry-After floor"
+
+                    for delay, after, expected in [ 0., 30., 30.; 10., 9., 9.; 10., 90., 60. ] do
+                        let error =
+                            { retry with
+                                retryAfter = Some(TimeSpan.FromSeconds after) }
+
+                        Expect.equal
+                            (Loop.jitteredRetryWait 0. error (TimeSpan.FromSeconds delay))
+                            (Some(TimeSpan.FromSeconds expected))
+                            "capped Retry-After is a strict lower bound" ] ]

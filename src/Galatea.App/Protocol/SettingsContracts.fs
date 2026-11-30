@@ -17,7 +17,8 @@ type ModelDto =
       model: string
       max_tokens: int64 option
       context_window: int64 option
-      reasoning_effort: string option }
+      reasoning_effort: string option
+      reasoning_summary: string option }
 
 type McpAuthDto =
     { env: string option
@@ -87,6 +88,7 @@ type SettingsOperation =
     | Update
     | Reload
     | Capabilities
+    | AvailableModels
 
 module SettingsOperation =
     let name =
@@ -95,6 +97,7 @@ module SettingsOperation =
         | SettingsOperation.Update -> "update"
         | SettingsOperation.Reload -> "reload"
         | SettingsOperation.Capabilities -> "capabilities"
+        | SettingsOperation.AvailableModels -> "available_models"
 
 [<WireContract("")>]
 type CapabilityQuery =
@@ -114,6 +117,7 @@ type SettingsRequest =
         sections: ConfigurationSection list
     | Reload
     | [<WireCase("capabilities", "")>] Capabilities of CapabilityQuery
+    | AvailableModels of provider: string option
 
 module SettingsRequest =
     let operation =
@@ -122,6 +126,7 @@ module SettingsRequest =
         | SettingsRequest.Update _ -> SettingsOperation.Update
         | SettingsRequest.Reload -> SettingsOperation.Reload
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
+        | SettingsRequest.AvailableModels _ -> SettingsOperation.AvailableModels
 
     let validate request =
         result {
@@ -135,6 +140,13 @@ module SettingsRequest =
                 let! _ = traverseOption (RequestChecks.identity "$.session_id") query.session_id
                 let! _ = traverseOption (RequestChecks.profileName "$.profile") query.profile
                 do! check (query.session_id.IsNone || query.profile.IsNone) "$.profile is only available for drafts."
+            | SettingsRequest.AvailableModels(Some provider) ->
+                do!
+                    check
+                        (provider.Length >= 1
+                         && provider.Length <= 64
+                         && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') provider)
+                        "$.provider must name a configured ChatGPT provider."
             | _ -> ()
 
             return request
@@ -152,7 +164,8 @@ type ProviderSettings =
       auth_file: string option
       context_window: int64
       max_tokens: int64
-      reasoning_effort: string option }
+      reasoning_effort: string option
+      reasoning_summary: string option }
 
 type ProjectSettings =
     { workdir: string
@@ -164,12 +177,25 @@ type ProviderReadiness =
     { credential_present: bool
       status: string }
 
+type ChatGptReadiness =
+    { status: string
+      next_command: string option
+      can_query: bool
+      email: string option }
+
+type AvailableModel = { slug: string; display_name: string }
+
+type AvailableModelsReply =
+    { provider: string option
+      models: AvailableModel list }
+
 type SettingsSnapshot =
     { version: string
       saved: ProviderSettings option
       config: ConfigDto
       provider_models: Map<string, string list>
       provider_readiness: Map<string, ProviderReadiness>
+      default_chatgpt: ChatGptReadiness option
       preset_env_present: string list
       project: ProjectSettings option
       model_choices: string list

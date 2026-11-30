@@ -58,11 +58,17 @@ module internal QuickSetup =
             let present = List.contains name settings.preset_env_present
 
             if preset.kind = ProviderKind.ChatGpt then
-                (if present then
-                     "✓ Default ChatGPT auth file present · authentication not checked"
-                 else
-                     "Run galatea auth login, then restart host"),
-                present
+                match settings.default_chatgpt with
+                | Some readiness ->
+                    let status =
+                        [ yield readiness.status
+                          yield! Option.toList readiness.email
+                          yield! Option.toList readiness.next_command ]
+                        |> String.concat " · "
+
+                    status, readiness.can_query
+                | None when present -> "Default ChatGPT registration file is present.", true
+                | None -> "Run galatea auth login", false
             else
                 (if present then
                      "✓ " + name + " is set in host"
@@ -96,6 +102,19 @@ module internal QuickSetup =
                 state
 
         next, []
+
+    let selectModel slug (state: ClientSnapshot) =
+        match state.panel with
+        | Some { state = PanelState.QuickSetup _
+                 availableModels = Some(None, AvailableModelState.Ready models) } when
+            models |> List.exists (fun model -> model.slug = slug)
+            ->
+            ClientPanelUpdate.update
+                PanelOwner.Active
+                (PanelAction.SetFieldText(PanelField.Default SettingField.Model, slug))
+                state,
+            []
+        | _ -> state, []
 
     let save (state: ClientSnapshot) =
         match state.panel with
@@ -150,6 +169,7 @@ module internal QuickSetup =
                       model = model
                       max_tokens = None
                       context_window = None
+                      reasoning_summary = None
                       reasoning_effort = None }
 
                 let providers =

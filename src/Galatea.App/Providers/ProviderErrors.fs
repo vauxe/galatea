@@ -72,6 +72,7 @@ module internal ProviderErrors =
         set
             [ "subscription_sharing_usage_limit_exceeded"
               "credit_balance_exhausted"
+              "enforced_spend_limit_reached"
               "organization_spend_limit_exceeded"
               "project_spend_limit_exceeded"
               "organization_usage_limit_exceeded"
@@ -102,15 +103,44 @@ module internal ProviderErrors =
 
     let private anyOf (values: Set<string>) = Option.exists values.Contains
 
+    let private outputLimitParameters =
+        set [ "max_tokens"; "max_output_tokens"; "max_completion_tokens" ]
+
+    let private contextLimitMessage (message: string) =
+        let contains (phrase: string) =
+            message.Contains(phrase, StringComparison.OrdinalIgnoreCase)
+
+        let context =
+            [ "prompt is too long"
+              "maximum context length"
+              "context length exceeded"
+              "input is too long" ]
+            |> List.exists contains
+            || (contains "context window"
+                && (contains "exceed"
+                    || contains "too long"
+                    || contains "limit reached"
+                    || contains "maximum"))
+
+        let totalTokens =
+            [ "exceeds the maximum number of tokens"
+              "token count exceeds"
+              "too many tokens" ]
+            |> List.exists contains
+
+        (context || totalTokens)
+        && not (outputLimitParameters |> Set.exists contains)
+        && not (contains "allowed for output" || contains "output tokens")
+
     /// Quota exhaustion is not retried: waiting does not restore credit.
-    let private classify (status: int option) (code: string option) (kind: string option) (message: string) =
+    let private classify status code kind parameter message =
+        let outputLimit = anyOf outputLimitParameters parameter
+
         if
-            code = Some "context_length_exceeded"
-            || (kind = Some "invalid_request_error"
-                && (message.Equals("prompt is too long", StringComparison.OrdinalIgnoreCase)
-                    || message.StartsWith("prompt is too long:", StringComparison.OrdinalIgnoreCase)))
-            || status = Some 413
-            || kind = Some "request_too_large"
+            not outputLimit
+            && (code = Some "context_length_exceeded"
+                || status = Some 413
+                || kind = Some "request_too_large")
         then
             ProviderErrorKind.ContextLimit
         elif
@@ -149,6 +179,12 @@ module internal ProviderErrors =
         then
             ProviderErrorKind.Unavailable
         elif
+            not outputLimit
+            && (status = Some 400 || kind = Some "invalid_request_error")
+            && contextLimitMessage message
+        then
+            ProviderErrorKind.ContextLimit
+        elif
             Option.exists (fun s -> s >= 400 && s < 500) status
             || kind = Some "invalid_request_error"
             || kind = Some "not_found_error"
@@ -164,7 +200,7 @@ module internal ProviderErrors =
 
     let private refusal status code kind parameter requestId retryAfter detail : Fault =
         { Fault.create
-              (classify status code kind detail)
+              (classify status code kind parameter detail)
               ([ match status with
                  | Some value -> yield $"provider HTTP %d{value}:"
                  | None -> ()
@@ -182,7 +218,11 @@ module internal ProviderErrors =
                  yield Fault.bounded 300 detail ]
                |> String.concat " ") with
             requestId = requestId
-            retryAfter = if code = Some usageLimit then None else retryAfter }
+            retryAfter =
+                if code = Some usageLimit || code = Some "enforced_spend_limit_reached" then
+                    None
+                else
+                    retryAfter }
 
     /// A refusal decided locally, before any request was sent.
     let localError message =
@@ -277,9 +317,14 @@ module internal ProviderErrors =
         | None when field "type" |> Option.bind StrictJson.text |> nonBlank = Some "error" -> Some field
         | None -> None
 
+    let private readCode fields =
+        fields "code"
+        |> Option.bind StrictJson.text
+        |> nonBlank
+        |> Option.orElseWith (fun () -> fields "details" |> Option.bind (text "error_code"))
+
     let errorCode root =
-        errorFields (fun name -> ProviderJson.field name root)
-        |> Option.bind (fun fields -> fields "code" |> Option.bind StrictJson.text |> nonBlank)
+        errorFields (fun name -> ProviderJson.field name root) |> Option.bind readCode
 
     let private bodyRequestId field error =
         field "request_id"
@@ -295,7 +340,7 @@ module internal ProviderErrors =
             error
             |> Option.bind (fun fields -> fields name |> Option.bind StrictJson.text |> nonBlank)
 
-        let code, kind, detail = read "code", read "type", read "message"
+        let code, kind, detail = Option.bind readCode error, read "type", read "message"
 
         let requestId = headerId |> Option.orElseWith (fun () -> bodyRequestId field error)
 

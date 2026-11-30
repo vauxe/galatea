@@ -1924,7 +1924,8 @@ let private factory tools responder : ServiceFactory =
     fun _ _ _ ->
         Task.FromResult(
             Ok
-                { model = fun _ -> { stream = responder }
+                { model = fun _ _ -> { stream = responder }
+                  availableModels = fun _ _ -> Task.FromResult(Ok [])
                   toolSnapshot =
                     { tools = tools
                       planTools = []

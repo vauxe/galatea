@@ -2,10 +2,12 @@ namespace Galatea.App
 
 open System
 open System.IO
-open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Providers
+open Galatea.App.Transport
+open Galatea.Protocol
 open ChatGptOAuth
 open ResultWorkflow
 
@@ -45,45 +47,217 @@ module internal AuthCommands =
                     |> Option.bind _.authFile
                     |> Option.defaultWith ChatGptCredentials.defaultAuthPath)
 
-    let private nextCommand action path =
-        printfn "Run galatea auth %s with this absolute registration-file path: %s" action path
+    let private nextCommand command (path: string) =
+        printfn "Run %s '%s'" command (path.Replace("'", "'\\''"))
 
-    let private status path cancellation =
-        task {
-            use! _held = ChatGptCredentials.acquire path cancellation
+    let private status path =
+        let local = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
+        let text, command, _ = ChatGptCredentials.describe local.state
+        local.email |> Option.iter (printfn "Account: %s")
+        printfn "%s" text
+        command |> Option.iter (fun command -> nextCommand command path)
+        printfn "Manage usage: %s" usageUrl
 
-            match ChatGptCredentials.read path with
+    let internal modelSections path slug (config: HostConfiguration) =
+        let existing = defaultArg config.document.providers Map.empty
+
+        let rec unused index =
+            let name = if index = 1 then "chatgpt" else $"chatgpt-%d{index}"
+
+            if existing.ContainsKey name then
+                unused (index + 1)
+            else
+                name
+
+        let reusable =
+            config.providers
+            |> Map.toSeq
+            |> Seq.tryPick (fun (name, provider) ->
+                match provider.auth with
+                | ProviderAuth.ChatGptAuthFile file when ChatGptCredentials.canonicalPath file = Ok path -> Some name
+                | _ -> None)
+
+        let name = reusable |> Option.defaultWith (fun () -> unused 1)
+
+        let providers =
+            match reusable with
+            | Some _ -> existing
             | None ->
-                printfn "Not signed in."
-                nextCommand "login" path
-            | Some registration ->
-                printfn
-                    "Account: %s (%s)"
-                    (registration.email |> Option.defaultValue registration.subject)
-                    registration.clientId
+                existing.Add(
+                    name,
+                    { kind = ProviderKind.ChatGpt.key
+                      base_url = None
+                      key_env = None
+                      auth_file = Some path }
+                )
 
-                match registration.tokens with
-                | None ->
-                    printfn "Signed out; the account registration is retained."
-                    nextCommand "login" path
-                | Some tokens ->
-                    if File.Exists(path + ".refreshing") then
-                        printfn "A credential refresh was interrupted. Sign in again to recover."
-                        nextCommand "login" path
-                    elif tokens.expiresAt <= DateTimeOffset.UtcNow then
-                        if tokens.refreshToken.IsSome then
-                            printfn "The access token has expired; Galatea will try to refresh it when used."
-                        else
-                            printfn "The sign-in has expired and cannot be renewed."
-                            nextCommand "login" path
+        let model =
+            config.document.model
+            |> Option.filter (fun binding -> binding.provider = name && reusable.IsSome)
+            |> Option.map (fun binding -> { binding with model = slug })
+            |> Option.defaultValue
+                { provider = name
+                  model = slug
+                  context_window = None
+                  max_tokens = None
+                  reasoning_effort = None
+                  reasoning_summary = None }
 
-                    let enabled = List.contains permission tokens.scopes
-                    printfn "Saved ChatGPT plan permission: %s" (if enabled then "enabled" else "disabled")
+        Config.validate
+            { config.document with
+                providers = Some providers
+                model = Some model }
+        |> Result.map (fun _ ->
+            [ ConfigurationSection.Providers(Some providers)
+              ConfigurationSection.Model(Some model) ])
 
-                    if not enabled then
-                        nextCommand "consent" path
+    let private configBaseline directory =
+        if
+            File.Exists(Config.configurationPath directory)
+            || File.Exists(Path.Combine(Config.storeDirectory directory, "agent.sqlite"))
+        then
+            Config.read directory |> Result.map Some
+        else
+            Ok None
 
-                    printfn "Manage usage: %s" usageUrl
+    let internal configureModel directory path slug (baseline: (HostConfiguration * string) option) cancellation =
+        task {
+            let changes config version =
+                modelSections path slug config |> Result.map (fun sections -> version, sections)
+
+            match BackendDiscovery.claimSupervisor directory with
+            | Ok claim ->
+                use _held = claim
+
+                if baseline.IsNone && File.Exists(Config.configurationPath directory) then
+                    return Error "Configuration changed during model selection."
+                else
+                    AgentDirectory.initialize directory
+
+                    return
+                        result {
+                            let! config, version = Config.read directory
+                            let expected = baseline |> Option.map snd |> Option.defaultValue version
+                            let! expected, sections = changes config expected
+                            let state = ClientSettings.State(directory, config)
+                            let! _ = state.Update(expected, sections)
+                            return ()
+                        }
+            | Error detail when detail = BackendDiscovery.supervisorBusy ->
+                match baseline with
+                | None -> return Error "A host started during model selection. Open /config to apply your selection."
+                | Some(config, version) ->
+                    match changes config version with
+                    | Error reason -> return Error reason
+                    | Ok(expected, sections) ->
+                        match! SocketClientConnection.AttachRunning(directory, cancellation) with
+                        | Error detail -> return Error detail
+                        | Ok connection ->
+                            use _connection =
+                                { new IAsyncDisposable with
+                                    member _.DisposeAsync() = ValueTask(connection.Close()) }
+
+                            let! outcome =
+                                CliRequest.exchange
+                                    connection
+                                    cancellation
+                                    cancellation
+                                    ignore
+                                    (Request.Settings(CliRequest.id (), SettingsRequest.Update(expected, sections)))
+
+                            return outcome |> Result.map ignore
+            | Error detail -> return Error detail
+        }
+
+    let internal chooseModel
+        interactive
+        (readLine: unit -> string option)
+        write
+        query
+        configure
+        (cancellation: CancellationToken)
+        =
+        task {
+            if not interactive then
+                return "Login saved. Model selection requires an interactive terminal."
+            else
+                use queryDeadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                queryDeadline.CancelAfter(TimeSpan.FromSeconds 15.)
+
+                try
+                    match! query queryDeadline.Token with
+                    | Error detail -> return "Login saved. Model discovery failed: " + detail
+                    | Ok [] -> return "Login saved. ChatGPT returned no visible models."
+                    | Ok models ->
+                        for index, (slug, name) in List.indexed models do
+                            write $"%d{index + 1}. %s{name} (%s{slug})"
+
+                        write "Choose a model number or press Enter to skip."
+
+                        match
+                            readLine ()
+                            |> Option.bind (fun value ->
+                                match Int32.TryParse value with
+                                | true, i -> Some i
+                                | _ -> None)
+                        with
+                        | Some number when number > 0 && number <= models.Length ->
+                            let slug, name = models[number - 1]
+                            write $"Save %s{name} (%s{slug}) as the default model? [y/N]"
+
+                            if
+                                readLine ()
+                                |> Option.exists (fun value -> value.Equals("y", StringComparison.OrdinalIgnoreCase))
+                            then
+                                use saveDeadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                                saveDeadline.CancelAfter(TimeSpan.FromSeconds 15.)
+
+                                match! configure slug saveDeadline.Token with
+                                | Ok() ->
+                                    return
+                                        $"Login saved. Default model set to %s{slug}. Use /clear to start a new Session with this model."
+                                | Error detail -> return "Login saved. Configuration update failed: " + detail
+                            else
+                                return "Login saved. Model selection skipped."
+                        | _ -> return "Login saved. Model selection skipped."
+                with
+                | :? OperationCanceledException -> return "Login saved. Model setup was interrupted or timed out."
+                | :? IOException
+                | :? UnauthorizedAccessException as failure ->
+                    return "Login saved. Model setup failed: " + failure.Message
+        }
+
+    let private afterLogin path cancellation =
+        task {
+            let directory = AgentDirectory.defaultPath ()
+            let interactive = not (Console.IsInputRedirected || Console.IsOutputRedirected)
+            let baseline = lazy (configBaseline directory)
+
+            let query token =
+                task {
+                    let _ = baseline.Value
+
+                    try
+                        let! models = ChatGptLogin.models path token
+                        token.ThrowIfCancellationRequested()
+                        return Ok models
+                    with ProviderErrors.Failure(error, _) ->
+                        token.ThrowIfCancellationRequested()
+                        return Error error.message
+                }
+
+            let configure slug token =
+                match baseline.Value, ChatGptCredentials.canonicalPath path with
+                | Ok baseline, Ok path -> configureModel directory path slug baseline token
+                | Error detail, _
+                | _, Error detail -> Task.FromResult(Error detail)
+
+            let! detail =
+                chooseModel interactive (Console.ReadLine >> Option.ofObj) (printfn "%s") query configure cancellation
+
+            printfn "%s" detail
+            nextCommand "galatea auth models" path
+            printfn "Open /config to choose or change the default model."
         }
 
     let private execute action (explicitPath: string option) path =
@@ -91,14 +265,6 @@ module internal AuthCommands =
 
         if explicitPath.IsSome then
             eprintfn "Use the same absolute registration-file argument for follow-up auth commands."
-
-        if
-            (match action with
-             | Login _
-             | Logout -> true
-             | _ -> false)
-        then
-            eprintfn "Stop running Galatea backends before changing this registration."
 
         use userCancellation = new CancellationTokenSource()
 
@@ -119,45 +285,27 @@ module internal AuthCommands =
                 task {
                     match action with
                     | Login requestConsent ->
+                        let before = ChatGptCredentials.tryRead path |> Result.toOption |> Option.flatten
                         let! registration = ChatGptLogin.login path requestConsent cancellation.Token
-                        do! status path cancellation.Token
+                        status path
+
+                        if
+                            before
+                            |> Option.exists (fun previous ->
+                                (previous.clientId, previous.subject)
+                                <> (registration.clientId, registration.subject))
+                        then
+                            printfn
+                                "If the running host had already used this registration, run /stop-host and reconnect to switch accounts."
 
                         if
                             registration.tokens
-                            |> Option.exists (fun credentials -> List.contains permission credentials.scopes)
+                            |> Option.exists (fun tokens -> List.contains permission tokens.scopes)
                         then
-                            printfn "Eligible AI requests use your ChatGPT plan and its limits."
-                            nextCommand "models" path
-
-                            let configPath = Path.Combine(AgentDirectory.defaultPath (), "config.json")
-
-                            if File.Exists configPath then
-                                printfn
-                                    "Update providers and model in %s using this example. Preserve other settings."
-                                    configPath
-                            else
-                                printfn "Create %s with:" configPath
-
-                            printfn
-                                "%s"
-                                (JsonSerializer.Serialize
-                                    {| providers =
-                                        Map.ofList
-                                            [ "chatgpt",
-                                              {| kind = ProviderKind.ChatGpt.key
-                                                 auth_file = path |} ]
-                                       model =
-                                        {| provider = "chatgpt"
-                                           model = "your-model-id" |} |})
-
-                            printfn
-                                "Replace your-model-id with an identifier from auth models, then restart the backend."
-
-                            printfn "Use /clear for a new conversation; existing Sessions retain their saved model."
+                            do! afterLogin path userCancellation.Token
                         else
-                            printfn
-                                "ChatGPT plan usage is not enabled. You can request consent or configure an API-key provider."
-                    | Status -> do! status path cancellation.Token
+                            printfn "Login saved. Run galatea auth consent to enable ChatGPT plan usage."
+                    | Status -> status path
                     | Logout ->
                         let! confirmed = ChatGptLogin.logout path cancellation.Token
                         printfn "Signed out locally."

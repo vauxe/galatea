@@ -412,10 +412,11 @@ module internal PanelControls =
 
             widget.FixedHeight(rows)
 
-    let renderListNamed frame slot values =
-        let describe (id, label, activate) = id, PanelRowText.Plain label, activate
+    let renderGroupedList frame slot rows =
+        renderRows frame slot (fun (id, label, activate) -> id, PanelRowText.Plain label, activate) rows
 
-        values |> List.map PanelListRow.Item |> renderRows frame slot describe
+    let renderListNamed frame slot values =
+        values |> List.map PanelListRow.Item |> renderGroupedList frame slot
 
     let renderList frame values =
         renderListNamed frame PanelListSlot.Main values

@@ -4,6 +4,7 @@ open System
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
+open Galatea.App.Common
 open ProviderJson
 open Galatea.App.Common.ResultWorkflow
 
@@ -50,12 +51,12 @@ module internal MessagesDialect =
           optional: int }
 
     /// Strict mode in declaration order within the request limits; others keep their schema non-strict.
-    let private tools (request: ModelRequest) =
+    let private tools defaultEndpoint (request: ModelRequest) =
         request.tools
         |> List.mapFold
             (fun (budget: StrictBudget) declaration ->
                 let schema = JsonNode.Parse declaration.schema
-                let eligible = supportsStrict ProviderDialect.Messages schema
+                let eligible = defaultEndpoint && supportsStrict ProviderDialect.Messages schema
                 let optional, unions = if eligible then schemaCosts schema else 0, 0
 
                 let strict =
@@ -111,7 +112,16 @@ module internal MessagesDialect =
             |> Option.defaultValue []
             |> List.map (fun value -> "user", block value)
         | MessageBody.Result(callId, reply) ->
-            let content = Blocks.ofReply images message.session reply |> List.map block |> array
+            let blocks =
+                Blocks.ofReply images message.session reply
+                |> List.filter ((<>) (Block.Text ""))
+
+            let content =
+                match blocks with
+                | [] -> [ Block.Text Presentation.emptyResult ]
+                | _ -> blocks
+                |> List.map block
+                |> array
 
             [ "user",
               node
@@ -128,9 +138,7 @@ module internal MessagesDialect =
                     let block = (valueNode item |> nonNull).AsObject()
                     block.Remove "cache_control" |> ignore
                     "assistant", block :> JsonNode)
-            | Some(NativeData.ResponsesItems _)
-            | Some(NativeData.ChatReasoning _)
-            | None ->
+            | _ ->
                 [ yield!
                       turn.parts
                       |> List.map (fun part -> "assistant", block (Block.Text(Presentation.assistantText [ part ])))
@@ -162,6 +170,34 @@ module internal MessagesDialect =
         | Some("thinking" | "redacted_thinking") -> false
         | _ -> nonEmptyText value
 
+    let private supportsAdaptiveThinking (name: string) =
+        let hasDateSuffix =
+            function
+            | [] -> true
+            | [ date: string ] -> date.Length = 8 && Seq.forall Char.IsAsciiDigit date
+            | _ -> false
+
+        match name.Split('-') |> Array.toList with
+        | "claude" :: "fable" :: version :: _ -> version <> ""
+        | "claude" :: family :: "4" :: ("6" | "7" | "8") :: suffix -> family <> "" && hasDateSuffix suffix
+        | "claude" :: ("opus" | "sonnet") :: "5" :: suffix when hasDateSuffix suffix -> true
+        | "claude" :: family :: "5" :: minor :: suffix ->
+            family <> ""
+            && minor <> ""
+            && Seq.forall Char.IsAsciiDigit minor
+            && hasDateSuffix suffix
+        | _ -> false
+
+    let private thinkingDisplay (model: RequestModel) =
+        if model.suppressThinking then
+            None
+        else
+            match model.configuration.reasoningSummary with
+            | Some value -> Some value.key
+            | None when model.configuration.isDefaultEndpoint && supportsAdaptiveThinking model.model ->
+                Some "summarized"
+            | None -> None
+
     let render (model: RequestModel) (images: Images) (request: ModelRequest) =
         let grouped =
             request.messages
@@ -169,38 +205,57 @@ module internal MessagesDialect =
             |> List.filter (snd >> nonEmptyText)
             |> group
 
-        grouped
-        |> List.rev
-        |> Seq.choose (snd >> List.tryFindBack cacheable)
-        |> Seq.truncate 2
-        |> Seq.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
+        match grouped with
+        | [] ->
+            Error(Fault.create ProviderErrorKind.InvalidRequest "Messages requires at least one nonempty user message.")
+        | (role, _) :: _ when role <> "user" ->
+            Error(
+                Fault.create
+                    ProviderErrorKind.InvalidRequest
+                    "The first nonempty Messages message must have the user role."
+            )
+        | _ ->
+            grouped
+            |> List.rev
+            |> Seq.choose (snd >> List.tryFindBack cacheable)
+            |> Seq.truncate 2
+            |> Seq.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
 
-        let declared = tools request
+            let declared = tools model.configuration.isDefaultEndpoint request
 
-        declared
-        |> List.tryLast
-        |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
+            declared
+            |> List.tryLast
+            |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
 
-        node
-            [ if not declared.IsEmpty then
-                  "tools", array declared
-              if not (String.IsNullOrEmpty request.instructions) then
-                  "system",
-                  array
-                      [ node
-                            [ "type", text "text"
-                              "text", text request.instructions
-                              "cache_control", node [ "type", text "ephemeral" ] ] ]
-              "model", text model.model
-              "max_tokens", number model.configuration.maxOutputTokens
-              "messages",
-              grouped
-              |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ] :> JsonNode)
-              |> array
-              "stream", boolean true
-              match model.effort with
-              | Some effort -> "output_config", node [ "effort", text effort ]
-              | None -> () ]
+            node
+                [ if not declared.IsEmpty then
+                      "tools", array declared
+                  if not (String.IsNullOrEmpty request.instructions) then
+                      "system",
+                      array
+                          [ node
+                                [ "type", text "text"
+                                  "text", text request.instructions
+                                  "cache_control", node [ "type", text "ephemeral" ] ] ]
+                  "model", text model.model
+                  "max_tokens", number model.configuration.maxOutputTokens
+                  "messages",
+                  grouped
+                  |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ] :> JsonNode)
+                  |> array
+                  "stream", boolean true
+                  for display in thinkingDisplay model |> Option.toList do
+                      "thinking", node [ "type", text "adaptive"; "display", text display ]
+                  match model.effort with
+                  | Some effort -> "output_config", node [ "effort", text effort ]
+                  | None when
+                      model.suppressThinking
+                      && model.configuration.isDefaultEndpoint
+                      && supportsAdaptiveThinking model.model
+                      ->
+                      "output_config", node [ "effort", text "low" ]
+                  | None -> () ]
+            |> Ok
 
     /// Messages reports uncached input separately; `Usage.input` counts all input tokens.
     let private tokenUsage read =
@@ -243,27 +298,72 @@ module internal MessagesDialect =
                 return TurnContribution.Call(id, name, input.GetRawText(), native)
             | "thinking" ->
                 let! value = Json.text "thinking" item
+                let! signature = Json.text "signature" item
+                do! Json.check (not (String.IsNullOrWhiteSpace signature)) "Thinking signature is empty."
                 return TurnContribution.Reasoning([ value ], native)
-            | "redacted_thinking" -> return TurnContribution.Reasoning([], native)
+            | "redacted_thinking" ->
+                let! data = Json.text "data" item
+                do! Json.check (not (String.IsNullOrWhiteSpace data)) "Redacted thinking data is empty."
+                return TurnContribution.Reasoning([], native)
             | "invalid" -> return TurnContribution.Rejected "an incomplete content block was discarded."
             | _ -> return TurnContribution.Ignored
         }
         |> Result.defaultWith (fun failure ->
             TurnContribution.Rejected $"a malformed content block was discarded (%s{failure.message})")
 
-    let private toTurn model content observed reason =
+    let private atLimit reason =
+        reason = "max_tokens" || reason = "model_context_window_exceeded"
+
+    let private toTurn model content observed reason details =
         let acc =
             content
-            |> List.fold (fun acc item -> TurnAccumulator.add acc (contribution item)) TurnAccumulator.empty
+            |> List.indexed
+            |> List.fold
+                (fun acc (index, (item, provenComplete)) ->
+                    if
+                        Json.peekText "type" item = Some "tool_use"
+                        && (reason = "refusal"
+                            || (atLimit reason && index = content.Length - 1 && not provenComplete))
+                    then
+                        acc
+                    else
+                        TurnAccumulator.add acc (contribution item))
+                TurnAccumulator.empty
 
-        TurnAccumulator.toTurn model NativeData.MessagesContent [] observed (stopReason reason) acc
+        let turn =
+            TurnAccumulator.toTurn model NativeData.MessagesContent [] observed (stopReason reason) acc
+
+        if reason = "refusal" then
+            let diagnostic =
+                details
+                |> Option.bind (fun value ->
+                    [ "explanation"; "reason"; "category"; "type" ]
+                    |> List.tryPick (fun field ->
+                        Json.peekText field value |> Option.filter (String.IsNullOrWhiteSpace >> not)))
+
+            match diagnostic with
+            | Some value ->
+                { turn with
+                    parts =
+                        turn.parts
+                        @ [ Part.Text(" [Provider refusal: " + Fault.bounded 300 value + "]") ] }
+            | None -> turn
+        else
+            turn
 
     let decode (model: RequestModel) (root: JsonElement) =
         result {
             do! ProviderErrors.check root
             let! content = Json.items "content" root
             let! reason = Json.text "stop_reason" root
-            return toTurn model content (usage root) reason
+
+            return
+                toTurn
+                    model
+                    (content |> List.map (fun item -> item, false))
+                    (usage root)
+                    reason
+                    (Json.field "stop_details" root)
         }
 
     /// One streamed content block. Fragment lists are newest first.
@@ -278,7 +378,7 @@ module internal MessagesDialect =
         { message: JsonElement option
           blocks: Map<int, OpenBlock>
           fields: Map<string, JsonElement>
-          usageFields: Map<string, JsonElement>
+          usageFields: Map<string, int64>
           complete: AssistantTurn option
           stopped: bool }
 
@@ -311,6 +411,22 @@ module internal MessagesDialect =
             let! index, block = openBlock "Delta" event state
             let! value = Json.obj "delta" event
             let! kind = Json.text "type" value
+
+            let blockKind = Json.peekText "type" block.start
+
+            let expected =
+                match kind with
+                | "text_delta"
+                | "citations_delta" -> Some "text"
+                | "thinking_delta"
+                | "signature_delta" -> Some "thinking"
+                | "input_json_delta" -> Some "tool_use"
+                | _ -> None
+
+            do!
+                Json.check
+                    (expected.IsNone || expected = blockKind)
+                    "Messages delta does not match the open content block."
 
             let append name fragment =
                 { block with
@@ -384,7 +500,13 @@ module internal MessagesDialect =
                                   closed = false }
                             ) },
                     []
-            | "content_block_delta" -> return! delta state event
+            | "content_block_delta" ->
+                let! next, deltas = delta state event
+
+                return
+                    next,
+                    (deltas
+                     |> List.filter (fun delta -> not delta.reasoning || RequestModel.visibleReasoning model))
             | "content_block_stop" ->
                 let! index, block = openBlock "Stop" event state
 
@@ -397,18 +519,27 @@ module internal MessagesDialect =
                 let! changes = Json.obj "delta" event
                 let! usageChanges = Json.optObj "usage" event
 
+                let usageFields =
+                    match usageChanges with
+                    | None -> state.usageFields
+                    | Some usage ->
+                        (state.usageFields, usage.EnumerateObject())
+                        ||> Seq.fold (fun counts property ->
+                            match Json.countValue property.Value with
+                            | Some count -> Map.add property.Name count counts
+                            | None -> counts)
+
                 return
                     { state with
                         fields = merge state.fields (Some changes)
-                        usageFields = merge state.usageFields usageChanges },
+                        usageFields = usageFields },
                     []
             | "message_stop" -> return { state with stopped = true }, []
             | "error" -> return! Error(Fault.malformed "Messages provider returned an error event.")
             | _ -> return state, []
         }
 
-    /// The block as completed content. Unfinished blocks and a truncated trailing tool call become `invalid`.
-    let private completedBlock atLimit isLast (block: OpenBlock) : JsonNode =
+    let private completedBlock (block: OpenBlock) : JsonNode * bool =
         let value = objectNode block.start
         let kind = Json.peekText "type" block.start |> Option.defaultValue ""
 
@@ -420,18 +551,15 @@ module internal MessagesDialect =
         let invalid = node [ "type", text "invalid" ] :> JsonNode
 
         if not block.closed && kind <> "text" then
-            invalid
+            invalid, false
         elif arguments = "" then
-            if kind = "tool_use" && isLast && atLimit then
-                invalid
-            else
-                value
+            value, false
         else
             match Json.parse arguments with
             | Ok parsed ->
                 value["input"] <- JsonSerializer.SerializeToNode parsed
-                value
-            | Error _ -> invalid
+                value, true
+            | Error _ -> invalid, false
 
     let finish (model: RequestModel) (state: State) =
         match state.complete, state.message with
@@ -446,26 +574,18 @@ module internal MessagesDialect =
             let observed =
                 tokenUsage (fun name ->
                     state.usageFields.TryFind name
-                    |> Option.orElseWith (fun () -> field "usage" |> Option.bind (Json.field name))
-                    |> Option.bind Json.countValue
+                    |> Option.orElseWith (fun () -> field "usage" |> Option.bind (Json.count name))
                     |> Option.defaultValue 0L)
 
-            let atLimit =
-                match state.fields.TryFind "stop_reason" with
-                | Some value when value.ValueKind = JsonValueKind.String ->
-                    let reason = value.GetString()
-                    reason = "max_tokens" || reason = "model_context_window_exceeded"
-                | _ -> false
-
-            let blocks = state.blocks |> Map.toList |> List.map snd
-            let lastIndex = blocks.Length - 1
-
             let content =
-                blocks
-                |> List.mapi (fun index block -> completedBlock atLimit (index = lastIndex) block |> Json.element)
+                state.blocks
+                |> Map.toList
+                |> List.map (fun (_, block) ->
+                    let value, proven = completedBlock block
+                    Json.element value, proven)
 
             result {
                 do! ProviderErrors.checkFields field
                 let! reason = Json.textValue "stop_reason" (field "stop_reason")
-                return toTurn model content observed reason
+                return toTurn model content observed reason (field "stop_details")
             }

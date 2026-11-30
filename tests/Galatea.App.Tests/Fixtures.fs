@@ -144,7 +144,7 @@ let internal services: ServiceFactory =
                 |> Result.map (fun services ->
                     { services with
                         model =
-                            fun settings ->
+                            fun _ settings ->
                                 { stream =
                                     fun request onDelta _ ->
                                         let parts =

@@ -269,7 +269,7 @@ let private readTests =
                     mode = PermissionMode.Ask }
 
               let! unconfigured =
-                  (services.model settings).stream
+                  (services.model ModelThinking.Configured settings).stream
                       { settings = settings
                         instructions = ""
                         tools = []

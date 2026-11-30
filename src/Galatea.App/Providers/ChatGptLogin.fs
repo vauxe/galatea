@@ -414,23 +414,42 @@ module internal ChatGptLogin =
                             return None
                     })
 
-            return List.choose id visible
+            let models =
+                List.choose id visible
+                |> List.filter (fun (slug, name) ->
+                    Utf8.byteCount slug <= 256
+                    && Utf8.byteCount name <= 512
+                    && not (Seq.exists Char.IsControl slug || Seq.exists Char.IsControl name))
+                |> List.distinctBy fst
+                |> List.truncate 200
+
+            return models
         }
+
+    let queryModelsWith getJson (source: ChatGptAuth.Source) cancellation =
+        task {
+            match! source.authorize cancellation with
+            | Error error -> return Error error
+            | Ok headers ->
+                let! root =
+                    getJson headers (Some "ChatGPT model discovery request failed.") (resource + "/models") cancellation
+
+                return root |> Result.bind (visibleModels >> Result.mapError localError)
+        }
+
+    let queryModels = queryModelsWith getJsonWith
 
     let private requestModels path cancellation =
         task {
+            use authorization = new ChatGptAuth.AuthorizationLifetime()
+
             let source =
-                ChatGptAuth.createSource path
+                ChatGptAuth.createTrackedSource authorization path
                 |> Result.bind (ofOption (localError "Run galatea auth login first."))
 
             match source with
             | Error error -> return Error error
-            | Ok source ->
-                match! source.authorize cancellation with
-                | Error error -> return Error error
-                | Ok headers ->
-                    let! root = getJsonWith headers None (resource + "/models") cancellation
-                    return root |> Result.bind (visibleModels >> Result.mapError localError)
+            | Ok source -> return! queryModels source cancellation
         }
 
     let models path cancellation =

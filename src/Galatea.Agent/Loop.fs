@@ -171,6 +171,21 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             | _ -> Some delay
         | _ -> None
 
+    let jitteredRetryWait sample (error: ProviderError) delay =
+        let cap = TimeSpan.FromSeconds 60.
+
+        retryWait error delay
+        |> Option.map (fun _ ->
+            let local =
+                if delay <= TimeSpan.Zero then
+                    TimeSpan.Zero
+                else
+                    min cap (delay * (0.75 + 0.5 * sample))
+
+            match error.retryAfter with
+            | Some after -> max local (min after cap)
+            | None -> local)
+
     /// A classifier verdict as a permission decision. A block or a failure opens a prompt.
     let classified (verdict: Result<Verdict * Usage, string>) =
         match verdict with

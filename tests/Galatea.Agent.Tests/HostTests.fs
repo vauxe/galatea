@@ -1333,6 +1333,41 @@ let private compactionFallbackTests =
               Expect.isEmpty (f.store.Log child.id) "no transcript rows after rejection"
           }
 
+      testCaseTask "side questions retry unstarted overload without publishing a main retry"
+      <| fun () ->
+          task {
+              use f =
+                  fixture (fun config ->
+                      { config with
+                          retryDelays = [ TimeSpan.Zero ] })
+
+              let root = createdIn f (settings PermissionMode.Ask)
+
+              let error =
+                  { kind = ProviderErrorKind.Unavailable
+                    message = "busy"
+                    started = false
+                    retryAfter = None }
+
+              f.model.Fail error
+              f.model.Reply(fun _ -> turn "answer" [])
+              let! answer = f.host.SideQuestion(root.id, "try again", CancellationToken.None)
+              Expect.equal answer (Ok "answer") "transient failure retried"
+              Expect.hasLength f.model.Requests 2 "one retry"
+
+              Expect.isFalse
+                  (f.events
+                   |> Seq.exists (function
+                       | Event.Retry _ -> true
+                       | _ -> false))
+                  "no main retry event"
+
+              f.model.Fail { error with started = true }
+              let! failed = f.host.SideQuestion(root.id, "already started", CancellationToken.None)
+              Expect.isError failed "failed after generation"
+              Expect.hasLength f.model.Requests 3 "no retry after starting"
+          }
+
       testCaseTask "side question interruption charges a late return and keeps the original session"
       <| fun () ->
           task {

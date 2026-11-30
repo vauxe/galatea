@@ -10,6 +10,7 @@ module internal HostModel =
         (config: HostConfig)
         (current: Session)
         emit
+        onRetry
         request
         (cancellation: CancellationToken)
         =
@@ -21,9 +22,9 @@ module internal HostModel =
 
                 match result, delays with
                 | Error error, delay :: rest ->
-                    match Loop.retryWait error delay with
+                    match Loop.jitteredRetryWait (Random.Shared.NextDouble()) error delay with
                     | Some wait ->
-                        config.publish (Event.Retry(current.id, number, wait, error.message))
+                        onRetry number wait error.message
                         do! Task.Delay(wait, cancellation)
                         return! attempt (number + 1) rest
                     | None -> return result
@@ -32,11 +33,14 @@ module internal HostModel =
 
         attempt 1 config.retryDelays
 
+    let private publishRetry (config: HostConfig) id number wait message =
+        config.publish (Event.Retry(id, number, wait, message))
+
     let stream charge (config: HostConfig) (current: Session) after request cancellation =
         let emit reasoning text =
             config.publish (Event.Delta(current.id, after, reasoning, text))
 
-        streamWith charge config current emit request cancellation
+        streamWith charge config current emit (publishRetry config current.id) request cancellation
 
     let compactionPrompt (config: HostConfig) (current: Session) text =
         { id = MessageId "compact"
@@ -66,7 +70,16 @@ module internal HostModel =
         let attempt request =
             task {
                 cancellation.ThrowIfCancellationRequested()
-                let! result = streamWith charge config current (fun _ _ -> ()) request cancellation
+
+                let! result =
+                    streamWith
+                        charge
+                        config
+                        current
+                        (fun _ _ -> ())
+                        (publishRetry config current.id)
+                        request
+                        cancellation
 
                 cancellation.ThrowIfCancellationRequested()
                 return result
@@ -145,8 +158,7 @@ module internal HostModel =
             then
                 return Error "The side question exceeds the Session context window."
             else
-                let! reply =
-                    charge (fun () -> (config.model current.settings).stream request (fun _ _ -> ()) cancellation)
+                let! reply = streamWith charge config current (fun _ _ -> ()) (fun _ _ _ -> ()) request cancellation
 
                 match reply with
                 | Error error -> return Error error.message

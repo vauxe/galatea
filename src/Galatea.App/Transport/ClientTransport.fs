@@ -68,7 +68,11 @@ type internal SideQuestionRequests() =
             { id = Some(Request.id request)
               session = None
               code = ProblemCode.Unavailable
-              text = "This connection has too many pending side questions." }
+              text =
+                match request with
+                | Request.Settings(_, SettingsRequest.AvailableModels _) ->
+                    "This connection has too many pending requests."
+                | _ -> "This connection has too many pending side questions." }
 
 type internal ClientTransport =
     inherit IDisposable

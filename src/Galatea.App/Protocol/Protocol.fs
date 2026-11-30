@@ -170,6 +170,7 @@ type ProtocolProblem =
 type Notification =
     | History of id: string * items: HistoryReply
     | Settings of id: string * items: SettingsSnapshot
+    | AvailableModels of id: string * items: AvailableModelsReply
     | Host of host: HostSnapshot
     | Accepted of id: string * session: string * input: string * sequence: int64
     | Session of snapshot: SessionSnapshot
@@ -203,6 +204,7 @@ module Response =
         | Notification.History(id, _) -> Some id
         | Notification.Accepted(id, _, _, _) -> Some id
         | Notification.Settings(id, _) -> Some id
+        | Notification.AvailableModels(id, _) -> Some id
         | Notification.Sessions(id, _) -> Some id
         | Notification.Capabilities(id, _) -> Some id
         | Notification.Renamed(id, _) -> Some id
@@ -231,6 +233,8 @@ module Response =
             | Request.HostStatus _, Notification.HostStatus _
             | Request.DeleteSession _, Notification.Deleted _
             | Request.QuitAgent _, Notification.Quitting _ -> true
+            | Request.Settings(_, SettingsRequest.AvailableModels provider), Notification.AvailableModels(_, reply) ->
+                provider = reply.provider
             | Request.Btw(_, session, _), Notification.Btw(_, target, _) -> target = session
             | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
             | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply

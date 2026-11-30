@@ -23,10 +23,20 @@ module internal ClientSettings =
           auth_file = model.authFile
           context_window = model.contextWindow
           max_tokens = model.maxOutputTokens
-          reasoning_effort = model.reasoningEffort }
+          reasoning_effort = model.reasoningEffort
+          reasoning_summary = model.reasoningSummary |> Option.map _.key }
 
     let private envPresent name =
         Environment.GetEnvironmentVariable name |> String.IsNullOrWhiteSpace |> not
+
+    let private chatGptReadiness path =
+        let local = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
+        let status, command, canQuery = ChatGptCredentials.describe local.state
+
+        { status = status
+          next_command = command
+          can_query = canQuery
+          email = local.email }
 
     let private readiness (provider: ProviderDefinition) =
         let present, status =
@@ -39,19 +49,19 @@ module internal ClientSettings =
                      "✓ " + name + " set"
                  else
                      "! " + name + " not set")
+                + " · authentication not checked"
             | ProviderAuth.ChatGptAuthFile path ->
-                let present = File.Exists path
+                let local = chatGptReadiness path
 
-                present,
-                (if present then
-                     "✓ Auth file present"
-                 else
-                     "! Auth file not found")
+                File.Exists path,
+                (match local.next_command with
+                 | Some command -> local.status + " Run " + command + "."
+                 | None -> local.status)
 
         { credential_present = present
-          status = status + " · authentication not checked" }
+          status = status }
 
-    let private snapshot loadedMcp (saved: HostConfiguration) version project =
+    let private snapshot directory loadedMcp (saved: HostConfiguration) version project =
         let configured =
             [ yield! Option.toList saved.model
               yield! Option.toList saved.classifierModel
@@ -65,6 +75,20 @@ module internal ClientSettings =
                 |> List.map _.model
                 |> List.distinct)
 
+        let defaultPath = AgentDirectory.chatGptAuthPath directory
+        let defaultChatGpt = chatGptReadiness defaultPath
+
+        let defaultChatGpt =
+            match saved.model |> Option.bind _.authFile with
+            | Some path when path <> defaultPath ->
+                let quotedPath = "'" + defaultPath.Replace("'", "'\\''") + "'"
+
+                { defaultChatGpt with
+                    next_command =
+                        defaultChatGpt.next_command
+                        |> Option.map (fun command -> command + " " + quotedPath) }
+            | _ -> defaultChatGpt
+
         { version = version
           saved = Option.map modelView saved.model
           config = saved.document
@@ -77,11 +101,12 @@ module internal ClientSettings =
                   reasoning_effort = model.reasoningEffort })
           provider_models = providerModels
           provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
+          default_chatgpt = Some defaultChatGpt
           preset_env_present =
             [ for name in ProviderPresets.keyEnvironments do
                   if envPresent name then
                       yield name
-              if File.Exists(ChatGptCredentials.defaultAuthPath ()) then
+              if File.Exists(AgentDirectory.chatGptAuthPath directory) then
                   yield ProviderPresets.chatGptAuthPreset ]
           model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
           reasoning_choices =
@@ -168,7 +193,7 @@ module internal ClientSettings =
                 let! next = Config.validate edit
                 let bytes = JsonSerializer.SerializeToUtf8Bytes(edit, fileJson)
                 do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
-                let! view = snapshot loadedMcp next (Config.version bytes) None |> checkReply
+                let! view = snapshot directory loadedMcp next (Config.version bytes) None |> checkReply
 
                 let temporary =
                     Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
@@ -238,7 +263,9 @@ module internal ClientSettings =
                                 return model |> Option.map (fun configured -> fullPath, configured)
                             })
 
-                    return! snapshot loadedMcp saved previous (Option.flatten project) |> checkReply
+                    return!
+                        snapshot directory loadedMcp saved previous (Option.flatten project)
+                        |> checkReply
                 })
 
         member _.WithReloadNotices(view, notices) =

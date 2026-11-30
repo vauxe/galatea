@@ -411,7 +411,7 @@ let private usage (output: TextWriter) =
     output.WriteLine "  models   List available models without inference."
     output.WriteLine "  logout   Revoke the session and clear local tokens."
     output.WriteLine "Use the same absolute-auth-file argument for commands on a separate registration."
-    output.WriteLine "Stop running backends before login, consent, or logout."
+    output.WriteLine "If a running host has used a registration whose account changes, run /stop-host and reconnect."
     output.WriteLine ""
     output.WriteLine "Configuration: ~/.galatea/config.json; set GALATEA_HOME to an absolute directory to change it."
 

@@ -592,7 +592,7 @@ let private run setupOnly () =
                     "loaded single-screen setup"
 
                 write "\u001b[C"
-                until (fun () -> screen.Contains "gpt-5.4") "public starter model"
+                until (fun () -> screen.Contains "gpt-6.2-astra") "public starter model"
                 write "\r"
                 let save = nextRequest ()
 
@@ -610,7 +610,7 @@ let private run setupOnly () =
                 do! Notification.Settings(requireText save "id", saved) |> Protocol.encode |> emit
 
                 until
-                    (fun () -> not (screen.Contains "◇ Quick setup") && screen.Contains "gpt-5.4")
+                    (fun () -> not (screen.Contains "◇ Quick setup") && screen.Contains "gpt-6.2-astra")
                     "ready-to-chat canvas"
 
                 write "/context\r"

@@ -86,8 +86,8 @@ module ClientNavigation =
                 | PanelState.SettingsDetail(SettingsDetail.Shell, _) -> Some(entry DetailFieldId.ShellPassEnv)
                 | PanelState.SettingsDetail((SettingsDetail.SessionProfile _ | SettingsDetail.Collection _), _) ->
                     Some(PanelControlKey.list panel.name PanelListSlot.Main)
-                | PanelState.SettingsDetail(detail, _) ->
-                    ConfigForms.fieldsFor detail
+                | PanelState.SettingsDetail(detail, settings) ->
+                    ConfigForms.fieldsFor settings (DetailForms.read panel) detail
                     |> List.tryHead
                     |> Option.map (fun field -> entry field.id)
                 | _ -> None)

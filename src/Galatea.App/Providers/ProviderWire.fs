@@ -14,6 +14,7 @@ type internal RequestModel =
         model: string
         scope: string
         effort: string option
+        suppressThinking: bool
         /// Bound on one SSE event.
         maxEventBytes: int
         /// Bound on the whole response; it grows with the output token limit.
@@ -44,21 +45,21 @@ module internal RequestModel =
           model = effectiveModel configuration settings
           scope = scope
           effort = settings.effort
+          suppressThinking = false
           maxEventBytes = eventBytes
           maxResponseBytes = totalBytes }
+
+    let visibleReasoning (model: RequestModel) =
+        not model.suppressThinking
+        && ReasoningSummary.visible model.configuration.reasoningSummary
 
     let kind (model: RequestModel) = model.configuration.kind
 
     let endpoint (configuration: ProviderConfiguration) path =
-        let baseUrl = configuration.baseUrl.TrimEnd('/')
-
-        if
-            configuration.kind = ProviderKind.Anthropic
-            && baseUrl = ProviderKinds.defaultBaseUrl ProviderKind.Anthropic
-        then
-            baseUrl + "/v1" + path
+        if configuration.kind = ProviderKind.Anthropic && configuration.isDefaultEndpoint then
+            configuration.baseUrl + "/v1" + path
         else
-            baseUrl + path
+            configuration.baseUrl + path
 
 /// Streamed text for the core's delta callback.
 type internal Delta = { reasoning: bool; text: string }
@@ -158,6 +159,23 @@ module internal Json =
 
     let element (value: JsonNode) = JsonSerializer.SerializeToElement value
 
+type internal ChatReplay =
+    { reasoning: string
+      messageExtra: JsonElement option
+      toolExtras: Map<string, JsonElement> }
+
+module internal ChatReplay =
+    let signature (value: JsonElement) =
+        ProviderJson.field "google" value
+        |> Option.bind (ProviderJson.peekText "thought_signature")
+        |> Option.filter ((<>) "")
+
+    let signedExtra value =
+        signature value |> Option.map (fun _ -> value)
+
+    let extraContent item =
+        Json.field "extra_content" item |> Option.bind signedExtra
+
 /// Replay data stored in `AssistantTurn.native`: the producing provider kind and model, and the dialect's data.
 [<RequireQualifiedAccess>]
 type internal NativeData =
@@ -165,8 +183,8 @@ type internal NativeData =
     | ResponsesItems of JsonElement list
     /// Messages content blocks, in order.
     | MessagesContent of JsonElement list
-    /// Plaintext reasoning returned by Chat Completions.
-    | ChatReasoning of string
+    /// Plaintext reasoning and signed extensions returned by Chat Completions.
+    | ChatContent of ChatReplay
 
 type internal NativeEnvelope =
     { kind: string
@@ -185,18 +203,30 @@ module internal Native =
         array
 
     let encode (model: RequestModel) data =
-        let dialect, content =
+        let dialect, content, extras =
             match data with
-            | NativeData.ResponsesItems values -> "responses", rawArray values
-            | NativeData.MessagesContent values -> "messages", rawArray values
-            | NativeData.ChatReasoning value -> "chat", ProviderJson.text value
+            | NativeData.ResponsesItems values -> "responses", rawArray values, []
+            | NativeData.MessagesContent values -> "messages", rawArray values, []
+            | NativeData.ChatContent chat ->
+                "chat",
+                ProviderJson.text chat.reasoning,
+                [ match chat.messageExtra with
+                  | Some extra -> "extra_content", ProviderJson.valueNode extra
+                  | None -> ()
+                  if not chat.toolExtras.IsEmpty then
+                      "tool_extra_content",
+                      chat.toolExtras
+                      |> Map.toList
+                      |> List.map (fun (id, extra) -> id, ProviderJson.valueNode extra)
+                      |> fun fields -> ProviderJson.node fields :> JsonNode ]
 
         (ProviderJson.node
             [ "kind", ProviderJson.text model.configuration.kind.key
               "model", ProviderJson.text model.model
               "dialect", ProviderJson.text dialect
               "scope", ProviderJson.text model.scope
-              "data", content ])
+              "data", content
+              yield! extras ])
             .ToJsonString()
 
     let private items (value: JsonElement) =
@@ -222,7 +252,22 @@ module internal Native =
                 | Some "responses", Some value -> items value |> Option.map NativeData.ResponsesItems
                 | Some "messages", Some value -> items value |> Option.map NativeData.MessagesContent
                 | Some "chat", Some value when value.ValueKind = JsonValueKind.String ->
-                    value.GetString() |> Option.ofObj |> Option.map NativeData.ChatReasoning
+                    let toolExtras =
+                        match Json.field "tool_extra_content" root with
+                        | Some found when found.ValueKind = JsonValueKind.Object ->
+                            found.EnumerateObject()
+                            |> Seq.choose (fun field ->
+                                ChatReplay.signedExtra field.Value
+                                |> Option.map (fun extra -> field.Name, extra))
+                            |> Map.ofSeq
+                        | _ -> Map.empty
+
+                    StrictJson.text value
+                    |> Option.map (fun reasoning ->
+                        NativeData.ChatContent
+                            { reasoning = reasoning
+                              messageExtra = ChatReplay.extraContent root
+                              toolExtras = toolExtras })
                 | _ -> None
 
             match Json.peekText "kind" root, Json.peekText "model" root, Json.peekText "scope" root, dialect, data with
@@ -358,6 +403,12 @@ module internal Blocks =
         |> List.exists (function
             | Block.Image _ -> true
             | Block.Text _ -> false)
+
+    let omitImages blocks =
+        blocks
+        |> List.map (function
+            | Block.Image _ -> Block.Text "[Image omitted: this model does not support images.]"
+            | block -> block)
 
     let joinedText blocks =
         blocks
@@ -536,9 +587,16 @@ module internal TurnAccumulator =
           parts = (List.rev acc.parts |> List.map Part.Text) @ Calls.notes acc.calls
           calls = Calls.toList acc.calls
           reasoning =
-            Presentation.visibleReasoning (List.rev acc.summaries)
-            |> Option.orElseWith (fun () -> Presentation.visibleReasoning fallbackReasoning)
-          native = native |> Option.map (Native.encode model)
+            if RequestModel.visibleReasoning model then
+                Presentation.visibleReasoning (List.rev acc.summaries)
+                |> Option.orElseWith (fun () -> Presentation.visibleReasoning fallbackReasoning)
+            else
+                None
+          native =
+            if model.scope = "" then
+                None
+            else
+                native |> Option.map (Native.encode model)
           usage = usage
           stop = stop }
 
@@ -555,6 +613,17 @@ module internal Digest =
         Encoding.UTF8.GetBytes value |> ContentDigest.compute |> ContentDigest.toText
 
 module internal Failures =
+    let private chatGenerated (choice: JsonElement) =
+        [ "delta"; "message" ]
+        |> List.exists (fun name ->
+            Json.field name choice
+            |> Option.exists (fun content ->
+                ([ "content"; "refusal"; "reasoning_content" ]
+                 |> List.exists (fun name -> Json.peekText name content |> Option.exists ((<>) "")))
+                || (Json.field "tool_calls" content
+                    |> Option.exists (fun calls ->
+                        calls.ValueKind = JsonValueKind.Array && calls.GetArrayLength() > 0))))
+
     /// Whether a stream event shows that generation produced output.
     let rec generated (value: JsonElement) =
         value.ValueKind = JsonValueKind.Object
@@ -567,7 +636,11 @@ module internal Failures =
             || kind = "content_block_start"
             || kind = "content_block_delta"
             || Option.exists generated (Json.field "response" value)
-            || [ "output"; "content"; "choices" ]
-               |> List.exists (fun name ->
-                   Json.field name value
-                   |> Option.exists (fun f -> f.ValueKind = JsonValueKind.Array && f.GetArrayLength() > 0)))
+            || ([ "output"; "content" ]
+                |> List.exists (fun name ->
+                    Json.field name value
+                    |> Option.exists (fun f -> f.ValueKind = JsonValueKind.Array && f.GetArrayLength() > 0)))
+            || (Json.field "choices" value
+                |> Option.exists (fun choices ->
+                    choices.ValueKind = JsonValueKind.Array
+                    && Seq.exists chatGenerated (choices.EnumerateArray()))))

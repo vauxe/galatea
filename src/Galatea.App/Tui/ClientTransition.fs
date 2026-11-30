@@ -82,11 +82,12 @@ module ClientTransition =
 
                 refreshed, effects @ gitEffects
 
+        let next, discovery = syncAvailableModels state next
         let next, reads = ClientReads.fillConversationBodies state next
 
         ClientPresentation.present next.presentationUpdates (Some state) next
         |> AvatarDirectorBridge.advance next.nowMs (Some state),
-        effects @ reads
+        effects @ reads @ discovery
 
     let rec private dispatch routed event (state: ClientSnapshot) =
         let state =
@@ -677,7 +678,15 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RevealSearchResult id) -> finish (actRevealSearchResult id)
         | ClientEvent.Act ClientAction.ReturnToSearch -> finish actReturnToSearch
         | ClientEvent.Act(ClientAction.UpdatePanel(owner, action)) ->
-            finish (fun state -> ClientPanelUpdate.update owner action state, [])
+            finish (fun state ->
+                ClientPanelUpdate.update owner action state
+                |> (match owner, action with
+                    | PanelOwner.Active,
+                      (PanelAction.SetField(PanelField.Detail(DetailFieldId.Model ModelField.Provider), _) | PanelAction.SetFieldText(PanelField.Detail(DetailFieldId.Model ModelField.Provider),
+                                                                                                                                      _)) ->
+                        ClientPanels.update ConfigForms.reconcileSummary
+                    | _ -> id),
+                [])
         | ClientEvent.Act ClientAction.ClosePanel -> finish closePanel
         | ClientEvent.Act(ClientAction.RetryPending id) -> finish (retryPending id)
         | ClientEvent.Act(ClientAction.RestoreRecovered id) -> finish (restoreRecovered id)
@@ -710,6 +719,9 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.CancelChannelMember sid) -> finish (ClientChannels.cancelMember sid)
         | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
         | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
+        | ClientEvent.Act ClientAction.RefreshAvailableModels ->
+            finish (fun state -> ClientPanels.update (fun panel -> { panel with availableModels = None }) state, [])
+        | ClientEvent.Act(ClientAction.SelectSetupModel slug) -> finish (QuickSetup.selectModel slug)
         | ClientEvent.Act(ClientAction.FocusPanelFilter _)
         | ClientEvent.Act(ClientAction.FocusPanelList _) -> finish (fun state -> state, [])
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)

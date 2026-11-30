@@ -41,7 +41,7 @@ let savedSetup =
     { SettingsFixtures.defaults with
         config =
             (Config.parse
-                """{"providers":{"anthropic":{"kind":"anthropic","key_env":"CUSTOM_KEY"}},"model":{"provider":"anthropic","model":"claude-sonnet-4-6"}}"""
+                """{"providers":{"anthropic":{"kind":"anthropic","key_env":"CUSTOM_KEY"}},"model":{"provider":"anthropic","model":"claude-opus-5-5"}}"""
              |> ok)
                 .document
         saved =
@@ -49,7 +49,7 @@ let savedSetup =
                 { SettingsFixtures.defaults.saved.Value with
                     provider = "anthropic"
                     kind = ProviderKind.Anthropic
-                    model = "claude-sonnet-4-6"
+                    model = "claude-opus-5-5"
                     key_env = Some "CUSTOM_KEY" }
         provider_readiness =
             Map.ofList

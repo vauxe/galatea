@@ -4,6 +4,8 @@ open Galatea.App.Common
 open System
 open System.Buffers.Binary
 open System.Collections.Generic
+open System.ComponentModel
+open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
 open System.IO
@@ -71,11 +73,19 @@ module internal Exchange =
         | Decoder.Chat state -> ChatDialect.finish model state
 
 module internal Credentials =
-    let apiKeyHeaders (kind: ProviderKind) (key: string) =
-        if kind = ProviderKind.Anthropic then
-            [ "x-api-key", key; "anthropic-version", "2026-10-21" ]
+    let apiKeyHeaders (configuration: ProviderConfiguration) (key: string) =
+        let bearer = "Authorization", "Bearer " + key
+
+        if configuration.kind = ProviderKind.Anthropic then
+            let auth =
+                if configuration.isDefaultEndpoint then
+                    bearer
+                else
+                    "x-api-key", key
+
+            [ auth; "anthropic-version", "2026-10-21" ]
         else
-            [ "Authorization", "Bearer " + key ]
+            [ bearer ]
 
     let missingKey (name: string) : ProviderError =
         { kind = ProviderErrorKind.Authentication
@@ -112,20 +122,164 @@ type internal RegistrationSources
     let gate = obj ()
     let sources = Dictionary<string, ChatGptAuth.Source>(StringComparer.Ordinal)
 
+    let paths = Dictionary<string, string>(StringComparer.Ordinal)
+
     member _.Get(path: string) =
         lock gate (fun () ->
-            match sources.TryGetValue path with
-            | true, value -> Ok value
-            | false, _ ->
-                match createSource path with
-                | Error(error, _) -> Error { error with started = false }
-                | Ok None -> Error(Credentials.missingRegistration path)
-                | Ok(Some value) ->
-                    sources.Add(path, value)
-                    Ok value)
+            ChatGptCredentials.canonicalPath path
+            |> Result.mapError ProviderErrors.localError
+            |> Result.bind (fun canonical ->
+                match paths.TryGetValue path with
+                | true, original when original <> canonical ->
+                    Error(
+                        ProviderErrors.localError
+                            "The ChatGPT registration path changed. Run /stop-host and reconnect."
+                    )
+                | _ ->
+                    paths[path] <- canonical
+
+                    match sources.TryGetValue canonical with
+                    | true, value -> Ok(canonical, value)
+                    | false, _ ->
+                        match createSource canonical with
+                        | Error(error, _) -> Error { error with started = false }
+                        | Ok None -> Error(Credentials.missingRegistration canonical)
+                        | Ok(Some value) ->
+                            sources.Add(canonical, value)
+                            Ok(canonical, value)))
 
 module ProviderScope =
-    let private processKey = RandomNumberGenerator.GetBytes 32
+    let private keyLength = 32
+    let private keyMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+    let private processKey = lazy (RandomNumberGenerator.GetBytes keyLength)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private link(string source, string target)
+
+    [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
+    extern int private openDirectory(string path, int flags)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private fsync(Microsoft.Win32.SafeHandles.SafeFileHandle descriptor)
+
+    let private syncDirectory directory =
+        let flags = if OperatingSystem.IsLinux() then 0x90000 else 0x1100000
+        let descriptor = openDirectory (directory, flags)
+
+        if descriptor < 0 then
+            raise (
+                IOException(
+                    "Could not open the provider scope directory.",
+                    Win32Exception(Marshal.GetLastPInvokeError())
+                )
+            )
+
+        use handle =
+            new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint descriptor, true)
+
+        if fsync handle <> 0 then
+            raise (
+                IOException(
+                    "Could not sync the provider scope directory.",
+                    Win32Exception(Marshal.GetLastPInvokeError())
+                )
+            )
+
+    let private loadMaterial publish sync directory =
+        let path = Path.Combine(directory, "provider-scope.key")
+
+        let attributes () =
+            try
+                Some(File.GetAttributes path)
+            with :? FileNotFoundException ->
+                None
+
+        let read attributes =
+            if
+                (attributes &&& (FileAttributes.Directory ||| FileAttributes.ReparsePoint))
+                <> enum 0
+            then
+                Error "Provider scope key must be a regular file without symbolic links."
+            else
+                use input = BoundedIO.openDirectFile path
+                let mode = File.GetUnixFileMode input.SafeFileHandle
+
+                if not (HostFilePath.isOwnedRegularFile input) then
+                    Error "Provider scope key must be a regular file owned by the current user."
+                elif (mode &&& ~~~keyMode) <> enum 0 || not (mode.HasFlag UnixFileMode.UserRead) then
+                    Error "Provider scope key must be private (chmod 600)."
+                elif input.Length <> int64 keyLength then
+                    Error "Provider scope key must contain exactly 32 bytes."
+                else
+                    let key = Array.zeroCreate<byte> keyLength
+                    input.ReadExactly key
+
+                    if input.ReadByte() = -1 then
+                        Ok key
+                    else
+                        Error "Provider scope key must contain exactly 32 bytes."
+
+        try
+            Directory.CreateDirectory(directory, keyMode ||| UnixFileMode.UserExecute)
+            |> ignore
+
+            if
+                (File.GetUnixFileMode directory
+                 &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite))
+                <> enum 0
+            then
+                Error "Store the provider scope key in a directory writable only by its owner."
+            else
+                match attributes () with
+                | Some found -> read found
+                | None ->
+                    let key = RandomNumberGenerator.GetBytes keyLength
+                    let temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp"
+
+                    try
+                        do
+                            use output =
+                                new FileStream(
+                                    temporary,
+                                    FileStreamOptions(
+                                        Mode = FileMode.CreateNew,
+                                        Access = FileAccess.Write,
+                                        Share = FileShare.None,
+                                        UnixCreateMode = Nullable keyMode
+                                    )
+                                )
+
+                            File.SetUnixFileMode(output.SafeFileHandle, keyMode)
+                            output.Write key
+                            output.Flush true
+
+                        // Publish without replacing a key another process installed first.
+                        if publish (temporary, path) = 0 then
+                            sync directory
+                            Ok key
+                        else
+                            let error = Marshal.GetLastPInvokeError()
+
+                            match attributes () with
+                            | Some found -> read found
+                            | None ->
+                                raise (IOException("Could not publish the provider scope key.", Win32Exception error))
+                    finally
+                        File.Delete temporary
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? NotSupportedException as error -> Error("Could not load the provider scope key: " + error.Message)
+
+    let private loadKeyUsing publish sync directory =
+        HostFilePath.resolveRealPath directory
+        |> Result.bind (fun path ->
+            loadMaterial publish sync path
+            |> Result.map (fun material -> HMACSHA256.HashData(material, Encoding.UTF8.GetBytes path)))
+
+    let internal loadKeyWith publish = loadKeyUsing publish syncDirectory
+    let internal loadKeyWithSync sync = loadKeyUsing link sync
+    let internal loadKey directory = loadKeyWithSync syncDirectory directory
 
     let private hashScope (fields: string list) =
         use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
@@ -139,7 +293,9 @@ module ProviderScope =
 
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
-    let internal createWithTransport
+    let internal createAdapter
+        (keyMaterial: unit -> byte array option)
+        suppressThinking
         transport
         (configuration: ProviderConfiguration)
         (files: SessionId -> FileRef -> byte array)
@@ -147,14 +303,12 @@ module ProviderScope =
         =
         let authorize
             (cancellation: CancellationToken)
-            : Task<Result<(string * string) list * string list, ProviderError>> =
+            : Task<Result<(string * string) list * string list option, ProviderError>> =
             match configuration.auth with
             | ProviderAuth.ChatGptAuthFile path ->
-                let path = Path.GetFullPath path
-
                 match sources.Get path with
                 | Error error -> Task.FromResult(Error error)
-                | Ok source ->
+                | Ok(path, source) ->
                     task {
                         let! headers = source.authorize cancellation
 
@@ -162,22 +316,28 @@ module ProviderScope =
                             headers
                             |> Result.map (fun headers ->
                                 headers,
-                                [ "chatgpt-registration"
-                                  path
-                                  ChatGptOAuth.issuer
-                                  source.clientId
-                                  source.subject ])
+                                Some
+                                    [ "chatgpt-registration"
+                                      path
+                                      ChatGptOAuth.issuer
+                                      source.clientId
+                                      source.subject ])
                             |> Result.mapError (fun (error, _) -> { error with started = false })
                     }
             | ProviderAuth.ApiKeyEnv name ->
                 match Environment.GetEnvironmentVariable name with
                 | NonNull key when not (String.IsNullOrWhiteSpace key) ->
                     let identity =
-                        HMACSHA256.HashData(processKey, Encoding.UTF8.GetBytes key)
-                        |> Convert.ToHexStringLower
+                        keyMaterial ()
+                        |> Option.map (fun material ->
+                            HMACSHA256.HashData(material, Encoding.UTF8.GetBytes key)
+                            |> Convert.ToHexStringLower)
 
                     Task.FromResult(
-                        Ok(Credentials.apiKeyHeaders configuration.kind key, [ "api-key-env"; name; identity ])
+                        Ok(
+                            Credentials.apiKeyHeaders configuration key,
+                            identity |> Option.map (fun digest -> [ "api-key-env"; name; digest ])
+                        )
                     )
                 | _ -> Task.FromResult(Error(Credentials.missingKey name))
 
@@ -218,32 +378,40 @@ module ProviderScope =
                         let url = RequestModel.endpoint configuration (ProviderDialect.path dialect)
 
                         let scope =
-                            hashScope (
-                                [ "galatea-native-v1"
-                                  configuration.kind.key
-                                  ProviderDialect.key dialect
-                                  RequestModel.effectiveModel configuration settings
-                                  configuration.provider
-                                  url ]
-                                @ identity
-                            )
+                            match identity with
+                            | None -> ""
+                            | Some fields ->
+                                hashScope (
+                                    [ "galatea-native-v1"
+                                      configuration.kind.key
+                                      ProviderDialect.key dialect
+                                      RequestModel.effectiveModel configuration settings
+                                      configuration.provider
+                                      url ]
+                                    @ fields
+                                )
 
-                        let model = RequestModel.resolve configuration settings scope
+                        let model =
+                            { RequestModel.resolve configuration settings scope with
+                                suppressThinking = suppressThinking }
+
                         let images = ImageFiles.load files request
 
                         let render =
                             match dialect with
-                            | ProviderDialect.Responses -> ResponsesDialect.render
-                            | ProviderDialect.Messages -> MessagesDialect.render
-                            | ProviderDialect.Chat -> ChatDialect.render
+                            | ProviderDialect.Responses -> ResponsesDialect.render model images request |> Ok
+                            | ProviderDialect.Messages -> MessagesDialect.render model images request
+                            | ProviderDialect.Chat -> ChatDialect.render model images request |> Ok
 
-                        let! transported =
-                            transport model url headers (render model images request) (onEvent model) cancellation
+                        match render with
+                        | Error failure -> return Error(Fault.toProviderError false failure)
+                        | Ok body ->
+                            let! transported = transport model url headers body (onEvent model) cancellation
 
-                        return
-                            transported
-                            |> Result.bind (fun () -> Exchange.finish model state.Value.decoder)
-                            |> Result.mapError (Fault.toProviderError state.Value.generated)
+                            return
+                                transported
+                                |> Result.bind (fun () -> Exchange.finish model state.Value.decoder)
+                                |> Result.mapError (Fault.toProviderError state.Value.generated)
                 with
                 | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                     return raise (OperationCanceledException cancellation)
@@ -251,7 +419,7 @@ module ProviderScope =
                     return
                         Error
                             { error with
-                                started = state.Value.generated }
+                                started = state.Value.generated && error.kind <> ProviderErrorKind.ContextLimit }
                 | TransportFailure.Recognized failure ->
                     return Error(Fault.toProviderError state.Value.generated failure)
             }
@@ -266,11 +434,17 @@ module ProviderScope =
 
         fun settings -> { stream = stream settings }
 
-    let internal createWithSources configuration files sources =
-        createWithTransport ProviderHttpStream.read configuration files sources
+    let internal createWithKeyAndTransport key transport configuration files sources =
+        createAdapter (fun () -> Some key) false transport configuration files sources
+
+    let internal createWithTransport transport configuration files sources =
+        createWithKeyAndTransport processKey.Value transport configuration files sources
+
+    let internal createWithScopeKey key suppressThinking configuration files sources =
+        createAdapter key suppressThinking ProviderHttpStream.read configuration files sources
 
     let internal createWithSource configuration files createSource =
-        createWithSources configuration files (RegistrationSources createSource)
+        createWithTransport ProviderHttpStream.read configuration files (RegistrationSources createSource)
 
     let create configuration files =
         createWithSource configuration files ChatGptAuth.createSource

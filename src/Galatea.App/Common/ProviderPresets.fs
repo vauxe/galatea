@@ -16,7 +16,7 @@ module ProviderPresets =
           kind = ProviderKind.Anthropic
           keyEnvironment = Some "ANTHROPIC_API_KEY"
           baseUrl = None
-          model = Some "claude-sonnet-4-6" }
+          model = Some "claude-opus-5-5" }
 
     let openAi =
         { name = "openai"
@@ -24,7 +24,7 @@ module ProviderPresets =
           kind = ProviderKind.OpenAi
           keyEnvironment = Some "OPENAI_API_KEY"
           baseUrl = None
-          model = Some "gpt-5.4" }
+          model = Some "gpt-6.2-astra" }
 
     let deepSeek =
         { name = "deepseek"
@@ -32,7 +32,7 @@ module ProviderPresets =
           kind = ProviderKind.OpenAiCompat
           keyEnvironment = Some "DEEPSEEK_API_KEY"
           baseUrl = Some "https://api.deepseek.com/v1"
-          model = None }
+          model = Some "deepseek-flash" }
 
     let compatible =
         { name = "openai-compat"
@@ -48,7 +48,7 @@ module ProviderPresets =
           kind = ProviderKind.ChatGpt
           keyEnvironment = None
           baseUrl = None
-          model = Some "gpt-5.4" }
+          model = Some "gpt-6.2-astra" }
 
     let all = [ anthropic; openAi; deepSeek; compatible; chatGpt ]
 

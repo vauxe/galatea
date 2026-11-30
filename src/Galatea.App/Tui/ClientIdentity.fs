@@ -267,6 +267,7 @@ type ModelField =
     | Provider
     | Model
     | ReasoningEffort
+    | ReasoningSummary
     | ContextWindow
     | MaxTokens
 
@@ -353,6 +354,7 @@ type DetailFieldId =
         | DetailFieldId.Model ModelField.Provider -> "model:provider"
         | DetailFieldId.Model ModelField.Model -> "model:model"
         | DetailFieldId.Model ModelField.ReasoningEffort -> "model:reasoning-effort"
+        | DetailFieldId.Model ModelField.ReasoningSummary -> "model:reasoning-summary"
         | DetailFieldId.Model ModelField.ContextWindow -> "model:context-window"
         | DetailFieldId.Model ModelField.MaxTokens -> "model:max-tokens"
         | DetailFieldId.Mount MountField.Prefix -> "mount:prefix"
@@ -624,6 +626,7 @@ type PanelButton =
     | CopyPath
     | CopySessionId
     | CopyModelId
+    | CopyAuthCommand
     | Save
     | EditExternal
     | EditExternalField of DetailFieldId
@@ -701,6 +704,7 @@ type PanelButton =
         | PanelButton.CopyPath -> "copy-path"
         | PanelButton.CopySessionId -> "copy-session-id"
         | PanelButton.CopyModelId -> "copy-model-id"
+        | PanelButton.CopyAuthCommand -> "copy-auth-command"
         | PanelButton.Save -> "detail:save"
         | PanelButton.EditExternal -> "detail:external-editor"
         | PanelButton.EditExternalField field -> "detail:external-editor:" + field.key

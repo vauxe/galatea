@@ -134,7 +134,8 @@ module internal InProcessTransport =
                                     |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
 
                             match request with
-                            | Request.Btw _ ->
+                            | Request.Btw _
+                            | Request.Settings(_, SettingsRequest.AvailableModels _) ->
                                 let run () =
                                     task {
                                         try

@@ -2,6 +2,22 @@
   "source": "https://github.com/openai/codex/blob/010520de766c4f23f45a540b4c4d5c6c67fbf7ff/codex-rs/models-manager/models.json",
   "models": [
     {
+      "slug": "gpt-6.2-astra",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-6.2-sol",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
       "slug": "gpt-6-astra",
       "input_modalities": [
         "text",
@@ -83,6 +99,14 @@
     },
     {
       "slug": "gpt-5.5",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-5.4",
       "input_modalities": [
         "text",
         "image"

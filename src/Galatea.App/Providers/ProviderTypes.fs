@@ -43,6 +43,20 @@ module internal ProviderKinds =
         | ProviderKind.OpenAiCompat
         | ProviderKind.ChatGpt -> "https://api.openai.com/v1"
 
+    let normalizeEndpoint (endpoint: string) =
+        match Uri.TryCreate(endpoint.Trim(), UriKind.Absolute) with
+        | true, NonNull uri when
+            (uri.Scheme = "http" || uri.Scheme = "https")
+            && uri.UserInfo = ""
+            && uri.Query = ""
+            && uri.Fragment = ""
+            ->
+            let origin = uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
+            Some(origin + uri.AbsolutePath.TrimEnd('/'))
+        | _ -> None
+
+    let isDefaultEndpoint kind endpoint = endpoint = defaultBaseUrl kind
+
 [<RequireQualifiedAccess>]
 type ProviderAuth =
     | ApiKeyEnv of string
@@ -60,11 +74,14 @@ type ProviderConfiguration =
       maxOutputTokens: int64
       contextWindow: int64
       reasoningEffort: string option
+      reasoningSummary: ReasoningSummary option
       maxResponseBytes: int }
 
     member this.kind = this.definition.kind
     member this.baseUrl = this.definition.baseUrl
     member this.auth = this.definition.auth
+
+    member this.isDefaultEndpoint = ProviderKinds.isDefaultEndpoint this.kind this.baseUrl
 
     member this.keyEnvironment =
         match this.auth with
@@ -206,6 +223,9 @@ module internal ProviderJson =
                        | _ -> true
 
             objects
+            && (dialect <> ProviderDialect.Messages
+                || not (value.ContainsKey "anyOf")
+                || not (value.ContainsKey "type" || value.ContainsKey "properties"))
             && arrayForAll true (strictNode dialect) value["anyOf"]
             && value
                |> Seq.forall (fun property ->

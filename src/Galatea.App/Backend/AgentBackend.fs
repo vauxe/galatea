@@ -656,6 +656,7 @@ module internal AgentRequests =
                 let! status = service.ChangeSession(fun () -> service.HostStatus cancellation)
                 return Notification.HostStatus(id, status)
             | Request.Btw _
+            | Request.Settings(_, SettingsRequest.AvailableModels _)
             | Request.DeleteSession _ -> return invalidOp "This request uses the asynchronous handler."
             | Request.ReadHistory(id, request) -> return! service.ChangeSession(fun () -> history service id request)
             | Request.Settings(id, SettingsRequest.Capabilities query) ->
@@ -723,6 +724,19 @@ module internal AgentRequests =
                 let! answer = completion
                 return answer |> Result.map (fun text -> Notification.Btw(id, session, text))
             }
+        | Request.Settings(id, SettingsRequest.AvailableModels provider) ->
+            Task.Run<Result<Notification, string>>(
+                (fun () ->
+                    task {
+                        let! models = service.AvailableModels(provider, cancellation)
+
+                        return
+                            models
+                            |> Result.map (fun models ->
+                                Notification.AvailableModels(id, { provider = provider; models = models }))
+                    }),
+                cancellation
+            )
         | Request.QuitAgent _ -> Task.FromResult(handleSync service request cancellation)
         | Request.DeleteSession(id, target, force) ->
             Task.Run<Result<Notification, string>>(

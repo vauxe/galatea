@@ -1573,7 +1573,8 @@ let private backendWithWorkspace configure directory workdir (model: FakeModel) 
             fun _ configuration _ ->
                 let config = configuration.Current
 
-                { model = fun _ -> model.Adapter
+                { model = fun _ _ -> model.Adapter
+                  availableModels = fun _ _ -> Task.FromResult(Ok [])
                   toolSnapshot =
                     { tools = tools
                       planTools = []
@@ -2515,6 +2516,14 @@ let private e2eTests =
                       )
 
                       let model = FakeModel()
+                      let thinking = ConcurrentQueue<ModelThinking>()
+
+                      let recordThinking (services: Services) =
+                          { services with
+                              model =
+                                  fun mode settings ->
+                                      thinking.Enqueue mode
+                                      services.model mode settings }
 
                       let call =
                           { id = "external"
@@ -2535,7 +2544,7 @@ let private e2eTests =
                           | other -> failtestf "Expected settings, got %A" other
 
                       do!
-                          backend directory model (fun client workdir ->
+                          backendWith recordThinking directory model (fun client workdir ->
                               task {
                                   model.Reply("initial", [])
                                   let! _ = client.Subscribe(Some "main")
@@ -2548,6 +2557,7 @@ let private e2eTests =
                                   let classifier =
                                       { provider = "small"
                                         model = "review-v1"
+                                        reasoning_summary = None
                                         max_tokens = Some 512L
                                         context_window = Some 4096L
                                         reasoning_effort = Some "medium" }
@@ -2582,6 +2592,10 @@ let private e2eTests =
                                   Expect.equal resolved.maxOutputTokens 512L "review limit"
                                   Expect.equal review.settings.effort (Some "medium") "review effort"
                                   Expect.isEmpty review.tools "review has no tool authority"
+
+                                  Expect.isFalse
+                                      (Seq.contains ModelThinking.Suppressed thinking)
+                                      "dedicated model uses configured thinking"
 
                                   Expect.equal
                                       (List.last model.Requests).settings.model
@@ -2644,6 +2658,11 @@ let private e2eTests =
                                   let! _ = client.Idle(session, position + 1L)
                                   let review = model.Requests[before + 1]
                                   Expect.isEmpty review.tools "fallback still sends a review request"
+
+                                  Expect.equal
+                                      (thinking |> Seq.filter ((=) ModelThinking.Suppressed) |> Seq.length)
+                                      1
+                                      "only fallback review suppresses thinking"
 
                                   Expect.equal
                                       review.settings.model
@@ -4196,7 +4215,7 @@ let private delegationTests =
                                   result
                                   |> Result.map (fun services ->
                                       { services with
-                                          model = fun _ -> model
+                                          model = fun _ _ -> model
                                           toolSnapshot =
                                               { services.toolSnapshot with
                                                   tools =
@@ -4438,7 +4457,8 @@ let private summaryTests =
                   use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
 
                   let services: Services =
-                      { model = fun _ -> FakeModel().Adapter
+                      { model = fun _ _ -> FakeModel().Adapter
+                        availableModels = fun _ _ -> Task.FromResult(Ok [])
                         toolSnapshot =
                           { tools =
                               [ tool "run" ToolKind.External (fun command ->
@@ -4596,7 +4616,8 @@ let private configTests =
                               Target.Command(CommandScope.OfflineSandbox, arguments))
 
                       let services: Services =
-                          { model = fun _ -> FakeModel().Adapter
+                          { model = fun _ _ -> FakeModel().Adapter
+                            availableModels = fun _ _ -> Task.FromResult(Ok [])
                             toolSnapshot =
                               { tools = [ run ]
                                 planTools = []
@@ -5274,7 +5295,7 @@ let private hostStatusTests =
                                           } }
 
                           { services with
-                              model = fun _ -> model
+                              model = fun _ _ -> model
                               toolSnapshot =
                                   { services.toolSnapshot with
                                       tools = [ probe ]
@@ -5440,7 +5461,8 @@ let private asyncDeletionTests =
                                       } }
 
                       let services: Services =
-                          { model = fun _ -> model.Adapter
+                          { model = fun _ _ -> model.Adapter
+                            availableModels = fun _ _ -> Task.FromResult(Ok [])
                             toolSnapshot =
                               { tools = [ slow ]
                                 planTools = []
@@ -5639,7 +5661,7 @@ let private skillRetentionTests =
               Expect.equal compacted[messages.Length + 3] appended[3] "the newest appended Skill is protected" ]
 
 let private sideQuestionTransportTests =
-    let factory (model: FakeModel) : ServiceFactory =
+    let factory (model: FakeModel) query : ServiceFactory =
         fun directory config token ->
             task {
                 let! services = Fixtures.services directory config token
@@ -5648,10 +5670,38 @@ let private sideQuestionTransportTests =
                     services
                     |> Result.map (fun value ->
                         { value with
-                            model = fun _ -> model.Adapter })
+                            model = fun _ _ -> model.Adapter
+                            availableModels = query })
             }
 
-    let exercise (model: FakeModel) root (connection: IClientConnection) =
+    let discovery root =
+        let entered =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let release =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let query path (cancellation: CancellationToken) =
+            task {
+                Expect.equal path (Path.Combine(root, "host", "chatgpt", "default.json")) "host owns default auth path"
+                entered.SetResult()
+                do! release.Task.WaitAsync cancellation
+
+                return
+                    Ok
+                        [ { slug = "remote"
+                            display_name = "Remote model" } ]
+            }
+
+        query, entered.Task, release
+
+    let exercise
+        (model: FakeModel)
+        root
+        (entered: Task)
+        (release: TaskCompletionSource<unit>)
+        (connection: IClientConnection)
+        =
         task {
             let hold () =
                 let entered =
@@ -5692,6 +5742,26 @@ let private sideQuestionTransportTests =
                     with :? OperationCanceledException when requestTimeout.IsCancellationRequested ->
                         failtestf "%s. Replies: %A" description (List.choose Response.requestId client.Received)
                 }
+
+            let discovery =
+                send (Request.Settings("model-list", SettingsRequest.AvailableModels None))
+
+            do! wait entered "model discovery reached the provider"
+
+            match! send (Request.Settings("read-during-discovery", SettingsRequest.Get None)) with
+            | Notification.Settings("read-during-discovery", _) -> ()
+            | other -> failtestf "Expected settings request to finish before model discovery, got %A" other
+
+            release.SetResult()
+
+            match! discovery with
+            | Notification.AvailableModels("model-list", reply) ->
+                Expect.equal
+                    reply.models
+                    [ { slug = "remote"
+                        display_name = "Remote model" } ]
+                    "remote reply"
+            | other -> failtestf "Expected correlated model discovery, got %A" other
 
             model.Reply("main answer", [])
             let! _ = client.Subscribe(Some "main")
@@ -5798,6 +5868,7 @@ let private sideQuestionTransportTests =
                         task {
                             let directory = Path.Combine(root, "host")
                             let model = FakeModel()
+                            let query, entered, release = discovery root
                             use stop = new CancellationTokenSource()
 
                             let ready =
@@ -5805,7 +5876,7 @@ let private sideQuestionTransportTests =
 
                             let server =
                                 AgentBackend.start
-                                    (factory model)
+                                    (factory model query)
                                     directory
                                     None
                                     ignore
@@ -5827,8 +5898,9 @@ let private sideQuestionTransportTests =
                                             let connection = result |> Result.defaultWith failtest
 
                                             do!
-                                                withAsyncCleanup (fun () -> exercise model root connection) (fun () ->
-                                                    task { do! connection.Close() })
+                                                withAsyncCleanup
+                                                    (fun () -> exercise model root entered release connection)
+                                                    (fun () -> task { do! connection.Close() })
                                         })
                                     (fun () ->
                                         task {
@@ -5844,15 +5916,16 @@ let private sideQuestionTransportTests =
                     Fixtures.withDirectory "side-standalone" (fun root ->
                         task {
                             let model = FakeModel()
+                            let query, entered, release = discovery root
 
                             let! result =
                                 TestAgentBackend.standalone
-                                    (factory model)
+                                    (factory model query)
                                     (Path.Combine(root, "host"))
                                     (fun _ ->
                                         InProcessTransport.create (fun connection _ _ ->
                                             task {
-                                                do! exercise model root connection
+                                                do! exercise model root entered release connection
                                                 return Ok()
                                             }))
                                     CancellationToken.None
@@ -5908,7 +5981,8 @@ let private subscriptionTests =
                               let config = configuration.Current
 
                               Ok
-                                  { model = fun _ -> model.Adapter
+                                  { model = fun _ _ -> model.Adapter
+                                    availableModels = fun _ _ -> Task.FromResult(Ok [])
                                     toolSnapshot =
                                       { tools =
                                           [ tool "probe" ToolKind.Read (fun _ ->
@@ -6146,7 +6220,7 @@ let private withShellHost (model: FakeModel) (config: string) body =
                         services
                         |> Result.map (fun services ->
                             { services with
-                                model = fun _ -> model.Adapter })
+                                model = fun _ _ -> model.Adapter })
                 }
 
             let! result =
@@ -6705,7 +6779,7 @@ let private planModeTests =
                                   services
                                   |> Result.map (fun services ->
                                       { services with
-                                          model = fun _ -> model.Adapter })
+                                          model = fun _ _ -> model.Adapter })
                           }
 
                       let! result =
@@ -6831,7 +6905,8 @@ let private batchStorageTests =
                 let model = FakeModel()
 
                 let services: Services =
-                    { model = fun _ -> model.Adapter
+                    { model = fun _ _ -> model.Adapter
+                      availableModels = fun _ _ -> Task.FromResult(Ok [])
                       toolSnapshot =
                         { tools = []
                           planTools = []

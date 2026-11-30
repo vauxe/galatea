@@ -20,6 +20,15 @@ module internal ChatGptCredentials =
 
     let defaultAuthPath = AgentDirectory.defaultChatGptAuthPath
 
+    let canonicalPath path =
+        HostFilePath.fullPath path
+        |> Result.bind (fun path ->
+            match Path.GetDirectoryName path, Path.GetFileName path with
+            | NonNull parent, NonNull file when file <> "" ->
+                HostFilePath.resolveRealPath parent
+                |> Result.map (fun parent -> Path.Combine(parent, file))
+            | _ -> Error "ChatGPT registration must name a file.")
+
     let private mode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
     let private plainFile (path: string) =
@@ -49,7 +58,11 @@ module internal ChatGptCredentials =
         )
 
     let readText path =
-        plainFile path
+        use input = BoundedIO.openDirectFile path
+
+        ensure
+            (HostFilePath.isOwnedRegularFile input)
+            "ChatGPT credentials must be a regular file owned by the current user."
 
         let otherAccess =
             UnixFileMode.GroupRead
@@ -60,11 +73,13 @@ module internal ChatGptCredentials =
             ||| UnixFileMode.OtherExecute
 
         ensure
-            (File.GetUnixFileMode path &&& otherAccess = enum 0)
+            (File.GetUnixFileMode input.SafeFileHandle &&& otherAccess = enum 0)
             "ChatGPT credential file must be private (chmod 600)."
 
-        ensure (FileInfo(path).Length <= int64 limit) "ChatGPT credential file exceeds its size limit."
-        File.ReadAllText path
+        let bytes = BoundedIO.readOpenFile limit "ChatGPT credential file" input
+        let bom = Text.Encoding.UTF8.Preamble
+        let offset = if bytes.AsSpan().StartsWith bom then bom.Length else 0
+        Utf8.decodeSpan (ReadOnlySpan(bytes, offset, bytes.Length - offset))
 
     let private parse raw =
         result {
@@ -113,16 +128,72 @@ module internal ChatGptCredentials =
                   tokens = credentials }
         }
 
-    let tryRead path =
+    let tryRead (path: string) =
         try
-            if File.Exists path then
-                readText path |> parse |> Result.map Some |> Result.mapError localError
-            else
-                Ok None
+            File.GetAttributes path |> ignore
+            readText path |> parse |> Result.map Some |> Result.mapError localError
         with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> Ok None
         | ProviderErrors.Failure(error, code) -> Error(error, code)
         | :? IOException
+        | :? InvalidDataException
+        | :? Text.DecoderFallbackException
+        | :? NotSupportedException
         | :? UnauthorizedAccessException -> Error(localError "ChatGPT credentials could not be read.")
+
+    [<RequireQualifiedAccess>]
+    type LocalState =
+        | Unregistered
+        | SignedOut
+        | ConsentRequired
+        | Refreshable
+        | Expired
+        | RefreshPending
+        | Invalid
+        | Ready
+
+    type LocalStatus =
+        { state: LocalState
+          email: string option }
+
+    let localStatus now path =
+        match tryRead path with
+        | Error _ ->
+            { state = LocalState.Invalid
+              email = None }
+        | Ok None ->
+            { state = LocalState.Unregistered
+              email = None }
+        | Ok(Some registration) ->
+            let state =
+                if File.Exists(path + ".refreshing") then
+                    LocalState.RefreshPending
+                else
+                    match registration.tokens with
+                    | None -> LocalState.SignedOut
+                    | Some tokens when not (List.contains permission tokens.scopes) -> LocalState.ConsentRequired
+                    | Some tokens when tokens.expiresAt > now -> LocalState.Ready
+                    | Some tokens when tokens.refreshToken.IsSome -> LocalState.Refreshable
+                    | Some _ -> LocalState.Expired
+
+            let email =
+                registration.email
+                |> Option.map (Seq.filter (Char.IsControl >> not) >> Seq.truncate 320 >> Seq.toArray >> String)
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+            { state = state; email = email }
+
+    let describe =
+        function
+        | LocalState.Unregistered -> "ChatGPT registration not found.", Some "galatea auth login", false
+        | LocalState.SignedOut -> "Signed out. The ChatGPT registration is retained.", Some "galatea auth login", false
+        | LocalState.ConsentRequired -> "ChatGPT plan permission is missing.", Some "galatea auth consent", false
+        | LocalState.Refreshable -> "ChatGPT access expired and can be renewed.", None, true
+        | LocalState.Expired -> "ChatGPT access expired and cannot be renewed.", Some "galatea auth login", false
+        | LocalState.RefreshPending -> "ChatGPT refresh is in progress or did not finish.", None, false
+        | LocalState.Invalid -> "ChatGPT credential file is invalid or inaccessible.", Some "galatea auth login", false
+        | LocalState.Ready -> "ChatGPT credentials are ready locally.", None, true
 
     let read path = tryRead path |> orRaise
 

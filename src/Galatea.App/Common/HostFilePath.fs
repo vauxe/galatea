@@ -26,6 +26,53 @@ module internal HostFilePath =
     [<DllImport("libc", SetLastError = true)>]
     extern int private access(string path, int mode)
 
+    [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
+    type private DarwinStatus =
+        val mutable device: uint32
+        val mutable mode: uint16
+        val mutable links: uint16
+        val mutable inode: uint64
+        val mutable owner: uint32
+
+    [<DllImport("libc")>]
+    extern uint32 private geteuid()
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private fstat(int descriptor, DarwinStatus& status)
+
+    [<DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)>]
+    extern int private fstatInode64(int descriptor, DarwinStatus& status)
+
+    let isOwnedRegularFile (input: FileStream) =
+        let descriptor = int (input.SafeFileHandle.DangerousGetHandle())
+
+        let code, mode, owner =
+            if OperatingSystem.IsLinux() then
+                let mutable status = Unchecked.defaultof<LinuxStatus>
+                let code = statx (descriptor, "", 0x1000, 0x9u, &status)
+
+                if code = 0 && status.mask &&& 0x9u <> 0x9u then
+                    raise (IOException "Cannot verify file type and ownership.")
+
+                code, status.mode, status.owner
+            else
+                let mutable status = Unchecked.defaultof<DarwinStatus>
+
+                let code =
+                    if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
+                        fstat (descriptor, &status)
+                    else
+                        fstatInode64 (descriptor, &status)
+
+                code, status.mode, status.owner
+
+        if code <> 0 then
+            raise (
+                IOException("Cannot inspect open file.", ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()))
+            )
+
+        mode &&& 0xF000us = 0x8000us && owner = geteuid ()
+
     let linuxExecutable path =
         let mutable status = Unchecked.defaultof<LinuxStatus>
 

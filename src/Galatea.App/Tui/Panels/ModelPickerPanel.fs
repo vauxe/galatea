@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open Galatea.Terminal
+open Galatea.Protocol
 
 open PanelControls
 
@@ -24,13 +25,9 @@ module internal ModelPickerPanel =
             | [] -> [ activeProvider ]
             | names -> List.map Some names
 
-        let identity provider suffix = defaultArg provider "" + ":" + suffix
-        let customKey provider = identity provider "custom"
-        let modelKey provider model = identity provider ("model:" + model)
-
-        let listKey =
-            { panel = panel.name
-              slot = PanelListSlot.Main }
+        let customKey = ClientState.modelPickerCustomKey
+        let modelKey = ClientState.modelPickerModelKey
+        let listKey = ClientState.modelPickerList
 
         let frame =
             if panel.listSelections.ContainsKey listKey then
@@ -54,10 +51,26 @@ module internal ModelPickerPanel =
 
         let groups =
             [ for provider in providers do
-                  let models = SettingFields.modelChoicesFor provider settings
+                  let local = SettingFields.modelChoicesFor provider settings
+
+                  let remote =
+                      panel.availableModels
+                      |> Option.bind (fun (target, value) -> if target = provider then Some value else None)
+
+                  let models =
+                      match remote with
+                      | Some(AvailableModelState.Ready listed) ->
+                          [ for item in listed -> item.slug, item.display_name + " · " + item.slug
+                            if provider = activeProvider then
+                                for model in Option.toList activeModel do
+                                    if listed |> List.exists (fun item -> item.slug = model) |> not then
+                                        yield model, model + " · bound, outside account list" ]
+                      | _ ->
+                          local
+                          |> List.mapi (fun index model -> model, sprintf "%d. %s" (index + 1) model)
 
                   defaultArg provider "Current provider",
-                  [ for index, model in List.indexed models do
+                  [ for model, label in models do
                         let marker =
                             if provider = activeProvider && Some model = activeModel then
                                 " · ✓"
@@ -65,20 +78,18 @@ module internal ModelPickerPanel =
                                 ""
 
                         modelKey provider model,
-                        (sprintf "%d. %s%s" (index + 1) model marker, plain ""),
+                        label + marker,
                         fun () -> act (ModelPickerAction.ApplyProvider(provider, model))
-                    customKey provider,
-                    ("Custom model…", plain ""),
-                    fun () -> act (ModelPickerAction.EditCustom provider) ]
+                    customKey provider, "Custom model…", fun () -> act (ModelPickerAction.EditCustom provider) ]
               "",
               [ "advanced",
-                ("Model limits & advanced…", plain ""),
+                "Model limits & advanced…",
                 fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ] ]
 
         let modelList =
             groups
             |> flattenMenuGroups
-            |> renderGroupedMenuList frame PanelListSlot.Main id
+            |> renderGroupedList frame PanelListSlot.Main
             |> Ui.bind (fun bindings ->
                 TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
                     act (ModelPickerAction.StepEffort -1))
@@ -86,7 +97,10 @@ module internal ModelPickerPanel =
                 TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
                     act (ModelPickerAction.StepEffort 1))
 
-                bindings.Bind(KeyPress.Of Key.Space, fun () -> act ModelPickerAction.ToggleDefault))
+                bindings.Bind(KeyPress.Of Key.Space, fun () -> act ModelPickerAction.ToggleDefault)
+
+                if panel.availableModels.IsSome then
+                    bindings.Bind("R", fun () -> renderDispatch frame ClientAction.RefreshAvailableModels))
 
         PanelContent.build {
             yield saveDefaultToggle frame saveDefault (fun () -> act ModelPickerAction.ToggleDefault)
@@ -104,6 +118,13 @@ module internal ModelPickerPanel =
                               renderDispatch frame (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))) ]
             else
                 yield modelList
+
+            match panel.availableModels |> Option.map snd with
+            | Some(AvailableModelState.Loading _) -> yield renderInlineHint frame "Loading ChatGPT models…"
+            | Some(AvailableModelState.Failed reason) -> yield renderInlineHint frame (reason + " · R refresh")
+            | Some(AvailableModelState.Ready []) -> yield renderInlineHint frame "No visible ChatGPT models · R refresh"
+            | Some(AvailableModelState.Ready _) -> yield renderInlineHint frame "R refresh ChatGPT models"
+            | None -> ()
 
             if editing then
                 let custom = ClientEditors.pageText panel PanelField.CustomModel ""

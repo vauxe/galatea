@@ -121,7 +121,7 @@ let private firstLaunchJourney () =
                         do! presentation.WaitForFocusedMetric(modelKey, lifetime.Token)
                         do! presentation.TabToMetric(kindKey, lifetime.Token)
                         presentation.Push "\u001b[C"
-                        do! shown "gpt-5.4"
+                        do! shown "gpt-6.2-astra"
 
                         do! presentation.TabToMetric(modelKey, lifetime.Token)
                         presentation.Push "\u0001\u000bfixture-model"
@@ -393,10 +393,12 @@ let tests =
                     Expect.isTrue present "host preset readiness"
                     Expect.stringContains status "DEEPSEEK_API_KEY is set" "only the env name is needed"
 
-                    let _, effects =
-                        deepSeek
-                        |> edit SettingField.Model "deepseek-chat"
-                        |> act ClientAction.SaveQuickSetup
+                    Expect.equal
+                        (QuickSetup.value deepSeek.panel.Value preset SettingField.Model)
+                        "deepseek-flash"
+                        "starter model"
+
+                    let _, effects = deepSeek |> act ClientAction.SaveQuickSetup
 
                     match
                         effects
@@ -424,7 +426,7 @@ let tests =
 
                     Expect.equal
                         (QuickSetup.value state.panel.Value ProviderPresets.openAi SettingField.Model)
-                        "gpt-5.4"
+                        "gpt-6.2-astra"
                         "public starter ID"
 
                     let edited =
@@ -439,8 +441,15 @@ let tests =
 
                     Expect.equal
                         (QuickSetup.value edited.panel.Value ProviderPresets.deepSeek SettingField.Model)
+                        "deepseek-flash"
+                        "DeepSeek seeds its own model"
+
+                    let compatible = edited |> apply (ClientAction.StepSetupDialect 1)
+
+                    Expect.equal
+                        (QuickSetup.value compatible.panel.Value ProviderPresets.compatible SettingField.Model)
                         ""
-                        "compat has no inferred catalog"
+                        "generic compatibility requires a model ID"
                 testCase "Quick Setup suggests unused provider names on open and dialect changes"
                 <| fun () ->
                     let provider = SettingsFixtures.defaults.config.providers.Value["openai"]
@@ -515,7 +524,7 @@ let tests =
 
                     Expect.equal
                         (QuickSetup.value moved.panel.Value ProviderPresets.anthropic SettingField.Model)
-                        "claude-sonnet-4-6"
+                        "claude-opus-5-5"
                         "cursor movement keeps text"
 
                     Expect.isGreaterThan
@@ -526,7 +535,7 @@ let tests =
                     let switched = apply (ClientAction.StepSetupDialect 1) moved
 
                     for field, expected in
-                        [ SettingField.Model, "gpt-5.4"
+                        [ SettingField.Model, "gpt-6.2-astra"
                           SettingField.Provider, "openai"
                           SettingField.KeyEnvironment, "OPENAI_API_KEY" ] do
                         Expect.equal
@@ -550,7 +559,7 @@ let tests =
                     Expect.isNone complete.panel "returns to chat"
                     Expect.isEmpty effects "draft binding is local"
                     Expect.equal view.provider (Some "anthropic") "saved provider applies"
-                    Expect.equal view.model (Some "claude-sonnet-4-6") "saved model replaces override"
+                    Expect.equal view.model (Some "claude-opus-5-5") "saved model replaces override"
                     Expect.isNone view.effort "old model effort is cleared"
                 testCase "Quick Setup binds an existing Session and surfaces a refused binding"
                 <| fun () ->
@@ -574,7 +583,7 @@ let tests =
 
                     Expect.equal target session.session "existing Session is targeted"
                     Expect.equal binding.provider (Some "anthropic") "provider is explicit"
-                    Expect.equal binding.model (Some "claude-sonnet-4-6") "intended model is explicit"
+                    Expect.equal binding.model (Some "claude-opus-5-5") "intended model is explicit"
                     Expect.equal binding.reasoning_effort (Some None) "clear incompatible effort"
 
                     Expect.equal
@@ -626,7 +635,172 @@ let tests =
                         QuickSetup.credentialStatus state.panel.Value ProviderPresets.chatGpt (Some ready)
                         |> fst
 
-                    Expect.equal chatgpt "Run galatea auth login, then restart host" "auth guidance"
+                    Expect.equal chatgpt "Run galatea auth login" "auth guidance"
+                testCase "Quick Setup displays and copies commands that target its default registration"
+                <| fun () ->
+                    Fixtures.withDirectorySync "setup-auth-command" (fun directory ->
+                        let path = AgentDirectory.chatGptAuthPath directory
+                        let custom = Path.Combine(directory, "other-account.json")
+
+                        let raw =
+                            System.Text.Json.JsonSerializer.Serialize
+                                {| providers =
+                                    Map.ofList
+                                        [ "plan",
+                                          {| kind = "chatgpt"
+                                             auth_file = custom |} ]
+                                   model = {| provider = "plan"; model = "test" |} |}
+
+                        File.WriteAllText(Config.configurationPath directory, raw)
+                        let service = ClientSettings.State(directory, Config.parse raw |> ok)
+
+                        let check verb =
+                            let settings = service.Get None |> ok
+
+                            let state =
+                                openSetupWith settings (initial ())
+                                |> apply (ClientAction.StepSetupDialect(ProviderPresets.all.Length - 1))
+
+                            let actions = ResizeArray<ClientAction>()
+                            let screen, tree = frame 170 36 actions.Add state
+                            let expected = "galatea auth " + verb + " '" + path + "'"
+
+                            let visible =
+                                screen.Split([| ' '; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                                |> String.concat " "
+
+                            Expect.stringContains visible expected "explicit default registration shown"
+
+                            let key = PanelControlKey.button PanelKind.QuickSetup PanelButton.CopyAuthCommand
+
+                            match (find key tree).Element.Node with
+                            | Button spec -> spec.Activate()
+                            | _ -> failtest "expected an auth command button"
+
+                            let action = Seq.exactlyOne actions
+                            let _, effects = act action state
+
+                            Expect.equal
+                                effects
+                                [ ClientEffect.Copy(state.active.target, expected) ]
+                                "copies the displayed command"
+
+                        check "login"
+
+                        Galatea.App.Providers.ChatGptCredentials.write
+                            path
+                            { clientId = "fixture"
+                              subject = "fixture"
+                              email = None
+                              tokens =
+                                Some
+                                    { accessToken = "fixture"
+                                      refreshToken = None
+                                      idToken = "fixture"
+                                      expiresAt = DateTimeOffset.UtcNow.AddHours 1.
+                                      scopes = [] } }
+
+                        check "consent")
+                testCase "Quick Setup discovers default account models and ignores a superseded reply"
+                <| fun () ->
+                    let ready =
+                        { SettingsFixtures.unconfigured with
+                            default_chatgpt =
+                                Some
+                                    { status = "Ready locally"
+                                      next_command = None
+                                      can_query = true
+                                      email = None } }
+
+                    let opened = openSetupWith ready (initial ())
+
+                    let selectChatGpt =
+                        let presets = ProviderPresets.all
+
+                        (List.findIndex ((=) ProviderPresets.chatGpt) presets)
+                        - (List.findIndex ((=) ProviderPresets.anthropic) presets)
+
+                    let discovery effects =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.AvailableModels None)) -> Some id
+                            | _ -> None)
+
+                    let state, effects = act (ClientAction.StepSetupDialect selectChatGpt) opened
+                    let first = discovery effects
+                    let switched = apply (ClientAction.StepSetupDialect -selectChatGpt) state
+                    let back, effects = act (ClientAction.StepSetupDialect selectChatGpt) switched
+                    let second = discovery effects
+
+                    let reply slug =
+                        { provider = None
+                          models =
+                            [ { slug = slug
+                                display_name = "Account model" } ] }
+
+                    let receive notification state =
+                        update (ClientEvent.Received notification) state |> fst
+
+                    let stale = receive (Notification.AvailableModels(first, reply "stale")) back
+
+                    Expect.equal
+                        stale.panel.Value.availableModels
+                        (Some(None, AvailableModelState.Loading second))
+                        "old result discarded"
+
+                    let mismatched =
+                        receive
+                            (Notification.AvailableModels(
+                                second,
+                                { reply "wrong" with
+                                    provider = Some "other" }
+                            ))
+                            stale
+
+                    Expect.equal
+                        mismatched.panel.Value.availableModels
+                        stale.panel.Value.availableModels
+                        "wrong target ignored"
+
+                    let shown =
+                        receive (Notification.AvailableModels(second, reply "account-model")) stale
+
+                    let chosen = apply (ClientAction.SelectSetupModel "account-model") shown
+
+                    Expect.equal
+                        (QuickSetup.value chosen.panel.Value ProviderPresets.chatGpt SettingField.Model)
+                        "account-model"
+                        "selection fills model ID"
+
+                    let refreshing, effects = act ClientAction.RefreshAvailableModels chosen
+                    let refresh = discovery effects
+
+                    let failed =
+                        receive
+                            (Notification.Problem
+                                { id = Some refresh
+                                  session = None
+                                  code = ProblemCode.Refused
+                                  text = "unavailable" })
+                            refreshing
+
+                    let manual =
+                        apply
+                            (ClientAction.UpdatePanel(
+                                PanelOwner.Active,
+                                PanelAction.SetFieldText(PanelField.Default SettingField.Model, "manual")
+                            ))
+                            failed
+
+                    Expect.equal
+                        (QuickSetup.value manual.panel.Value ProviderPresets.chatGpt SettingField.Model)
+                        "manual"
+                        "manual model ID still editable"
+
+                    let closed = apply ClientAction.ClosePanel refreshing
+                    let late = receive (Notification.AvailableModels(refresh, reply "late")) closed
+                    Expect.isFalse (late.pending.ContainsKey refresh) "closed panel drops its request"
+
                 testCase "Quick Setup submits one atomic versioned update and uses readiness in the save reply"
                 <| fun () ->
                     let state = openSetup () |> edit SettingField.KeyEnvironment "CUSTOM_KEY"
@@ -662,7 +836,7 @@ let tests =
 
                     Expect.equal
                         (ClientState.conversation complete).model
-                        (Some "claude-sonnet-4-6")
+                        (Some "claude-opus-5-5")
                         "draft uses chosen model"
                 testCase "empty model picker offers Quick Setup and its action opens the Standard Sheet"
                 <| fun () ->

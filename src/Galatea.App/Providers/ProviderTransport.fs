@@ -32,7 +32,7 @@ module internal TransportFailure =
 /// HTTP streaming for every dialect. Each SSE payload is parsed once and passed to the consumer.
 module internal ProviderHttpStream =
     let responseHeadersTimeout = TimeSpan.FromSeconds 120.
-    let bodyInactivityTimeout = TimeSpan.FromSeconds 60.
+    let bodyInactivityTimeout = TimeSpan.FromSeconds 180.
 
     /// Error bodies are diagnostics; they share the per-event bound and a failed read leaves them empty.
     let private failureDetails inactivity maxBytes (content: HttpContent) cancellation =
@@ -129,23 +129,34 @@ module internal ProviderHttpStream =
                     // Owned by this read: the first failure reported by the consumer or the parser.
                     let failure = ref None
 
-                    let onData raw =
-                        raw <> "[DONE]"
-                        && match Json.parse raw |> Result.map onEvent with
-                           | Ok Next.Continue -> true
-                           | Ok Next.Stop -> false
-                           | Ok(Next.Fail reason)
-                           | Error reason ->
-                               failure.Value <- Some(withHeaders reason)
-                               false
+                    let onJson raw =
+                        match Json.parse raw |> Result.map onEvent with
+                        | Ok Next.Continue -> true
+                        | Ok Next.Stop -> false
+                        | Ok(Next.Fail reason)
+                        | Error reason ->
+                            failure.Value <- Some(withHeaders reason)
+                            false
 
-                    match response.Content.Headers.ContentType |> Option.ofObj with
-                    | Some contentType when contentType.MediaType = "application/json" ->
+                    let onData raw =
+                        String.IsNullOrWhiteSpace raw || (raw <> "[DONE]" && onJson raw)
+
+                    let media = response.Content.Headers.ContentType |> Option.ofObj
+
+                    let hasType expected =
+                        media
+                        |> Option.exists (fun value ->
+                            String.Equals(value.MediaType, expected, StringComparison.OrdinalIgnoreCase))
+
+                    if hasType "application/json" then
                         let! complete =
                             HttpBody.readUtf8With (Some inactivity) model.maxResponseBytes response.Content cancellation
 
-                        onData complete |> ignore
-                    | _ ->
+                        onJson complete |> ignore
+                    elif
+                        hasType "text/event-stream"
+                        || not (response.Content.Headers.Contains "Content-Type")
+                    then
                         do!
                             HttpBody.readSseEventsWith
                                 (Some inactivity)
@@ -154,6 +165,8 @@ module internal ProviderHttpStream =
                                 response.Content
                                 onData
                                 cancellation
+                    else
+                        failure.Value <- Some(Fault.malformed "Expected application/json or text/event-stream.")
 
                     return
                         match failure.Value with

@@ -16,7 +16,8 @@ let defaults: SettingsSnapshot =
           auth_file = None
           context_window = 32_768L
           max_tokens = 4096L
-          reasoning_effort = None }
+          reasoning_effort = None
+          reasoning_summary = None }
 
     let config =
         (Config.parse
@@ -29,6 +30,7 @@ let defaults: SettingsSnapshot =
       config = config
       provider_models = Map.empty
       provider_readiness = Map.empty
+      default_chatgpt = None
       preset_env_present = []
       project = None
       model_choices = []
@@ -69,7 +71,8 @@ let snapshot (overrides: JsonElement) =
               model = provider.model
               max_tokens = Some provider.max_tokens
               context_window = Some provider.context_window
-              reasoning_effort = provider.reasoning_effort })
+              reasoning_effort = provider.reasoning_effort
+              reasoning_summary = provider.reasoning_summary })
 
     { snapshot with
         config = { snapshot.config with model = model }
@@ -93,3 +96,4 @@ let handle directory startup request =
     | SettingsRequest.Update(expectedVersion, sections) -> state.Update(expectedVersion, sections)
     | SettingsRequest.Reload -> state.Get None
     | SettingsRequest.Capabilities _ -> Error "Capabilities use the catalog handler."
+    | SettingsRequest.AvailableModels _ -> Error "Available models use the async handler."

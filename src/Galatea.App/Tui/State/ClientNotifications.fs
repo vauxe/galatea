@@ -1474,7 +1474,11 @@ module internal ClientNotifications =
             else
                 settleStep snapshot.session (Some "Stopped.") next, effects @ refresh
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
-        | Notification.Problem problem -> receivedProblem problem state
+        | Notification.Problem problem ->
+            match problem.id |> Option.bind state.pending.TryFind with
+            | Some { request = Request.Settings(id, SettingsRequest.AvailableModels provider) } ->
+                receiveAvailableModels id provider (AvailableModelState.Failed problem.text) state
+            | _ -> receivedProblem problem state
         | Notification.StartupNotice(_, _, text) when text = SettingsSnapshot.noModelNotice -> state, []
         | Notification.StartupNotice(instance, index, text) ->
             { state with
@@ -1482,6 +1486,8 @@ module internal ClientNotifications =
                     ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback },
             []
         | Notification.Settings(id, settings) -> receivedSettings id settings state
+        | Notification.AvailableModels(id, reply) ->
+            receiveAvailableModels id reply.provider (AvailableModelState.Ready reply.models) state
         | Notification.History(id, reply) -> receivedHistory id reply state
         | Notification.Sessions(id, data) -> receivedSessions id data state
         | Notification.Capabilities(id, data) -> receivedCapabilities id data state

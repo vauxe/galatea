@@ -10,6 +10,7 @@ open Galatea.App
 open Galatea.App.Common
 open Galatea.App.Transport
 open Galatea.App.Tools
+open Galatea.App.Providers
 open Galatea.App.Common.ResultWorkflow
 
 /// Owns the core host and presentation state for one transport. The service gate orders observations.
@@ -32,7 +33,7 @@ type internal AgentService
         ChannelReadTool.create (fun session target after seqs limit ->
             this.ReadChannel(session, target, after, seqs, limit))
 
-    let model = services.model
+    let model = services.model ModelThinking.Configured
     let gate = obj ()
     let profileGate = obj ()
     let sessionChanges = new ReaderWriterLockSlim()
@@ -131,18 +132,22 @@ type internal AgentService
     let classify =
         let review = AutoClassifier.ofModel model
 
+        let reviewWithoutThinking =
+            AutoClassifier.ofModel (services.model ModelThinking.Suppressed)
+
         fun (request: ClassifyRequest) cancellation ->
-            let binding =
+            let binding, classify =
                 match configuration.Current.classifierModel with
                 | Some classifier ->
                     { request.settings with
                         providerProfile = Config.snapshotModel (Some classifier)
                         model = classifier.model
-                        effort = classifier.reasoningEffort }
-                | None -> { request.settings with effort = None }
+                        effort = classifier.reasoningEffort },
+                    review
+                | None -> { request.settings with effort = None }, reviewWithoutThinking
 
             match binding.providerProfile with
-            | Some _ -> review { request with settings = binding } cancellation
+            | Some _ -> classify { request with settings = binding } cancellation
             | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
     let toolCatalog unavailable mode parent writable =
@@ -411,6 +416,19 @@ type internal AgentService
     member _.Host = agent
 
     member _.Store = store
+
+    member _.AvailableModels(provider, cancellation) =
+        let registration =
+            match provider with
+            | None -> Ok(AgentDirectory.chatGptAuthPath directory)
+            | Some name ->
+                match configuration.Current.providers.TryFind name |> Option.map _.auth with
+                | Some(ProviderAuth.ChatGptAuthFile path) -> Ok path
+                | _ -> Error "Choose a configured ChatGPT provider."
+
+        match registration with
+        | Error reason -> Task.FromResult(Error reason)
+        | Ok path -> services.availableModels path cancellation
 
     member _.Configuration = configuration
 

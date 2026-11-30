@@ -1072,6 +1072,83 @@ let private existingTests =
                 Expect.isNone closed.panel "second Escape closes Tools"
                 Expect.equal closed.focusOrigin.region FocusRegion.Composer "direct Tools returns to the composer"
 
+            testCaseTask "the model picker loads the focused ChatGPT group and applies a listed slug"
+            <| fun () ->
+                task {
+                    let saved = SettingsFixtures.defaults
+
+                    let providers =
+                        saved.config.providers.Value.Add(
+                            "z-plan",
+                            { kind = "chatgpt"
+                              base_url = None
+                              key_env = None
+                              auth_file = None }
+                        )
+
+                    let state =
+                        initial PanelKind.ModelPicker
+                        |> ClientConversations.change "draft" (fun view ->
+                            view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
+                        |> ClientPanels.update (
+                            ClientPanel.acceptSettings
+                                { saved with
+                                    config =
+                                        { saved.config with
+                                            providers = Some providers }
+                                    provider_models = Map.ofList [ "openai", [ "fixture" ]; "z-plan", [ "local-plan" ] ] }
+                        )
+
+                    do!
+                        inspect state (fun presentation token _ replace snapshot ->
+                            task {
+                                do! shown presentation token "1. fixture · ✓"
+                                do! shown presentation token "1. local-plan"
+                                let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                                do! presentation.TabToMetric(key, token)
+                                presentation.Push "\u001b[B\u001b[B"
+                                do! shown presentation token "Loading ChatGPT models…"
+
+                                let current, effects = snapshot ()
+
+                                let request =
+                                    effects
+                                    |> List.pick (function
+                                        | ClientEffect.Send(Request.Settings(id,
+                                                                             SettingsRequest.AvailableModels(Some "z-plan"))) ->
+                                            Some id
+                                        | _ -> None)
+
+                                let reply =
+                                    { provider = Some "z-plan"
+                                      models =
+                                        [ { slug = "remote-plan"
+                                            display_name = "Remote plan model" } ] }
+
+                                let updated, _ =
+                                    ClientTransition.update
+                                        0L
+                                        (ClientEvent.Received(Notification.AvailableModels(request, reply)))
+                                        current
+
+                                do! replace updated
+                                do! shown presentation token "Remote plan model · remote-plan"
+                                do! absent presentation token "1. local-plan"
+
+                                presentation.Push "\r"
+
+                                let submitted () =
+                                    snd (snapshot ())
+                                    |> List.exists (function
+                                        | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                            binding.provider = Some "z-plan" && binding.model = Some "remote-plan"
+                                        | _ -> false)
+
+                                let! bound = TestWait.Until(submitted, 2000)
+                                Expect.isTrue bound "Enter applies the listed slug"
+                            })
+                }
+
             testCaseTask "Enter applies the catalog or custom model and saves both defaults"
             <| fun () ->
                 task {

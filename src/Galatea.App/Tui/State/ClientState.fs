@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open System
 open System.IO
+open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -673,8 +674,8 @@ module internal ClientState =
     let panelMultilineFields (panel: ClientPanel) =
         let fields =
             match panel.state with
-            | PanelState.SettingsDetail(detail, _) ->
-                ConfigForms.fieldsFor detail
+            | PanelState.SettingsDetail(detail, settings) ->
+                ConfigForms.fieldsFor settings (DetailForms.read panel) detail
                 |> List.filter (fun field -> ConfigForms.visible detail (DetailForms.read panel) field.id)
             | PanelState.ProfileDetail ProfileDetail.New -> DetailForms.profileFields true
             | PanelState.ProfileDetail(ProfileDetail.Edit _) -> DetailForms.profileFields false
@@ -1057,6 +1058,157 @@ module internal ClientState =
             |> requestId
 
         sendRequest context (Request.Settings(id, request)) next
+
+    let modelPickerList =
+        { panel = PanelKind.ModelPicker
+          slot = PanelListSlot.Main }
+
+    let modelPickerModelKey provider model =
+        defaultArg provider "" + ":model:" + model
+
+    let modelPickerCustomKey provider = defaultArg provider "" + ":custom"
+
+    let availableModelsTarget (panel: ClientPanel) state =
+        match panel.state with
+        | PanelState.QuickSetup(Some settings, preset) when preset.kind = ProviderKind.ChatGpt ->
+            let auth =
+                ClientEditors.pageText panel (PanelField.Default SettingField.AuthFile) ""
+
+            if
+                String.IsNullOrWhiteSpace auth
+                && (settings.default_chatgpt |> Option.exists _.can_query)
+            then
+                Some None
+            else
+                None
+        | PanelState.ModelPicker _ ->
+            panel.listSelections.TryFind modelPickerList
+            |> Option.bind (fun key ->
+                let separator = key.IndexOf ':'
+
+                if separator > 0 then
+                    Some(key.Substring(0, separator))
+                else
+                    None)
+            |> Option.filter (fun provider ->
+                modelPickerSettings panel state
+                |> Option.bind _.config.providers
+                |> Option.bind (Map.tryFind provider)
+                |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt.key))
+            |> Option.map Some
+        | _ -> None
+
+    let syncAvailableModels (prior: ClientSnapshot) (state: ClientSnapshot) =
+        let remote snapshot =
+            snapshot.panel
+            |> Option.bind (fun panel ->
+                match panel.availableModels with
+                | Some(_, AvailableModelState.Loading id) -> Some(panel.scope, id)
+                | _ -> None)
+
+        let next =
+            match remote prior with
+            | Some(_, id) as old when remote state <> old ->
+                { state with
+                    pending = state.pending.Remove id }
+            | _ -> state
+
+        match next.panel with
+        | Some panel ->
+            let target =
+                if next.connected then
+                    availableModelsTarget panel next
+                else
+                    None
+
+            let current =
+                match panel.availableModels with
+                | Some(_, AvailableModelState.Loading id) when not (next.pending.ContainsKey id) -> false
+                | _ -> true
+
+            if current && target = (panel.availableModels |> Option.map fst) then
+                next, []
+            else
+                let next =
+                    match remote next with
+                    | Some(_, id) ->
+                        { next with
+                            pending = next.pending.Remove id }
+                    | None -> next
+
+                match target with
+                | None -> ClientPanels.update (fun panel -> { panel with availableModels = None }) next, []
+                | Some provider ->
+                    let id, next = requestId next
+
+                    let next =
+                        ClientPanels.update
+                            (fun panel ->
+                                { panel with
+                                    availableModels = Some(provider, AvailableModelState.Loading id) })
+                            next
+
+                    sendBackground
+                        next.selected
+                        None
+                        RequestContext.Default
+                        (Request.Settings(id, SettingsRequest.AvailableModels provider))
+                        next
+        | _ -> next, []
+
+    let receiveAvailableModels id provider outcome (state: ClientSnapshot) =
+        match state.pending.TryFind id with
+        | Some { request = Request.Settings(_, SettingsRequest.AvailableModels requested) } when requested = provider ->
+            let next =
+                { state with
+                    pending = state.pending.Remove id }
+
+            let next =
+                match state.panel with
+                | Some panel when
+                    state.connected
+                    && panel.availableModels = Some(provider, AvailableModelState.Loading id)
+                    && availableModelsTarget panel state = Some provider
+                    ->
+                    let selections =
+                        match provider, outcome with
+                        | Some _, AvailableModelState.Ready models ->
+                            let keys = models |> List.map (fun model -> modelPickerModelKey provider model.slug)
+
+                            let active =
+                                if modelPickerProvider panel state = provider then
+                                    modelPickerBinding panel state
+                                    |> fst
+                                    |> Option.map (modelPickerModelKey provider)
+                                else
+                                    None
+
+                            let custom = modelPickerCustomKey provider
+                            let selected = panel.listSelections.TryFind modelPickerList
+
+                            if
+                                selected
+                                |> Option.exists (fun key ->
+                                    key = custom || Some key = active || List.contains key keys)
+                            then
+                                panel.listSelections
+                            else
+                                panel.listSelections.Add(
+                                    modelPickerList,
+                                    keys |> List.tryHead |> Option.defaultValue custom
+                                )
+                        | _ -> panel.listSelections
+
+                    ClientPanels.update
+                        (fun panel ->
+                            { panel with
+                                listSelections = selections
+                                availableModels = Some(provider, outcome) })
+                        next
+                | _ -> next
+
+            next, []
+        | _ -> state, []
 
     let draftToolSelection (view: ConversationState) =
         view.setup.tools

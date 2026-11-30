@@ -106,7 +106,38 @@ module internal ConfigForms =
     let hookList group (config: ConfigDto) =
         defaultArg (config.hooks |> Option.bind (hooks group)) []
 
-    let fieldsFor =
+    let summaryChoices config provider =
+        let allowed =
+            (providers config).TryFind provider
+            |> Option.bind (fun dto -> ProviderKind.tryParse dto.kind |> Result.toOption)
+            |> Option.map ReasoningSummary.allowed
+            |> Option.defaultValue []
+
+        ("", "Default")
+        :: (allowed
+            |> List.map (fun setting ->
+                setting.key,
+                match setting with
+                | ReasoningSummary.None
+                | ReasoningSummary.Omitted -> "Off"
+                | _ -> setting.key))
+
+    let reconcileSummary (panel: ClientPanel) =
+        match panel.state with
+        | PanelState.SettingsDetail(SettingsDetail.Model _, Some settings) ->
+            let read = DetailForms.read panel
+            let field = modelField ModelField.ReasoningSummary
+            let current = read field
+            let choices = summaryChoices settings.config (read (modelField ModelField.Provider))
+
+            if choices |> List.exists (fst >> (=) current) then
+                panel
+            else
+                { panel with
+                    editors = panel.editors.Remove(PanelField.Detail field) }
+        | _ -> panel
+
+    let fieldsFor settings read =
         function
         | SettingsDetail.AddProvider _
         | SettingsDetail.Provider _ ->
@@ -125,9 +156,43 @@ module internal ConfigForms =
               text (pf ProviderField.BaseUrl) "Base URL"
               text (pf ProviderField.AuthFile) "Auth file" ]
         | SettingsDetail.Model _ ->
-            [ text (modelField ModelField.Provider) "Provider"
+            [ let names =
+                  settings
+                  |> Option.map (fun (snapshot: SettingsSnapshot) ->
+                      providers snapshot.config |> Map.keys |> Seq.toList)
+                  |> Option.defaultValue []
+
+              let providerField = modelField ModelField.Provider
+              let current = read providerField
+
+              let names =
+                  if List.contains current names then
+                      names
+                  else
+                      current :: names
+
+              choice
+                  providerField
+                  "Provider"
+                  (names
+                   |> List.map (fun name -> name, if name = "" then "Choose provider" else name))
+
               text (modelField ModelField.Model) "Model"
               text (modelField ModelField.ReasoningEffort) "Reasoning effort"
+              let provider = read (modelField ModelField.Provider)
+
+              let choices =
+                  settings
+                  |> Option.map (fun (snapshot: SettingsSnapshot) -> summaryChoices snapshot.config provider)
+                  |> Option.defaultValue [ "", "Default" ]
+
+              let label =
+                  if List.exists (fst >> (=) "summarized") choices then
+                      "Reasoning summary · explicit values request adaptive thinking"
+                  else
+                      "Reasoning summary"
+
+              choice (modelField ModelField.ReasoningSummary) label choices
               text (modelField ModelField.ContextWindow) "Context window"
               text (modelField ModelField.MaxTokens) "Max output tokens" ]
         | SettingsDetail.TokenBudget -> [ text DetailFieldId.TokenBudget "Total token limit" ]
@@ -245,6 +310,7 @@ module internal ConfigForms =
             [ modelField ModelField.Provider, (value |> Option.map _.provider |> raw)
               modelField ModelField.Model, (value |> Option.map _.model |> raw)
               modelField ModelField.ReasoningEffort, (value |> Option.bind _.reasoning_effort |> raw)
+              modelField ModelField.ReasoningSummary, (value |> Option.bind _.reasoning_summary |> raw)
               modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
               modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number) ]
         | SettingsDetail.Rules, Some config ->
@@ -378,6 +444,7 @@ module internal ConfigForms =
                 { provider = provider
                   model = read (modelField ModelField.Model)
                   reasoning_effort = optional (read (modelField ModelField.ReasoningEffort))
+                  reasoning_summary = optional (read (modelField ModelField.ReasoningSummary))
                   context_window = window
                   max_tokens = tokens }
         }

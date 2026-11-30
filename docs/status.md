@@ -20,7 +20,7 @@ This page records compatibility baselines, known limits, and verification bounda
 - The Linux offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution still requires a host run.
 - Background shell commands terminate when the host exits and recover as `Unknown` (their output files remain readable).
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
-- ChatGPT registration and sign-out are CLI-only (`galatea auth`); the terminal client has no account controls.
+- ChatGPT browser sign-in, consent, and sign-out stay in the CLI (`galatea auth`); the terminal client surfaces read-only local registration status, copyable next-step commands, and on-demand visible model discovery.
 - Provider image capabilities come from a bundled catalog without remote refresh or config overrides, and Anthropic `pause_turn` server-tool continuation is not implemented.
 
 ## Client

@@ -8,8 +8,11 @@ open System.Security.Cryptography
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.Backend
 open Galatea.App.Common
 open Galatea.App.Providers
+open Galatea.App.Transport
+open Galatea.Protocol
 open Expecto
 open ChatGptOAuth
 
@@ -397,7 +400,7 @@ let private unitTests =
                                 })
 
                     }
-                testCaseTask "refresh uses one lock across independent sources and saves rotation before cancellation"
+                testCaseTask "model discovery stops waiting while the rotating refresh still holds the lock and saves"
                 <| fun () ->
                     task {
                         do!
@@ -418,7 +421,7 @@ let private unitTests =
                                         task {
                                             Interlocked.Increment(&count) |> ignore
                                             entered.SetResult()
-                                            do! release.Task
+                                            do! release.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
                                             return
                                                 ChatGptAuth.Refreshed
@@ -428,28 +431,51 @@ let private unitTests =
                                                         expiresAt = DateTimeOffset.UtcNow.AddHours 1. }
                                         }
 
-                                    let one = createSourceWith refresh path |> Option.get
-                                    let two = createSourceWith refresh path |> Option.get
-                                    let first = authorize one cancellation.Token
+                                    let lifetime = ChatGptAuth.AuthorizationLifetime()
+
+                                    let create () =
+                                        ChatGptAuth.createTrackedSourceWith lifetime refresh path
+                                        |> orRaise
+                                        |> Option.get
+
+                                    let one = create ()
+                                    let two = create ()
+
+                                    let first =
+                                        ChatGptLogin.queryModelsWith
+                                            (fun _ _ _ _ -> failtest "cancelled discovery never sends GET")
+                                            one
+                                            cancellation.Token
 
                                     let! awaited1 =
                                         Galatea.TestSupport.TestWait.ForTask(entered.Task, TimeSpan.FromSeconds 5.)
 
                                     awaited1 |> fun result -> Expect.isTrue result "refresh entered"
-                                    let second = authorize two CancellationToken.None
                                     cancellation.Cancel()
-                                    release.SetResult()
+                                    let draining = lifetime.Drain()
+                                    let second = authorize two CancellationToken.None
 
-                                    do!
-                                        (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                                            (fun () ->
-                                                task {
-                                                    let! _ = run first
-                                                    return ()
-                                                })
-                                            "request stays cancelled")
+                                    try
+                                        do!
+                                            Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                                (fun () ->
+                                                    task {
+                                                        let! _ = first.WaitAsync(TimeSpan.FromSeconds 2.)
+                                                        return ()
+                                                    })
+                                                "discovery cancels before refresh is released"
 
-                                    let! authorization = run second
+                                        Expect.isTrue (File.Exists(path + ".refreshing")) "refresh still in progress"
+                                        Expect.isFalse second.IsCompleted "a second caller still waits for the lock"
+
+                                        Expect.isFalse
+                                            draining.IsCompleted
+                                            "Host shutdown still waits for the transaction"
+                                    finally
+                                        release.SetResult()
+
+                                    let! authorization = second.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    do! draining.WaitAsync(TimeSpan.FromSeconds 5.)
                                     Expect.equal count 1 "one rotating exchange"
 
                                     Expect.equal
@@ -898,18 +924,26 @@ let private unitTests =
                     }
                 testCase "subscription configuration rejects private and custom endpoints"
                 <| fun () ->
+                    let parse endpoint =
+                        JsonSerializer.Serialize
+                            {| providers =
+                                Map.ofList
+                                    [ "plan",
+                                      {| kind = "chatgpt"
+                                         base_url = endpoint |} ]
+                               model = {| provider = "plan"; model = "test" |} |}
+                        |> Config.parse
+
                     for endpoint in
                         [ "https://chatgpt.com/backend-api/codex"
                           "https://other.test/v1"
                           "http://api.openai.com/v1" ] do
-                        let config =
-                            JsonSerializer.Serialize
-                                {| model =
-                                    {| kind = "chatgpt"
-                                       model = "test"
-                                       base_url = endpoint |} |}
+                        match parse endpoint with
+                        | Error detail -> Expect.stringContains detail "must be https://api.openai.com/v1" endpoint
+                        | Ok _ -> failtestf "Accepted subscription endpoint %s" endpoint
 
-                        Expect.isError (Config.parse config) "no subscription credentials sent to other endpoints" ] ]
+                    let official = parse " https://API.OPENAI.COM:443/v1/ " |> valid
+                    Expect.equal official.model.Value.baseUrl "https://api.openai.com/v1" "official endpoint accepted" ] ]
 
 let private browserLogin validIdentity idleConnection =
     task {
@@ -1068,13 +1102,363 @@ let private browserLogin validIdentity idleConnection =
 
     }
 
+let private discoveryTests =
+    testList
+        "ChatGPT local status and model discovery/unit"
+        [ testCaseTask "local status covers registration, permission, expiry, refresh and invalid files"
+          <| fun () ->
+              withFileAsync (fun path ->
+                  task {
+                      let now = DateTimeOffset.UtcNow
+
+                      let saved =
+                          { registration (now.AddHours 1.) with
+                              email = Some "person\n@example.test" }
+
+                      let current () = ChatGptCredentials.localStatus now path
+
+                      let check state =
+                          Expect.equal (current ()).state state "local state"
+
+                      check ChatGptCredentials.LocalState.Unregistered
+
+                      ChatGptCredentials.write path { saved with tokens = None }
+                      check ChatGptCredentials.LocalState.SignedOut
+                      let tokens = saved.tokens.Value
+
+                      ChatGptCredentials.write
+                          path
+                          { saved with
+                              tokens = Some { tokens with scopes = [] } }
+
+                      check ChatGptCredentials.LocalState.ConsentRequired
+
+                      let expired =
+                          { tokens with
+                              expiresAt = now.AddHours(-1.) }
+
+                      ChatGptCredentials.write path { saved with tokens = Some expired }
+                      check ChatGptCredentials.LocalState.Refreshable
+
+                      ChatGptCredentials.write
+                          path
+                          { saved with
+                              tokens = Some { expired with refreshToken = None } }
+
+                      check ChatGptCredentials.LocalState.Expired
+                      ChatGptCredentials.write path saved
+                      check ChatGptCredentials.LocalState.Ready
+                      Expect.equal (current ()).email (Some "person@example.test") "control characters stripped"
+
+                      use! _held = ChatGptCredentials.acquire path CancellationToken.None
+                      ChatGptCredentials.writeText (path + ".refreshing") "pending"
+                      check ChatGptCredentials.LocalState.RefreshPending
+                      File.Delete(path + ".refreshing")
+                      File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.GroupRead)
+                      check ChatGptCredentials.LocalState.Invalid
+                      File.Delete path
+                      File.CreateSymbolicLink(path, "missing") |> ignore
+                      check ChatGptCredentials.LocalState.Invalid
+                  })
+
+          testCaseTask "default ChatGPT readiness exposes status without registration secrets"
+          <| fun () ->
+              withFileAsync (fun path ->
+                  task {
+                      let directory = Path.GetDirectoryName path |> nonNull
+                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+
+                      let tokens =
+                          { saved.tokens.Value with
+                              accessToken = "token-sentinel"
+                              refreshToken = Some "refresh-sentinel"
+                              idToken = "id-sentinel" }
+
+                      ChatGptCredentials.write
+                          (AgentDirectory.chatGptAuthPath directory)
+                          { saved with tokens = Some tokens }
+
+                      File.WriteAllText(Config.configurationPath directory, "{}")
+                      let configuration = Config.load directory |> valid
+                      let state = ClientSettings.State(directory, configuration)
+                      let view = state.Get None |> valid
+                      Expect.isTrue view.default_chatgpt.Value.can_query "default ready without provider configuration"
+                      let raw = Galatea.Protocol.HostJson.serialize view
+
+                      for secret in
+                          [ "token-sentinel"
+                            "refresh-sentinel"
+                            "id-sentinel"
+                            "client_id"
+                            saved.clientId
+                            "\"subject\"" ] do
+                          Expect.isFalse (raw.Contains secret) "secret excluded from settings wire"
+                  })
+
+          testCaseTask "model query shares pinned accounts and preserves visible service order"
+          <| fun () ->
+              withFileAsync (fun path ->
+                  task {
+                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                      let sources = RegistrationSources ChatGptAuth.createSource
+                      Expect.isError (sources.Get "/") "a registration path must name a file"
+                      Expect.isError (sources.Get path) "no registration before first login"
+
+                      ChatGptCredentials.write
+                          path
+                          { saved with
+                              tokens = Some { saved.tokens.Value with scopes = [] } }
+
+                      let _, source = sources.Get path |> valid
+
+                      let get headers _ url _ =
+                          Expect.equal url (resource + "/models") "canonical model URL"
+                          Expect.contains headers ("Authorization", "Bearer access") "authorized GET"
+
+                          Task.FromResult(
+                              Ok(
+                                  objectOf
+                                      """{"models":[{"slug":"z","display_name":"Zed","visibility":"list"},{"slug":"hidden","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"}]}"""
+                              )
+                          )
+
+                      let query () =
+                          ChatGptLogin.queryModelsWith get source CancellationToken.None
+
+                      let! refused = query ()
+                      Expect.isError refused "plan scope required"
+                      ChatGptCredentials.write path saved
+                      let! granted = query ()
+                      Expect.equal granted (Ok [ "z", "Zed"; "a", "A" ]) "consent usable in same host"
+                      ChatGptCredentials.write path { saved with subject = "other" }
+
+                      match! query () with
+                      | Error(error, _) ->
+                          Expect.stringContains error.message "/stop-host" "pinned account requires restart"
+                      | Ok value -> failtestf "Changed credentials used: %A" value
+                  })
+
+          testCaseTask "registration source refuses a configured parent symlink retargeted to another account"
+          <| fun () ->
+              withFileAsync (fun path ->
+                  task {
+                      let directory = Path.GetDirectoryName path |> nonNull
+                      let first = Path.Combine(directory, "first")
+                      let second = Path.Combine(directory, "second")
+                      let alias = Path.Combine(directory, "selected")
+                      let registrationPath home = Path.Combine(home, "auth.json")
+                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                      ChatGptCredentials.write (registrationPath first) saved
+
+                      ChatGptCredentials.write
+                          (registrationPath second)
+                          { saved with
+                              subject = "second-account" }
+
+                      Directory.CreateSymbolicLink(alias, first) |> ignore
+
+                      let sources = RegistrationSources ChatGptAuth.createSource
+                      let pinned, source = sources.Get(registrationPath alias) |> valid
+                      Expect.equal pinned (registrationPath first) "initial target"
+                      Expect.equal source.subject saved.subject "initial account"
+
+                      Expect.equal
+                          (sources.Get(registrationPath first) |> valid |> snd).subject
+                          saved.subject
+                          "canonical alias shares the source"
+
+                      Directory.Delete alias
+                      Directory.CreateSymbolicLink(alias, second) |> ignore
+
+                      match sources.Get(registrationPath alias) with
+                      | Error error ->
+                          Expect.stringContains error.message "/stop-host" "requires restart to adopt the new target"
+                          Expect.isFalse error.started "refuses before sending credentials"
+                      | Ok(_, source) -> failtestf "Retargeted registration adopted %s" source.subject
+
+                      let _, fresh =
+                          RegistrationSources(ChatGptAuth.createSource).Get(registrationPath alias)
+                          |> valid
+
+                      Expect.equal fresh.subject "second-account" "a new host can select the new target"
+                  })
+
+          testCaseTask "model discovery rejects HTTP redirection without leaking the response body"
+          <| fun () ->
+              task {
+                  let mutable sent = 0
+
+                  use client =
+                      new HttpClient(
+                          { new HttpMessageHandler() with
+                              override _.SendAsync(request, _) =
+                                  sent <- sent + 1
+                                  Expect.equal request.Method HttpMethod.Get "non-inference endpoint"
+                                  let response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
+                                  response.Headers.Location <- Uri("https://other.invalid/models")
+                                  response.Content <- new StringContent("credential-sentinel")
+                                  Task.FromResult response }
+                      )
+
+                  let source: ChatGptAuth.Source =
+                      { clientId = "fixture"
+                        subject = "fixture"
+                        authorize = fun _ -> Task.FromResult(Ok [ "Authorization", "Bearer credential-sentinel" ]) }
+
+                  match! ChatGptLogin.queryModelsWith (getJsonUsing client) source CancellationToken.None with
+                  | Ok value -> failtestf "Redirect became model listing: %A" value
+                  | Error(error, _) ->
+                      Expect.isFalse (error.message.Contains "credential-sentinel") "response body omitted"
+
+                  Expect.equal sent 1 "a redirect is a refusal"
+              }
+
+          testCaseTask "post-login defaults require an interactive confirmation and leave login saved on every failure"
+          <| fun () ->
+              task {
+                  for interactive, query, inputs, expectedCalls, notice in
+                      [ false, Ok [ "x", "X" ], [], 0, "interactive"
+                        true, Error "redirect refused", [], 1, "redirect refused"
+                        true, Ok [], [], 1, "no visible"
+                        true, Ok [ "x", "X" ], [ "" ], 1, "skipped"
+                        true, Ok [ "x", "X" ], [ "1"; "n" ], 1, "skipped"
+                        true, Ok [ "x", "X" ], [ "1"; "y" ], 2, "conflict" ] do
+                      let input = Collections.Generic.Queue<string>(inputs)
+                      let mutable calls = 0
+
+                      let! text =
+                          AuthCommands.chooseModel
+                              interactive
+                              (fun () -> Some(input.Dequeue()))
+                              ignore
+                              (fun _ ->
+                                  calls <- calls + 1
+                                  Task.FromResult query)
+                              (fun model _ ->
+                                  calls <- calls + 1
+                                  Expect.equal model "x" "confirmed model only"
+                                  Task.FromResult(Error "conflict"))
+                              CancellationToken.None
+
+                      Expect.stringContains text "Login saved" "auth survives"
+                      Expect.stringContains text notice "actionable outcome"
+                      Expect.equal calls expectedCalls "once and only confirmed settings update"
+              }
+
+          testCaseTask "post-login atomic settings update preserves sections and refuses a stale version"
+          <| fun () ->
+              withFileAsync (fun path ->
+                  task {
+                      let directory = Path.GetDirectoryName path |> nonNull
+                      let configPath = Config.configurationPath directory
+
+                      let raw =
+                          """{"providers":{"chatgpt":{"kind":"openai","key_env":"TEST_KEY"}},"shell":{"pass_env":["TEST_PASS"]},"permissions":{"mode":"ask"}}"""
+
+                      File.WriteAllText(configPath, raw)
+                      let before = Config.read directory |> valid
+
+                      let apply slug baseline =
+                          AuthCommands.configureModel directory path slug (Some baseline) CancellationToken.None
+
+                      let! saved = apply "first" before
+                      Expect.isOk saved "save without starting a host"
+                      let config, version = Config.read directory |> valid
+                      Expect.equal config.document.shell (fst before).document.shell "shell preserved"
+
+                      Expect.equal
+                          config.document.permissions
+                          (fst before).document.permissions
+                          "permissions preserved"
+
+                      Expect.equal config.model.Value.provider "chatgpt-2" "occupied provider name preserved"
+                      Expect.equal config.model.Value.model "first" "selected model"
+                      Expect.isFalse (File.Exists(Path.Combine(directory, "host.sock"))) "offline write opens no host"
+                      let! conflict = apply "stale" before
+                      Expect.isError conflict "stale config rejected"
+                      let! updated = apply "second" (config, version)
+                      Expect.isOk updated "fresh settings update"
+                      let latest = Config.load directory |> valid
+                      Expect.equal latest.model.Value.provider "chatgpt-2" "same registration provider reused"
+                      Expect.equal latest.providers.Count 2 "no duplicate ChatGPT provider"
+                  }) ]
+
+let private runningHostSettings () =
+    withFileAsync (fun path ->
+        task {
+            let directory = Path.GetDirectoryName path |> nonNull
+
+            File.WriteAllText(
+                Config.configurationPath directory,
+                """{"providers":{"chatgpt":{"kind":"openai","key_env":"TEST_KEY"}},"shell":{"pass_env":["TEST_PASS"]}}"""
+            )
+
+            let config, version = Config.read directory |> valid
+            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+            let exercise connection _ cancellation =
+                task {
+                    let apply slug =
+                        let sections = AuthCommands.modelSections path slug config |> valid
+
+                        CliRequest.send
+                            connection
+                            cancellation
+                            (Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections)))
+
+                    let! saved = apply "first"
+
+                    match valid saved with
+                    | Notification.Settings(_, settings) ->
+                        Expect.notEqual settings.version version "running Host accepted the new version"
+                        Expect.equal settings.saved.Value.model "first" "running Host publishes the selected model"
+                        Expect.equal settings.config.shell config.document.shell "unrelated settings preserved"
+                    | other -> failtestf "Expected updated Host settings, got %A" other
+
+                    match! apply "stale" with
+                    | Error detail -> Expect.stringContains detail "Configuration changed" "Host rejects stale version"
+                    | Ok _ -> failtest "Host accepted a stale expected_version."
+
+                    let! reply =
+                        CliRequest.send
+                            connection
+                            cancellation
+                            (Request.Settings(CliRequest.id (), SettingsRequest.Get None))
+
+                    match valid reply with
+                    | Notification.Settings(_, settings) ->
+                        Expect.equal
+                            settings.saved.Value.model
+                            "first"
+                            "stale update cannot overwrite in-memory settings"
+                    | other -> failtestf "Expected current Host settings, got %A" other
+
+                    return Ok()
+                }
+
+            let! result =
+                TestAgentBackend.standalone
+                    Composition.services
+                    directory
+                    (fun _ -> InProcessTransport.create exercise)
+                    deadline.Token
+
+            Expect.isOk result "running Host finished cleanly"
+            let saved = Config.load directory |> valid
+            Expect.equal saved.model.Value.model "first" "accepted update is persisted"
+        })
+
 let tests =
     testList
         "subscription"
         [ unitTests
+          discoveryTests
           testList
               "integration"
               [ testCaseTask
+                    "post-login settings update reaches the running Host and rejects a stale expected version"
+                    runningHostSettings
+                testCaseTask
                     "SIWC loopback login exchanges the verified code and saves the verified identity"
                     (fun () -> task { return! browserLogin true false })
                 testCaseTask "SIWC login cannot save credentials when the returned nonce does not match" (fun () ->

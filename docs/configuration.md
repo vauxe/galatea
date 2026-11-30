@@ -19,6 +19,7 @@ skills/<skill>/SKILL.md      # installed Skills
 profiles/<name>.md           # root Session templates
 chatgpt/default.json         # ChatGPT registration (when used)
 chatgpt/host-id
+provider-scope.key           # private HMAC key for cross-process API-key replay
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
@@ -167,7 +168,7 @@ With no `model` configured, the Landing Canvas offers Quick Setup. Press `Enter`
 
 Quick Setup edits provider preset, provider name, model ID, credential reference, and base URL in one form, sharing the five starter presets (**Anthropic**, **OpenAI**, **DeepSeek**, **OpenAI-Compatible**, and **ChatGPT**) with the **Providers** collection in `/config`. It saves `providers` and `model` together with a versioned settings update. An empty `/model` picker and the **Setup** section of `/config` also open this form when no model is configured.
 
-Host credential indicators report presence only. `provider_readiness` reports whether each configured provider's referenced environment variable is nonblank or its registration file exists. `preset_env_present` lists present standard credential references (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, and `CHATGPT_AUTH_FILE`) for setup. Neither field contains secret values or verifies remote authentication. Custom references show **Checked on save** before saving, then use the host's returned readiness. Export missing variables before restarting the host with `/stop-host` and relaunching.
+Host credential indicators perform local checks without contacting remote endpoints. For API-key providers, `provider_readiness` reports whether the referenced environment variable is nonblank. For ChatGPT providers, `provider_readiness` and `default_chatgpt` perform a bounded read-only check of the registration file (without following symlinks or exposing tokens) to distinguish missing, signed-out, missing-consent, refreshable, expired, refresh-in-progress-or-interrupted, invalid, and locally ready registrations (with an optional sanitized account email and next-step `galatea auth` command). `preset_env_present` lists present standard credential references (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, and `CHATGPT_AUTH_FILE`) for setup. Custom references show **Checked on save** before saving, then use the host's returned readiness. When ChatGPT is selected in Quick Setup and the default registration is locally ready, Quick Setup queries visible account models on demand while still allowing manual entry. Export missing API-key variables before restarting the host with `/stop-host` and relaunching.
 
 Config organizes settings into one scrollable grouped list: **Setup** (shown only when no model is configured), **Session**, **Providers & extensions**, and **Client**. [Terminal client](terminal-client.md#panels-and-drawers) owns list filtering, `ChoicePicker` docks, covered collection views and forms, and unified model and permission pickers.
 
@@ -195,11 +196,11 @@ Provider names use 1 to 64 ASCII letters, digits, underscores, or hyphens. Each 
 | `openai-compat` | `key_env` | `https://api.openai.com/v1` |
 | `chatgpt` | `auth_file` (optional absolute path) | `https://api.openai.com/v1` |
 
-API keys come from the environment variable named in `key_env`. ChatGPT uses a registration file and defaults to `chatgpt/default.json` under application data. API-key providers accept `base_url` with HTTP or HTTPS and without user information, query, or fragment. ChatGPT uses its default endpoint. Use `openai-compat` for Chat Completions endpoints and include any required path prefix in `base_url`. The default Anthropic endpoint posts to `/v1/messages`. A custom Anthropic endpoint needs the path prefix before `/messages`. See [Providers](providers.md#dialects).
+API keys come from the environment variable named in `key_env`. ChatGPT uses a registration file and defaults to `chatgpt/default.json` under application data. API-key providers accept `base_url` with HTTP or HTTPS and without user information, query, or fragment; endpoints are normalized once (trimmed whitespace, lowercase host, default port omitted, trailing slash removed) for endpoint matching, request URLs, and replay scope. ChatGPT uses its default endpoint. Use `openai-compat` for Chat Completions endpoints and include any required path prefix in `base_url`. The default Anthropic endpoint posts to `/v1/messages`. A custom Anthropic endpoint needs the path prefix before `/messages`. See [Providers](providers.md#dialects).
 
-Each model section requires a configured `provider` name and a nonblank `model` ID. Optional `max_tokens` defaults to 8192 and must be below `context_window`, which defaults to 128000. API adapters send the output limit. ChatGPT applies its own limit. `reasoning_effort` is optional and interpreted by the provider. Automatic [compaction](agent.md#context) runs when estimated input plus reserved output reaches the context window.
+Each model section requires a configured `provider` name and a nonblank `model` ID. Optional `max_tokens` defaults to 8192 and must be below `context_window`, which defaults to 128000. API adapters send the output limit. ChatGPT applies its own limit. `reasoning_effort` is optional and interpreted by the provider. Optional `reasoning_summary` is validated per provider kind: `openai` and `chatgpt` accept `auto`, `concise`, `detailed`, or `none` (omitted by default on `openai`, `"auto"` on `chatgpt`; `none` also hides visible summary display while retaining encrypted replay), `anthropic` accepts `summarized` or `omitted` (sending adaptive thinking with that display mode on both default and custom endpoints), and `openai-compat` requires omitting it. Automatic [compaction](agent.md#context) runs when estimated input plus reserved output reaches the context window.
 
-`model` supplies the default main binding for new Sessions. `classifier_model` supplies the review model for subsequent [Auto permission decisions](agent.md#decision-order-and-modes). Omitting it uses the Session's main model and the provider's default reasoning effort. The host stores each Session's resolved main binding and permission mode. Explicitly binding a provider resolves its current definition. Changing other Session fields keeps the stored provider definition.
+`model` supplies the default main binding for new Sessions. `classifier_model` supplies the review model for subsequent [Auto permission decisions](agent.md#decision-order-and-modes). Omitting it reuses the Session's main model while clearing `reasoning_effort` and suppressing extra thinking and summary overhead (omitting `reasoning.summary` on Responses and sending `output_config.effort: "low"` without `thinking` on known default-endpoint Anthropic adaptive models). The host stores each Session's resolved main binding (including `reasoning_summary`) and permission mode. Explicitly binding a provider resolves its current definition. Changing other Session fields keeps the stored provider definition.
 
 `/config` opens the unified model picker (including **Model limits & advanced…**) from **Session**, manages named providers and starter presets in its **Providers** collection, and edits classifier limits separately. These forms use the [settings protocol](client.md#settings).
 
@@ -283,14 +284,16 @@ Project configuration has only these three fields. The host gets endpoint and cr
 
 ## ChatGPT plan
 
-Stop the host before modifying registrations, then sign in and check available models:
+Sign in to register an account and select an available model:
 
 ```sh
 galatea auth login
 galatea auth models
 ```
 
-`auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. Then add a named provider with `"kind": "chatgpt"`, point `model.provider` at that name, set `model.model`, and open a new Session. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification details.
+`auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. When run in an interactive terminal with `chatgpt.tokens.use.direct` enabled, `auth login` and `auth consent` automatically query visible models once (with a short timeout; failures never discard the saved login), let you pick a model or skip, and atomically write `providers` and `model` while preserving other sections—updating via `Settings.Update` if a host is running, or under `supervisor.lock` if no host is running. When stdin or stdout is redirected, the command skips the menu and prints follow-up commands. `auth models` remains available for scripted queries.
+
+First sign-in, same-account re-login, consent, and separate registration files work with a running host. Stop the host (`/stop-host` or `galatea stop`) only when changing the account behind a registration path already pinned by that host. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification and pinning details.
 
 Other auth actions include `auth status` for account, plan consent, and expiry state, and `auth consent` to request plan permission. `auth logout` revokes the session and clears local tokens. It reports unconfirmed remote revocation.
 
@@ -307,8 +310,8 @@ For a remote server without a browser:
 
 The Session store uses SQLite WAL schema version 2 and the channel store uses schema version 2 (migrating v1 Session and channel stores automatically at startup; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
-- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
-- **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.
+- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, `provider-scope.key`, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
+- **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.
 
 Inspect a closed store read-only with:
 

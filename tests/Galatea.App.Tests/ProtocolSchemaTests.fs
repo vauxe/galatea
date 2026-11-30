@@ -130,6 +130,14 @@ let private generate () =
             schema["description"] <- JsonValue.Create "At most 64 KiB of UTF-8."
             Some schema
         | ("SettingsWire.Capabilities" | "CapabilityPage"), "session_id" -> Some(identity ())
+        | "SettingsWire.AvailableModels", "operation" ->
+            let schema = valueSchema "string"
+            schema["const"] <- JsonValue.Create "available_models"
+            Some schema
+        | "SettingsWire.AvailableModels", "provider" ->
+            let schema = valueSchema "string"
+            schema["pattern"] <- JsonValue.Create @"^[a-zA-Z0-9_-]{1,64}(?![\s\S])"
+            Some schema
         | "SettingsWire.Capabilities", "query" ->
             let schema = valueSchema "string"
             schema["maxLength"] <- JsonValue.Create 256
@@ -307,6 +315,7 @@ let private generate () =
           "SettingsWire.Update", "settings", Some "update"
           "SettingsWire.Reload", "settings", Some "reload"
           "SettingsWire.Capabilities", "settings", Some "capabilities"
+          "SettingsWire.AvailableModels", "settings", Some "available_models"
           "ProfileWire.List", "profile", Some "list"
           "ProfileWire.Named", "profile", Some "get"
           "ProfileWire.Save", "profile", Some "save"
@@ -440,6 +449,28 @@ let tests =
                       ""
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
+
+          testCase "model discovery accepts only a configured provider name or the default registration"
+          <| fun () ->
+              let request raw =
+                  StrictJson.parseObject "request" raw |> Result.defaultWith failtest
+
+              let decode raw = request raw |> SettingsRequest.decode
+
+              Expect.equal
+                  (decode """{"kind":"settings","id":"models","operation":"available_models"}""")
+                  (Ok(SettingsRequest.AvailableModels None))
+                  "default registration"
+
+              Expect.equal
+                  (decode """{"kind":"settings","id":"models","operation":"available_models","provider":"chatgpt-2"}""")
+                  (Ok(SettingsRequest.AvailableModels(Some "chatgpt-2")))
+                  "configured name"
+
+              for raw in
+                  [ """{"kind":"settings","id":"models","operation":"available_models","provider":"/tmp/auth.json"}"""
+                    """{"kind":"settings","id":"models","operation":"available_models","path":"/tmp/auth.json"}""" ] do
+                  Expect.isError (decode raw) "filesystem path rejected"
 
           testCase "session checklist is optional and has typed item records"
           <| fun () ->

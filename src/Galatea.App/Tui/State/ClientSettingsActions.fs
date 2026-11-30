@@ -715,6 +715,7 @@ module internal ClientSettingsActions =
                             { provider = defaultArg provider ""
                               model = model
                               reasoning_effort = None
+                              reasoning_summary = None
                               max_tokens = None
                               context_window = None }
                         |> fun dto ->

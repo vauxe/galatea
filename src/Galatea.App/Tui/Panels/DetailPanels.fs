@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -123,6 +124,9 @@ module internal DetailPanels =
                   choose = fun _ _ -> () }
                 (DetailForms.text id label)
 
+        let discoveryHint text =
+            Ui.spans Wrap [ [ Ui.span text (TerminalTheme.foreground frame.palette.Muted) ] ]
+
         let status, ready = QuickSetup.credentialStatus frame.panel preset settings
         let dialectField = DetailFieldId.Provider ProviderField.Kind
 
@@ -167,6 +171,34 @@ module internal DetailPanels =
                               else
                                   frame.palette.Attention
                           )) ] ]
+          if
+              preset.kind = Galatea.App.Common.ProviderKind.ChatGpt
+              && String.IsNullOrWhiteSpace(QuickSetup.value frame.panel preset SettingField.AuthFile)
+          then
+              let command =
+                  settings |> Option.bind _.default_chatgpt |> Option.bind _.next_command
+
+              for command in Option.toList command do
+                  yield
+                      renderButton frame PanelButton.CopyAuthCommand "Copy auth command" (fun () ->
+                          renderDispatch frame (ClientAction.Copy command))
+          match frame.panel.availableModels |> Option.map snd with
+          | Some(AvailableModelState.Loading _) -> yield discoveryHint "Loading ChatGPT models…"
+          | Some(AvailableModelState.Ready models) when not models.IsEmpty ->
+              yield
+                  renderList
+                      frame
+                      [ for model in models ->
+                            model.slug,
+                            model.display_name + " · " + model.slug,
+                            fun () -> renderDispatch frame (ClientAction.SelectSetupModel model.slug) ]
+          | Some(AvailableModelState.Ready _) -> yield discoveryHint "No visible ChatGPT models. Enter a model ID."
+          | Some(AvailableModelState.Failed reason) -> yield discoveryHint reason
+          | None -> ()
+          if frame.panel.availableModels.IsSome then
+              yield
+                  renderButton frame PanelButton.RefreshMetadata "Refresh ChatGPT models" (fun () ->
+                      renderDispatch frame ClientAction.RefreshAvailableModels)
           if preset.kind <> Galatea.App.Common.ProviderKind.ChatGpt then
               yield
                   entry
@@ -359,7 +391,7 @@ module internal DetailPanels =
             form
                 frame
                 (ConfigForms.visible detail (DetailForms.read frame.panel))
-                (ConfigForms.fieldsFor detail)
+                (ConfigForms.fieldsFor settings (DetailForms.read frame.panel) detail)
                 actions
 
     let profiles frame (names: string list) =

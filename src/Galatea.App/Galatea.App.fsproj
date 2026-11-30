@@ -213,7 +213,6 @@
 
     <Compile Include="Config.fs" />
     <Compile Include="ClientSettings.fs" />
-    <Compile Include="AuthCommands.fs" />
 
     <Compile Include="Backend/Profiles.fs" />
     <Compile Include="Backend/ChannelStore.fs" />
@@ -233,6 +232,7 @@
     <Compile Include="Transport/SocketClientConnection.fs" />
     <Compile Include="CliArgs.fs" />
     <Compile Include="PrintClient.fs" />
+    <Compile Include="AuthCommands.fs" />
     <Compile Include="DebugRequest.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

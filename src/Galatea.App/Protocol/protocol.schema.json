@@ -1295,6 +1295,31 @@
       ],
       "additionalProperties": false
     },
+    "SettingsWire.AvailableModels": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "available_models"
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,64}(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
     "SettingsWire.Capabilities": {
       "type": "object",
       "not": {
@@ -1427,6 +1452,9 @@
           "type": "integer"
         },
         "reasoning_effort": {
+          "type": "string"
+        },
+        "reasoning_summary": {
           "type": "string"
         }
       },
@@ -1716,6 +1744,27 @@
             },
             "items": {
               "$ref": "#/$defs/SettingsSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "available_models"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/AvailableModelsReply"
             }
           },
           "required": [
@@ -3399,6 +3448,9 @@
             "$ref": "#/$defs/ProviderReadiness"
           }
         },
+        "default_chatgpt": {
+          "$ref": "#/$defs/ChatGptReadiness"
+        },
         "preset_env_present": {
           "type": "array",
           "items": {
@@ -3477,6 +3529,9 @@
         },
         "reasoning_effort": {
           "type": "string"
+        },
+        "reasoning_summary": {
+          "type": "string"
         }
       },
       "required": [
@@ -3539,6 +3594,28 @@
       ],
       "additionalProperties": false
     },
+    "ChatGptReadiness": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "next_command": {
+          "type": "string"
+        },
+        "can_query": {
+          "type": "boolean"
+        },
+        "email": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "can_query"
+      ],
+      "additionalProperties": false
+    },
     "ProjectSettings": {
       "type": "object",
       "properties": {
@@ -3559,6 +3636,40 @@
         "workdir",
         "provider",
         "model"
+      ],
+      "additionalProperties": false
+    },
+    "AvailableModelsReply": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AvailableModel"
+          }
+        }
+      },
+      "required": [
+        "models"
+      ],
+      "additionalProperties": false
+    },
+    "AvailableModel": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "display_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "display_name"
       ],
       "additionalProperties": false
     },

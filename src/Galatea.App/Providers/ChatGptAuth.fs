@@ -1,6 +1,7 @@
 namespace Galatea.App.Providers
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Threading
 open System.Threading.Tasks
@@ -65,7 +66,7 @@ module internal ChatGptAuth =
             do!
                 check
                     ((registration.clientId, registration.subject) = (pinned.clientId, pinned.subject))
-                    (localError "The selected ChatGPT account changed. Restart Galatea.")
+                    (localError "The selected ChatGPT account changed. Run /stop-host and reconnect.")
 
             do!
                 check
@@ -91,7 +92,7 @@ module internal ChatGptAuth =
                 return Error(localError "ChatGPT sign-in expired. Run galatea auth login.")
             else
                 cancellation.ThrowIfCancellationRequested()
-                // A rotating grant and its save finish under the lock, even after caller cancellation.
+                // A rotating grant and its save finish under the lock, even after the caller stops waiting.
                 ChatGptCredentials.writeText marker "Refresh in progress; sign in again if this file remains."
 
                 use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
@@ -165,13 +166,51 @@ module internal ChatGptAuth =
                 return Error(localError "ChatGPT credentials could not be read or saved.")
         }
 
-    let createSourceWith refreshFn path =
+    type AuthorizationLifetime() =
+        let gate = obj ()
+        let active = HashSet<Task>()
+
+        member _.Wait(pending: Task<'a>, cancellation: CancellationToken) =
+            if not pending.IsCompleted then
+                lock gate (fun () -> active.Add pending |> ignore)
+
+                pending.ContinueWith(
+                    (fun (settled: Task) ->
+                        if settled.IsFaulted then
+                            settled.Exception |> ignore
+
+                        lock gate (fun () -> active.Remove settled |> ignore)),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                )
+                |> ignore
+
+            pending.WaitAsync cancellation
+
+        member _.Drain() =
+            task {
+                let pending = lock gate (fun () -> active |> Seq.toArray)
+                do! Task.WhenAll(pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+            }
+
+        interface IAsyncDisposable with
+            member this.DisposeAsync() = ValueTask(this.Drain())
+
+    let createTrackedSourceWith (lifetime: AuthorizationLifetime) refreshFn path =
         ChatGptCredentials.tryRead path
         |> Result.map (
             Option.map (fun pinned ->
                 { clientId = pinned.clientId
                   subject = pinned.subject
-                  authorize = authorize refreshFn path pinned })
+                  authorize =
+                    fun cancellation -> lifetime.Wait(authorize refreshFn path pinned cancellation, cancellation) })
         )
+
+    let createSourceWith refreshFn path =
+        createTrackedSourceWith (AuthorizationLifetime()) refreshFn path
+
+    let createTrackedSource lifetime path =
+        createTrackedSourceWith lifetime refresh path
 
     let createSource path = createSourceWith refresh path

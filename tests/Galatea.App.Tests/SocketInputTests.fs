@@ -423,7 +423,8 @@ let private integration =
                       let id = BackendProjection.sessionText session.id
 
                       let services: Services =
-                          { model = fun _ -> failtest "Rename never invokes the model."
+                          { model = fun _ _ -> failtest "Rename never invokes the model."
+                            availableModels = fun _ _ -> Task.FromResult(Ok [])
                             toolSnapshot =
                               { tools = []
                                 planTools = []
@@ -1161,8 +1162,8 @@ let private integration =
                                   |> Result.map (fun services ->
                                       { services with
                                           model =
-                                              fun settings ->
-                                                  let echo = services.model settings
+                                              fun thinking settings ->
+                                                  let echo = services.model thinking settings
 
                                                   { stream =
                                                       fun request onDelta cancellation ->

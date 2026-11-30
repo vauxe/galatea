@@ -1,5 +1,6 @@
 namespace Galatea.App.Backend
 
+open System
 open System.IO
 open System.Threading
 open System.Threading.Tasks
@@ -9,11 +10,18 @@ open Galatea.App
 open Galatea.App.Media
 open Galatea.App.Providers
 open Galatea.App.Tools
+open Galatea.Protocol
+
+[<RequireQualifiedAccess>]
+type internal ModelThinking =
+    | Configured
+    | Suppressed
 
 /// The model and tools a backend runs with, and the owner of their live resources.
 type internal Services =
     {
-        model: Settings -> ModelAdapter
+        model: ModelThinking -> Settings -> ModelAdapter
+        availableModels: string -> CancellationToken -> Task<Result<AvailableModel list, string>>
         toolSnapshot: ToolSnapshot
         liveTools: ToolSet option
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
@@ -76,11 +84,52 @@ module internal Composition =
                           retryAfter = None }
                 ) }
 
+    let internal cachedScopeKey loadKey =
+        let gate = obj ()
+        let mutable key = None
+
+        fun () ->
+            lock gate (fun () ->
+                if key.IsNone then
+                    key <- loadKey () |> Result.toOption
+
+                key)
+
     let services: ServiceFactory =
         fun directory settings cancellation ->
             let startup = settings.Current
             let initialSecrets = Config.secretEnvironment startup
-            let registrations = RegistrationSources ChatGptAuth.createSource
+            let authorization = ChatGptAuth.AuthorizationLifetime()
+
+            let registrations =
+                RegistrationSources(ChatGptAuth.createTrackedSource authorization)
+
+            let scopeKey = cachedScopeKey (fun () -> ProviderScope.loadKey directory)
+
+            let availableModels path cancellation =
+                task {
+                    use deadline =
+                        CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
+
+                    deadline.CancelAfter(TimeSpan.FromSeconds 15.)
+
+                    try
+                        match registrations.Get path with
+                        | Error error -> return Error error.message
+                        | Ok(_, source) ->
+                            let! models = ChatGptLogin.queryModels source deadline.Token
+                            cancellation.ThrowIfCancellationRequested()
+
+                            if deadline.IsCancellationRequested then
+                                return Error "ChatGPT model discovery timed out."
+                            else
+                                return
+                                    models
+                                    |> Result.map (List.map (fun (slug, name) -> { slug = slug; display_name = name }))
+                                    |> Result.mapError (fun (error, _) -> error.message)
+                    with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                        return Error "ChatGPT model discovery timed out."
+                }
 
             let secretEnvironment config =
                 Set.union initialSecrets (Config.secretEnvironment config)
@@ -148,10 +197,12 @@ module internal Composition =
                     return
                         toolSet
                         |> Result.map (fun toolSet ->
-                            let model settings =
+                            let model thinking settings =
                                 match Config.sessionModel settings with
                                 | Ok(Some configured) ->
-                                    ProviderScope.createWithSources
+                                    ProviderScope.createWithScopeKey
+                                        scopeKey
+                                        (thinking = ModelThinking.Suppressed)
                                         configured
                                         (sessionFiles directory)
                                         registrations
@@ -171,6 +222,7 @@ module internal Composition =
                             settings.MarkMcpLoaded startup.mcp
 
                             { model = model
+                              availableModels = availableModels
                               toolSnapshot = toolSet.snapshot ()
                               liveTools = Some toolSet
                               stop =
@@ -181,5 +233,10 @@ module internal Composition =
                                         HookRunner.stop settings.Current.hooks session text cancellation
                               fileTracker = toolSet.fileTracker
                               notices = toolSet.notices
-                              close = toolSet.close })
+                              close =
+                                fun () ->
+                                    task {
+                                        do! authorization.Drain()
+                                        return! toolSet.close ()
+                                    } })
             }

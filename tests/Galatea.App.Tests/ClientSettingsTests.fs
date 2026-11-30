@@ -224,7 +224,7 @@ let private integrationTests =
                       let model =
                           { before.config.model.Value with
                               provider = name
-                              model = "gpt-5.4" }
+                              model = "gpt-6.2-astra" }
 
                       state.Update(
                           before.version,
@@ -1159,7 +1159,7 @@ let private unitTests =
                       Expect.equal (read auth) (AgentDirectory.defaultChatGptAuthPath ()) "default auth path"
 
                       let spec =
-                          ConfigForms.fieldsFor (SettingsDetail.AddProvider preset)
+                          ConfigForms.fieldsFor None read (SettingsDetail.AddProvider preset)
                           |> List.find (fun field -> field.id = auth)
 
                       Expect.equal spec.input DetailInput.Text "can edit directly in the form"
@@ -1311,6 +1311,7 @@ let private unitTests =
                               Some
                                   { SettingsFixtures.defaults.config.model.Value with
                                       model = "next"
+                                      reasoning_summary = None
                                       max_tokens = Some 512L }
                           ) ]
                     SettingsRequest.Capabilities
@@ -2067,5 +2068,95 @@ module private PanelInteraction =
                       | actions -> failtestf "Expected an arrow action, got %A" actions ]
 
 
+let private reasoningSummaryConfig =
+    testList
+        "reasoning summary configuration/unit"
+        [ testCase "old settings wire, config and provider snapshots keep the field absent"
+          <| fun () ->
+              let config =
+                  Config.parse
+                      """{"providers":{"p":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"p","model":"m"}}"""
+                  |> ok
+
+              let profile = Config.snapshotModel config.model
+              Expect.isFalse (profile.Value.Contains "reasoning_summary") "legacy snapshot shape"
+
+              let settings: Galatea.Agent.Settings =
+                  { providerProfile = profile
+                    directory = "/tmp"
+                    model = "m"
+                    effort = None
+                    tools = Set.empty
+                    mode = Galatea.Agent.PermissionMode.Ask
+                    instructions = None }
+
+              Expect.isNone ((Config.sessionModel settings |> ok).Value.reasoningSummary) "no synthetic value"
+              let raw = HostJson.serialize SettingsFixtures.defaults
+              Expect.isFalse (raw.Contains "reasoning_summary") "omitted over wire"
+              let decoded = HostJson.decode<SettingsSnapshot> (request raw) |> ok
+              Expect.isNone decoded.saved.Value.reasoning_summary "legacy read"
+
+          testCase "reasoning summary round-trips and is validated on both bindings and the snapshot"
+          <| fun () ->
+              let raw =
+                  """{"providers":{"p":{"kind":"openai","key_env":"KEY"},"a":{"kind":"anthropic","key_env":"ANTHROPIC_KEY"},"c":{"kind":"openai-compat","key_env":"COMPAT_KEY"}},"model":{"provider":"p","model":"m","reasoning_summary":"detailed"},"classifier_model":{"provider":"a","model":"review","reasoning_summary":"omitted"}}"""
+
+              let config = Config.parse raw |> ok
+              Expect.equal config.model.Value.reasoningSummary (Some ReasoningSummary.Detailed) "typed main summary"
+
+              Expect.equal
+                  config.classifierModel.Value.reasoningSummary
+                  (Some ReasoningSummary.Omitted)
+                  "typed classifier summary"
+
+              let profile = Config.snapshotModel config.model
+
+              let settings: Galatea.Agent.Settings =
+                  { providerProfile = profile
+                    directory = "/tmp"
+                    model = "m"
+                    effort = None
+                    tools = Set.empty
+                    mode = Galatea.Agent.PermissionMode.Ask
+                    instructions = None }
+
+              Expect.equal (Config.sessionModel settings |> ok) config.model "snapshot round trip"
+
+              let switched =
+                  Config.selectProvider config config.model "a" (Some "other") None |> ok
+
+              Expect.isNone switched.reasoningSummary "cross-dialect switch"
+              let renamed = Config.selectModel config config.model None (Some "new") None |> ok
+              Expect.equal renamed.Value.reasoningSummary (Some ReasoningSummary.Detailed) "model-only change"
+
+              let incompatible =
+                  { settings with
+                      providerProfile = profile |> Option.map (fun raw -> raw.Replace("detailed", "omitted")) }
+
+              Expect.isError (Config.sessionModel incompatible) "invalid snapshot"
+
+              let changed =
+                  { SettingsFixtures.defaults with
+                      config = config.document
+                      saved =
+                          SettingsFixtures.defaults.saved
+                          |> Option.map (fun saved ->
+                              { saved with
+                                  reasoning_summary = Some "detailed" }) }
+
+              Expect.equal
+                  (HostJson.decode<SettingsSnapshot> (request (HostJson.serialize changed)) |> ok)
+                  changed
+                  "new wire shape round trip"
+
+              for invalid in
+                  [ raw.Replace("\"detailed\"", "null")
+                    raw.Replace("\"omitted\"", "\"auto\"")
+                    raw.Replace("\"provider\":\"p\"", "\"provider\":\"c\"") ] do
+                  Expect.isError (Config.parse invalid) "reject null, cross-dialect and compat values" ]
+
 let tests =
-    testList "client settings" (existingTests @ [ Presentation.tests; PanelInteraction.tests ])
+    testList
+        "client settings"
+        (existingTests
+         @ [ reasoningSummaryConfig; Presentation.tests; PanelInteraction.tests ])

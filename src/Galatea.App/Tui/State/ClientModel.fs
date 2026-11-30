@@ -356,6 +356,12 @@ module PanelState =
         | PanelKind.Close -> Some(PanelState.Close)
         | PanelKind.Leave -> Some(PanelState.Leave)
 
+[<RequireQualifiedAccess>]
+type AvailableModelState =
+    | Loading of requestId: string
+    | Ready of AvailableModel list
+    | Failed of string
+
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
     { scope: PanelId
@@ -365,6 +371,7 @@ type ClientPanel =
       owner: string
       state: PanelState
       request: string option
+      availableModels: (string option * AvailableModelState) option
       notice: string option }
 
     member this.name = this.state.kind
@@ -418,6 +425,7 @@ module ClientPanel =
           owner = owner
           state = state
           request = None
+          availableModels = None
           notice = None }
 
     let updateSessions update panel =
@@ -962,6 +970,8 @@ type ClientAction =
     | FocusPanelList of PanelListSlot
     | StepSetupDialect of int
     | SaveQuickSetup
+    | RefreshAvailableModels
+    | SelectSetupModel of string
     | ReloadSettings
     | OpenSettingChoice of PanelField
     | ChoicePicker of ChoicePickerAction

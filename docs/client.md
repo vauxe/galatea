@@ -216,7 +216,7 @@ Channels persist in `channels.sqlite` (schema v2, migrating v1 automatically on 
 | `btw` | Caller-local reply to `btw`: `id`, `session`, and `answer`. |
 | `host_status` | Reply to `host_status`: `id` and `status`. |
 | `deleted` | Reply to `delete_session`: `id`, canonical `session_id`, and `deleted_count`. |
-| `sessions`, `history`, `settings`, `capabilities` | Query replies with `id` and typed `items`. |
+| `sessions`, `history`, `settings`, `available_models`, `capabilities` | Query replies with `id` and typed `items`. |
 | `profile`, `channel` | Correlated replies with `id` and typed `items`. |
 | `channel_updated` | Updated channel `snapshot`. |
 | `channel_deleted` | Removed `channel_id`. The host sends it only to connections subscribed to that channel. |
@@ -296,16 +296,17 @@ Send `{"kind":"settings","id":"read","operation":"get"}` to retrieve a snapshot.
 |---|---|
 | `config` | The complete validated [backend configuration](configuration.md#backend-configuration). Unset sections and fields are omitted. |
 | `version` | An opaque content version of the saved file. Pass this value back as `expected_version`. |
-| `saved` | Resolved default model and provider details when a default is configured. Credentials appear as reference names or paths. |
+| `saved` | Resolved default model and provider details when a default is configured (including optional `reasoning_summary`). Credentials appear as reference names or paths. |
 | `project` | Resolved model and provider defaults for the optional `workdir`. |
 | `provider_models` | Explicitly configured model suggestions by provider name, independent of the bundled image-capability catalog. Clients can also accept a model ID from the user. |
-| `provider_readiness` | Map from configured provider names to `ProviderReadiness` objects with required `credential_present` (boolean) and `status` (display text). Presence checks use the host environment or registration-file existence. |
+| `provider_readiness` | Map from configured provider names to `ProviderReadiness` objects with required `credential_present` (boolean) and `status` (display text). API-key checks test host env presence; ChatGPT checks read local registration state without network calls or leaking secrets. |
+| `default_chatgpt` | Optional `ChatGptReadiness` (`status`, optional `next_command`, `can_query`, and optional sanitized `email`) inspecting the default `chatgpt/default.json` registration read-only for setup. |
 | `preset_env_present` | Present starter credential references: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, or `CHATGPT_AUTH_FILE` for the default `chatgpt/default.json` registration. Contains names only. |
 | `model_choices`, `reasoning_choices` | Available suggestions across the configuration. |
 | `restart_required` | `true` if the saved MCP configuration differs from the last successfully loaded configuration. |
 | `notices` | Optional messages from the reload, including a failure to activate newly saved MCP settings. The host may summarize omitted notices to fit the reply byte limit. |
 
-`SettingsSnapshot` includes the additive `provider_readiness` and `preset_env_present` fields as required by the [protocol schema](../src/Galatea.App/Protocol/protocol.schema.json). They reveal no secret values and do not test remote authentication. See [Quick setup](configuration.md#quick-setup) for host restart and setup behavior.
+`SettingsSnapshot` includes the additive `provider_readiness` and `preset_env_present` fields (plus optional `default_chatgpt`) as defined in the [protocol schema](../src/Galatea.App/Protocol/protocol.schema.json). They reveal no secret values and do not test remote authentication. See [Quick setup](configuration.md#quick-setup) for host restart and setup behavior.
 
 An update replaces each supplied top-level section in one transaction from the client's perspective. Omitted sections retain their saved values. A `null` section removes it and restores its default. Send dependent changes together, for example when introducing a provider and selecting it.
 
@@ -318,6 +319,8 @@ The host refuses stale versions and validates the entire candidate with the same
 Send `{"kind":"settings","id":"reload-tools","operation":"reload"}` to re-read `config.json` and reload MCP mounts and Skills. The reply carries the updated settings with any notices. A failed reload returns a correlated `problem`. The host publishes updated Session snapshots to attached clients.
 
 Capability queries take an optional `session_id`, optional `profile` (for unbound drafts), `query`, optional `cursor`, and `page_size` (default `30`), matching `query` across tool `name`, `description`, and `source` without invoking tools, models, or credentials. Each reply carries the echoed optional `session_id`, optional `cursor`, `entries` (`name`, `description` capped at 1,024 UTF-8 bytes, optional `description_truncated`, `source`, and `selected`), and optional `inherited_tools` on the unfiltered first page of a draft query so clients can preserve off-page inherited selections when toggling filtered entries.
+
+Send `{"kind":"settings","id":"models","operation":"available_models","provider":"chatgpt"}` (or omit `provider` to query the default `chatgpt/default.json` registration) to discover visible ChatGPT models on demand. The protocol accepts only configured ChatGPT provider names or the default registration, never arbitrary filesystem paths. Model discovery runs on the host's non-blocking bypass queue (without holding Settings or Session locks, enforcing a 15-second timeout and cancelling its wait if the client disconnects) while reusing the host's shared `RegistrationSources` pinning and refresh lock. It replies with `available_models` carrying the optional echoed `provider` and ordered `models` (`slug`, `display_name`), or a correlated `problem` (directing the user to `/stop-host` if the registration path changed account after pinning).
 
 ## Local access
 
