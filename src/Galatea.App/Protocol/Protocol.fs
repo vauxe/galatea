@@ -185,6 +185,7 @@ type Notification =
     | Task of task: TaskSnapshot
     /// Provisional text of the model step that follows message `after`, replaced by the stored turn.
     | Delta of session: string * after: string option * reasoning: bool * text: string
+    | TurnFinished of session: string * input: string
     | Problem of problem: ProtocolProblem
     | StartupNotice of instance: string * index: int * text: string
     | Quitting of id: string

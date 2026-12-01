@@ -14,6 +14,7 @@ type internal HostControlPorts =
       cacheInstructions: Session -> InstructionSnapshot -> unit
       requireOpen: SessionId -> Result<Session, string>
       wake: SessionId -> unit
+      startInput: StoredMessage -> unit
       syncTools: SessionId -> (Set<string> -> Set<string>) -> bool
       isStepping: SessionId -> bool
       clearClosed: SessionId list -> unit
@@ -82,22 +83,23 @@ type internal HostControl(ports: HostControlPorts) =
                 ports.store.Queue(id, MessageBody.Input(Source.User, parts), now (), ?client = client))
             |> Result.map (fun stored ->
                 if stored.queued then
-                    ports.runtime.Update(HostState.resetStopBlocks id)
+                    if not (ports.runtime.IsolatedTurns.ContainsKey id) then
+                        ports.runtime.Update(HostState.resetStopBlocks id)
+
                     ports.wake id
 
                 stored))
 
     member _.SendWhenIdle(id, source, parts, client, binding, budget) =
         ports.runtime.Run(fun () ->
-            ports.requireOpen id
-            |> Result.bind (fun _ ->
-                let busy =
-                    ports.isStepping id
-                    || ports.runtime.Suspended.ContainsKey id
-                    || ports.runtime.StepPublications.ContainsKey id
-                    || ports.runtime.IsolatedInputs.ContainsKey id
+            let busy =
+                ports.shutdown.IsCancellationRequested
+                || ports.isStepping id
+                || ports.runtime.Suspended.ContainsKey id
+                || ports.runtime.StepPublications.ContainsKey id
+                || ports.runtime.IsolatedTurns.ContainsKey id
 
-                ports.store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy))
+            ports.store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy)
             |> Result.map (fun (stored, admitted) ->
                 admitted
                 |> Option.iter (fun (previous, next) ->
@@ -108,6 +110,16 @@ type internal HostControl(ports: HostControlPorts) =
 
                     match source with
                     | Source.Harness _ -> ()
+                    | Source.User ->
+                        ports.runtime.IsolatedTurns.Add(
+                            id,
+                            { owner = IsolatedTurnOwner.Client
+                              receipt = stored.message.id
+                              interrupt = None }
+                        )
+
+                        ports.runtime.Update(HostState.resetStopBlocks id)
+                        ports.startInput stored
                     | _ ->
                         ports.runtime.Update(HostState.resetStopBlocks id)
                         ports.wake id)
@@ -123,7 +135,7 @@ type internal HostControl(ports: HostControlPorts) =
             elif
                 ports.isStepping id
                 || ports.runtime.Suspended.ContainsKey id
-                || ports.runtime.IsolatedInputs.ContainsKey id
+                || ports.runtime.IsolatedTurns.ContainsKey id
             then
                 Error IsolatedSendError.Busy
             elif ports.store.HasQueued(id, requiringStep = true) then
@@ -144,7 +156,14 @@ type internal HostControl(ports: HostControlPorts) =
             match this.CheckIsolated id with
             | Ok() ->
                 let stored = ports.store.QueueIsolated(id, parts, now (), ?receipt = receipt)
-                ports.runtime.IsolatedInputs.Add(id, stored.message.id)
+
+                ports.runtime.IsolatedTurns.Add(
+                    id,
+                    { owner = IsolatedTurnOwner.Room
+                      receipt = stored.message.id
+                      interrupt = None }
+                )
+
                 ports.runtime.Update(HostState.resetStopBlocks id)
                 ports.wake id
                 Ok stored
@@ -155,8 +174,10 @@ type internal HostControl(ports: HostControlPorts) =
 
     member _.IsolatedInput(id: SessionId) =
         ports.runtime.Run(fun () ->
-            match ports.runtime.IsolatedInputs.TryGetValue id with
-            | true, input -> Some input
+            match ports.runtime.IsolatedTurns.TryGetValue id with
+            | true,
+              { owner = IsolatedTurnOwner.Room
+                receipt = input } -> Some input
             | _ -> None)
 
     member _.SendContext(id, source: Source, parts: Part list, ?client: ClientRequest) =
@@ -164,24 +185,36 @@ type internal HostControl(ports: HostControlPorts) =
             ports.requireOpen id
             |> Result.bind (fun _ -> ports.store.Queue(id, MessageBody.Input(source, parts), now (), ?client = client)))
 
-    member _.Interrupt(id: SessionId) =
+    member _.Interrupt(id: SessionId, receipt: MessageId option) =
         ports.runtime.Close(fun () ->
-            let token, stops =
+            let pending =
                 ports.runtime.Run(fun () ->
-                    ports.runtime.Update(HostState.interrupt id)
-
-                    let token =
-                        match ports.runtime.StepTokens.TryGetValue id with
-                        | true, token -> Some token
+                    let scope =
+                        match receipt, ports.runtime.IsolatedTurns.TryGetValue id with
+                        | None, _ -> Some InterruptScope.Session
+                        | Some input, (true, turn) when turn.receipt = input -> Some InterruptScope.Receipt
                         | _ -> None
 
-                    token, ports.interruptSuspended id)
+                    scope
+                    |> Option.map (fun scope ->
+                        ports.runtime.RecordInterrupt(id, scope)
 
-            match stops with
-            | Some stops ->
+                        if scope = InterruptScope.Session then
+                            ports.runtime.Update(HostState.interrupt id)
+
+                        let token =
+                            match ports.runtime.StepTokens.TryGetValue id with
+                            | true, token -> Some token
+                            | _ -> None
+
+                        token, ports.interruptSuspended id))
+
+            match pending with
+            | Some(_, Some stops) ->
                 stops |> List.iter (fun stop -> stop ())
                 ports.wake id
-            | None -> token |> Option.iter ports.cancel)
+            | Some(token, None) -> token |> Option.iter ports.cancel
+            | None -> ())
 
     /// Swaps the catalog and returns a drain for work that still owns retired adapters.
     member _.ReplaceToolSnapshot(retired: ToolSpec list, replace: unit -> unit) =

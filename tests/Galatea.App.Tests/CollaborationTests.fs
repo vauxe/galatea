@@ -1769,7 +1769,7 @@ let private routingTests =
                                           (read first.room_id).question.IsSome)
 
                                   let! cancelled =
-                                      command (Request.Control(requestId (), ControlRequest.Cancel session))
+                                      command (Request.Control(requestId (), ControlRequest.Cancel(session, None)))
 
                                   match cancelled with
                                   | Ok(Notification.Accepted(_, actual, _, _)) ->

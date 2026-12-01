@@ -311,24 +311,22 @@ module internal MessagesDialect =
         |> Result.defaultWith (fun failure ->
             TurnContribution.Rejected $"a malformed content block was discarded (%s{failure.message})")
 
+    let private toolUse item =
+        Json.peekText "type" item = Some "tool_use"
+
     let private atLimit reason =
         reason = "max_tokens" || reason = "model_context_window_exceeded"
 
     let private toTurn model content observed reason details =
+        let discardCalls = reason = "refusal" || atLimit reason
+
         let acc =
-            content
-            |> List.indexed
-            |> List.fold
-                (fun acc (index, (item, provenComplete)) ->
-                    if
-                        Json.peekText "type" item = Some "tool_use"
-                        && (reason = "refusal"
-                            || (atLimit reason && index = content.Length - 1 && not provenComplete))
-                    then
-                        acc
-                    else
-                        TurnAccumulator.add acc (contribution item))
-                TurnAccumulator.empty
+            (TurnAccumulator.empty, content)
+            ||> List.fold (fun acc item ->
+                if discardCalls && toolUse item then
+                    acc
+                else
+                    TurnAccumulator.add acc (contribution item))
 
         let turn =
             TurnAccumulator.toTurn model NativeData.MessagesContent [] observed (stopReason reason) acc
@@ -357,13 +355,7 @@ module internal MessagesDialect =
             let! content = Json.items "content" root
             let! reason = Json.text "stop_reason" root
 
-            return
-                toTurn
-                    model
-                    (content |> List.map (fun item -> item, false))
-                    (usage root)
-                    reason
-                    (Json.field "stop_details" root)
+            return toTurn model content (usage root) reason (Json.field "stop_details" root)
         }
 
     /// One streamed content block. Fragment lists are newest first.
@@ -539,7 +531,7 @@ module internal MessagesDialect =
             | _ -> return state, []
         }
 
-    let private completedBlock (block: OpenBlock) : JsonNode * bool =
+    let private completedBlock (block: OpenBlock) : JsonNode =
         let value = objectNode block.start
         let kind = Json.peekText "type" block.start |> Option.defaultValue ""
 
@@ -551,15 +543,15 @@ module internal MessagesDialect =
         let invalid = node [ "type", text "invalid" ] :> JsonNode
 
         if not block.closed && kind <> "text" then
-            invalid, false
+            invalid
         elif arguments = "" then
-            value, false
+            value
         else
             match Json.parse arguments with
             | Ok parsed ->
                 value["input"] <- JsonSerializer.SerializeToNode parsed
-                value, true
-            | Error _ -> invalid, false
+                value
+            | Error _ -> invalid
 
     let finish (model: RequestModel) (state: State) =
         match state.complete, state.message with
@@ -577,15 +569,18 @@ module internal MessagesDialect =
                     |> Option.orElseWith (fun () -> field "usage" |> Option.bind (Json.count name))
                     |> Option.defaultValue 0L)
 
-            let content =
-                state.blocks
-                |> Map.toList
-                |> List.map (fun (_, block) ->
-                    let value, proven = completedBlock block
-                    Json.element value, proven)
-
             result {
                 do! ProviderErrors.checkFields field
                 let! reason = Json.textValue "stop_reason" (field "stop_reason")
+
+                let content =
+                    state.blocks
+                    |> Map.toList
+                    |> List.choose (fun (_, block) ->
+                        if atLimit reason && toolUse block.start then
+                            None
+                        else
+                            Some(Json.element (completedBlock block)))
+
                 return toTurn model content observed reason (field "stop_details")
             }

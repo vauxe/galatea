@@ -54,7 +54,7 @@ module internal HostModel =
 
         if not turn.calls.IsEmpty then
             Error "The model requested tools while summarizing."
-        elif turn.stop <> StopReason.Natural then
+        elif AssistantTurn.completion turn <> TurnCompletion.Natural then
             Error "The model stopped before completing the summary."
         elif String.IsNullOrWhiteSpace text then
             Error "The model returned an empty summary."
@@ -168,7 +168,10 @@ module internal HostModel =
 
                     if not turn.calls.IsEmpty then
                         return Error "The model requested tools for a text-only side question."
-                    elif turn.stop <> StopReason.Natural || String.IsNullOrWhiteSpace text then
+                    elif
+                        AssistantTurn.completion turn <> TurnCompletion.Natural
+                        || String.IsNullOrWhiteSpace text
+                    then
                         return Error "The model returned an incomplete or empty side answer."
                     else
                         return Ok text

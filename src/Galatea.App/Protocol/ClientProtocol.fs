@@ -2,6 +2,7 @@ namespace Galatea.Protocol
 
 open System.Text.Json
 open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 /// Client encoding and notification decoding for the shared client protocol.
 module ClientProtocol =
@@ -53,6 +54,12 @@ module ClientProtocol =
                     | Notification.Capabilities(id, page) ->
                         CapabilityPage.validate page
                         |> Result.map (fun page -> Notification.Capabilities(id, page))
+                    | Notification.TurnFinished(session, input) as notification ->
+                        result {
+                            let! _ = RequestChecks.identity "$.session" session
+                            let! _ = RequestChecks.identity "$.input" input
+                            return notification
+                        }
                     | notification -> Ok notification)
 
             match decoded with

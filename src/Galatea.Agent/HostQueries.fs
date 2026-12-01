@@ -16,7 +16,7 @@ type internal HostQueriesPorts =
       isStepping: SessionId -> bool
       isOpen: SessionId -> bool
       track: SessionId -> Task -> unit
-      publishStepRelease: SessionId -> CancellationTokenSource -> (unit -> unit) -> unit
+      publishStepRelease: SessionId -> CancellationTokenSource -> (unit -> MessageId option) -> unit
       budgetSpent: Session -> bool
       captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
       finishStep: SessionId -> CancellationTokenSource -> bool -> unit
@@ -68,7 +68,9 @@ type internal HostQueries(ports: HostQueriesPorts) =
                         let again = runtime.Transition(HostState.loopEnded id)
 
                         if again && not shutdown.IsCancellationRequested && isOpen id then
-                            wake id)
+                            wake id
+
+                        None)
             }
 
         runtime.Run(fun () ->
@@ -83,7 +85,7 @@ type internal HostQueries(ports: HostQueriesPorts) =
                         isStepping id
                         || runtime.Suspended.ContainsKey id
                         || runtime.StepPublications.ContainsKey id
-                        || runtime.IsolatedInputs.ContainsKey id
+                        || runtime.IsolatedTurns.ContainsKey id
                         || store.HasQueued id
                         || not (store.UnfinishedTasks id).IsEmpty
                     then

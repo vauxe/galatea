@@ -192,6 +192,12 @@
         },
         "session": {
           "type": "string"
+        },
+        "input": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         }
       },
       "required": [
@@ -1952,6 +1958,27 @@
             "session",
             "reasoning",
             "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "turn_finished"
+            },
+            "session": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "input"
           ],
           "additionalProperties": false
         },

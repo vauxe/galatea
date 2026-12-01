@@ -53,6 +53,7 @@ module internal Presentation =
         function
         | Event.Delta(id, _, _, _)
         | Event.Retry(id, _, _, _)
+        | Event.TurnFinished(id, _)
         | Event.SessionChanged id -> id
         | Event.MessageAppended stored -> stored.message.session
         | Event.TaskChanged task
@@ -62,7 +63,8 @@ module internal Presentation =
     let observes event =
         match event with
         | Event.Delta _
-        | Event.Retry _ -> false
+        | Event.Retry _
+        | Event.TurnFinished _ -> false
         | Event.MessageAppended _
         | Event.TaskChanged _
         | Event.PermissionRequested _
@@ -150,6 +152,9 @@ module internal Presentation =
                       + " s: "
                       + reason } ],
             presentation
+        | Event.TurnFinished(id, input) ->
+            [ Notification.TurnFinished(BackendProjection.sessionText id, BackendProjection.messageText input) ],
+            presentation
         | Event.SessionChanged id ->
             let snapshot, presentation = snapshotOf context observed (close id presentation)
             snapshot, presentation
@@ -165,7 +170,7 @@ module internal Selectors =
 [<RequireQualifiedAccess>]
 type internal ControlAction =
     /// Interrupt the current model step.
-    | Stop
+    | Stop of MessageId option
     | Close
     | Compact of string option
     | Rewind of before: string
@@ -177,7 +182,7 @@ module internal Controls =
     /// The Session a control names and its action, or the problem a removed or invalid control answers.
     let decide (request: ControlRequest) =
         match request with
-        | ControlRequest.Cancel session -> Ok(session, ControlAction.Stop)
+        | ControlRequest.Cancel(session, input) -> Ok(session, ControlAction.Stop(Option.map MessageId input))
         | ControlRequest.Close session -> Ok(session, ControlAction.Close)
         | ControlRequest.Compact(session, focus) -> Ok(session, ControlAction.Compact focus)
         | ControlRequest.Rewind(session, before) -> Ok(session, ControlAction.Rewind before)

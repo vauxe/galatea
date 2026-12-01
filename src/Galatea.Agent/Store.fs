@@ -486,7 +486,17 @@ type Store
                                   "@id", box id ]
                             |> ignore
 
-                        queueMessage transaction session 1L (Some client) None body now, Some(current, next)))
+                        let stored =
+                            match body with
+                            | MessageBody.Input(Source.User, _) ->
+                                let stored =
+                                    insertMessage transaction session current.head 0L (Some client) None body now
+
+                                setHead transaction session stored.message (needsRecovery body)
+                                stored
+                            | _ -> queueMessage transaction session 1L (Some client) None body now
+
+                        stored, Some(current, next)))
 
     // An unmounted channel receipt cannot attach as ordinary input, including after restart.
     member internal _.QueueIsolated(session, parts, now, ?receipt) =

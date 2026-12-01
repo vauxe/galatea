@@ -137,6 +137,42 @@ type AssistantTurn =
         stop: StopReason
     }
 
+[<RequireQualifiedAccess>]
+type internal TurnCompletion =
+    | Natural
+    | ToolBatch
+    | Incomplete of string
+
+module internal AssistantTurn =
+    let completion (turn: AssistantTurn) =
+        match turn.stop, turn.calls with
+        | StopReason.Natural, [] -> TurnCompletion.Natural
+        | StopReason.ToolUse, _ :: _ -> TurnCompletion.ToolBatch
+        | StopReason.Natural, _ -> TurnCompletion.Incomplete "the model reported a natural stop with tool calls"
+        | StopReason.ToolUse, [] -> TurnCompletion.Incomplete "the model reported tool use without calls"
+        | StopReason.OutputLimit, _ -> TurnCompletion.Incomplete "the model reached the output limit"
+        | StopReason.ContextLimit, _ -> TurnCompletion.Incomplete "the model reached the context limit"
+        | StopReason.Other reason, _ -> TurnCompletion.Incomplete reason
+
+    let prepare turn =
+        let completion = completion turn
+
+        match completion with
+        | TurnCompletion.Incomplete reason ->
+            { turn with
+                calls = []
+                native = None
+                stop =
+                    if turn.stop = StopReason.Natural then
+                        StopReason.Other reason
+                    else
+                        turn.stop },
+            completion
+        | _ -> turn, completion
+
+    let incompleteNotice reason =
+        "The model turn stopped incomplete: " + reason + "."
+
 /// The reply paired with a tool call before the next model request.
 [<RequireQualifiedAccess>]
 type TaskReply =

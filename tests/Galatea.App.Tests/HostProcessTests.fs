@@ -540,6 +540,7 @@ let private printOutputTests =
 
     let snapshot = QueryResponseFixtures.snapshot "session"
     let idle = Notification.Session snapshot
+    let finished = Notification.TurnFinished("session", "input")
 
     let committed id text calls =
         Notification.Message(HistoryResponseFixtures.assistant "session" id (Some "input") 2L text calls)
@@ -585,7 +586,10 @@ let private printOutputTests =
                                 delta "another uncommitted delta"
                                 if stage <> "missing commit" then
                                     retained
-                                idle ]
+                                idle
+                                Notification.TurnFinished("session", "older")
+                                finished
+                                committed "other" "other client reply" [] ]
                               |> List.iter emit
                           | Request.ReadHistory(id, { view = HistoryReadView.RecordText(record, field, range) }) ->
                               let start, ending, complete, text =
@@ -673,8 +677,12 @@ let private printOutputTests =
                                 delta prefix
                                 Notification.Delta("session", Some "input", true, "hidden reasoning")
                                 committed "commit" full [ HistoryResponseFixtures.call "call" "probe" "{}" ]
+                                idle
+                                Notification.TurnFinished("session", "older")
                                 committed "next" " next step" []
-                                idle ]
+                                Notification.TurnFinished("session", "older")
+                                finished
+                                committed "other" "other client reply" [] ]
                               |> List.iter emit
                           | _ -> failtest "unexpected request"
 
@@ -700,7 +708,49 @@ let private printOutputTests =
                               (writer.ToString())
                               (prefix + Environment.NewLine)
                               "the divergent commit is not emitted"
-                  } ]
+                  }
+
+          testCaseTask "stream-json ends at its own receipt even when the next reply is available"
+          <| fun () ->
+              task {
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  use writer = new StringWriter()
+
+                  let notifications =
+                      [ input
+                        delta "own reply"
+                        idle
+                        Notification.TurnFinished("other session", "input")
+                        Notification.TurnFinished("session", "previous")
+                        committed "own" "own reply" []
+                        finished
+                        committed "other" "other client reply" [] ]
+
+                  let handle emit =
+                      function
+                      | Request.Message message ->
+                          notifications |> List.iter emit
+                          emit (Notification.Accepted(message.id, "session", "input", 1L))
+                      | _ -> failtest "unexpected request"
+
+                  let connection, _ = scriptedPrint ignore handle
+                  let options = printOptions PrintFormat.StreamJson
+                  let output = PrintClient.RunOutput(options.format, writer)
+                  let! result = PrintClient.run options "prompt" output connection deadline.Token
+                  Expect.isOk result "completed from the buffered notification"
+
+                  let packets =
+                      writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                      |> Array.map parse
+
+                  Expect.equal (text "kind" (Array.last packets)) "turn_finished" "explicit boundary"
+                  Expect.equal (text "input" (Array.last packets)) "input" "matching receipt"
+                  Expect.hasLength packets 6 "only this turn and its state"
+
+                  Expect.isFalse
+                      (writer.ToString().Contains("other client reply", StringComparison.Ordinal))
+                      "no later reply"
+              } ]
 
 let private printCancelGatingTests =
     testList
@@ -709,7 +759,9 @@ let private printCancelGatingTests =
               [ "admission timeout"
                 "pre-ACK overflow"
                 "interrupted before attachment"
-                "interrupted after attachment" ] do
+                "interrupted after attachment"
+                "closed after acknowledgment"
+                "finished before acknowledgment" ] do
               testCaseTask stage
               <| fun () ->
                   task {
@@ -745,8 +797,18 @@ let private printCancelGatingTests =
                                   for _ in 1..17 do
                                       emit (Notification.Delta("session", None, false, payload))
 
+                              if stage = "finished before acknowledgment" then
+                                  emit (Notification.TurnFinished("session", "input"))
+
                               if stage <> "admission timeout" then
                                   emit (Notification.Accepted(message.id, "session", "input", 1L))
+
+                              if stage = "closed after acknowledgment" then
+                                  emit (
+                                      Notification.Session
+                                          { QueryResponseFixtures.snapshot "session" with
+                                              state = SessionRunState.Closed }
+                                  )
 
                               if stage.StartsWith("interrupted", StringComparison.Ordinal) then
                                   emit (
@@ -790,7 +852,12 @@ let private printCancelGatingTests =
 
                       let output = PrintClient.RunOutput(PrintFormat.Json, writer)
                       let! result = PrintClient.run options "prompt" output connection interrupt.Token
-                      Expect.isError result "the turn could not finish"
+
+                      if stage = "finished before acknowledgment" then
+                          Expect.isOk result "the buffered matching receipt finishes the turn"
+                      else
+                          Expect.isError result "the turn could not finish"
+
                       Expect.isFalse deadline.IsCancellationRequested "the test deadline did not interrupt the turn"
 
                       if stage = "admission timeout" then
@@ -811,8 +878,14 @@ let private printCancelGatingTests =
 
                       Expect.equal
                           controls
-                          (if matching then [ ControlRequest.Cancel "session" ] else [])
-                          "only an attached receipt authorizes Cancel"
+                          (if
+                               stage = "pre-ACK overflow"
+                               || stage.StartsWith("interrupted", StringComparison.Ordinal)
+                           then
+                               [ ControlRequest.Cancel("session", Some "input") ]
+                           else
+                               [])
+                          "an acknowledged receipt authorizes targeted cancellation until it finishes"
                   } ]
 
 let private printProcessTests =
@@ -995,7 +1068,7 @@ let private printProcessTests =
 
                                       let kinds = events |> Array.map (text "kind")
 
-                                      for kind in [ "accepted"; "message"; "delta"; "session" ] do
+                                      for kind in [ "accepted"; "message"; "delta"; "session"; "turn_finished" ] do
                                           Expect.contains kinds kind "stream uses canonical notifications"
 
                                       Expect.equal
@@ -1003,10 +1076,17 @@ let private printProcessTests =
                                           id
                                           "receipt names the explicitly resumed Session"
 
+                                      let finished = Array.last events
+
                                       Expect.equal
-                                          (text "state" ((Array.last events).GetProperty("snapshot")))
-                                          "idle"
+                                          (text "kind" finished)
+                                          "turn_finished"
                                           "last notification settles the turn"
+
+                                      Expect.equal
+                                          (text "input" finished)
+                                          (text "input" events[0])
+                                          "the receipt matches"
 
                                       let empty = Directory.CreateDirectory(Path.Combine(root, "empty")).FullName
                                       let! code, body, errors = command data empty [ "-p"; "--continue"; "missing" ]
@@ -1027,6 +1107,105 @@ let private printProcessTests =
                                       let! code, _, errors = command data root [ "stop" ]
                                       Expect.equal code 0 errors
                                   })
+                  })
+
+          testCaseTask "print ends at its own receipt while another client queues work on the real Host"
+          <| fun () ->
+              withDirectory (fun root ->
+                  task {
+                      let data = Path.Combine(root, "data")
+                      use provider = new MockProviderServer()
+                      provider.Configure data
+                      use host = start data root [ "host" ]
+
+                      do!
+                          Galatea.TestSupport.withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      do! waitForHost host
+
+                                      let printing =
+                                          command
+                                              data
+                                              root
+                                              [ "-p"; "--output-format"; "stream-json"; "hold-response" ]
+
+                                      do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 5.)
+                                      use store = agentStore data
+                                      let session = store.OpenRootSessions() |> List.exactlyOne
+                                      let (SessionId sessionId) = session.id
+                                      use other = new Client(data, root)
+
+                                      other.Send
+                                          {| kind = "subscribe"
+                                             id = "subscribe"
+                                             session_id = sessionId |}
+
+                                      let! _ = other.Until(hasId "subscribe")
+
+                                      other.Send
+                                          {| kind = "message"
+                                             id = "ordinary"
+                                             session_id = sessionId
+                                             text = "other client's prompt" |}
+
+                                      let! queued = other.Until(hasId "ordinary")
+                                      Expect.equal (text "kind" queued) "accepted" "ordinary input is queued"
+
+                                      let inQueue =
+                                          store.Log session.id
+                                          |> List.exists (fun item ->
+                                              item.queued
+                                              && item.message.body = MessageBody.Input(
+                                                  Source.User,
+                                                  [ Part.Text "other client's prompt" ]
+                                              ))
+
+                                      Expect.isTrue inQueue "the ordinary input has not attached"
+                                      Expect.equal provider.RequestCount 1 "only print has entered the model"
+                                      provider.Release()
+                                      let! code, body, errors = printing
+                                      Expect.equal code 0 errors
+
+                                      let events =
+                                          body.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map parse
+
+                                      let receipt = text "input" events[0]
+                                      let finished = Array.last events
+                                      Expect.equal (text "kind" finished) "turn_finished" "printed event boundary"
+                                      Expect.equal (text "input" finished) receipt "matching print receipt"
+
+                                      let replies =
+                                          events
+                                          |> Array.filter (fun event -> text "kind" event = "delta")
+                                          |> Array.map (text "text")
+
+                                      Expect.sequenceEqual
+                                          replies
+                                          [ "Mock reply: hold-response" ]
+                                          "only the print reply"
+
+                                      let! _ =
+                                          other.Until(fun event ->
+                                              text "kind" event = "turn_finished" && text "input" event = receipt)
+
+                                      let! later = other.Until(fun event -> text "kind" event = "delta")
+
+                                      Expect.equal
+                                          (text "text" later)
+                                          "Mock reply: other client's prompt"
+                                          "the queued client runs next"
+
+                                      do!
+                                          waitUntil "the other reply is durable" (fun () ->
+                                              match store.Head session.id with
+                                              | Some { body = MessageBody.Assistant turn } ->
+                                                  turn.parts = [ Part.Text "Mock reply: other client's prompt" ]
+                                              | _ -> false)
+                                  })
+                              (fun () ->
+                                  provider.Release()
+                                  stopHost host)
                   })
 
           testCaseTask "print falls back to committed text when the provider emits no deltas"

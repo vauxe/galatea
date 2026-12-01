@@ -173,6 +173,8 @@ module internal HostModelTurn =
 
                     return false
                 | Ok turn ->
+                    let turn, completion = AssistantTurn.prepare turn
+
                     let assistant =
                         ports.runtime.Run(fun () ->
                             match ports.store.Session current.id with
@@ -192,13 +194,18 @@ module internal HostModelTurn =
 
                     match assistant with
                     | None -> return false
-                    | Some assistant when turn.calls.IsEmpty ->
-                        ports.config.publish (Event.MessageAppended assistant)
+                    | Some assistant ->
+                        match completion with
+                        | TurnCompletion.ToolBatch ->
+                            return! ports.attachTools adapters current.id turn assistant cancellation
+                        | TurnCompletion.Natural ->
+                            ports.config.publish (Event.MessageAppended assistant)
+                            return! finishTurn ports current turn cancellation
+                        | TurnCompletion.Incomplete reason ->
+                            ports.config.publish (Event.MessageAppended assistant)
 
-                        match Loop.callFreeCompletion turn.stop with
-                        | Ok() -> return! finishTurn ports current turn cancellation
-                        | Error reason ->
-                            ports.append current.id (MessageBody.Notice reason) |> ignore
+                            ports.append current.id (MessageBody.Notice(AssistantTurn.incompleteNotice reason))
+                            |> ignore
+
                             return false
-                    | Some assistant -> return! ports.attachTools adapters current.id turn assistant cancellation
         }

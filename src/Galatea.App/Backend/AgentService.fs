@@ -474,7 +474,7 @@ type internal AgentService
             | ProfileRequest.Save profile -> Profiles.save directory profile |> Result.map ProfileReply.Saved
             | ProfileRequest.Delete name -> Profiles.delete directory name |> Result.map ProfileReply.Deleted)
 
-    member _.CancelSession id = agent.Interrupt id
+    member _.CancelSession(id, input) = agent.Interrupt(id, ?input = input)
 
     member _.Answer(task, approval) =
         match approval with

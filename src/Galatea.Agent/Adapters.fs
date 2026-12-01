@@ -120,6 +120,7 @@ type Event =
     | PermissionRequested of TaskRecord
     | Retry of SessionId * attempt: int * delay: TimeSpan * reason: string
     | SessionChanged of SessionId
+    | TurnFinished of SessionId * input: MessageId
 
 type ToolSnapshot =
     { tools: ToolAdapter list

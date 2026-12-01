@@ -97,7 +97,8 @@ let private requests: (string * Request) list =
                                   reasoning_effort = Some(Some "low") }
                         max_budget = Some 70L } })
       "context-only message", message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
-      "control cancel", Request.Control("c", ControlRequest.Cancel "s")
+      "control cancel", Request.Control("c", ControlRequest.Cancel("s", None))
+      "control cancel receipt", Request.Control("c", ControlRequest.Cancel("s", Some "receipt"))
       "btw", Request.Btw("b", "s", "why this path?")
       "focused compact", Request.Control("c", ControlRequest.Compact("s", Some "file names"))
       "control close", Request.Control("c", ControlRequest.Close "s")
@@ -235,6 +236,24 @@ let tests =
                   (Some "s")
                   "$.expected_version is required"
                   """{"kind":"settings","id":"s","operation":"update","values":{"model":"m"}}"""
+
+          testCase "cancel omits the optional receipt or validates its identity"
+          <| fun () ->
+              let encoded =
+                  ClientProtocol.encode (Request.Control("c", ControlRequest.Cancel("s", None)))
+
+              use packet = JsonDocument.Parse encoded
+              Expect.isFalse (packet.RootElement.TryGetProperty("input") |> fst) "session cancel omits input"
+
+              refuses
+                  (Some "c")
+                  "$.input must be nonempty and at most 256 UTF-8 bytes."
+                  """{"kind":"control","id":"c","control":"cancel","session":"s","input":" "}"""
+
+              refuses
+                  (Some "c")
+                  "$.input cannot be null"
+                  """{"kind":"control","id":"c","control":"cancel","session":"s","input":null}"""
 
           testCase "rewind refuses the retired file controls"
           <| fun () ->

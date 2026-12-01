@@ -3185,12 +3185,30 @@ let private boundaryRegressionTests =
 
               Expect.stringContains turn.native.Value "anonymous" "single candidate receives the signature"
 
-          testCase "Messages retains only proven calls and signed thinking at the output limit"
+          testCase "Messages drops every tool use at either limit and keeps validated content for replay"
           <| fun () ->
               let model = resolved ProviderKind.Anthropic "claude-opus-5"
 
               let content =
-                  """[{"type":"thinking","thinking":"","signature":"signed"},{"type":"thinking","thinking":"bad","signature":""},{"type":"redacted_thinking","data":""},{"type":"text","text":"visible"},{"type":"tool_use","id":"ok","name":"sum","input":{}},{"type":"tool_use","id":"partial","name":"sum","input":{}}]"""
+                  """[{"type":"thinking","thinking":"","signature":"signed"},{"type":"thinking","thinking":"bad","signature":""},{"type":"redacted_thinking","data":""},{"type":"redacted_thinking","data":"redacted-payload"},{"type":"text","text":"visible"},{"type":"tool_use","id":"ok","name":"sum","input":{}},{"type":"tool_use","id":"partial","name":"sum","input":{}}]"""
+
+              let checkReplay expected (turn: AssistantTurn) =
+                  Expect.equal turn.stop expected "correct limit"
+                  Expect.isEmpty turn.calls "no tool calls survive"
+                  Expect.isNone turn.reasoning "unsigned thinking hidden"
+                  Expect.stringContains turn.native.Value "signed" "signed empty thinking survives"
+                  Expect.stringContains turn.native.Value "redacted-payload" "validated redacted thinking survives"
+
+                  Expect.isFalse
+                      (turn.native.Value.Contains("tool_use", StringComparison.Ordinal))
+                      "no native tool block"
+
+                  let history = [ user "start"; MessageBody.Assistant turn; user "continue" ]
+                  let replay = renderMessages model noImages (request model.model history)
+                  let assistant = (nonNull (at "messages.1.content" replay)).ToJsonString()
+                  Expect.stringContains assistant "visible" "validated text is replayed"
+                  Expect.stringContains assistant "signed" "validated thinking is replayed"
+                  Expect.isFalse (assistant.Contains("tool_use", StringComparison.Ordinal)) "no orphan in next request"
 
               for reason, expected in
                   [ "max_tokens", StopReason.OutputLimit
@@ -3201,18 +3219,13 @@ let private boundaryRegressionTests =
                       |> MessagesDialect.decode model
                       |> decoded
 
-                  Expect.equal turn.stop expected "correct limit"
-                  Expect.equal (turn.calls |> List.map _.id) [ "ok" ] "previous complete call"
                   Expect.equal turn.usage.output 7L "usage"
-                  Expect.isNone turn.reasoning "unsigned thinking hidden"
-                  Expect.stringContains turn.native.Value "signed" "signed empty thinking survives"
+                  checkReplay expected turn
 
                   let start = """{"type":"message_start","message":{"type":"message"}}"""
 
                   let head =
-                      """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"last","name":"sum","input":{}}}"""
-
-                  let close = """{"type":"content_block_stop","index":0}"""
+                      """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"complete","name":"sum","input":{}}}"""
 
                   let stop =
                       sprintf """{"type":"message_delta","delta":{"stop_reason":"%s"}}""" reason
@@ -3222,9 +3235,21 @@ let private boundaryRegressionTests =
                           (MessagesDialect.step model)
                           MessagesDialect.initial
                           (MessagesDialect.finish model)
-                          [ start; head; close; stop; """{"type":"message_stop"}""" ]
+                          [ start
+                            head
+                            """{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"""
+                            """{"type":"content_block_stop","index":0}"""
+                            """{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":"signed"}}"""
+                            """{"type":"content_block_stop","index":1}"""
+                            """{"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"redacted-payload"}}"""
+                            """{"type":"content_block_stop","index":2}"""
+                            """{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"visible"}}"""
+                            """{"type":"content_block_stop","index":3}"""
+                            """{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"partial","name":"sum","input":{}}}"""
+                            stop
+                            """{"type":"message_stop"}""" ]
 
-                  Expect.isEmpty turn.calls "SSE block stop does not prove placeholder was complete"
+                  checkReplay expected turn
 
                   let state, _ =
                       MessagesDialect.step model MessagesDialect.initial (element start) |> decoded

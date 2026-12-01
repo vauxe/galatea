@@ -54,7 +54,7 @@ module internal SummaryRetention =
                     if not foundExchange then
                         if hasUser then
                             foundExchange <- true
-                        elif finalTurn || (turn.calls.IsEmpty && turn.stop = StopReason.Natural) then
+                        elif finalTurn || AssistantTurn.completion turn = TurnCompletion.Natural then
                             finalTurn <- true
                             let text = retainedParts turn.parts
 

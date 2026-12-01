@@ -325,7 +325,7 @@ type IdleOverrides =
 
 [<RequireQualifiedAccess; WireContract("control", "kind", "id")>]
 type ControlRequest =
-    | Cancel of session: string
+    | Cancel of session: string * input: string option
     | Close of session: string
     | Compact of session: string * focus: string option
     | [<WireCase("rewind", "session", "before_input")>] Rewind of session: string * beforeInput: string
@@ -340,6 +340,9 @@ module ControlRequest =
     let validate request =
         result {
             match request with
+            | ControlRequest.Cancel(_, input) ->
+                let! _ = traverseOption (RequestChecks.identity "$.input") input
+                ()
             | ControlRequest.Compact(_, focus) ->
                 let! _ = traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
                 ()

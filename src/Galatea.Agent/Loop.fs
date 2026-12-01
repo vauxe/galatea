@@ -204,25 +204,18 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | Outcome.Cancelled -> [ header; Part.Text "Cancelled before it started." ]
         | Outcome.Unknown text -> [ header; Part.Text("Result unknown: " + text) ]
 
-    let callFreeCompletion stop =
-        match stop with
-        | StopReason.Natural -> Ok()
-        | StopReason.ToolUse -> Error "The model turn stopped incomplete with tool use but no calls."
-        | StopReason.OutputLimit -> Error "The model turn stopped incomplete because it reached the output limit."
-        | StopReason.ContextLimit -> Error "The model turn stopped incomplete because it reached the context limit."
-        | StopReason.Other reason -> Error("The model turn stopped incomplete: " + reason + ".")
-
     /// A finished child Session's answer, from the last message of its path.
     let childOutcome (last: MessageBody option) =
         match last with
         | Some(MessageBody.Assistant turn) ->
-            match callFreeCompletion turn.stop with
-            | Ok() -> Outcome.Returned [ Part.Text(textOf turn.parts) ]
-            | Error reason ->
+            match AssistantTurn.completion turn with
+            | TurnCompletion.Natural -> Outcome.Returned [ Part.Text(textOf turn.parts) ]
+            | TurnCompletion.ToolBatch -> Outcome.Failed "The child agent stopped before completing its tool calls."
+            | TurnCompletion.Incomplete reason ->
                 let partial = textOf turn.parts
 
                 Outcome.Failed(
-                    reason
+                    AssistantTurn.incompleteNotice reason
                     + (if String.IsNullOrWhiteSpace partial then
                            ""
                        else

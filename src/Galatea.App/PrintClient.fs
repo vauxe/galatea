@@ -286,6 +286,7 @@ module internal PrintClient =
 
     let private belongs session notification =
         match notification with
+        | Notification.TurnFinished(target, _)
         | Notification.Delta(target, _, _, _) -> session = target
         | Notification.Session snapshot -> session = snapshot.session
         | Notification.Message message -> session = message.session
@@ -293,22 +294,41 @@ module internal PrintClient =
         | Notification.Problem problem -> problem.session = Some session
         | _ -> false
 
+    let private endsTurn session receipt notification =
+        match notification with
+        | Notification.TurnFinished(target, input) -> target = session && input = receipt
+        | Notification.Session snapshot -> snapshot.session = session && snapshot.state = SessionRunState.Closed
+        | _ -> false
+
     type private TurnBuffer(session) =
         let queued = Queue<Notification * int64>()
         let mutable bytes = 0L
         let mutable overflow = false
+        let mutable receipt = None
+        let mutable ended = false
 
         member _.Overflow = overflow
+        member _.Ended = ended
+
+        member _.Follow(input) =
+            receipt <- Some input
+            ended <- queued |> Seq.exists (fst >> endsTurn session input)
+
+            if ended then
+                overflow <- false
 
         member _.Add notification =
-            if not overflow && belongs session notification then
-                let size = int64 (Utf8.byteCount (Protocol.encode notification))
+            if not ended && belongs session notification then
+                ended <- receipt |> Option.exists (fun input -> endsTurn session input notification)
 
-                if bytes + size <= 8L * int64 ClientLimits.maxObjectUtf8Bytes then
-                    queued.Enqueue(notification, size)
-                    bytes <- bytes + size
-                else
-                    overflow <- true
+                if not overflow then
+                    let size = int64 (Utf8.byteCount (Protocol.encode notification))
+
+                    if bytes + size <= 8L * int64 ClientLimits.maxObjectUtf8Bytes then
+                        queued.Enqueue(notification, size)
+                        bytes <- bytes + size
+                    else
+                        overflow <- true
 
         member _.Read(connection, cancellation) =
             match queued.TryDequeue() with
@@ -367,7 +387,7 @@ module internal PrintClient =
         session
         receipt
         (buffer: TurnBuffer)
-        setCancel
+        disarm
         =
         task {
             let mutable attached = false
@@ -385,15 +405,10 @@ module internal PrintClient =
                     settled <- true
 
             let recordPending notification =
-                match notification with
-                | Notification.Session snapshot when
-                    snapshot.session = session
-                    && (snapshot.state = SessionRunState.Idle || snapshot.state = SessionRunState.Closed)
-                    ->
-                    setCancel false
-                | _ -> ()
-
                 buffer.Add notification
+
+                if buffer.Ended then
+                    disarm ()
 
             while not settled do
                 cancellation.ThrowIfCancellationRequested()
@@ -402,7 +417,7 @@ module internal PrintClient =
                 | Error reason ->
                     failure <- Some reason
                     settled <- true
-                    setCancel false
+                    disarm ()
                 | Ok notification when belongs session notification ->
                     match notification with
                     | Notification.Session snapshot ->
@@ -425,23 +440,25 @@ module internal PrintClient =
                                 )
 
                             settled <- true
-                        | SessionRunState.Idle when attached ->
-                            if stepDelta && output.ReadsText then
-                                failure <- Some "The Session settled after streaming without a committed reply."
-
-                            settled <- true
-                            setCancel false
                         | SessionRunState.Closed ->
                             failure <- Some "The Session closed during the headless turn."
                             settled <- true
-                            setCancel false
+                            disarm ()
                         | _ -> ()
+                    | Notification.TurnFinished(_, input) when input = receipt ->
+                        disarm ()
+                        output.Notification notification
+
+                        if stepDelta && output.ReadsText then
+                            failure <- Some "The Session settled after streaming without a committed reply."
+
+                        settled <- true
+                    | Notification.TurnFinished _ -> ()
                     | Notification.Message { id = id
                                              body = MessageContent.Input(_, _, false) } when
                         id = receipt && not attached
                         ->
                         attached <- true
-                        setCancel true
                         output.Notification notification
                     | _ when attached ->
                         output.Notification notification
@@ -473,7 +490,7 @@ module internal PrintClient =
                                         settled <- true
 
                                         match reason with
-                                        | CliRequest.ExchangeError.Disconnected _ -> setCancel false
+                                        | CliRequest.ExchangeError.Disconnected _ -> disarm ()
                                         | _ -> ()
                         | Notification.Message { body = MessageContent.Notice notice } ->
                             stepDelta <- false
@@ -508,7 +525,8 @@ module internal PrintClient =
                     output.Notification notification
                 | _ -> buffered.Add notification
 
-            let mutable armed = false
+            let mutable armed = None
+            let disarm () = armed <- None
 
             let! outcome =
                 task {
@@ -519,12 +537,17 @@ module internal PrintClient =
                             CancellationTokenSource.CreateLinkedTokenSource(cancellation, admission.Token)
 
                         match! CliRequest.exchangeTracked connection receive.Token admission.Token buffer message with
-                        | Ok(Notification.Accepted(_, _, receipt, _) as reply) when not buffered.Overflow ->
-                            output.Notification reply
+                        | Ok(Notification.Accepted(_, _, receipt, _) as reply) ->
+                            buffered.Follow receipt
 
-                            return!
-                                awaitTurn connection cancellation output session receipt buffered (fun active ->
-                                    armed <- active)
+                            if not buffered.Ended then
+                                armed <- Some receipt
+
+                            if buffered.Overflow then
+                                return Error "The turn produced too much output before the host acknowledged it."
+                            else
+                                output.Notification reply
+                                return! awaitTurn connection cancellation output session receipt buffered disarm
                         | Ok _ -> return Error "The turn produced too much output before the host acknowledged it."
                         | Error CliRequest.ExchangeError.Interrupted ->
                             let reason =
@@ -538,14 +561,16 @@ module internal PrintClient =
                     with
                     | :? OperationCanceledException -> return Error "The headless turn was interrupted."
                     | :? IOException as failure ->
-                        armed <- false
+                        disarm ()
                         return Error failure.Message
                 }
 
             match outcome, armed with
-            | Error reason, true ->
+            | Error reason, Some receipt ->
                 use cleanup = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                let cancel = Request.Control(CliRequest.id (), ControlRequest.Cancel session)
+
+                let cancel =
+                    Request.Control(CliRequest.id (), ControlRequest.Cancel(session, Some receipt))
 
                 let! stopped =
                     task {

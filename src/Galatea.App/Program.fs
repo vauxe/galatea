@@ -102,7 +102,7 @@ let private stop selector =
                     return Ok()
             | Some selector ->
                 let control =
-                    Request.Control(Guid.NewGuid().ToString("N"), ControlRequest.Cancel selector)
+                    Request.Control(Guid.NewGuid().ToString("N"), ControlRequest.Cancel(selector, None))
 
                 match! CliRequest.send connection CancellationToken.None control with
                 | Error detail -> return Error detail

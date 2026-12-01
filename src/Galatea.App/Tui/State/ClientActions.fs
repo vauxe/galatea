@@ -1052,7 +1052,7 @@ module internal ClientActions =
         elif (conversation state).session.IsSome && hasPendingCancel state.selected state then
             state, []
         else
-            actSessionControl ControlRequest.Cancel state
+            actSessionControl (fun session -> ControlRequest.Cancel(session, None)) state
 
     let actInterrupt (state: ClientSnapshot) =
         let view = conversation state

@@ -455,8 +455,8 @@ module internal AgentRequests =
             let acknowledge = acknowledge service id
 
             match action with
-            | ControlAction.Stop ->
-                service.CancelSession session.id
+            | ControlAction.Stop input ->
+                service.CancelSession(session.id, input)
                 return acknowledge session
             | ControlAction.Close ->
                 service.CloseSession session.id

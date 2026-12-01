@@ -488,7 +488,7 @@ let private existingTests =
                 Expect.exists
                     effects
                     (function
-                    | ClientEffect.Send(Request.Control(_, ControlRequest.Cancel "s")) -> true
+                    | ClientEffect.Send(Request.Control(_, ControlRequest.Cancel("s", None))) -> true
                     | _ -> false)
                     "Esc cancels the model step"
 

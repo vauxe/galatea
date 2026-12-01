@@ -17,7 +17,7 @@ The wire protocol carries the agent core's records—Session snapshots, stored m
 
 On connect, the host sends `host` metadata, then a `session` snapshot for each open Session and any `startup_notice` notifications, before registering the connection for live broadcasts. Connection succeeds once the first nonblank line decodes as `host`.
 
-Every connection starts unsubscribed and can subscribe to one Session at a time. Only subscribed connections receive stored `message` records, `task` updates, and provisional `delta` text for that Session. Archived Sessions can be queried via the paged `sessions` request with `include_ended`.
+Every connection starts unsubscribed and can subscribe to one Session at a time. Only subscribed connections receive stored `message` records, `task` updates, provisional `delta` text, and `turn_finished` boundaries for that Session. Archived Sessions can be queried via the paged `sessions` request with `include_ended`.
 
 - **Broadcasts**: `host`, `startup_notice`, `quitting`, and live `session` snapshots go to all connected clients. Receipts and query replies go only to the requester.
 - **Message order and repair**: Messages form a `parent`-linked tree (`sequence` tracks arrival order because queued inputs keep their arrival sequence until attached). When a snapshot's `head` names a message the client has not seen, the client pages `history` forward from its newest held record to fill gaps after reconnect.
@@ -80,7 +80,7 @@ One message accepts up to 32 attachment paths and 64 MiB of attachment data in t
 - A new root message may include `max_budget`, a positive integer token limit applied before the first model step.
 - A new selector accepts optional `profile`, `raw_prompt`, `provider`, `model`, `reasoning_effort`, `permission_mode`, `tools`, and `instructions`. Explicit settings override [profile defaults](configuration.md#profiles). Provider names refer to the host's configured definitions. An empty tool list offers no tools. Instructions must be strict UTF-8 and fit in 64 KiB.
 - The Session stores the selected text for its [system prompt prefix](configuration.md#user-and-workspace-instructions). A true `raw_prompt` uses that text as the complete system prompt. With a profile and a false `raw_prompt`, the selected text replaces the default persona and the host includes its tool and workspace guidance.
-- An existing Session accepts optional `require_idle: true` to atomically refuse admission while the Session is busy, queued, or waiting, plus optional `idle_overrides` (`binding` and/or `max_budget`, valid only with `require_idle: true`) committed in the same transaction as the accepted input and left untouched on refusal. An existing selector also accepts `workdir` for redelivery compatibility; other creation fields require a new selector or exact redelivery.
+- An existing Session accepts optional `require_idle: true` to atomically refuse admission while the Session is busy, queued, or waiting, plus optional `idle_overrides` (`binding` and/or `max_budget`, valid only with `require_idle: true`) committed in the same transaction as the accepted input and left untouched on refusal. Non-`context_only` `require_idle` inputs attach directly and run in an isolated turn until the host publishes a matching `turn_finished` notification, deferring ordinary queued inputs until that turn completes. An existing selector also accepts `workdir` for redelivery compatibility; other creation fields require a new selector or exact redelivery.
 
 The host commits before sending `accepted`. Reusing `id` with the same payload returns the original receipt; reusing `id` with a different payload is refused. Input sent during an active model step queues until the step ends without interrupting it (capped at 64 pending client-submitted queued inputs per Session, checked after idempotency redelivery).
 
@@ -92,7 +92,7 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 
 | `control` | fields | effect |
 |---|---|---|
-| `cancel` | `session` | Interrupt the active model step; background tasks continue. |
+| `cancel` | `session`, optional `input` | Interrupt the active model step; background tasks continue. When `input` names an admitted receipt, the host cancels only that isolated turn (returning idempotent `accepted` without disturbing later turns if it already finished) and lets deferred queued inputs hand off normally. |
 | `close` | `session` | Close the Session and descendants, stop their work, and refuse new input. |
 | `compact` | `session`, optional `focus` (up to 4 KiB UTF-8) | Request a full compaction summary, optionally steered by `focus`. The host refuses it while a step is running or a turn is suspended. |
 | `rewind` | `session`, `before_input` | Move `head` to the parent of the named user input on the active path. |
@@ -195,6 +195,7 @@ Rooms persist in `channels.sqlite` (schema v3; opening a legacy v1 or v2 store r
 | `message` | Stored message record in `message`. |
 | `task` | Task state change in `task`. |
 | `delta` | Provisional `text` for the step following message `after`; `reasoning` flags visible reasoning. |
+| `turn_finished` | Isolated turn completion boundary carrying `session` and the originating `input` receipt (sent to subscribed connections after the turn's final committed records and before any subsequent turn begins). |
 | `accepted` | Committed input, control, or answer: `id` (request ID), `session`, `input` (message ID for `message`, `"control-" + id` for `control`, or `question_id` for `answer`), and `sequence`. |
 | `problem` | Refusal, error, or host diagnostic. The nested `problem` object contains `code`, `text`, and optional `id` (request ID) and `session` fields. |
 | `quitting` | Host shutdown started (carries requester's `id`; cleanup may still be finishing). |

@@ -35,6 +35,21 @@ type IsolatedSendError =
     | OrdinaryQueued
     | Unavailable of string
 
+[<RequireQualifiedAccess>]
+type internal IsolatedTurnOwner =
+    | Room
+    | Client
+
+[<RequireQualifiedAccess>]
+type internal InterruptScope =
+    | Session
+    | Receipt
+
+type internal IsolatedTurn =
+    { owner: IsolatedTurnOwner
+      receipt: MessageId
+      interrupt: InterruptScope option }
+
 /// Lock order is lifecycle, scheduling, task runner, Store. Callbacks publish after scheduling is released.
 type internal HostRuntime() =
     let gate = obj ()
@@ -56,7 +71,7 @@ type internal HostRuntime() =
     let instructionSnapshots = Dictionary<SessionId, string * InstructionSnapshot>()
 
     let stepTokens = Dictionary<SessionId, CancellationTokenSource>()
-    let isolatedInputs = Dictionary<SessionId, MessageId>()
+    let isolatedTurns = Dictionary<SessionId, IsolatedTurn>()
     let stepPublications = Dictionary<SessionId, TaskCompletionSource<unit>>()
     let childWaiters = Dictionary<SessionId, TaskCompletionSource<Outcome>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
@@ -208,7 +223,14 @@ type internal HostRuntime() =
     member _.PromptNotifications = promptNotifications
     member _.InstructionSnapshots = instructionSnapshots
     member _.StepTokens = stepTokens
-    member _.IsolatedInputs = isolatedInputs
+    member _.IsolatedTurns = isolatedTurns
     member _.StepPublications = stepPublications
+
+    member _.RecordInterrupt(id, scope) =
+        match isolatedTurns.TryGetValue id with
+        | true, turn when turn.interrupt <> Some InterruptScope.Session ->
+            isolatedTurns[id] <- { turn with interrupt = Some scope }
+        | _ -> ()
+
     member _.ChildWaiters = childWaiters
     member _.Work = work

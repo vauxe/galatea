@@ -57,7 +57,8 @@ let private generate () =
 
     let constrainedField typeName fieldName : JsonNode option =
         match typeName, fieldName with
-        | "RequestWire.Btw", "session_id" -> Some(identity ())
+        | "RequestWire.Btw", "session_id"
+        | "ControlWire.Session", "input" -> Some(identity ())
         | "RequestWire.Btw", "question"
         | "ControlWire.Compact", "focus" ->
             let limit =
@@ -534,6 +535,42 @@ let tests =
               Expect.equal (identity.GetProperty("pattern").GetString()) @"\S" "nonblank identity"
               Expect.equal (identity.GetProperty("maxLength").GetInt32()) 256 "maximum length"
               Expect.equal (identity.GetProperty("description").GetString()) "At most 256 UTF-8 bytes." "byte limit"
+
+          testCase "cancel input is optional and turn_finished requires the Session and input"
+          <| fun () ->
+              use schema = JsonDocument.Parse(generate ())
+              let definitions = schema.RootElement.GetProperty("$defs")
+
+              let required (definition: JsonElement) =
+                  definition.GetProperty("required").EnumerateArray()
+                  |> Seq.map (fun field -> field.GetString() |> nonNull)
+                  |> Set.ofSeq
+
+              let cancel = definitions.GetProperty("ControlWire.Session")
+              let input = cancel.GetProperty("properties").GetProperty("input")
+              Expect.equal (input.GetProperty("maxLength").GetInt32()) 256 "bounded receipt"
+              Expect.isFalse ((required cancel).Contains "input") "session cancel stays supported"
+
+              let finished =
+                  definitions.GetProperty("Notification").GetProperty("oneOf").EnumerateArray()
+                  |> Seq.find (fun case ->
+                      let kind = case.GetProperty("properties").GetProperty("kind").GetProperty("const")
+                      kind.GetString() = "turn_finished")
+
+              Expect.equal (required finished) (set [ "kind"; "session"; "input" ]) "strict notification fields"
+              let notification = Notification.TurnFinished("session", "receipt")
+
+              Expect.equal
+                  (Protocol.encode notification
+                   |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
+                  (Ok notification)
+                  "completion is decoded as a notification"
+
+              Expect.isError
+                  (ClientProtocol.decode
+                      ClientLimits.maxObjectUtf8Bytes
+                      """{"kind":"turn_finished","session":"s","input":" "}""")
+                  "blank receipt is rejected"
 
           testCase "rewind schema requires the Session and input and the host replies with a receipt"
           <| fun () ->

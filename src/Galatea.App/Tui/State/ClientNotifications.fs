@@ -1525,3 +1525,4 @@ module internal ClientNotifications =
         | Notification.Message message -> receivedMessage message state
         | Notification.Task task -> receivedTask task state
         | Notification.Delta(session, after, reasoning, text) -> receivedStepDelta session after reasoning text state
+        | Notification.TurnFinished _ -> state, []

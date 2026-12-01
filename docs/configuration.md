@@ -115,7 +115,7 @@ In print mode, `--workdir` selects an existing directory, `--max-budget` sets a 
 | `json` | One result built from verified committed assistant messages (including `record_text` reads when chunked) with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, and `error`. |
 | `stream-json` | One compact [protocol notification](client.md#synchronization) per line for the submitted turn. |
 
-Diagnostics write to stderr. A selected Session that is already running a turn, queued, or waiting for input is refused atomically with exit code 2 without modifying settings or cancelling another client's turn, and a print turn that opens a question or approval prompt cancels itself and exits with code 2 once attached. `Ctrl+C` and `SIGTERM` request cancellation only after the submitted receipt has attached. Print mode leaves the shared host running.
+Diagnostics write to stderr. A selected Session that is already running a turn, queued, or waiting for input is refused atomically with exit code 2 without modifying settings or cancelling another client's turn. Once admitted, the print turn runs in isolation until its matching `turn_finished` notification arrives (so later inputs from other clients cannot merge into the print result). A print turn that opens a question or approval prompt cancels its own receipt and exits with code 2 once attached. `Ctrl+C` and `SIGTERM` request receipt-scoped cancellation once the host acknowledges the submitted receipt. Print mode leaves the shared host running.
 
 ### External editor and clipboard helpers
 

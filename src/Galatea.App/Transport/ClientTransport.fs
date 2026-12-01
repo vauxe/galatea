@@ -90,6 +90,7 @@ type internal ClientTransport =
 module internal NotificationRouting =
     let detailSession =
         function
+        | Notification.TurnFinished(session, _)
         | Notification.Delta(session, _, _, _) -> Some session
         | Notification.Message message -> Some message.session
         | Notification.Task task -> Some task.session

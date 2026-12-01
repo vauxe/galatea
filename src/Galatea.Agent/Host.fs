@@ -102,7 +102,7 @@ type Host(store: Store, config: HostConfig) as this =
     let publishTask id =
         store.Task id |> Option.iter (Event.TaskChanged >> publish)
 
-    let scheduleLoop id progressed =
+    let scheduleLoop id progressed input =
         let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
         runtime.StepTokens.Add(id, token)
 
@@ -118,7 +118,7 @@ type Host(store: Store, config: HostConfig) as this =
                 Func<Task>(fun () ->
                     task {
                         do! previousPublication
-                        do! this.RunLoop(id, token, progressed)
+                        do! this.RunLoop(id, token, progressed, input)
                     })
             ))
 
@@ -129,7 +129,12 @@ type Host(store: Store, config: HostConfig) as this =
                 && isOpen id
                 && runtime.Transition(HostState.wake id)
             then
-                scheduleLoop id false)
+                scheduleLoop id false None)
+
+    let startInput (stored: StoredMessage) =
+        let id = stored.message.session
+        runtime.Transition(HostState.wake id) |> ignore
+        scheduleLoop id false (Some stored)
 
     /// Queues input and wakes the Session. Input waits for a boundary, so call pairing stays intact.
     let deliver id body =
@@ -188,6 +193,7 @@ type Host(store: Store, config: HostConfig) as this =
         runtime.Close(fun () ->
             let token, tasks =
                 runtime.Run(fun () ->
+                    runtime.RecordInterrupt(id, InterruptScope.Session)
                     runtime.Update(HostState.interrupt id)
 
                     let token =
@@ -383,24 +389,38 @@ type Host(store: Store, config: HostConfig) as this =
                     deliver parent (MessageBody.Input(Source.Agent id, [ Part.Text text ]))
                 | _ -> ())
 
-    let releaseIsolatedInput id =
-        match runtime.IsolatedInputs.TryGetValue id with
-        | true, receipt ->
-            store.DiscardIsolatedInputs(receipt)
-            runtime.IsolatedInputs.Remove id
-        | _ -> false
+    let releaseIsolatedTurn id =
+        match runtime.IsolatedTurns.TryGetValue id with
+        | true, turn ->
+            let attached =
+                match turn.owner with
+                | IsolatedTurnOwner.Client -> true
+                | IsolatedTurnOwner.Room ->
+                    let attached = store.HasAttachedInput(id, turn.receipt)
+                    store.DiscardIsolatedInputs(turn.receipt)
+                    attached
+
+            runtime.IsolatedTurns.Remove id |> ignore
+            Some(turn, attached)
+        | _ -> None
 
     let publishStepRelease id (token: CancellationTokenSource) settle =
         let published =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
         try
-            runtime.Run(fun () ->
-                runtime.StepTokens.Remove id |> ignore
-                runtime.StepPublications.Add(id, published)
-                settle ())
+            // A concurrent close must publish its recovery records before this turn completes.
+            let receipt =
+                runtime.Close(fun () ->
+                    runtime.Run(fun () ->
+                        runtime.StepTokens.Remove id |> ignore
+                        runtime.StepPublications.Add(id, published)
+                        settle ()))
 
             publish (Event.SessionChanged id)
+
+            receipt
+            |> Option.iter (fun receipt -> publish (Event.TurnFinished(id, receipt)))
         finally
             runtime.Run(fun () ->
                 runtime.StepPublications.Remove id |> ignore
@@ -410,17 +430,25 @@ type Host(store: Store, config: HostConfig) as this =
 
     let finishStep id (token: CancellationTokenSource) progressed =
         publishStepRelease id token (fun () ->
-            let released = not (runtime.Suspended.ContainsKey id) && releaseIsolatedInput id
+            let released =
+                if runtime.Suspended.ContainsKey id then
+                    None
+                else
+                    releaseIsolatedTurn id
+
+            let handoff =
+                match released with
+                | Some({ interrupt = Some InterruptScope.Receipt }, _) -> true
+                | Some({ owner = IsolatedTurnOwner.Client
+                         interrupt = Some InterruptScope.Session },
+                       _) -> false
+                | Some _ -> not token.IsCancellationRequested
+                | None -> false
 
             let again =
                 runtime.Transition(fun current ->
                     let next, again = HostState.loopEnded id current
-
-                    let again =
-                        again
-                        || (released
-                            && not token.IsCancellationRequested
-                            && store.HasQueued(id, requiringStep = true))
+                    let again = again || (handoff && store.HasQueued(id, requiringStep = true))
 
                     if again && not shutdown.IsCancellationRequested && isOpen id then
                         HostState.wake id next
@@ -428,19 +456,23 @@ type Host(store: Store, config: HostConfig) as this =
                         HostState.resetTurnSteps id next, false)
 
             if again then
-                scheduleLoop id progressed
+                scheduleLoop id progressed None
             elif not shutdown.IsCancellationRequested && isOpen id then
                 store.TryMarkClean(id, Recovery.plan)
 
                 if progressed && (session id).parent.IsSome then
-                    childFinished id)
+                    childFinished id
 
-    let runLoop id (token: CancellationTokenSource) previouslyProgressed =
+            released
+            |> Option.bind (fun (turn, attached) -> if attached then Some turn.receipt else None))
+
+    let runLoop id (token: CancellationTokenSource) previouslyProgressed input =
         task {
-            let mutable progressed = previouslyProgressed
+            let mutable progressed = previouslyProgressed || Option.isSome input
 
             try
                 try
+                    input |> Option.iter (Event.MessageAppended >> publish)
                     let mutable continuing = true
                     let mutable firstIteration = true
 
@@ -459,18 +491,20 @@ type Host(store: Store, config: HostConfig) as this =
                                     token.Token.ThrowIfCancellationRequested()
 
                                     if isOpen id then
-                                        let isolated =
-                                            match runtime.IsolatedInputs.TryGetValue id with
-                                            | true, input when
-                                                store.HasQueued(id, requiringStep = true)
-                                                && not (store.HasAttachedInput(id, input))
-                                                ->
-                                                releaseIsolatedInput id |> ignore
-                                                None
-                                            | true, input -> Some input
-                                            | _ -> None
+                                        let attached =
+                                            match runtime.IsolatedTurns.TryGetValue id with
+                                            | true, { owner = IsolatedTurnOwner.Client } -> []
+                                            | true, turn ->
+                                                if
+                                                    store.HasQueued(id, requiringStep = true)
+                                                    && not (store.HasAttachedInput(id, turn.receipt))
+                                                then
+                                                    releaseIsolatedTurn id |> ignore
+                                                    store.AttachQueued id
+                                                else
+                                                    store.AttachQueued(id, isolated = turn.receipt)
+                                            | _ -> store.AttachQueued id
 
-                                        let attached = store.AttachQueued(id, ?isolated = isolated)
                                         runtime.Update(HostState.clearRerun id)
 
                                         if
@@ -532,9 +566,9 @@ type Host(store: Store, config: HostConfig) as this =
         }
 
     let stopClosed id =
-        let token, tasks, changed, messages =
+        let token, tasks, changed, messages, released =
             runtime.Run(fun () ->
-                releaseIsolatedInput id |> ignore
+                let released = if isStepping id then None else releaseIsolatedTurn id
                 runtime.Update(HostState.interrupt id)
 
                 let token =
@@ -557,13 +591,19 @@ type Host(store: Store, config: HostConfig) as this =
                     waiter.TrySetResult(Outcome.Unknown "The child Session was closed.") |> ignore
                 | _ -> ()
 
-                token, tasks, changed, messages)
+                token, tasks, changed, messages, released)
 
-        token |> Option.iter cancel
-        tasks |> List.iter cancel
-        changed |> List.iter publishTask
-        messages |> List.iter (Event.MessageAppended >> publish)
-        publish (Event.SessionChanged id)
+        try
+            changed |> List.iter publishTask
+            messages |> List.iter (Event.MessageAppended >> publish)
+            publish (Event.SessionChanged id)
+        finally
+            token |> Option.iter cancel
+            tasks |> List.iter cancel
+
+        match released with
+        | Some(turn, true) -> publish (Event.TurnFinished(id, turn.receipt))
+        | _ -> ()
 
     let subtree (current: Session) = current :: store.Descendants current.id
 
@@ -588,6 +628,7 @@ type Host(store: Store, config: HostConfig) as this =
               cacheInstructions = cacheInstructions
               requireOpen = requireOpen
               wake = wake
+              startInput = startInput
               syncTools = syncTools
               isStepping = isStepping
               clearClosed = clearClosed
@@ -635,7 +676,8 @@ type Host(store: Store, config: HostConfig) as this =
         else
             [ BuiltInTool.Agent; BuiltInTool.AgentSend ]
 
-    member private _.RunLoop(id, token, progressed) : Task = runLoop id token progressed :> Task
+    member private _.RunLoop(id, token, progressed, input) : Task =
+        runLoop id token progressed input :> Task
 
     member _.RuntimeMetrics() =
         let running, pending = taskRunner.Counts
@@ -719,7 +761,7 @@ type Host(store: Store, config: HostConfig) as this =
     member _.SendContext(id, source, parts, ?client) =
         control.SendContext(id, source, parts, ?client = client)
 
-    member _.Interrupt(id) = control.Interrupt(id)
+    member _.Interrupt(id, ?input: MessageId) = control.Interrupt(id, input)
 
     member _.ReplaceToolSnapshot(retired, replace) =
         control.ReplaceToolSnapshot(retired, replace)

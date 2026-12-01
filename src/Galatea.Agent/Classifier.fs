@@ -98,11 +98,11 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
                         |> String.concat ""
 
                     let verdict =
-                        if turn.stop <> StopReason.Natural || not turn.calls.IsEmpty then
+                        if AssistantTurn.completion turn <> TurnCompletion.Natural then
                             Verdict.Block
                         elif hostCommand then
-                            match turn.stop, turn.calls, turn.parts with
-                            | StopReason.Natural, [], [ Part.Text "ALLOW" ] -> Verdict.Allow
+                            match turn.parts with
+                            | [ Part.Text "ALLOW" ] -> Verdict.Allow
                             | _ -> Verdict.Block
                         else
                             parse text

@@ -2058,13 +2058,17 @@ let private hookTests =
               Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the fourth natural turn ends"
           }
 
-      testCaseTask "incomplete call-free root turns retain partial text without invoking Stop hooks"
+      testCaseTask "incomplete turns store partial output without replaying or executing tool calls"
       <| fun () ->
           task {
-              for stop, reason in
-                  [ StopReason.OutputLimit, "output limit"
-                    StopReason.ContextLimit, "context limit"
-                    StopReason.Other "content_filter", "content_filter" ] do
+              let calls = [ call "discard" "probe" "{}" ]
+
+              for stop, calls, reason in
+                  [ StopReason.OutputLimit, calls, "output limit"
+                    StopReason.ContextLimit, calls, "context limit"
+                    StopReason.Other "content_filter", calls, "content_filter"
+                    StopReason.Natural, calls, "natural stop with tool calls"
+                    StopReason.ToolUse, [], "tool use without calls" ] do
                   let mutable hooks = 0
 
                   use f =
@@ -2077,40 +2081,60 @@ let private hookTests =
 
                   let session = createdIn f (settings PermissionMode.Ask)
 
-                  f.model.Reply(fun _ ->
-                      { turn "partial answer" [] with
-                          stop = stop })
+                  let partial =
+                      { turn "partial answer" calls with
+                          reasoning = Some "partial reasoning"
+                          native = Some """{"replay":"may contain a tool call"}"""
+                          stop = stop }
 
+                  f.model.Reply(fun _ -> partial)
                   send f session.id "work"
                   do! settle f
                   Expect.equal hooks 0 "incomplete turns do not run Stop hooks"
+                  Expect.isEmpty (f.store.Tasks session.id) "no task was admitted"
                   Expect.equal (f.host.State session.id) (Some SessionState.Idle) "the step ends cleanly"
-                  let bodies = f.Bodies session.id
 
-                  Expect.isTrue
-                      (bodies
-                       |> List.exists (function
-                           | MessageBody.Assistant turn -> Loop.textOf turn.parts = "partial answer"
-                           | _ -> false))
-                      "partial assistant turn stays stored"
+                  match f.Bodies session.id with
+                  | [ MessageBody.Input _; MessageBody.Assistant stored; MessageBody.Notice notice ] ->
+                      let expectedStop =
+                          if stop = StopReason.Natural then
+                              StopReason.Other "the model reported a natural stop with tool calls"
+                          else
+                              stop
 
-                  match List.last bodies with
-                  | MessageBody.Notice text -> Expect.stringContains text reason "visible incomplete-stop reason"
-                  | other -> failtestf "Expected incomplete notice, got %A" other
+                      Expect.equal
+                          stored
+                          { partial with
+                              calls = []
+                              native = None
+                              stop = expectedStop }
+                          "only replay data and a contradictory natural stop change"
 
-                  match
-                      Loop.childOutcome (
-                          Some(
-                              MessageBody.Assistant
-                                  { turn "partial answer" [] with
-                                      stop = stop }
-                          )
-                      )
-                  with
-                  | Outcome.Failed text ->
-                      Expect.stringContains text reason "child fails with the stop reason"
-                      Expect.stringContains text "partial answer" "child keeps useful partial text"
-                  | outcome -> failtestf "Expected failed child outcome, got %A" outcome
+                      Expect.stringContains notice reason "visible incomplete-stop reason"
+
+                      match Loop.childOutcome (Some(MessageBody.Assistant stored)) with
+                      | Outcome.Failed text ->
+                          Expect.stringContains text reason "child fails with the stop reason"
+                          Expect.stringContains text "partial answer" "child keeps useful partial text"
+                      | outcome -> failtestf "Expected failed child outcome, got %A" outcome
+                  | bodies -> failtestf "Expected a partial assistant and notice, got %A" bodies
+
+                  Expect.isTrue (Loop.completeToolHistory (f.store.Path session.id)) "the history is replayable"
+
+                  f.model.Reply(fun request ->
+                      Expect.isTrue
+                          (Loop.completeToolHistory request.messages)
+                          "the next model receives paired history"
+
+                      turn "recovered" [])
+
+                  send f session.id "retry"
+                  do! settle f
+
+                  Expect.equal
+                      (List.last (f.Bodies session.id))
+                      (MessageBody.Assistant(turn "recovered" []))
+                      "can continue"
           }
 
       testCaseTask "a user message queued during a Stop hook resets the block count for its turn"
@@ -2242,8 +2266,507 @@ let private inlineDeadlineTest =
 
     testSequenced check
 
+let private sendWhenIdle (f: Fixture) id text =
+    f.host.SendWhenIdle(id, Source.User, [ Part.Text text ], { id = text; digest = "digest:" + text }, None, None)
+    |> Result.defaultWith failtest
+
 let private lifecycleRegressions =
-    [ testCaseTask "an interrupt sees a scheduled step before the worker can enter"
+    [ testCaseTask "idle admission isolates tools, Waiting and a Stop hook until the receipt finishes"
+      <| fun () ->
+          task {
+              let signal () =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let toolEntered, releaseTool, stopEntered, releaseStop =
+                  signal (), signal (), signal (), signal ()
+
+              use f =
+                  fixture (fun config ->
+                      let probe =
+                          tool "probe" ToolKind.Read within (fun _ token ->
+                              task {
+                                  toolEntered.SetResult()
+                                  do! releaseTool.Task.WaitAsync token
+                                  return Outcome.Returned [ Part.Text "tool result" ]
+                              })
+
+                      let snapshot = config.toolSnapshot ()
+
+                      { config with
+                          toolSnapshot =
+                              fun () ->
+                                  { snapshot with
+                                      tools =
+                                          snapshot.tools
+                                          |> List.map (fun item -> if item.spec.name = "probe" then probe else item) }
+                          stop =
+                              fun _ text token ->
+                                  task {
+                                      if text = "revise" then
+                                          stopEntered.SetResult()
+                                          do! releaseStop.Task.WaitAsync token
+                                          return Error "Stop asks for another step"
+                                      else
+                                          return Ok()
+                                  } })
+
+              let session = createdIn f (settings PermissionMode.Ask)
+
+              let later = MessageBody.Input(Source.User, [ Part.Text "queued during tool" ])
+              let duringHook = MessageBody.Input(Source.User, [ Part.Text "queued during hook" ])
+
+              let isolated answer calls (request: ModelRequest) =
+                  let bodies = request.messages |> List.map _.body
+
+                  Expect.contains
+                      bodies
+                      (MessageBody.Input(Source.User, [ Part.Text "isolated prompt" ]))
+                      "initial input"
+
+                  Expect.isFalse (List.contains later bodies) "ordinary work stays queued"
+                  Expect.isFalse (List.contains duringHook bodies) "new work stays queued during Stop"
+                  turn answer calls
+
+              f.model.Reply(isolated "" [ call "probe" "probe" "{}" ])
+              f.model.Reply(isolated "" [ call "ask" "ask_user" """{"question":"Proceed?"}""" ])
+              f.model.Reply(isolated "revise" [])
+              f.model.Reply(isolated "answer" [])
+
+              f.model.Reply(fun request ->
+                  let bodies = request.messages |> List.map _.body
+                  Expect.contains bodies later "ordinary input attaches after release"
+                  Expect.contains bodies duringHook "both queued inputs attach"
+                  turn "next answer" [])
+
+              let admitted = sendWhenIdle f session.id "isolated prompt"
+              let doneEvent = Event.TurnFinished(session.id, admitted.message.id)
+              Expect.isFalse admitted.queued "the receipt starts attached"
+              Expect.isTrue (f.store.HasAttachedInput(session.id, admitted.message.id)) "durable attachment"
+              Expect.isNone (f.host.IsolatedInput session.id) "Room sees no owner"
+
+              do! toolEntered.Task.WaitAsync within
+              let retry = sendWhenIdle f session.id "isolated prompt"
+
+              Expect.equal
+                  (retry.message.id, retry.sequence)
+                  (admitted.message.id, admitted.sequence)
+                  "idempotent during work"
+
+              send f session.id "queued during tool"
+              releaseTool.SetResult()
+
+              do! settle f
+
+              Expect.isTrue
+                  (f.host.State session.id
+                   |> Option.exists (function
+                       | SessionState.WaitingForUser _ -> true
+                       | _ -> false))
+                  "the turn is parked"
+
+              Expect.isFalse (f.events |> Seq.contains doneEvent) "Waiting retains the receipt"
+              Expect.equal (f.host.IsolatedAdmission session.id) (Error IsolatedSendError.Busy) "Room cannot enter"
+
+              let question =
+                  f.store.UnfinishedTasks session.id
+                  |> List.find (fun task -> task.state = TaskState.WaitingForAnswer)
+
+              f.host.Respond(question.id, "yes") |> Result.defaultWith failtest
+              do! stopEntered.Task.WaitAsync within
+              Expect.isFalse (f.events |> Seq.contains doneEvent) "Stop hook retains the receipt"
+              send f session.id "queued during hook"
+              releaseStop.SetResult()
+              do! settle f
+              Expect.hasLength f.model.Requests 5 "the next batch starts once after the isolated turn"
+
+              let events = List.ofSeq f.events
+              let input = List.findIndex ((=) (Event.MessageAppended admitted)) events
+
+              let firstDelta =
+                  events
+                  |> List.findIndex (function
+                      | Event.Delta _ -> true
+                      | _ -> false)
+
+              let doneIndex = List.findIndex ((=) doneEvent) events
+
+              let appendIndex body =
+                  events
+                  |> List.findIndex (function
+                      | Event.MessageAppended stored -> stored.message.body = body
+                      | _ -> false)
+
+              Expect.isLessThan input firstDelta "attachment is published before streaming"
+
+              Expect.isLessThan
+                  (appendIndex (MessageBody.Assistant(turn "answer" [])))
+                  doneIndex
+                  "commit before completion"
+
+              Expect.isLessThan doneIndex (appendIndex later) "completion before the next input"
+              Expect.hasLength (List.filter ((=) doneEvent) events) 1 "the receipt finishes once"
+              let retry = sendWhenIdle f session.id "isolated prompt"
+
+              Expect.equal
+                  (retry.message.id, retry.sequence)
+                  (admitted.message.id, admitted.sequence)
+                  "idempotent after completion"
+
+              do! settle f
+              Expect.hasLength f.model.Requests 5 "redelivery does not run again"
+          }
+
+      testCaseTask "ordinary input queued during an isolated Stop hook leaves both turns their own block limit"
+      <| fun () ->
+          task {
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let resume =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              use f =
+                  fixture (fun config ->
+                      { config with
+                          stop =
+                              fun _ text token ->
+                                  task {
+                                      if text = "2" then
+                                          entered.SetResult()
+                                          do! resume.Task.WaitAsync token
+
+                                      return Error text
+                                  } })
+
+              let session = createdIn f (settings PermissionMode.Ask)
+
+              for n in 1..9 do
+                  f.model.Reply(fun _ -> turn (string n) [])
+
+              sendWhenIdle f session.id "isolated input" |> ignore
+              do! entered.Task.WaitAsync within
+              send f session.id "ordinary input"
+              resume.SetResult()
+              do! settle f
+
+              let reasons =
+                  f.Bodies session.id
+                  |> List.choose (function
+                      | MessageBody.Input(Source.Harness "hook:stop", [ Part.Text text ]) -> Some text
+                      | _ -> None)
+
+              Expect.equal reasons [ "1"; "2"; "3"; "5"; "6"; "7" ] "each turn can block three times"
+              Expect.hasLength f.model.Requests 8 "both turns finish after four steps each"
+
+              Expect.equal
+                  (f.model.Requests[4].messages |> List.last |> _.body)
+                  (MessageBody.Input(Source.User, [ Part.Text "ordinary input" ]))
+                  "ordinary input starts the next turn after the isolated turn reaches its limit"
+          }
+
+      testCaseTask "receipt cancellation interrupts active or Waiting work and hands off ordinary input"
+      <| fun () ->
+          task {
+              for waiting in [ false; true ] do
+                  use f = fixture id
+                  let session = createdIn f (settings PermissionMode.Ask)
+
+                  let holdNext =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let entered =
+                      TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  if waiting then
+                      f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"Proceed?"}""" ])
+                  else
+                      f.model.ReplyAsync(fun _ token ->
+                          task {
+                              entered.SetResult token
+                              do! Task.Delay(Timeout.Infinite, token)
+                              return turn "should be interrupted" []
+                          })
+
+                  f.model.ReplyAsync(fun _ token ->
+                      task {
+                          do! holdNext.Task.WaitAsync token
+                          return turn "ordinary answer" []
+                      })
+
+                  let receipt = (sendWhenIdle f session.id "interrupt this").message.id
+
+                  let unrelated = MessageId "different receipt"
+
+                  if waiting then
+                      do! settle f
+
+                      let question = f.store.UnfinishedTasks session.id |> List.exactlyOne
+                      Expect.equal question.state TaskState.WaitingForAnswer "parked"
+
+                      f.host.Interrupt(session.id, input = unrelated)
+
+                      Expect.equal
+                          (f.store.Task question.id).Value.state
+                          question.state
+                          "wrong receipt leaves the question open"
+                  else
+                      let! token = entered.Task.WaitAsync within
+                      f.host.Interrupt(session.id, input = unrelated)
+                      Expect.isFalse token.IsCancellationRequested "wrong receipt leaves the active token alone"
+
+                  send f session.id "continue"
+                  f.host.Interrupt(session.id, input = receipt)
+                  do! eventually (fun () -> f.model.Requests.Length = 2) "ordinary input wakes after cancellation"
+
+                  f.host.Interrupt(session.id, input = receipt)
+                  holdNext.SetResult()
+                  do! settle f
+
+                  let events = List.ofSeq f.events
+
+                  let doneIndex =
+                      List.findIndex ((=) (Event.TurnFinished(session.id, receipt))) events
+
+                  let interruption =
+                      events
+                      |> List.findIndex (function
+                          | Event.MessageAppended stored -> stored.message.body = MessageBody.Notice "Interrupted."
+                          | _ -> false)
+
+                  Expect.isLessThan interruption doneIndex "the interrupted turn is committed before completion"
+
+                  Expect.equal
+                      (List.last (f.Bodies session.id))
+                      (MessageBody.Assistant(turn "ordinary answer" []))
+                      "late Cancel leaves the next token alive"
+          }
+
+      testCaseTask "receipt cancellation preserves an earlier Session interrupt"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let session = createdIn f (settings PermissionMode.Ask)
+
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let resume =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              f.model.ReplyAsync(fun _ token ->
+                  task {
+                      entered.SetResult()
+                      do! resume.Task.WaitAsync within
+                      token.ThrowIfCancellationRequested()
+                      return turn "isolated reply" []
+                  })
+
+              f.model.Reply(fun _ -> turn "ordinary reply" [])
+              let receipt = (sendWhenIdle f session.id "interrupt this").message.id
+              do! entered.Task.WaitAsync within
+
+              let queued =
+                  f.host.Send(session.id, [ Part.Text "leave queued" ])
+                  |> Result.defaultWith failtest
+
+              f.host.Interrupt session.id
+              f.host.Interrupt(session.id, input = receipt)
+              resume.SetResult()
+              do! settle f
+
+              Expect.contains (f.Bodies session.id) (MessageBody.Notice "Interrupted.") "the isolated step stopped"
+              Expect.contains f.events (Event.TurnFinished(session.id, receipt)) "the isolated receipt finished"
+
+              let stored =
+                  f.store.Log session.id
+                  |> List.find (fun stored -> stored.message.id = queued.message.id)
+
+              Expect.isTrue stored.queued "ordinary input stays queued"
+              Expect.hasLength f.model.Requests 1 "ordinary input does not run"
+          }
+
+      testCaseTask "a background handle finishes its receipt before the task reports back"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let session = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "starting" [ call "background" "slow" "{}" ])
+
+              f.model.Reply(fun request ->
+                  Expect.isTrue
+                      (request.messages
+                       |> List.exists (fun message ->
+                           match message.body with
+                           | MessageBody.Result("background", TaskReply.Started _) -> true
+                           | _ -> false))
+                      "the model receives the handle"
+
+                  turn "collecting later" [])
+
+              f.model.Reply(fun request ->
+                  Expect.isTrue
+                      (request.messages
+                       |> List.exists (fun message ->
+                           match message.body with
+                           | MessageBody.Input(Source.Task _, _) -> true
+                           | _ -> false))
+                      "the late task report starts another turn"
+
+                  turn "collected" [])
+
+              let receipt = (sendWhenIdle f session.id "start background work").message.id
+              let finished = Event.TurnFinished(session.id, receipt)
+
+              try
+                  let! idle = f.host.WhenStepsIdle within
+                  Expect.isTrue idle "the model loop finishes while the task runs"
+                  Expect.contains (List.ofSeq f.events) finished "the receipt already finished"
+                  Expect.hasLength f.model.Requests 2 "no report before task completion"
+              finally
+                  f.release.TrySetResult() |> ignore
+
+              do! settle f
+              Expect.hasLength f.model.Requests 3 "the background report ran next"
+              Expect.hasLength (f.events |> Seq.filter ((=) finished)) 1 "completion is emitted once"
+          }
+
+      testCaseTask "admitted input survives startup recovery even when the worker never enters the model"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let session = createdIn f (settings PermissionMode.Ask)
+
+              let accept (host: Host) =
+                  host.SendWhenIdle(
+                      session.id,
+                      Source.User,
+                      [ Part.Text "persistent prompt" ],
+                      { id = "print"; digest = "digest" },
+                      None,
+                      None
+                  )
+                  |> Result.defaultWith failtest
+
+              f.host.Bind(
+                  session.id,
+                  fun settings ->
+                      let receipt = (accept f.host).message.id
+                      Expect.isTrue (f.store.HasAttachedInput(session.id, receipt)) "already attached before the step"
+                      f.host.Interrupt(session.id, input = receipt)
+                      Ok settings
+              )
+              |> Result.defaultWith failtest
+
+              do! settle f
+              Expect.isEmpty f.model.Requests "the worker was interrupted before the model"
+              let receipt = (accept f.host).message.id
+              use reopened = Store.Open f.directory
+              use restarted = new Host(reopened, f.config)
+              Expect.isTrue (reopened.HasAttachedInput(session.id, receipt)) "startup preserves the receipt"
+              Expect.equal (accept restarted).message.id receipt "redelivery can find the original input"
+          }
+
+      testCaseTask "closing an attached Waiting receipt publishes closure before completion"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let session = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"Proceed?"}""" ])
+              let receipt = (sendWhenIdle f session.id "close this").message.id
+              do! settle f
+
+              Expect.isTrue
+                  (f.host.State session.id
+                   |> Option.exists (function
+                       | SessionState.WaitingForUser _ -> true
+                       | _ -> false))
+                  "parked"
+
+              f.host.Close session.id
+              do! settle f
+              Expect.equal (f.host.State session.id) (Some SessionState.Closed) "closed"
+
+              Expect.equal
+                  (sendWhenIdle f session.id "close this").message.id
+                  receipt
+                  "closed Session keeps its receipt"
+
+              let events = List.ofSeq f.events
+
+              Expect.equal
+                  (events |> List.rev |> List.take 2)
+                  [ Event.TurnFinished(session.id, receipt); Event.SessionChanged session.id ]
+                  "close emits completion after recovery messages and state"
+          }
+
+      testCaseTask "close publishes recovery before an inline model cancellation can finish the receipt"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let session = createdIn f (settings PermissionMode.Ask)
+
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let publishedAtCancellation = TaskCompletionSource<Event list>()
+
+              f.model.ReplyAsync(fun _ token ->
+                  task {
+                      let reply = TaskCompletionSource<AssistantTurn>()
+
+                      use _registration =
+                          token.Register(fun () ->
+                              publishedAtCancellation.SetResult(List.ofSeq f.events)
+                              reply.SetCanceled token)
+
+                      entered.SetResult()
+                      return! reply.Task
+                  })
+
+              let receipt = (sendWhenIdle f session.id "close this").message.id
+              do! entered.Task.WaitAsync within
+
+              // Seed an unpaired call so this close also has task and message recovery events to publish.
+              let pending = call "pending" "probe" "{}"
+
+              let issued =
+                  f.store.Append(session.id, MessageBody.Assistant(turn "" [ pending ]), DateTimeOffset.UtcNow)
+
+              let record =
+                  f.store.CreateTask(session.id, pending, TaskState.Pending, issued.message.id)
+
+              f.events.Clear()
+
+              f.host.Close session.id
+              do! settle f
+
+              let events = List.ofSeq f.events
+              let result = MessageBody.Result(pending.id, TaskReply.Finished Outcome.Cancelled)
+
+              let settled =
+                  events
+                  |> List.find (function
+                      | Event.TaskChanged { id = id
+                                            state = TaskState.Done Outcome.Cancelled } -> id = record.id
+                      | _ -> false)
+
+              let recovered =
+                  events
+                  |> List.find (function
+                      | Event.MessageAppended stored -> stored.message.body = result
+                      | _ -> false)
+
+              let expected = [ settled; recovered; Event.SessionChanged session.id ]
+              let finished = List.findIndex ((=) (Event.TurnFinished(session.id, receipt))) events
+
+              for event in expected do
+                  Expect.isLessThan (List.findIndex ((=) event) events) finished "recovery publishes before completion"
+
+              let! beforeCancellation = publishedAtCancellation.Task.WaitAsync within
+              Expect.equal beforeCancellation expected "the close publishes every recovery event before cancellation"
+          }
+
+      testCaseTask "an interrupt sees a scheduled step before the worker can enter"
       <| fun () ->
           task {
               use f = fixture id
@@ -5268,10 +5791,20 @@ let tests =
 
                         f.model.Reply(fun _ -> turn "the summary" [])
                         f.model.Reply(fun _ -> turn "after summary" [])
-                        send f s.id "next question"
+                        let receipt = (sendWhenIdle f s.id "next question").message.id
                         do! settle f
 
                         let last = f.model.Requests |> List.last
+                        Expect.notEqual (List.last last.messages).id receipt "compaction copies the pending input"
+
+                        let finished =
+                            f.events
+                            |> Seq.choose (function
+                                | Event.TurnFinished(id, input) when id = s.id -> Some input
+                                | _ -> None)
+                            |> Seq.toList
+
+                        Expect.equal finished [ receipt ] "completion keeps the admitted receipt"
 
                         Expect.equal
                             (last.messages |> List.map _.body)

@@ -3613,6 +3613,112 @@ let private e2eTests =
                               acceptedOf rebound |> ignore
                           }))
 
+          testCaseTask "a delayed receipt cancellation is accepted while the next client turn is running"
+          <| fun () ->
+              let model = FakeModel()
+              model.Reply("created", [])
+
+              let paused text =
+                  let entered =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let release =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  model.ReplyAsync(fun _ token ->
+                      task {
+                          entered.SetResult()
+                          do! release.Task.WaitAsync token
+
+                          return
+                              Ok
+                                  { model = "fake"
+                                    parts = [ Part.Text text ]
+                                    calls = []
+                                    reasoning = None
+                                    native = None
+                                    usage = Usage.zero
+                                    stop = StopReason.Natural }
+                      })
+
+                  entered.Task, release
+
+              let firstEntered, firstRelease = paused "print answer"
+              let nextEntered, nextRelease = paused "other answer"
+
+              withBackend model (fun client workdir ->
+                  task {
+                      let! _ = client.Subscribe(Some "main")
+                      let! created = client.Ask(message "create" "main" workdir "start")
+                      let session, _, position = acceptedOf created
+                      let! _ = client.Idle(session, position)
+
+                      let print =
+                          match toSession "print" session "print prompt" with
+                          | Request.Message request ->
+                              Request.Message
+                                  { request with
+                                      require_idle = Some true }
+                          | _ -> failtest "expected a message"
+
+                      let! accepted = client.Ask print
+                      let _, input, _ = acceptedOf accepted
+                      do! firstEntered.WaitAsync within
+
+                      let! queued = client.Ask(toSession "other" session "other prompt")
+                      let _, otherInput, _ = acceptedOf queued
+                      firstRelease.SetResult()
+
+                      let! _ =
+                          client.WaitFor(
+                              (function
+                              | Notification.TurnFinished(target, receipt) when target = session && receipt = input ->
+                                  Some()
+                              | _ -> None),
+                              "print receipt completed"
+                          )
+
+                      do! nextEntered.WaitAsync within
+                      let! stale = client.Ask(Request.Control("stale", ControlRequest.Cancel(session, Some input)))
+                      let target, _, _ = acceptedOf stale
+                      Expect.equal target session "stale cancellation acknowledges the Session"
+                      nextRelease.SetResult()
+
+                      let! _ =
+                          client.WaitFor(
+                              (function
+                              | Notification.Message { session = target
+                                                       parent = Some parent
+                                                       body = MessageContent.Assistant(content, _, _) } when
+                                  target = session
+                                  && parent = otherInput
+                                  && content.parts = [ HistoryPart.Text "other answer" ]
+                                  ->
+                                  Some()
+                              | _ -> None),
+                              "the next client's reply survives"
+                          )
+
+                      let requests = model.Requests
+                      Expect.hasLength requests 3 "no turn is lost or replayed"
+                      let later = MessageBody.Input(Source.User, [ Part.Text "other prompt" ])
+                      Expect.isFalse (requests[1].messages |> List.exists (fun item -> item.body = later)) "isolation"
+                      Expect.contains (requests[2].messages |> List.map _.body) later "ordinary handoff"
+
+                      let received = client.Received
+
+                      let completion =
+                          List.findIndex ((=) (Notification.TurnFinished(session, input))) received
+
+                      let next =
+                          received
+                          |> List.findIndex (function
+                              | Notification.Message record -> record.id = otherInput
+                              | _ -> false)
+
+                      Expect.isLessThan completion next "subscribers see completion before the next input"
+                  })
+
           testCaseTask "stop interrupts the step; rename and close update the snapshot"
           <| fun () ->
               let model = FakeModel()
@@ -3635,7 +3741,7 @@ let private e2eTests =
                               "running"
                           )
 
-                      let! stopped = client.Ask(Request.Control("c1", ControlRequest.Cancel session))
+                      let! stopped = client.Ask(Request.Control("c1", ControlRequest.Cancel(session, None)))
                       acceptedOf stopped |> ignore
 
                       let! _ =
@@ -3789,7 +3895,7 @@ let private e2eTests =
                                           "rewind refuses the model step"
 
                                       let! cancelled =
-                                          client.Ask(Request.Control("cancel", ControlRequest.Cancel session))
+                                          client.Ask(Request.Control("cancel", ControlRequest.Cancel(session, None)))
 
                                       acceptedOf cancelled |> ignore
 
@@ -5788,7 +5894,7 @@ let private sideQuestionTransportTests =
             | Notification.HostStatus _ -> ()
             | other -> failtestf "expected status while the side question is held, got %A" other
 
-            let! stopped = send (Request.Control("stop", ControlRequest.Cancel session))
+            let! stopped = send (Request.Control("stop", ControlRequest.Cancel(session, None)))
 
             acceptedOf stopped |> ignore
             do! wait cancelled "Stop cancels the provider"
@@ -7057,6 +7163,36 @@ let private batchStorageTests =
 
                       Expect.stringContains (problemOf fresh) "existing Session" "new roots use SessionSetup"
                       Expect.isNone (store.Session(Selectors.session "fresh-idle")) "invalid overrides create no root"
+                  })
+
+          testCaseTask "idle context-only admission keeps its receipt queued without a model step"
+          <| fun () ->
+              withService "idle-context" (fun directory store service send ->
+                  task {
+                      let root =
+                          service.Host.CreateSession({ settings with directory = directory })
+                          |> Result.defaultWith failtest
+
+                      let session = BackendProjection.sessionText root.id
+
+                      let request =
+                          match toSession "context" session "shell output" with
+                          | Request.Message request ->
+                              Request.Message
+                                  { request with
+                                      context_only = true
+                                      require_idle = Some true }
+                          | _ -> failtest "expected a message"
+
+                      let! accepted = send request
+                      let _, receipt, _ = acceptedOf accepted
+                      let! idle = service.Host.WhenIdle within
+                      Expect.isTrue idle "no worker scheduled"
+                      Expect.isNone (store.Head root.id) "no attached context"
+                      Expect.isFalse (service.Host.IsStepping root.id) "context alone does not step"
+                      let queued = store.Log root.id |> List.exactlyOne
+                      Expect.equal (BackendProjection.messageText queued.message.id) receipt "stable receipt"
+                      Expect.isTrue queued.queued "context stays queued"
                   })
 
           testCaseTask "explicit require_idle false keeps the legacy request receipt"
