@@ -235,6 +235,21 @@ let private existingTests =
                     (problemOf "h" "$.items.draft.input is repeated")
                     "duplicate members in a nested record"
 
+                Expect.equal
+                    (decode (reply.Replace("\"input\":\"m\"", "\"input\":\"m\",\"\\u0069nput\":\"other\"")))
+                    (problemOf "h" "$.items.draft.input is repeated")
+                    "escaped duplicate keys retain reply correlation"
+
+                Expect.equal
+                    (decode """{"kind":"history","id":"h","\u0069d":"other","items":null}""")
+                    (Error "$.id is repeated")
+                    "an ambiguous reply id cannot correlate"
+
+                Expect.equal
+                    (decode """{"kind":"history","\u006b\uD800":0,"id":"h","items":{}}""")
+                    (problemOf "h" "$ is not valid JSON")
+                    "invalid property text is rejected with the reply id"
+
                 Expect.isError (ClientProtocol.decode 10 (Protocol.encode (Notification.Quitting "q"))) "line limit" ] ]
 
 

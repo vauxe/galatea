@@ -4,15 +4,12 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Security.Cryptography
-open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Data.Sqlite
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
-open Galatea.App.Tools
 open Galatea.Protocol
 
 type internal MemberStatus =
@@ -46,164 +43,60 @@ type internal ChannelMemberEvent =
     | TaskChanged
     | StateChanged
 
-type private RoomTurn =
+type private ActiveRoomDelivery =
     { delivery: RoomDelivery
-      memberInfo: RoomMember
-      mutable attached: bool
-      mutable assistant: string option
-      mutable failed: bool
-      mutable finalText: (string * string) option
-      mutable posted: bool
-      mutable postedInRoom: bool }
+      memberInfo: RoomMember }
 
-module internal ChannelTool =
-    [<Literal>]
-    let name = "room_send"
+type private PendingTurn =
+    | AwaitingInput
+    | FailedBeforeInput
 
-    let private wake (arguments: JsonElement) =
-        match arguments.TryGetProperty "wake" with
-        | false, _ -> Ok []
-        | true, value when
-            value.ValueKind = JsonValueKind.Array
-            && value.GetArrayLength() <= RoomLimits.maximumMembers
-            ->
-            value.EnumerateArray()
-            |> Seq.toList
-            |> traverse (fun item ->
-                StrictJson.decodeElement<string> item
-                |> Result.bind (RequestChecks.identity "$.wake"))
-        | _ -> Error "'wake' must contain up to 16 member IDs or handles."
+type private RoomPosting =
+    | NotPosted
+    | PostedElsewhere
+    | PostedInRoom
 
-    let create
-        (send: SessionId -> MessageId -> string -> string -> string list -> Result<RoomMessage * bool, string>)
-        : ToolAdapter =
-        { spec =
-            { name = name
-              description =
-                "Post to #<room_id>. Specify wake member IDs or handles to request replies. Pass wait: true to yield after at least one wake is accepted."
-              schema =
-                """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},"message":{"type":"string"},"wake":{"type":"array","maxItems":16,"items":{"type":"string"}},"wait":{"type":"boolean"}},"required":["target","message"]}""" }
-          source = ToolSource.Local "Galatea"
-          kind = ToolKind.Harness
-          inlineWait = fun _ -> TimeSpan.FromSeconds 3.
-          target = fun _ _ -> Ok Target.Nothing
-          run =
-            fun context arguments cancellation ->
-                cancellation.ThrowIfCancellationRequested()
+type private TurnAssistant =
+    { message: string
+      posting: RoomPosting }
 
-                result {
-                    let! arguments = ToolJson.parseObject [ "target"; "message"; "wake"; "wait" ] arguments
-                    let! target = ToolJson.requiredString arguments "target"
-                    let! content = ToolJson.requiredString arguments "message"
-                    let! targets = wake arguments
-                    let! wait = ToolJson.optionalBool arguments "wait"
-                    do! RoomLimits.content content
-                    let! message, wakeAccepted = send context.session context.turn target content targets
+type private AttachedTurn =
+    | AwaitingAssistant
+    | AssistantReply of TurnAssistant * finalText: string option
+    | Failed of TurnAssistant option
 
-                    if wait = Some true && wakeAccepted then
-                        context.yieldTurn ()
+    member this.Assistant =
+        match this with
+        | AwaitingAssistant -> None
+        | AssistantReply(assistant, _) -> Some assistant
+        | Failed assistant -> assistant
 
-                    return Outcome.Returned [ Part.Text $"Posted to #%s{message.room_id} (message %s{message.id})." ]
-                }
-                |> Result.defaultWith Outcome.Failed
-                |> Task.FromResult }
+    member this.HasPosted =
+        match this with
+        | AssistantReply({ posting = PostedElsewhere | PostedInRoom }, _)
+        | Failed(Some { posting = PostedElsewhere | PostedInRoom }) -> true
+        | _ -> false
 
-module internal ChannelReadTool =
-    let private maximumMessages = 64
+    member this.MapAssistant(update) =
+        match this with
+        | AwaitingAssistant -> AwaitingAssistant
+        | AssistantReply(assistant, text) -> AssistantReply(update assistant, text)
+        | Failed assistant -> Failed(Option.map update assistant)
 
-    let private nonnegative (value: JsonElement) =
-        match value.ValueKind with
-        | JsonValueKind.Number ->
-            match value.TryGetInt64() with
-            | true, number when number >= 0L -> Some number
-            | _ -> None
-        | _ -> None
+    member this.WithAssistant(assistant, text) =
+        match this with
+        | Failed _ -> Failed(Some assistant)
+        | AwaitingAssistant
+        | AssistantReply _ -> AssistantReply(assistant, text)
 
-    let private optional name parse (arguments: JsonElement) =
-        match arguments.TryGetProperty(name: string) with
-        | true, value when value.ValueKind <> JsonValueKind.Null -> parse value |> Result.map Some
-        | _ -> Ok None
+type private RoomTurn =
+    | PendingAttach of ActiveRoomDelivery * through: int64 * PendingTurn
+    | Attached of ActiveRoomDelivery * AttachedTurn
 
-    let private sequences (value: JsonElement) =
-        if
-            value.ValueKind = JsonValueKind.Array
-            && value.GetArrayLength() <= maximumMessages
-        then
-            value.EnumerateArray()
-            |> Seq.toList
-            |> traverse (fun item ->
-                nonnegative item
-                |> Option.filter (fun seq -> seq > 0L)
-                |> ofOption "'seqs' must contain positive 64-bit integers.")
-        else
-            Error "'seqs' must be an array of up to 64 sequence numbers."
-
-    let private format explicit limit (messages: RoomMessage list) =
-        let mutable remaining = int ChannelRouting.maximumReadBytes - 128
-
-        let included =
-            messages
-            |> Seq.truncate limit
-            |> Seq.map (fun message -> message.seq, ChannelRouting.quote message)
-            |> Seq.takeWhile (fun (_, text) ->
-                remaining <- remaining - Encoding.UTF8.GetByteCount text - 2
-                remaining >= 0)
-            |> Seq.toList
-
-        [ if included.IsEmpty then
-              yield "No room messages found."
-          yield! List.map snd included
-          if included.Length < messages.Length then
-              if explicit then
-                  yield string<int> (messages.Length - included.Length) + " matching messages omitted."
-              else
-                  yield "next_after: " + string<int64> (List.last included |> fst) ]
-        |> String.concat "\n\n"
-
-    let rec private inlineParts text =
-        // The host retains oversized text in a file. Keep the whole page and its cursor visible to the model.
-        let head = UnicodeText.prefixUtf8Bytes RoomLimits.maximumContentBytes text
-
-        [ yield Part.Text head
-          if head.Length < text.Length then
-              yield! inlineParts (text.Substring head.Length) ]
-
-    let create
-        (read: SessionId -> string -> int64 option -> int64 list option -> int -> Result<RoomMessage list, string>)
-        : ToolAdapter =
-        { spec =
-            { name = "room_read"
-              description = "Read room history after a cursor or by specific sequence numbers."
-              schema =
-                """{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string"},"after":{"type":"integer","minimum":0},"seqs":{"type":"array","maxItems":64,"items":{"type":"integer","minimum":1}},"limit":{"type":"integer","minimum":1,"maximum":64}},"required":["target"]}""" }
-          source = ToolSource.Local "Galatea"
-          kind = ToolKind.Harness
-          inlineWait = fun _ -> TimeSpan.FromSeconds 3.
-          target = fun _ _ -> Ok Target.Nothing
-          run =
-            fun context arguments cancellation ->
-                cancellation.ThrowIfCancellationRequested()
-
-                result {
-                    let! arguments = ToolJson.parseObject [ "target"; "after"; "seqs"; "limit" ] arguments
-                    let! target = ToolJson.requiredString arguments "target"
-
-                    let! after =
-                        optional
-                            "after"
-                            (nonnegative >> ofOption "'after' must be a non-negative 64-bit integer.")
-                            arguments
-
-                    let! seqs = optional "seqs" sequences arguments
-                    let! limit = ToolJson.optionalInt arguments "limit" 1 maximumMessages
-                    do! check (after.IsNone || seqs.IsNone) "Provide either 'after' or 'seqs'."
-                    let limit = defaultArg limit 32
-                    let fetch = if seqs.IsSome then maximumMessages else limit + 1
-                    let! messages = read context.session target after seqs fetch
-                    return Outcome.Returned(inlineParts (format seqs.IsSome limit messages))
-                }
-                |> Result.defaultWith Outcome.Failed
-                |> Task.FromResult }
+    member this.Delivery =
+        match this with
+        | PendingAttach(active, _, _)
+        | Attached(active, _) -> active.delivery
 
 module internal RoomCreation =
     let rollback (store: ChannelStore) discard sessions =
@@ -254,13 +147,11 @@ type internal ChannelRouter
 
     let ownedTurn room session =
         match turns.TryGetValue session with
-        | true, turn when
-            turn.delivery.roomId = room
-            && turn.attached
-            && driver.isolatedInput session = Some turn.delivery.inputId
-            && store.HasDelivery turn.delivery.inputId
+        | true, Attached(active, _) when
+            active.delivery.roomId = room
+            && driver.isolatedInput session = Some active.delivery.inputId
             ->
-            Some turn
+            Some active
         | _ -> None
 
     let previewQuestion (question: QuestionSnapshot) =
@@ -321,46 +212,52 @@ type internal ChannelRouter
           serial = serial
           relay = newRelay () }
 
+    let revokeReceipt (session, inputId) =
+        match turns.TryGetValue session with
+        | true, turn when turn.Delivery.inputId = inputId -> turns.Remove session |> ignore
+        | _ -> ()
+
+    let settleStored delivery outcome =
+        let message, revoked = store.Settle(delivery, outcome)
+        List.iter revokeReceipt revoked
+        message
+
     let settleDelivery delivery outcome =
-        store.Settle(delivery, outcome) |> Option.iter emit
+        settleStored delivery outcome |> Option.iter emit
         pulse ()
 
     let exchanging room =
         store.HasActiveDeliveries room
-        || (turns.Values |> Seq.exists (fun turn -> turn.delivery.roomId = room))
+        || (turns.Values |> Seq.exists (fun turn -> turn.Delivery.roomId = room))
 
     let finish (turn: RoomTurn) =
-        let delivery = turn.delivery
+        let delivery = turn.Delivery
         turns.Remove delivery.sessionId |> ignore
 
         let outcome =
-            if not turn.attached || turn.failed then
-                RoomTurnOutcome.Cancelled
-            elif turn.postedInRoom then
-                RoomTurnOutcome.Posted
-            elif turn.posted then
-                RoomTurnOutcome.Cancelled
-            else
-                match turn.finalText with
-                | Some(message, text) when not (String.IsNullOrWhiteSpace text) ->
-                    RoomTurnOutcome.Replied(
-                        turn.memberInfo,
-                        ChannelRouting.truncateReply delivery.sessionId message text
-                    )
-                | _ -> RoomTurnOutcome.Cancelled
+            match turn with
+            | PendingAttach _
+            | Attached(_, Failed _) -> RoomTurnOutcome.Cancelled
+            | Attached(_, AssistantReply({ posting = PostedInRoom }, _)) -> RoomTurnOutcome.Posted
+            | Attached(active,
+                       AssistantReply({ posting = NotPosted
+                                        message = message },
+                                      Some text)) when not (String.IsNullOrWhiteSpace text) ->
+                RoomTurnOutcome.Replied(active.memberInfo, ChannelRouting.truncateReply delivery.sessionId message text)
+            | Attached _ -> RoomTurnOutcome.Cancelled
 
         settleDelivery delivery outcome
         publishRoom delivery.roomId
 
     let settle session =
         match turns.TryGetValue session with
-        | true, turn when driver.isolatedInput session <> Some turn.delivery.inputId ->
-            if not turn.attached && not turn.failed && openSession session then
-                store.SetDispatch(turn.delivery.inputId, None)
+        | true, turn when driver.isolatedInput session <> Some turn.Delivery.inputId ->
+            match turn with
+            | PendingAttach(active, _, AwaitingInput) when openSession session ->
+                store.SetDispatch(active.delivery.inputId, None)
                 turns.Remove session |> ignore
-                publishRoom turn.delivery.roomId
-            else
-                finish turn
+                publishRoom active.delivery.roomId
+            | _ -> finish turn
         | _ -> ()
 
     let target (delivery: RoomDelivery) =
@@ -384,20 +281,13 @@ type internal ChannelRouter
 
                 match driver.send delivery.sessionId delivery.inputId input with
                 | Ok() ->
-                    turns.Add(
-                        delivery.sessionId,
+                    let active =
                         { delivery =
                             { delivery with
                                 state = RoomDeliveryState.Dispatched room.latest_seq }
-                          memberInfo = member_
-                          attached = false
-                          assistant = None
-                          failed = false
-                          finalText = None
-                          posted = false
-                          postedInRoom = false }
-                    )
+                          memberInfo = member_ }
 
+                    turns.Add(delivery.sessionId, PendingAttach(active, room.latest_seq, AwaitingInput))
                     publishRoom room.room_id
                 | Error(IsolatedSendError.Busy | IsolatedSendError.OrdinaryQueued) ->
                     store.SetDispatch(delivery.inputId, None)
@@ -437,7 +327,7 @@ type internal ChannelRouter
         let used =
             [ yield! active |> List.map _.relayId
               yield! directRelays.Values |> Seq.map _.id
-              yield! turns.Values |> Seq.map (fun turn -> turn.delivery.relayId) ]
+              yield! turns.Values |> Seq.map (fun turn -> turn.Delivery.relayId) ]
             |> Set.ofList
 
         for id in relayRemaining.Keys |> Seq.toArray do
@@ -462,11 +352,14 @@ type internal ChannelRouter
     let clearSession session deleteBinding =
         match turns.TryGetValue session with
         | true, turn ->
-            turn.failed <- true
-            finish turn
+            turns.Remove session |> ignore
+            settleDelivery turn.Delivery RoomTurnOutcome.Cancelled
+            publishRoom turn.Delivery.roomId
         | _ -> ()
 
-        store.RemoveSession(session, deleteBinding) |> List.iter publishRoom
+        let rooms, revoked = store.RemoveSession(session, deleteBinding)
+        List.iter revokeReceipt revoked
+        List.iter publishRoom rooms
         directRelays.Remove session |> ignore
         pulse ()
 
@@ -533,74 +426,17 @@ type internal ChannelRouter
                         reraise ()
         }
 
-    let serve id command =
-        match command with
-        | RoomRequest.List -> Ok(RoomReply.Listed(store.List()))
-        | RoomRequest.Subscribe room ->
-            traverseOption (get >> Result.map snapshot) room
-            |> Result.map RoomReply.Subscribed
-        | RoomRequest.Delete room ->
-            store.Delete room
-            |> Result.map (fun () ->
-                publish (Notification.RoomDeleted room)
-                pulse ()
-                RoomReply.Deleted room)
-        | RoomRequest.Post(room, content, delivery) ->
-            result {
-                let client = request id command
-                let! previous = store.FindPost client
-
-                match previous with
-                | Some message -> return RoomReply.Posted message
-                | None ->
-                    let! row = get room
-                    do! enabled row
-                    let! message = store.Post(client, room, content, plan row content delivery)
-                    emit message
-                    publishRoom room
-                    pulse ()
-                    return RoomReply.Posted message
-            }
-        | RoomRequest.Continue room ->
-            result {
-                let! row = get room
-                do! enabled row
-                do! check (row.mode = RoomMode.Banter) "Continue requires a Banter room."
-                do! check (not (exchanging room)) "The room is already running or has queued deliveries."
-                let plan = plan row "" DeliveryIntent.Auto
-                do! check (not plan.members.IsEmpty) "There are no open unmuted members."
-                do! store.Continue(room, plan)
-                publishRoom room
-                pulse ()
-                return RoomReply.Continued room
-            }
-        | RoomRequest.History(room, after) ->
-            get room
-            |> Result.map (fun _ ->
-                let limit = RoomLimits.historyPageSize
-                let rows = store.Read(room, after, [], limit + 1)
-                let messages = List.truncate limit rows
-
-                RoomReply.History
-                    { room_id = room
-                      messages = messages
-                      next_after =
-                        if rows.Length > limit then
-                            Some((List.last messages).seq)
-                        else
-                            None })
-        | RoomRequest.Create _
-        | RoomRequest.Edit _ -> invalidOp "Room editing runs under the exclusive service gate."
-
     member _.Reconcile() =
         lock gate (fun () ->
             for delivery in store.ActiveDeliveries() do
                 match delivery.state with
                 | RoomDeliveryState.Dispatched through when driver.attached delivery.sessionId delivery.inputId ->
                     store.MarkAttached(delivery.memberId, through)
-                    store.Settle(delivery, RoomTurnOutcome.Interrupted) |> ignore
-                | _ when (target delivery).IsNone -> store.Settle(delivery, RoomTurnOutcome.Cancelled) |> ignore
-                | RoomDeliveryState.Dispatched _ -> store.SetDispatch(delivery.inputId, None)
+                    settleStored delivery RoomTurnOutcome.Interrupted |> ignore
+                | _ when (target delivery).IsNone -> settleStored delivery RoomTurnOutcome.Cancelled |> ignore
+                | RoomDeliveryState.Dispatched _ ->
+                    store.SetDispatch(delivery.inputId, None)
+                    revokeReceipt (delivery.sessionId, delivery.inputId)
                 | RoomDeliveryState.Pending -> ()
 
             for session in store.MemberSessions() do
@@ -617,33 +453,38 @@ type internal ChannelRouter
     member _.OnEvent(session, event) =
         lock gate (fun () ->
             if not shutdown.IsCancellationRequested then
-                match turns.TryGetValue session with
-                | true, turn ->
-                    match event with
-                    | ChannelMemberEvent.Input receipt when receipt = turn.delivery.inputId ->
-                        turn.attached <- true
+                match turns.TryGetValue session, event with
+                | (true, PendingAttach(active, through, pending)), ChannelMemberEvent.Input receipt when
+                    receipt = active.delivery.inputId
+                    ->
+                    store.MarkAttached(active.delivery.memberId, through)
 
-                        match turn.delivery.state with
-                        | RoomDeliveryState.Dispatched through -> store.MarkAttached(turn.delivery.memberId, through)
-                        | RoomDeliveryState.Pending -> invalidOp "Attached room input was never dispatched."
-                    | ChannelMemberEvent.Assistant(id, text) when turn.attached ->
-                        turn.assistant <- Some id
-                        turn.finalText <- Option.map (fun text -> id, text) text
-                    | ChannelMemberEvent.Notice -> turn.failed <- true
-                    | ChannelMemberEvent.Delta text when
-                        turn.attached && not turn.posted && store.HasDelivery turn.delivery.inputId
-                        ->
-                        let text = UnicodeText.prefixUtf8Bytes RoomLimits.maximumContentBytes text
+                    let attached =
+                        match pending with
+                        | AwaitingInput -> AwaitingAssistant
+                        | FailedBeforeInput -> Failed None
 
-                        publish (
-                            Notification.RoomDelta(
-                                turn.delivery.roomId,
-                                turn.memberInfo.member_id,
-                                turn.memberInfo.handle,
-                                text
-                            )
+                    turns[session] <- Attached(active, attached)
+                | (true, PendingAttach(active, through, _)), ChannelMemberEvent.Notice ->
+                    turns[session] <- PendingAttach(active, through, FailedBeforeInput)
+                | (true, Attached(active, turn)), ChannelMemberEvent.Assistant(id, text) ->
+                    let posting =
+                        turn.Assistant |> Option.map _.posting |> Option.defaultValue NotPosted
+
+                    turns[session] <- Attached(active, turn.WithAssistant({ message = id; posting = posting }, text))
+                | (true, Attached(active, turn)), ChannelMemberEvent.Notice ->
+                    turns[session] <- Attached(active, Failed turn.Assistant)
+                | (true, Attached(active, turn)), ChannelMemberEvent.Delta text when not turn.HasPosted ->
+                    let text = UnicodeText.prefixUtf8Bytes RoomLimits.maximumContentBytes text
+
+                    publish (
+                        Notification.RoomDelta(
+                            active.delivery.roomId,
+                            active.memberInfo.member_id,
+                            active.memberInfo.handle,
+                            text
                         )
-                    | _ -> ()
+                    )
                 | _ -> ()
 
                 match event with
@@ -699,20 +540,18 @@ type internal ChannelRouter
 
                 let turn =
                     match turns.TryGetValue session with
-                    | true, turn when turn.assistant = Some origin && input = Some turn.delivery.inputId -> Some turn
+                    | true, Attached(active, turn) when input = Some active.delivery.inputId ->
+                        turn.Assistant
+                        |> Option.filter (fun assistant -> assistant.message = origin)
+                        |> Option.map (fun _ -> active, turn)
                     | _ -> None
 
                 do! check (input.IsNone || turn.IsSome) "The calling turn does not own this room delivery."
 
-                do!
-                    check
-                        (turn |> Option.forall (fun turn -> store.HasDelivery turn.delivery.inputId))
-                        "The room turn was cancelled."
-
                 let relay =
                     match turn, directRelays.TryGetValue session with
-                    | Some turn, _ ->
-                        let delivery = turn.delivery
+                    | Some(active, _), _ ->
+                        let delivery = active.delivery
 
                         let remaining =
                             match relayRemaining.TryGetValue delivery.relayId with
@@ -743,11 +582,17 @@ type internal ChannelRouter
                 let! message, notice = store.Send(room.room_id, sender, content, plan, exhausted)
 
                 match turn with
-                | Some turn ->
-                    turn.posted <- true
+                | Some(active, turn) ->
+                    let posted assistant =
+                        let posting =
+                            match active.delivery.roomId = room.room_id, assistant.posting with
+                            | true, _
+                            | _, PostedInRoom -> PostedInRoom
+                            | _ -> PostedElsewhere
 
-                    if turn.delivery.roomId = room.room_id then
-                        turn.postedInRoom <- true
+                        { assistant with posting = posting }
+
+                    turns[session] <- Attached(active, turn.MapAssistant posted)
                 | None -> directRelays[session] <- { relay with remaining = remaining }
 
                 relayRemaining[relay.id] <- remaining
@@ -800,6 +645,9 @@ type internal ChannelRouter
                         creating <- None
                         completion.SetResult())
 
+        let respond run =
+            lock gate (fun () -> running () |> Result.bind run)
+
         match command with
         | RoomRequest.Create(title, mode, specs) ->
             create (fun () ->
@@ -826,6 +674,7 @@ type internal ChannelRouter
                         || not changes.additions.IsEmpty
                         || not changes.members.IsEmpty
 
+                    // Removing or muting a member and archiving a room require all deliveries to have settled.
                     let canEdit () =
                         check
                             (not affectsExchange || not (exchanging room))
@@ -852,7 +701,74 @@ type internal ChannelRouter
                                 return! store.Edit(room, changes, members, staged)
                             })
                 })
-        | _ -> lock gate (fun () -> running () |> Result.bind (fun () -> serve id command))
+        | RoomRequest.List -> respond (fun () -> Ok(RoomReply.Listed(store.List())))
+        | RoomRequest.Subscribe room ->
+            respond (fun () ->
+                traverseOption (get >> Result.map snapshot) room
+                |> Result.map RoomReply.Subscribed)
+        | RoomRequest.Delete room ->
+            respond (fun () ->
+                store.Delete room
+                |> Result.map (fun () ->
+                    let revoked =
+                        turns.Values
+                        |> Seq.map _.Delivery
+                        |> Seq.filter (fun delivery -> delivery.roomId = room)
+                        |> Seq.toArray
+
+                    for delivery in revoked do
+                        revokeReceipt (delivery.sessionId, delivery.inputId)
+
+                    publish (Notification.RoomDeleted room)
+                    pulse ()
+                    RoomReply.Deleted room))
+        | RoomRequest.Post(room, content, delivery) ->
+            respond (fun () ->
+                result {
+                    let client = request id command
+                    let! previous = store.FindPost client
+
+                    match previous with
+                    | Some message -> return RoomReply.Posted message
+                    | None ->
+                        let! row = get room
+                        do! enabled row
+                        let! message = store.Post(client, room, content, plan row content delivery)
+                        emit message
+                        publishRoom room
+                        pulse ()
+                        return RoomReply.Posted message
+                })
+        | RoomRequest.Continue room ->
+            respond (fun () ->
+                result {
+                    let! row = get room
+                    do! enabled row
+                    do! check (row.mode = RoomMode.Banter) "Continue requires a Banter room."
+                    do! check (not (exchanging room)) "The room is already running or has queued deliveries."
+                    let plan = plan row "" DeliveryIntent.Auto
+                    do! check (not plan.members.IsEmpty) "There are no open unmuted members."
+                    do! store.Continue(room, plan)
+                    publishRoom room
+                    pulse ()
+                    return RoomReply.Continued room
+                })
+        | RoomRequest.History(room, after) ->
+            respond (fun () ->
+                get room
+                |> Result.map (fun _ ->
+                    let limit = RoomLimits.historyPageSize
+                    let rows = store.Read(room, after, [], limit + 1)
+                    let messages = List.truncate limit rows
+
+                    RoomReply.History
+                        { room_id = room
+                          messages = messages
+                          next_after =
+                            if rows.Length > limit then
+                                Some((List.last messages).seq)
+                            else
+                                None }))
 
     member _.HasReadyWork =
         lock gate (fun () -> creating.IsSome || turns.Count > 0 || not (store.ActiveDeliveries()).IsEmpty)

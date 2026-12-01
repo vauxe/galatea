@@ -261,6 +261,7 @@
     <Compile Include="Backend/RequestInspection.fs" />
     <Compile Include="Backend/BackendPresentation.fs" />
     <Compile Include="Backend/ChannelRoutingLogic.fs" />
+    <Compile Include="Backend/ChannelTools.fs" />
     <Compile Include="Backend/ChannelRouting.fs" />
     <Compile Include="Backend/Composition.fs" />
     <Compile Include="Backend/AgentService.fs" />

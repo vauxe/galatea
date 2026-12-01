@@ -210,7 +210,7 @@ type internal ChannelStore private (connection: SqliteConnection) =
           remaining = reader.GetInt32 7 }
 
     let cancel tx predicate parameters =
-        write
+        query
             tx
             ("WITH affected AS MATERIALIZED (
                  SELECT rowid AS position, batch_id FROM room_deliveries WHERE "
@@ -218,8 +218,10 @@ type internal ChannelStore private (connection: SqliteConnection) =
              + ")
               DELETE FROM room_deliveries WHERE EXISTS (
                  SELECT 1 FROM affected a WHERE a.position = room_deliveries.rowid OR
-                   (a.batch_id = room_deliveries.batch_id AND a.position < room_deliveries.rowid));")
+                   (a.batch_id = room_deliveries.batch_id AND a.position < room_deliveries.rowid))
+              RETURNING session_id, input_id;")
             parameters
+            (fun reader -> reader.GetString 0, reader.GetString 1)
 
     let enqueue tx room (plan: RoomDeliveryPlan) =
         result {
@@ -374,14 +376,14 @@ type internal ChannelStore private (connection: SqliteConnection) =
         transaction true (fun tx ->
             let rooms = affected tx session
             let parameters = [ parameter "@session" session ]
-            cancel tx "session_id = @session" parameters |> ignore
+            let revoked = cancel tx "session_id = @session" parameters
             execute tx "DELETE FROM room_members WHERE session_id = @session;" parameters
 
             if deleteBinding then
                 execute tx "DELETE FROM session_profiles WHERE session_id = @session;" parameters
 
             List.iter (fun room -> touch tx room (now ())) rooms
-            rooms)
+            rooms, revoked)
 
     member _.SessionRooms session =
         transaction false (fun tx -> affected tx session)
@@ -524,46 +526,41 @@ type internal ChannelStore private (connection: SqliteConnection) =
             let parameters = [ parameter "@input" delivery.inputId ]
 
             let remove () =
-                write tx "DELETE FROM room_deliveries WHERE input_id = @input;" parameters
+                if write tx "DELETE FROM room_deliveries WHERE input_id = @input;" parameters > 0 then
+                    [ delivery.sessionId, delivery.inputId ]
+                else
+                    []
 
             match outcome with
             | RoomTurnOutcome.Replied(sender, content) ->
-                if remove () > 0 then
-                    Some(append tx delivery.roomId RoomActorKind.Agent (Some sender) sender.handle content None)
-                else
-                    None
-            | RoomTurnOutcome.Posted ->
-                remove () |> ignore
-                None
+                let revoked = remove ()
+
+                let message =
+                    if revoked.IsEmpty then
+                        None
+                    else
+                        Some(append tx delivery.roomId RoomActorKind.Agent (Some sender) sender.handle content None)
+
+                message, revoked
+            | RoomTurnOutcome.Posted -> None, remove ()
             | RoomTurnOutcome.Cancelled
             | RoomTurnOutcome.Interrupted ->
-                let removed = cancel tx "input_id = @input" parameters
+                let revoked = cancel tx "input_id = @input" parameters
 
-                match removed, delivery.state, outcome with
-                | 0, _, _ -> None
-                | _, _, RoomTurnOutcome.Interrupted ->
-                    Some(
-                        append
-                            tx
-                            delivery.roomId
-                            RoomActorKind.System
-                            None
-                            "System"
-                            "An agent turn may have been interrupted before the host restarted."
-                            None
-                    )
-                | _, RoomDeliveryState.Dispatched _, _ when delivery.batchId.IsSome ->
-                    Some(
-                        append
-                            tx
-                            delivery.roomId
-                            RoomActorKind.System
-                            None
-                            "System"
-                            "The room exchange stopped before the agent finished its turn."
-                            None
-                    )
-                | _ -> None)
+                let notice =
+                    match revoked, delivery.state, outcome with
+                    | [], _, _ -> None
+                    | _, _, RoomTurnOutcome.Interrupted ->
+                        Some "An agent turn may have been interrupted before the host restarted."
+                    | _, RoomDeliveryState.Dispatched _, _ when delivery.batchId.IsSome ->
+                        Some "The room exchange stopped before the agent finished its turn."
+                    | _ -> None
+
+                let message =
+                    notice
+                    |> Option.map (fun text -> append tx delivery.roomId RoomActorKind.System None "System" text None)
+
+                message, revoked)
 
     member _.Profile session =
         transaction false (fun tx ->
@@ -591,6 +588,10 @@ type internal ChannelStore private (connection: SqliteConnection) =
                         { name = if reader.IsDBNull 1 then None else Some(reader.GetString 1)
                           rawPrompt = reader.GetBoolean 2 })
                 |> Map.ofList)
+
+    member _.RemoveProfile session =
+        transaction true (fun tx ->
+            execute tx "DELETE FROM session_profiles WHERE session_id = @session;" [ parameter "@session" session ])
 
     member _.BindProfile(session, binding: SessionProfile) =
         transaction true (fun tx ->

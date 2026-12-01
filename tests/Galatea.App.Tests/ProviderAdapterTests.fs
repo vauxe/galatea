@@ -15,6 +15,7 @@ open Expecto
 open FsCheck
 open FsCheck.FSharp
 open Galatea.App.Providers
+open Galatea.App.HttpBodyTests
 open Galatea.Agent
 
 let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
@@ -2003,38 +2004,6 @@ let private credentialRegressionTests =
                       | Ok _ -> failtest "invalid header was accepted"
               } ]
 
-type private DeadlineClock() =
-    inherit TimeProvider()
-
-    let timers =
-        System.Threading.Channels.Channel.CreateUnbounded<TimeSpan * (unit -> bool)>()
-
-    member _.Next() =
-        timers.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds 5.)
-
-    override _.CreateTimer(callback, state, due, _) =
-        let mutable stopped = 0
-
-        let stop () = Interlocked.Exchange(&stopped, 1) = 0
-
-        let expire () =
-            if stop () then
-                callback.Invoke state
-                true
-            else
-                false
-
-        timers.Writer.TryWrite(due, expire) |> ignore
-
-        { new ITimer with
-            member _.Change(_, _) = false
-          interface IDisposable with
-              member _.Dispose() = stop () |> ignore
-          interface IAsyncDisposable with
-              member _.DisposeAsync() =
-                  stop () |> ignore
-                  ValueTask() }
-
 let private deadlineClient (send: CancellationToken -> Task<HttpResponseMessage>) =
     new HttpClient(
         { new HttpMessageHandler() with
@@ -2153,9 +2122,9 @@ let private deadlineTests =
                               (fun _ _ -> ())
                               CancellationToken.None
 
-                      let! due, expire = clock.Next()
-                      Expect.equal due (TimeSpan.FromSeconds 120.) "headers deadline"
-                      Expect.isTrue (expire ()) "the pending headers deadline expired"
+                      let! deadline = clock.Next()
+                      Expect.equal deadline.due (TimeSpan.FromSeconds 120.) "headers deadline"
+                      Expect.isTrue (deadline.expire ()) "the pending headers deadline expired"
                       let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
                       let error = failed result
                       Expect.equal error.kind ProviderErrorKind.Unavailable "header timeout is unavailable"
@@ -2190,12 +2159,11 @@ let private deadlineTests =
                               host.CreateSession(settings "fixture-model") |> Result.defaultWith failtest
 
                           host.Send(root.id, [ Part.Text "go" ]) |> Result.defaultWith failtest |> ignore
-                          let! _, _ = clock.Next()
-                          let! _, _ = clock.Next()
-                          let! _, _ = clock.Next()
-                          let! due, expire = clock.Next()
-                          Expect.equal due (TimeSpan.FromSeconds 180.) "body inactivity deadline"
-                          Expect.isTrue (expire ()) "the pending SSE read timed out"
+                          let! _ = clock.Next()
+                          let! _ = clock.Next()
+                          let! deadline = clock.Next()
+                          Expect.equal deadline.due (TimeSpan.FromSeconds 180.) "body inactivity deadline"
+                          Expect.isTrue (deadline.expire ()) "the pending SSE read timed out"
 
                           let! idle = host.WhenIdle(TimeSpan.FromSeconds 5.)
                           Expect.isTrue idle "host released the step"
@@ -2230,13 +2198,13 @@ let private deadlineTests =
                               (fun _ _ -> ())
                               CancellationToken.None
 
-                      let! _, _ = clock.Next()
-                      let! _, _ = clock.Next()
-                      let! _, firstRead = clock.Next()
+                      let! _ = clock.Next()
+                      let! _ = clock.Next()
+                      let! firstRead = clock.Next()
                       heartbeat.SetResult ": heartbeat\n\n"
-                      let! due, nextRead = clock.Next()
-                      Expect.equal due (TimeSpan.FromSeconds 180.) "a new timeout for the next read"
-                      Expect.isFalse (firstRead ()) "heartbeat completed and disarmed the previous read"
+                      let! nextRead = clock.Next()
+                      Expect.equal nextRead.due (TimeSpan.FromSeconds 180.) "a new timeout for the next read"
+                      Expect.isFalse (firstRead.expire ()) "heartbeat completed and disarmed the previous read"
 
                       terminal.SetResult(
                           sse [ """{"type":"response.completed","response":{"status":"completed","output":[]}}""" ]
@@ -2244,7 +2212,7 @@ let private deadlineTests =
 
                       let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
                       ok result |> ignore
-                      Expect.isFalse (nextRead ()) "terminal event disarmed the read"
+                      Expect.isFalse (nextRead.expire ()) "terminal event disarmed the read"
                       Expect.isFalse stream.CanRead "terminal SSE disposes immediately"
                   })
 
@@ -2270,10 +2238,10 @@ let private deadlineTests =
                               (fun _ _ -> ())
                               CancellationToken.None
 
-                      let! _, _ = clock.Next()
-                      let! _, _ = clock.Next()
-                      let! _, expire = clock.Next()
-                      Expect.isTrue (expire ()) "diagnostic stalls"
+                      let! _ = clock.Next()
+                      let! _ = clock.Next()
+                      let! deadline = clock.Next()
+                      Expect.isTrue (deadline.expire ()) "diagnostic stalls"
                       let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
                       let error = failed result
                       Expect.equal error.kind ProviderErrorKind.RateLimit "the HTTP status still applies"
@@ -2298,9 +2266,9 @@ let private deadlineTests =
                               (fun _ _ -> ())
                               caller.Token
 
-                      let! _, _ = clock.Next()
-                      let! _, _ = clock.Next()
-                      let! _, _ = clock.Next()
+                      let! _ = clock.Next()
+                      let! _ = clock.Next()
+                      let! _ = clock.Next()
                       caller.Cancel()
 
                       try
@@ -3521,6 +3489,104 @@ let private boundaryRegressionTests =
 
                           Expect.equal loads 2 "success is cached"
                       }))
+
+          testCaseTask "SSE rejects duplicate keys and invalid property names before delivering an event"
+          <| fun () ->
+              task {
+                  let model = resolved ProviderKind.OpenAi "fixture-model"
+
+                  for raw in
+                      [ """{"type":"event","\u0074ype":"other"}"""
+                        """{"nested":[{"kind":1,"\u006bind":2}]}"""
+                        """{"\uD800":1}"""
+                        """{"nested":{"\uDC00":1}}""" ] do
+                      use client =
+                          deadlineClient (fun _ ->
+                              let stream = new MemoryStream(Encoding.UTF8.GetBytes(sse [ raw ]))
+                              Task.FromResult(testResponse HttpStatusCode.OK stream))
+
+                      let! result =
+                          ProviderHttpStream.readWith
+                              client
+                              TimeProvider.System
+                              ProviderHttpStream.responseHeadersTimeout
+                              ProviderHttpStream.bodyInactivityTimeout
+                              model
+                              "http://provider.invalid"
+                              []
+                              (JsonObject())
+                              (fun _ -> failtest "Malformed JSON reached the consumer")
+                              CancellationToken.None
+
+                      match result with
+                      | Error failure ->
+                          Expect.equal failure.message "Invalid provider response: Provider JSON must be valid JSON" raw
+                      | Ok() -> failtestf "Malformed SSE was accepted: %s" raw
+              }
+
+          testCaseTask "all streamed dialects replay native data after event documents are disposed"
+          <| fun () ->
+              withKey (fun key ->
+                  task {
+                      let cases =
+                          [ ProviderKind.OpenAi,
+                            [ """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"responses_cipher"}}"""
+                              """{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Checking"}]}}"""
+                              """{"type":"response.completed","response":{"status":"completed"}}""" ],
+                            [ "responses_cipher" ]
+                            ProviderKind.Anthropic,
+                            [ """{"type":"message_start","message":{"type":"message","usage":{"input_tokens":4}}}"""
+                              """{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"brief","signature":"messages_signed"}}"""
+                              """{"type":"content_block_stop","index":0}"""
+                              """{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Checking"}}"""
+                              """{"type":"content_block_stop","index":1}"""
+                              """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"""
+                              """{"type":"message_stop"}""" ],
+                            [ "messages_signed" ]
+                            ProviderKind.OpenAiCompat,
+                            [ """{"choices":[{"index":0,"delta":{"content":"Checking","reasoning_content":"chat_thought","extra_content":{"google":{"thought_signature":"chat_message"}},"tool_calls":[{"index":0,"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"chat_tool"}},"function":{"name":"sum","arguments":"{\"value\":1}"}}]}}]}"""
+                              """{"choices":[{"index":0,"finish_reason":"tool_calls"}]}"""
+                              "[DONE]" ],
+                            [ "chat_thought"; "chat_message"; "chat_tool" ] ]
+
+                      for kind, events, markers in cases do
+                          let payload = Encoding.UTF8.GetBytes(sse events)
+                          let bodies = ResizeArray<string>()
+
+                          use client =
+                              new HttpClient(
+                                  { new HttpMessageHandler() with
+                                      override _.SendAsync(request, token) =
+                                          task {
+                                              let! body = (nonNull request.Content).ReadAsStringAsync token
+                                              bodies.Add body
+                                              return testResponse HttpStatusCode.OK (new MemoryStream(payload))
+                                          } }
+                              )
+
+                          let config = apiKeyConfiguration kind "http://provider.invalid" key
+                          let adapter = testAdapterFor client TimeProvider.System config
+
+                          let stream input =
+                              adapter.stream input (fun _ _ -> ()) CancellationToken.None
+
+                          let! first = stream (request config.model [ user "calculate" ])
+                          let turn = ok first
+                          Expect.isSome turn.native kind.key
+
+                          let next =
+                              if turn.calls.IsEmpty then
+                                  request config.model [ user "calculate"; MessageBody.Assistant turn; user "explain" ]
+                              else
+                                  continuation config.model turn
+
+                          let! replayed = stream next
+                          ok replayed |> ignore
+
+                          for marker in markers do
+                              Expect.stringContains turn.native.Value marker "retained in native data"
+                              Expect.stringContains bodies[1] marker "replayed in the next HTTP request"
+                  })
 
           testCaseTask "HTTP checks media types and skips blank payloads only for SSE"
           <| fun () ->

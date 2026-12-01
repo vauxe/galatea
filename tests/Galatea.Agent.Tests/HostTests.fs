@@ -204,6 +204,17 @@ let private settle (f: Fixture) =
         Expect.isTrue idle "host became idle"
     }
 
+let private expectObservation (f: Fixture) id stage =
+    let summary, path = (f.store.ObserveActive id).Value
+    let cached = f.host.ObserveSession(id).Value
+    let live = f.host.ObserveSession(id, liveInstructions = true).Value
+
+    Expect.equal cached.summary summary stage
+    Expect.equal cached.stepping (f.host.IsStepping id) stage
+    Expect.equal cached.estimatedTokens (f.host.EstimateCachedContext(summary.session, path)) stage
+    Expect.equal live.estimatedTokens (f.host.EstimateContext(summary.session, path)) stage
+    cached.estimatedTokens
+
 let private eventually (check: unit -> bool) message =
     waitUntil within (fun _ -> Task.FromResult(check ())) message
 
@@ -211,6 +222,23 @@ let private send (f: Fixture) session text =
     match f.host.Send(session, [ Part.Text text ]) with
     | Ok _ -> ()
     | Error message -> failtest message
+
+let private withUnreadableBody (f: Fixture) (message: Message) action =
+    let db = Path.Combine(f.directory, "agent.sqlite")
+    use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+    connection.Open()
+    use command = connection.CreateCommand()
+    let (MessageId id) = message.id
+    command.CommandText <- "UPDATE messages SET body = @body WHERE id = @id;"
+    command.Parameters.AddWithValue("@id", id) |> ignore
+    let body = command.Parameters.AddWithValue("@body", "invalid JSON")
+    Expect.equal (command.ExecuteNonQuery()) 1 "the observation fixture hides one message body"
+
+    try
+        action ()
+    finally
+        body.Value <- Json.write message.body
+        command.ExecuteNonQuery() |> ignore
 
 let private lastText (bodies: MessageBody list) =
     bodies
@@ -750,10 +778,14 @@ let private compactionTests =
                           tools = Set.empty }
 
               let old, recent, head = seedCompaction f s.id 1_200
+              expectObservation f s.id "before the microcompaction view is pinned" |> ignore
 
               f.model.Reply(fun _ -> turn "microscopic" [])
               send f s.id "continue"
               do! settle f
+
+              expectObservation f s.id "the pinned view adjusts costs already in the cache"
+              |> ignore
 
               let first = List.exactlyOne f.model.Requests
               let (MessageId oldId) = old.id
@@ -781,6 +813,7 @@ let private compactionTests =
               f.model.Reply(fun _ -> turn "second answer" [])
               send f s.id "what next?"
               do! settle f
+              expectObservation f s.id "the pinned view persists across an append" |> ignore
 
               let second = List.last f.model.Requests
               Expect.equal f.model.Requests.Length 2 "both turns reach the model without a summary"
@@ -839,6 +872,9 @@ let private compactionTests =
               Expect.isTrue (f.host.SyncTools(s.id, Set.add "probe")) "sync tools"
               Expect.equal (f.host.ContextBreakdown(s.id).Value.microcompactedResults) 1 "the cutoff stays pinned"
 
+              expectObservation f s.id "same-head tool changes retain the pinned view"
+              |> ignore
+
               let reader =
                   createdIn
                       f
@@ -859,6 +895,7 @@ let private compactionTests =
 
               expectNoArchive f s.id
               Expect.equal (f.host.Rewind(s.id, Some head.id)) (Ok()) "rewind keeps the original tool results"
+              expectObservation f s.id "rewind restores full result costs" |> ignore
               f.model.Reply(fun _ -> turn "after rewind" [])
               send f s.id "branch"
               do! settle f
@@ -1111,6 +1148,9 @@ let private compactionTests =
 
               Expect.equal stored[old.id] old "full compaction keeps original tool results in history"
               let current = (f.store.Session s.id).Value
+
+              expectObservation f s.id "persistent compaction and the resumed turn replace cached costs"
+              |> ignore
 
               Expect.isGreaterThan
                   (f.host.EstimateContext(current, f.store.Path s.id))
@@ -4601,6 +4641,398 @@ let private delegationPolicyTests =
                           "the new Session drops delegation tools at the limit"
               } ]
 
+let private observationTests =
+    testList
+        "session observation/unit"
+        [ testCase "oversized first user parts are returned verbatim and read again on demand"
+          <| fun () ->
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let now = DateTimeOffset.UtcNow
+              let parts = [ Part.Text(String('界', 600)); Part.Text(String('a', 600)) ]
+              let input = f.store.Append(s.id, MessageBody.Input(Source.User, parts), now).message
+              let tip = f.store.Append(s.id, MessageBody.Notice "head", now).message
+              let expected = expectObservation f s.id "cold observation retains the exact summary"
+
+              withUnreadableBody f tip (fun () ->
+                  let observed = f.host.ObserveSession(s.id).Value
+                  Expect.equal observed.summary.firstUserParts (Some parts) "the preview is returned verbatim"
+                  Expect.equal observed.estimatedTokens expected "an uncached preview does not reload the path")
+
+              withUnreadableBody f input (fun () ->
+                  Expect.throws
+                      (fun () -> f.host.ObserveSession(s.id) |> ignore)
+                      "the oversized preview must be read from SQLite again")
+
+              Expect.equal f.host.CachedObservationCount 1 "the token costs stay cached"
+
+          testCaseTask "a cold observation cannot repopulate the cache after a rewind or close"
+          <| fun () ->
+              task {
+                  for close in [ false; true ] do
+                      let rendering =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      use resume = new ManualResetEventSlim(false)
+
+                      use f =
+                          fixture (fun config ->
+                              { config with
+                                  instructions =
+                                      fun _ _ ->
+                                          rendering.TrySetResult() |> ignore
+                                          Expect.isTrue (resume.Wait within) "the observation was released"
+                                          "live prefix" })
+
+                      let s = createdIn f (settings PermissionMode.Ask)
+
+                      let head =
+                          f.store.Append(s.id, MessageBody.Notice "committed", DateTimeOffset.UtcNow).message.id
+
+                      let observing =
+                          Task.Run(fun () -> f.host.ObserveSession(s.id, liveInstructions = true))
+
+                      try
+                          do! rendering.Task.WaitAsync within
+
+                          let invalidate =
+                              Task.Run(fun () ->
+                                  Expect.equal f.host.CachedObservationCount 0 "the cold rebuild is still in flight"
+
+                                  if close then
+                                      f.host.Close s.id
+                                  else
+                                      Expect.isOk (f.host.Rewind(s.id, Some head)) "rewind can clear the same head")
+
+                          do! invalidate.WaitAsync within
+                      finally
+                          resume.Set()
+
+                      let! observed = observing.WaitAsync within
+                      Expect.equal observed.Value.summary.session.head (Some head) "the captured snapshot is returned"
+                      Expect.equal f.host.CachedObservationCount 0 "invalidation prevents publishing the capture"
+
+                      Expect.isSome (f.host.ObserveSession s.id) "a fresh observation can still run"
+                      Expect.equal f.host.CachedObservationCount (if close then 0 else 1) "only an open Session caches"
+              }
+
+          testCase "same-head observation uses cached queued input for tokens and the preview"
+          <| fun () ->
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let now = DateTimeOffset.UtcNow
+              let head = f.store.Append(s.id, MessageBody.Notice "committed", now).message
+              let parts = [ Part.Text "queued input" ]
+
+              let queued =
+                  (f.store.Queue(s.id, MessageBody.Input(Source.User, parts), now)
+                   |> Result.defaultWith failtest)
+                      .message
+
+              let expected =
+                  expectObservation f s.id "the estimate matches the legacy active path"
+
+              withUnreadableBody f head (fun () ->
+                  withUnreadableBody f queued (fun () ->
+                      let observed = f.host.ObserveSession(s.id).Value
+                      Expect.equal observed.estimatedTokens expected "warm observation reuses both message costs"
+
+                      Expect.equal
+                          observed.summary.firstUserParts
+                          (Some parts)
+                          "warm observation reuses the queued preview"))
+
+          testCase "same-head task observation and appends only decode new messages"
+          <| fun () ->
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let issued = call "inspect" "probe" "{}"
+              let now = DateTimeOffset.UtcNow
+
+              let input =
+                  f.store.Append(s.id, MessageBody.Input(Source.User, [ Part.Text "preview" ]), now).message
+
+              let prefix =
+                  f.store.Append(s.id, MessageBody.Assistant(turn "working" [ issued ]), now).message
+
+              let queuedBody =
+                  MessageBody.Input(Source.Harness "fixture", [ Part.Text "queued input" ])
+
+              let queued =
+                  (f.store.Queue(s.id, queuedBody, now) |> Result.defaultWith failtest).message
+
+              let before = expectObservation f s.id "initial observation includes queued input"
+
+              withUnreadableBody f input (fun () ->
+                  withUnreadableBody f queued (fun () ->
+                      let pending =
+                          f.store.CreateTask(s.id, issued, TaskState.WaitingForPermission "/work", prefix.id)
+
+                      let sameHead = f.host.ObserveSession(s.id).Value
+                      Expect.equal sameHead.summary.session.head (Some prefix.id) "the committed head stays put"
+
+                      Expect.equal
+                          sameHead.summary.firstUserParts
+                          (Some [ Part.Text "preview" ])
+                          "cached preview metadata is reused"
+
+                      Expect.equal sameHead.summary.unfinishedTasks [ pending ] "unfinished tasks are refreshed"
+                      Expect.equal sameHead.estimatedTokens before "the attached and queued costs are reused"
+
+                      let notice = f.store.Append(s.id, MessageBody.Notice "new suffix", now).message
+                      let advanced = f.host.ObserveSession(s.id).Value
+                      Expect.equal advanced.summary.session.head (Some notice.id) "the new head is visible"
+
+                      Expect.equal
+                          advanced.estimatedTokens
+                          (before + Context.messageTokens notice)
+                          "only the appended suffix contributes a new cost"))
+
+              expectObservation f s.id "the incremental result matches the full path"
+              |> ignore
+
+          testCase "batch attachment, isolated receipts, summaries and disconnected branches match the full path"
+          <| fun () ->
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let now = DateTimeOffset.UtcNow
+
+              let input text =
+                  MessageBody.Input(Source.User, [ Part.Text text ])
+
+              let first = f.store.Append(s.id, input "original", now).message
+
+              let oldTip =
+                  f.store.Append(s.id, MessageBody.Notice "the original branch", now).message
+
+              let baseline = expectObservation f s.id "cold start"
+
+              let isolated = f.store.QueueIsolated(s.id, [ Part.Text "room input" ], now)
+
+              Expect.equal (expectObservation f s.id "queued room input is private") baseline "queued=2 has no cost"
+
+              for text in [ "ordinary 1"; "ordinary 2" ] do
+                  f.store.Queue(s.id, input text, now) |> Result.defaultWith failtest |> ignore
+
+              let withQueue = expectObservation f s.id "two ordinary queued inputs"
+              Expect.isGreaterThan withQueue baseline "queued=1 contributes context"
+              Expect.hasLength (f.store.AttachQueued s.id) 2 "ordinary attachment is a batch"
+              Expect.equal (expectObservation f s.id "ordinary batch attached") withQueue "inputs count once"
+
+              let attached =
+                  f.store.AttachQueued(s.id, isolated = isolated.message.id) |> List.exactlyOne
+
+              let withRoom = expectObservation f s.id "room receipt attached"
+              Expect.equal withRoom (withQueue + Context.messageTokens attached.message) "room input counts once"
+
+              f.store.AppendSummary(s.id, Some attached.message.id, "condensed", [ attached.message ], now)
+              |> ignore
+
+              let compacted =
+                  expectObservation f s.id "summary and trailing copy replace the cached prefix"
+
+              Expect.isLessThan compacted withRoom "Summary stops the token walk even after the cached head"
+
+              Expect.isOk (f.host.Rewind(s.id, Some first.id)) "rewind to the earlier input"
+              expectObservation f s.id "rewind clears the cached prefix" |> ignore
+              f.store.Append(s.id, input "branch input", now) |> ignore
+              expectObservation f s.id "append on the new branch" |> ignore
+              f.store.MoveHead(s.id, Some oldTip.id)
+
+              Expect.equal
+                  (expectObservation f s.id "head changes to a disconnected branch")
+                  baseline
+                  "the abandoned suffix contributes no cost"
+
+          testCase "observations retain a legacy child preview through appends and rewinds"
+          <| fun () ->
+              use f = fixture id
+              let root = createdIn f (settings PermissionMode.Ask)
+              let now = DateTimeOffset.UtcNow
+              let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
+
+              let child =
+                  f.store.CreateAgentSession(root.settings, root.id, origin, "original request", now, false)
+                  |> Result.defaultWith failtest
+
+              let prompt = f.store.AttachQueued child.id |> List.exactlyOne
+              let db = Path.Combine(f.directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+              connection.Open()
+              use command = connection.CreateCommand()
+
+              command.CommandText <-
+                  "UPDATE sessions SET first_user_id = NULL WHERE parent_id IS NOT NULL;
+                   UPDATE messages SET first_user_id = NULL WHERE kind = 'agent';"
+
+              command.ExecuteNonQuery() |> ignore
+              let expected = Some [ Part.Text "original request" ]
+
+              Expect.equal
+                  (f.host.ObserveSession(child.id).Value.summary.firstUserParts)
+                  expected
+                  "a cold observation finds the original delegation"
+
+              f.store.QueueFromAgent(child.id, origin, root.id, "follow-up request", now)
+              |> ignore
+
+              f.store.AttachQueued child.id |> ignore
+              let legacy = (f.store.ObserveActive child.id).Value |> fst
+
+              Expect.equal
+                  (f.host.ObserveSession(child.id).Value.summary)
+                  legacy
+                  "a newer indexed pointer cannot supersede the original delegation"
+
+              Expect.isOk (f.host.Rewind(child.id, Some prompt.message.id)) "rewind the child"
+
+              Expect.equal
+                  (f.host.ObserveSession(child.id).Value.summary.firstUserParts)
+                  expected
+                  "a disconnected observation finds the child preview again"
+
+          testCaseTask "observations preserve prepared, live and frozen instruction lengths and provider anchors"
+          <| fun () ->
+              task {
+                  let mutable prefix = String.replicate 500 "instruction "
+
+                  let mutable tools =
+                      ToolSnapshot.defaults [ tool "probe" ToolKind.Read TimeSpan.Zero (fun _ _ -> returned "") ]
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              instructions = fun _ _ -> prefix
+                              toolSnapshot = fun () -> tools })
+
+                  let s =
+                      f.host.CreateSession(
+                          { settings PermissionMode.Ask with
+                              instructions = Some "session prefix"
+                              tools = Set.singleton "probe" },
+                          preparedInstructionLength = 17
+                      )
+                      |> Result.defaultWith failtest
+
+                  let prepared = expectObservation f s.id "prepared publication length"
+
+                  Expect.isLessThan
+                      prepared
+                      (f.host.ObserveSession(s.id, liveInstructions = true).Value.estimatedTokens)
+                      "live renders the prefix"
+
+                  let replyWith input =
+                      task {
+                          f.model.Reply(fun _ ->
+                              let answer = turn "answer" []
+
+                              { answer with
+                                  usage = { answer.usage with input = input } })
+
+                          send f s.id "question"
+                          do! settle f
+                          let request = (f.host.PreviewRequest s.id).Value
+                          Expect.isTrue request.anchored "the provider count establishes an anchor"
+                          let expected = Context.estimate request.session.head request.request
+
+                          Expect.equal
+                              (expectObservation f s.id "anchored observation")
+                              expected
+                              "reported input and fixed prefix use the maximum"
+                      }
+
+                  do! replyWith 1L
+                  prefix <- "fresh prefix for the next binding"
+                  let beforeReload = expectObservation f s.id "the prefix stays frozen"
+                  let previous = List.exactlyOne tools.tools
+
+                  let replacement =
+                      { previous with
+                          spec =
+                              { previous.spec with
+                                  schema = String.replicate 40 " " } }
+
+                  do!
+                      f.host.ReplaceToolSnapshot(
+                          [ previous.spec ],
+                          fun () -> tools <- ToolSnapshot.defaults [ replacement ]
+                      )
+
+                  Expect.isGreaterThan
+                      (expectObservation f s.id "reloaded tools while the fixed prefix dominates")
+                      beforeReload
+                      "the fixed prefix includes the replacement schema"
+
+                  do! replyWith 10_000L
+                  let anchored = expectObservation f s.id "reported input dominates after reload"
+                  Expect.isTrue (f.host.SyncTools(s.id, id)) "refresh the Session's effective binding"
+                  let afterTools = expectObservation f s.id "tool sync invalidates the anchor"
+                  Expect.isLessThan afterTools anchored "tool sync restores structural estimation"
+                  Expect.isFalse (f.host.PreviewRequest s.id).Value.anchored "tool sync clears the anchor"
+
+                  do! replyWith 10_000L
+
+                  Expect.isOk
+                      (f.host.Bind(s.id, fun current -> Ok { current with directory = "/other" }))
+                      "rebind workdir"
+
+                  expectObservation f s.id "directory rebind invalidates the anchor and frozen prefix"
+                  |> ignore
+
+                  Expect.isFalse (f.host.PreviewRequest s.id).Value.anchored "directory rebind clears the anchor"
+              }
+
+          testCaseTask "the observation cache evicts idle entries and purges closed and deleted sessions"
+          <| fun () ->
+              task {
+                  use f = fixture id
+
+                  let settings =
+                      { settings PermissionMode.Ask with
+                          tools = Set.empty }
+
+                  let create () =
+                      let session = createdIn f settings
+
+                      let head =
+                          f.store.Append(session.id, MessageBody.Notice "stored history", DateTimeOffset.UtcNow).message
+
+                      expectObservation f session.id "warm cache entry" |> ignore
+                      session.id, head
+
+                  let cold, coldHead = create ()
+                  let hot, hotHead = create ()
+
+                  for _ in 1..254 do
+                      create () |> ignore
+
+                  expectObservation f hot "refresh the active entry" |> ignore
+                  create () |> ignore
+                  Expect.equal f.host.CachedObservationCount 256 "the observation cache is bounded"
+
+                  withUnreadableBody f coldHead (fun () ->
+                      Expect.throws
+                          (fun () -> f.host.ObserveSession(cold) |> ignore)
+                          "the evicted Session reads its head")
+
+                  withUnreadableBody f hotHead (fun () ->
+                      Expect.isSome (f.host.ObserveSession hot) "a recently observed Session stays cached")
+
+                  expectObservation f cold "the evicted entry rebuilds from SQLite" |> ignore
+                  f.host.Close hot
+                  Expect.equal f.host.CachedObservationCount 255 "close drops the estimate"
+                  expectObservation f hot "closed Sessions are still observable" |> ignore
+                  Expect.equal f.host.CachedObservationCount 255 "closed observations never repopulate the cache"
+
+                  let! deleted = f.host.Delete(hot, false)
+                  Expect.equal deleted (Ok [ hot ]) "delete closes out the stored Session"
+                  Expect.isNone (f.host.ObserveSession hot) "a deleted Session has no observation"
+
+                  f.host.DiscardNewSession cold
+                  Expect.isNone (f.host.ObserveSession cold) "discard removes the stored Session"
+                  Expect.equal f.host.CachedObservationCount 254 "discard purges its estimate"
+              } ]
+
 let tests =
     testList
         "host"
@@ -4608,6 +5040,7 @@ let tests =
           delegationPolicyTests
           testList "shared root budget/unit" rootBudgetTests
           testList "cache and hooks/unit" (compactionTests @ hookTests)
+          observationTests
           testList "lifecycle/e2e" (inlineDeadlineTest :: lifecycleRegressions)
           testList "tool retirement/integration" [ retirementTests ]
           testList "compaction/e2e" compactionFallbackTests

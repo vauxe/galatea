@@ -16,7 +16,10 @@ type Rgba32 =
 type TextureImage =
     { Width: int
       Height: int
-      Pixels: Rgba32 array }
+      Rgba: byte array }
+
+    member this.Pixels = MemoryMarshal.Cast<byte, Rgba32>(ReadOnlySpan<byte> this.Rgba)
+    member this.PixelCount = this.Rgba.Length / 4
 
     member this.Item
         with get (x, y) = this.Pixels[y * this.Width + x]
@@ -25,33 +28,47 @@ type TextureImage =
 type TextureBudget() =
     let mutable used = 0L
 
-    member _.Reserve(pixels: int64) =
+    member internal _.TryReserve(pixels: int64) =
         if pixels < 0L || pixels > 268435456L - used then
+            false
+        else
+            used <- used + pixels
+            true
+
+    member this.Reserve(pixels: int64) =
+        if not (this.TryReserve pixels) then
             invalidOp "Avatar textures exceed the combined 256 Mi-pixel budget."
 
-        used <- used + pixels
-
 module TextureImage =
-    let private copyPixels (data: byte array) =
-        MemoryMarshal.Cast<byte, Rgba32>(data.AsSpan()).ToArray()
+    let internal validateBuffer (texture: TextureImage) =
+        if
+            texture.Width <= 0
+            || texture.Height <= 0
+            || obj.ReferenceEquals(texture.Rgba, null)
+            || texture.Rgba.Length % 4 <> 0
+            || int64 (texture.Rgba.Length / 4) <> int64 texture.Width * int64 texture.Height
+        then
+            invalidArg
+                "texture"
+                "Texture dimensions must be positive and the RGBA buffer must contain four bytes per pixel."
 
-    let internal inspectAndReserve (budget: TextureBudget) limit path =
+    let internal inspectAndReserve reserve limit path =
         use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
         if input.Length > 128L * 1024L * 1024L then
-            invalidOp "Texture file exceeds 128 MiB."
+            raise (InvalidDataException("PMX textures: Texture file exceeds 128 MiB."))
 
         let info = ImageInfo.FromStream input
 
         if not info.HasValue then
-            invalidOp "Unsupported or invalid texture image."
+            raise (InvalidDataException("PMX textures: Unsupported or invalid texture image."))
 
         let info = info.Value
 
         if info.Width < 1 || info.Height < 1 || info.Width > limit || info.Height > limit then
-            invalidOp (sprintf "Texture dimensions exceed %d by %d." limit limit)
+            raise (InvalidDataException($"PMX textures: Texture dimensions exceed %d{limit} by %d{limit}."))
 
-        budget.Reserve(int64 info.Width * int64 info.Height)
+        reserve (int64 info.Width * int64 info.Height)
         struct (info.Width, info.Height)
 
     let internal decodeUnchecked expectedWidth expectedHeight path =
@@ -59,7 +76,7 @@ module TextureImage =
             use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
             if input.Length > 128L * 1024L * 1024L then
-                invalidOp "Texture file exceeds 128 MiB."
+                raise (InvalidDataException("PMX textures: Texture file exceeds 128 MiB."))
 
             let buf = Array.zeroCreate<byte> (int input.Length)
             input.ReadExactly buf
@@ -72,11 +89,11 @@ module TextureImage =
             || image.Height <> expectedHeight
             || image.Data.Length <> expectedWidth * expectedHeight * 4
         then
-            invalidOp "Texture dimensions changed during decoding."
+            raise (InvalidDataException("PMX textures: Texture dimensions changed during decoding."))
 
         { Width = image.Width
           Height = image.Height
-          Pixels = copyPixels image.Data }
+          Rgba = image.Data }
 
     /// Inspect dimensions before decoding; one read-only stream supplies both operations.
     let load (budget: TextureBudget) limit path =
@@ -108,4 +125,4 @@ module TextureImage =
 
         { Width = image.Width
           Height = image.Height
-          Pixels = copyPixels image.Data }
+          Rgba = image.Data }

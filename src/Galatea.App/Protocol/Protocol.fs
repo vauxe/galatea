@@ -321,15 +321,14 @@ module Protocol =
             | Request.QuitAgent _ -> return request
         }
 
-    let private readId (root: JsonElement) =
-        match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with
-        | [ property ] when property.Value.ValueKind = JsonValueKind.String ->
-            StrictJson.text property.Value
+    let private readId =
+        function
+        | ValueSome(value: JsonElement) when value.ValueKind = JsonValueKind.String ->
+            StrictJson.text value
             |> ofOption "$.id must be valid text."
             |> Result.bind (RequestChecks.identity "$.id")
-        | [ _ ] -> Error "$.id has the wrong value type"
-        | [] -> Error "$.id is required"
-        | _ -> Error "$.id is repeated"
+        | ValueSome _ -> Error "$.id has the wrong value type"
+        | ValueNone -> Error "$.id is required"
 
     let private problem id text =
         Error
@@ -343,12 +342,24 @@ module Protocol =
         if root.ValueKind <> JsonValueKind.Object then
             problem None "$ must be an object"
         else
-            match readId root with
-            | Error text -> problem None text
-            | Ok id ->
-                match HostJson.decode<Request> root |> Result.bind validate with
-                | Ok request -> Ok request
-                | Error text -> problem (Some id) text
+            match WireContract.collect root with
+            | Ok properties ->
+                let id =
+                    match properties.TryGetValue "id" with
+                    | true, value -> ValueSome value
+                    | false, _ -> ValueNone
+
+                match readId id with
+                | Error text -> problem None text
+                | Ok id ->
+                    match HostJson.decodeProperties<Request> properties |> Result.bind validate with
+                    | Ok request -> Ok request
+                    | Error text -> problem (Some id) text
+            | Error text ->
+                // Collection stops at the first malformed member. The id may occur later in the object.
+                match StrictJson.uniqueProperty "id" root |> Result.bind readId with
+                | Error identityError -> problem None identityError
+                | Ok id -> problem (Some id) text
 
     let decode maximumBytes (line: string) : Result<Request, ProtocolProblem> =
         match

@@ -355,6 +355,7 @@ module internal WorkerProcess =
     let private create options =
         let model = Model.load options.Model
         let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
+        let height = model.Height
         let pngScratch = new PngScratch()
         let sixelEncoder = SixelCodec.Encoder()
         let graphics = GraphicsEncoder()
@@ -362,13 +363,15 @@ module internal WorkerProcess =
         let renderer =
             new StageRenderer.Renderer(model, motionProfile = "authored", bounds = bounds)
 
+        let camera =
+            { Description = renderer.Description
+              IsSoftware = renderer.IsSoftware
+              Face = face
+              Height = height
+              Bounds = bounds }
+
         { new IWorkerRenderer with
-            member _.Camera =
-                { Description = renderer.Description
-                  IsSoftware = renderer.IsSoftware
-                  Face = face
-                  Height = model.Height
-                  Bounds = bounds }
+            member _.Camera = camera
 
             member _.Render(state, columns, rows, cellPixelWidth, cellPixelHeight, scrims) =
                 let encode = graphics.Encode columns rows scrims

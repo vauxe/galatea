@@ -250,14 +250,28 @@ module internal StoreMessages =
           "@through_summary", box (if throughSummary then 1L else 0L)
           "@active", box (if active then 1L else 0L) ]
 
-    let pathIn transaction session head throughSummary active =
+    let private readPath transaction chain parameters =
         query
             transaction
-            (branch
+            (chain
              + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
                    FROM branch b CROSS JOIN messages m ON m.id = b.id ORDER BY b.depth DESC;""")
-            (branchParameters session head throughSummary active)
+            parameters
             readMessage
+
+    let pathIn transaction session head throughSummary active =
+        readPath transaction branch (branchParameters session head throughSummary active)
+
+    let private suffix = branchThrough " AND b.parent_id IS NOT @stop"
+
+    let attachedSuffixIn transaction session (head: MessageId option) cachedHead =
+        if head = cachedHead || head.IsNone then
+            []
+        else
+            match cachedHead with
+            | Some(MessageId stop) ->
+                readPath transaction suffix (("@stop", box stop) :: branchParameters session head false false)
+            | None -> pathIn transaction session head false false
 
     let activeBranchIn transaction session =
         pathIn transaction session None true true
@@ -268,6 +282,21 @@ module internal StoreMessages =
             $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1 ORDER BY seq;"
             [ "@session", box id ]
             readMessage
+
+    let queuedIdsIn transaction (SessionId id) =
+        query
+            transaction
+            "SELECT id FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1 ORDER BY seq;"
+            [ "@session", box id ]
+            (fun reader -> MessageId(reader.GetString 0))
+
+    let messageByIdIn transaction (SessionId session) (MessageId id) =
+        query
+            transaction
+            $"SELECT %s{messageColumns} FROM messages WHERE id = @id AND session_id = @session;"
+            [ "@id", box id; "@session", box session ]
+            readMessage
+        |> List.tryHead
 
     let queueFromAgent transaction child origin parent prompt now =
         let body = MessageBody.Input(Source.Agent parent, [ Part.Text prompt ])

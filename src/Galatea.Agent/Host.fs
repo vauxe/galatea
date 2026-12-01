@@ -23,11 +23,6 @@ type Host(store: Store, config: HostConfig) as this =
     let now () = config.clock ()
     let publish event = config.publish event
 
-    let track id running = runtime.Track(id, running)
-
-    let waitForIdle timeout pending =
-        HostRuntime.WaitForIdle(timeout, pending)
-
     let session id =
         store.Session id
         |> Option.defaultWith (fun () -> invalidArg (nameof id) "The Session does not exist.")
@@ -61,31 +56,12 @@ type Host(store: Store, config: HostConfig) as this =
         with :? ObjectDisposedException ->
             ()
 
-    let depth (current: Session) =
-        let rec go (s: Session) count =
-            match s.parent |> Option.bind store.Session with
-            | Some parent -> go parent (count + 1)
-            | None -> count
-
-        go current 0
-
-    let context = HostContext(store, config, runtime, catalog, depth)
-    let renderPrefix = context.RenderPrefix
-    let offeredTools = context.OfferedTools
-    let cachedInstructions = context.CachedInstructions
-    let frozenInstructions = context.FrozenInstructions
-    let captureRequest = context.CaptureRequest
-    let freezeInstructions = context.FreezeInstructions
-    let instructionLength = context.InstructionLength
-    let estimateContext = context.EstimateContext
-    let inspectHead = context.InspectHead
-    let clearContext = context.ClearContext
-    let cacheInstructions = context.CacheInstructions
-    let contextView = context.ContextView
+    let depth = store.SessionDepth
+    let context = HostContext(store, config, runtime, catalog)
 
     let clearClosed ids =
         for id in ids do
-            runtime.InstructionSnapshots.Remove id |> ignore
+            context.ForgetSession id
 
             match runtime.Suspended.TryGetValue id with
             | true, turn ->
@@ -112,15 +88,16 @@ type Host(store: Store, config: HostConfig) as this =
             | true, published -> published.Task :> Task
             | _ -> Task.CompletedTask
 
-        track
-            id
-            (Task.Run(
+        runtime.Track(
+            id,
+            Task.Run(
                 Func<Task>(fun () ->
                     task {
                         do! previousPublication
                         do! this.RunLoop(id, token, progressed, input)
                     })
-            ))
+            )
+        )
 
     let wake id =
         runtime.Run(fun () ->
@@ -276,7 +253,7 @@ type Host(store: Store, config: HostConfig) as this =
             )
             |> ignore)
 
-        track current.id worker
+        runtime.Track(current.id, worker)
         completion
 
     let compact =
@@ -286,9 +263,9 @@ type Host(store: Store, config: HostConfig) as this =
               runtime = runtime
               catalog = catalog
               append = append
-              clearContext = clearContext
-              offeredTools = offeredTools
-              renderPrefix = renderPrefix
+              clearContext = context.ClearContext
+              offeredTools = context.OfferedTools
+              renderPrefix = context.RenderPrefix
               isOpen = isOpen }
 
     let toolturn =
@@ -305,8 +282,6 @@ type Host(store: Store, config: HostConfig) as this =
               taskRunner = taskRunner }
         )
 
-    let attachTools = toolturn.AttachTools
-
     let stepWithTools =
         HostModelTurn.stepWithTools
             { store = store
@@ -314,18 +289,18 @@ type Host(store: Store, config: HostConfig) as this =
               runtime = runtime
               isOpen = isOpen
               append = append
-              captureRequest = captureRequest
-              freezeInstructions = freezeInstructions
-              contextView = contextView
-              frozenInstructions = frozenInstructions
+              captureRequest = context.CaptureRequest
+              freezeInstructions = context.FreezeInstructions
+              contextView = context.ContextView
+              frozenInstructions = context.FrozenInstructions
               compact = compact
-              attachTools = attachTools }
+              attachTools = toolturn.AttachTools }
 
     let syncTools id change =
         match store.Session id with
         | Some current when not current.closed ->
             let tools = change current.settings.tools
-            runtime.InstructionSnapshots.Remove id |> ignore
+            context.ForgetInstructions id
             runtime.Update(HostState.invalidateReportedInput id)
 
             if tools = current.settings.tools then
@@ -366,8 +341,6 @@ type Host(store: Store, config: HostConfig) as this =
                     completion.SetResult()
         }
 
-
-    let resumeTurn = toolturn.ResumeTurn
 
     let childFinished id =
         runtime.Run(fun () ->
@@ -480,7 +453,12 @@ type Host(store: Store, config: HostConfig) as this =
                         token.Token.ThrowIfCancellationRequested()
                         let current = session id
 
-                        let ready, resumed = if current.closed then false, false else resumeTurn current
+                        let ready, resumed =
+                            if current.closed then
+                                false, false
+                            else
+                                toolturn.ResumeTurn current
+
                         progressed <- progressed || resumed
 
                         if not ready then
@@ -625,7 +603,9 @@ type Host(store: Store, config: HostConfig) as this =
               runtime = runtime
               shutdown = shutdown
               publishTask = publishTask
-              cacheInstructions = cacheInstructions
+              cacheInstructions = context.CacheInstructions
+              forgetInstructions = context.ForgetInstructions
+              forgetSession = context.ForgetSession
               requireOpen = requireOpen
               wake = wake
               startInput = startInput
@@ -635,14 +615,14 @@ type Host(store: Store, config: HostConfig) as this =
               subtree = subtree
               openOrActive = openOrActive
               stopClosed = stopClosed
-              waitForIdle = waitForIdle
+              waitForIdle = fun timeout pending -> HostRuntime.WaitForIdle(timeout, pending)
               cancel = cancel
               stopTask = stopTask
               interruptSuspended = interruptSuspended
               isOpen = isOpen
               onBranch = onBranch
               prepareStopTask = prepareStopTask
-              clearContext = clearContext }
+              clearContext = context.ClearContext }
         )
 
     let queries =
@@ -656,12 +636,12 @@ type Host(store: Store, config: HostConfig) as this =
               wake = wake
               isStepping = isStepping
               isOpen = isOpen
-              track = track
+              track = fun id running -> runtime.Track(id, running)
               publishStepRelease = publishStepRelease
               budgetSpent = budgetSpent
-              captureRequest = captureRequest
+              captureRequest = context.CaptureRequest
               finishStep = finishStep
-              freezeInstructions = freezeInstructions
+              freezeInstructions = context.FreezeInstructions
               compact = compact
               append = append }
         )
@@ -688,31 +668,29 @@ type Host(store: Store, config: HostConfig) as this =
             defaultArg (runtime.State.turnSteps.TryFind id) 0,
             defaultArg (runtime.State.consecutiveToolFailures.TryFind id) 0)
 
-    member _.InstructionLength(current: Session) = instructionLength current
+    member _.InstructionLength(current: Session) = context.InstructionLength current
 
     member _.EstimateContext(current: Session, path: Message list, ?preparedInstructionLength: int) =
-        estimateContext preparedInstructionLength current path
+        context.EstimateContext preparedInstructionLength current path
 
     member _.EstimateCachedContext(current: Session, path: Message list) =
-        let length =
-            match runtime.Run(fun () -> cachedInstructions current) with
-            | Some(InstructionSnapshot.PreparedLength length) -> length
-            | Some(InstructionSnapshot.Rendered rendered) -> rendered.Length
-            | None ->
-                current.settings.instructions
-                |> Option.map String.length
-                |> Option.defaultValue 0
+        context.EstimateCachedContext current path
 
-        estimateContext (Some length) current path
+    /// Observe the committed Session and scheduling state together, using the cached instruction length by default.
+    member _.ObserveSession(id: SessionId, ?liveInstructions: bool) =
+        context.ObserveSession id (defaultArg liveInstructions false)
+
+    member internal _.CachedObservationCount = context.CachedObservationCount
 
     member _.ContextBreakdown(id: SessionId) =
-        inspectHead id
+        context.InspectHead id
         |> Option.map (fun (preview, adapters) ->
             Context.breakdown
                 (fun name -> adapters.TryFind name |> Option.bind (fun adapter -> adapter.source.Group))
                 preview)
 
-    member _.PreviewRequest(id: SessionId) = inspectHead id |> Option.map fst
+    member _.PreviewRequest(id: SessionId) =
+        context.InspectHead id |> Option.map fst
 
     member _.IsStepping(id: SessionId) : bool = isStepping id
 
@@ -727,8 +705,7 @@ type Host(store: Store, config: HostConfig) as this =
         runtime.Run(fun () ->
             not runtime.State.stepping.IsEmpty
             || runtime.StepPublications.Count > 0
-            || (runtime.Work.Values
-                |> Seq.exists (Seq.exists (fun work -> not work.IsCompleted)))
+            || runtime.HasPendingWork()
             || store.HasUnfinishedTasks())
 
     member _.CreateSession(settings, ?title, ?id, ?selector, ?preparedInstructionLength, ?budget) =
@@ -795,40 +772,40 @@ type Host(store: Store, config: HostConfig) as this =
 
     /// Drains accepted steps, including approved calls, until only background work or user prompts remain.
     member _.WhenStepsIdle(timeout: TimeSpan) =
-        waitForIdle timeout (fun () ->
-            runtime.Run(fun () ->
-                if runtime.State.stepping.IsEmpty then
-                    [| for published in runtime.StepPublications.Values do
-                           yield published.Task :> Task
+        HostRuntime.WaitForIdle(
+            timeout,
+            fun () ->
+                runtime.Run(fun () ->
+                    if runtime.State.stepping.IsEmpty then
+                        [| for published in runtime.StepPublications.Values do
+                               yield published.Task :> Task
 
-                       for KeyValue(id, turn) in runtime.Suspended do
-                           let pending =
-                               turn.replies
-                               |> List.choose (function
-                                   | _, CallReply.Waiting(record, _, _) ->
-                                       match runtime.PromptNotifications.TryGetValue record.id with
-                                       | true, announced -> Some(announced.Task :> Task)
-                                       | _ ->
-                                           match taskRunner.TryGet record.id with
-                                           | true, (_, completed) -> Some completed
-                                           | _ -> None
-                                   | _ -> None)
+                           for KeyValue(id, turn) in runtime.Suspended do
+                               let pending =
+                                   turn.replies
+                                   |> List.choose (function
+                                       | _, CallReply.Waiting(record, _, _) ->
+                                           match runtime.PromptNotifications.TryGetValue record.id with
+                                           | true, announced -> Some(announced.Task :> Task)
+                                           | _ ->
+                                               match taskRunner.TryGet record.id with
+                                               | true, (_, completed) -> Some completed
+                                               | _ -> None
+                                       | _ -> None)
 
-                           if not pending.IsEmpty then
-                               yield! pending
-                           elif store.UnfinishedTasks id |> List.exists (_.state >> TaskState.isWaiting) |> not then
-                               yield turn.settled.Task :> Task |]
-                else
-                    [| runtime.StepsIdle.Task :> Task |]))
+                               if not pending.IsEmpty then
+                                   yield! pending
+                               elif
+                                   store.UnfinishedTasks id |> List.exists (_.state >> TaskState.isWaiting) |> not
+                               then
+                                   yield turn.settled.Task :> Task |]
+                    else
+                        [| runtime.StepsIdle.Task :> Task |])
+        )
 
     /// Waits until no Session loop or task of this host is running.
     member _.WhenIdle(timeout: TimeSpan) =
-        waitForIdle timeout (fun () ->
-            runtime.Run(fun () ->
-                runtime.Work.Values
-                |> Seq.collect id
-                |> Seq.filter (fun task -> not task.IsCompleted)
-                |> Seq.toArray))
+        HostRuntime.WaitForIdle(timeout, runtime.PendingWorkSnapshot)
 
     interface IDisposable with
         member this.Dispose() =

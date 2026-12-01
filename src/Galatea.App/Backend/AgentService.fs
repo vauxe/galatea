@@ -105,15 +105,15 @@ type internal AgentService
     let stateOf (agent: Host) id =
         agent.State id |> Option.defaultValue SessionState.Idle
 
-    let observeActive (agent: Host) id =
-        store.ObserveActive id
-        |> Option.map (fun (summary, activePath) ->
-            let stepping = agent.IsStepping id
+    let observeSession (agent: Host) liveInstructions id =
+        agent.ObserveSession(id, liveInstructions = liveInstructions)
+        |> Option.map (fun observed ->
+            let summary = observed.summary
 
             { summary = summary
-              activePath = activePath
-              state = Loop.sessionState summary.session summary.unfinishedTasks stepping
-              stepping = stepping })
+              estimatedTokens = observed.estimatedTokens
+              state = Loop.sessionState summary.session summary.unfinishedTasks observed.stepping
+              stepping = observed.stepping })
 
     let fileLength id =
         let folder = store.SessionDirectory id
@@ -235,14 +235,9 @@ type internal AgentService
           subject = fun _ arguments -> CallArguments.displaySubject arguments
           toolKind = fun name -> findTool name |> Option.map _.kind
           suggest = suggest
-          estimateContext = fun session path -> agent.EstimateContext(session, path)
           // Compaction runs when the request plus the reserved output reaches the window, so clients
           // measure context against the input budget that remains.
           contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
-
-    let publicationContext =
-        { context with
-            estimateContext = fun session path -> agent.EstimateCachedContext(session, path) }
 
     let isolatedInput key =
         agent.IsolatedInput(SessionId key) |> Option.map BackendProjection.messageText
@@ -289,21 +284,27 @@ type internal AgentService
         |> fun profile ->
             CollaborationChecks.sessionHandle profile session.selector (BackendProjection.sessionText session.id)
 
-    let discardRoot id =
+    let discardRoot remove id =
         try
             agent.DiscardNewSession id
         finally
-            channels.RemoveSession(BackendProjection.sessionText id, true) |> ignore
+            remove (BackendProjection.sessionText id)
 
     let router =
         try
-            RoomCreation.rollback channels (SessionId >> discardRoot) (channels.StagedSessions())
+            let discardStaged =
+                discardRoot (fun session -> channels.RemoveSession(session, true) |> ignore)
+
+            RoomCreation.rollback channels (SessionId >> discardStaged) (channels.StagedSessions())
 
             new ChannelRouter(channels, driver, transport.Publish, failRouting)
         // boundary: Release the Host if channel recovery or router startup fails.
         with _ ->
             disposeAgent ()
             reraise ()
+
+    let discardNewRoot =
+        discardRoot (fun session -> router.RemoveSession(session, true))
 
     let snapshotRows includeClosed =
         let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
@@ -346,10 +347,8 @@ type internal AgentService
 
     let publishSession id =
         lock gate (fun () ->
-            observeActive agent id
-            |> Option.iter (fun observed ->
-                Presentation.session publicationContext observed presentation
-                |> publishPresentation))
+            observeSession agent false id
+            |> Option.iter (fun observed -> Presentation.session context observed presentation |> publishPresentation))
 
     let close =
         // Host and router disposal join background work that can need the shared pool.
@@ -382,11 +381,11 @@ type internal AgentService
 
             let observed =
                 if Presentation.observes event then
-                    observeActive agent id
+                    observeSession agent false id
                 else
                     None
 
-            Presentation.event publicationContext (fileLength id) event observed presentation
+            Presentation.event context (fileLength id) event observed presentation
             |> publishPresentation
 
             let channelEvent =
@@ -544,7 +543,7 @@ type internal AgentService
         this.ChangeSession(
             (fun () ->
                 RoomRequest.validate request
-                |> Result.bind (fun request -> router.Request(id, request, prepareMember, SessionId >> discardRoot))),
+                |> Result.bind (fun request -> router.Request(id, request, prepareMember, SessionId >> discardNewRoot))),
             exclusive
         )
 
@@ -759,7 +758,7 @@ type internal AgentService
     member _.PublishSession id = publishSession id
 
     member _.ObserveSession id =
-        observeActive agent id
+        observeSession agent true id
         |> Option.map (fun observed -> Listing.row (observed.Snapshot context) observed.state observed.summary)
 
     /// Connect-time snapshots share the lock that orders live transport publications.
@@ -874,7 +873,7 @@ type internal AgentService
 
                     let removeBinding () =
                         if profile.IsSome then
-                            channels.RemoveSession(key, true) |> ignore
+                            channels.RemoveProfile key
 
                     let created =
                         try
@@ -902,7 +901,7 @@ type internal AgentService
 
         create, publish
 
-    member _.DiscardNewRootSession id = discardRoot id
+    member _.DiscardNewRootSession id = discardNewRoot id
 
     member _.SubscriptionTarget(text: string) =
         match store.Session(SessionId text) with

@@ -130,7 +130,7 @@ module internal ProviderHttpStream =
                     let failure = ref None
 
                     let onJson raw =
-                        match Json.parse raw |> Result.map onEvent with
+                        match Json.withParsed raw onEvent with
                         | Ok Next.Continue -> true
                         | Ok Next.Stop -> false
                         | Ok(Next.Fail reason)

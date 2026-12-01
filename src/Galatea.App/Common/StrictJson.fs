@@ -1,7 +1,6 @@
 namespace Galatea.App.Common
 
 open System
-open System.Buffers.Text
 open System.Collections
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -41,8 +40,8 @@ module StrictJson =
         | RawElement
         | Leaf of (string -> JsonElement -> string option)
         | Option of Shape
-        | Record of required: string array * byName: Dictionary<string, Shape>
-        | TaggedUnion of tag: string * cases: Map<string, Shape>
+        | Record of required: struct (string * int) array * byName: Dictionary<string, struct (int * Shape)>
+        | TaggedUnion of tag: string * cases: Dictionary<string, Shape>
         | StringMap of Shape
         | Sequence of Shape
         | Deferred of Type
@@ -87,23 +86,145 @@ module StrictJson =
         let mutable v = 0.0
         checkLeaf path (el.ValueKind = JsonValueKind.Number && el.TryGetDouble(&v))
 
+    let private codeUnit (raw: ReadOnlySpan<'T>) start =
+        let mutable code = 0
+        let mutable index = start
+
+        while code >= 0 && index < start + 4 do
+            let c = Int32.CreateTruncating raw[index]
+            let digit = c - int '0'
+            let letter = (c ||| 0x20) - int 'a'
+
+            code <-
+                if digit >= 0 && digit <= 9 then
+                    (code <<< 4) + digit
+                elif letter >= 0 && letter <= 5 then
+                    (code <<< 4) + letter + 10
+                else
+                    -1
+
+            index <- index + 1
+
+        code
+
+    let private isLowSurrogate code = code >= 0xDC00 && code <= 0xDFFF
+
+    // JsonDocument checks JSON syntax. Unescaping property names and strings also requires paired surrogates.
+    let private pairedEscapes (raw: ReadOnlySpan<'T>) (backslash: 'T) =
+        let finish = raw.Length
+        let mutable offset = 0
+        let mutable valid = true
+
+        while valid && offset < finish do
+            let slash = raw.Slice(offset).IndexOf(backslash)
+
+            if slash < 0 then
+                offset <- finish
+            else
+                offset <- offset + slash + 1
+
+                if offset = finish then
+                    valid <- false
+                else
+                    let escape = Int32.CreateTruncating raw[offset]
+                    offset <- offset + 1
+
+                    if escape = int 'u' then
+                        if finish - offset < 4 then
+                            valid <- false
+                        else
+                            let code = codeUnit raw offset
+                            offset <- offset + 4
+
+                            if code >= 0xD800 && code <= 0xDBFF then
+                                valid <-
+                                    finish - offset >= 6
+                                    && Int32.CreateTruncating raw[offset] = int '\\'
+                                    && Int32.CreateTruncating raw[offset + 1] = int 'u'
+                                    && isLowSurrogate (codeUnit raw (offset + 2))
+
+                                if valid then
+                                    offset <- offset + 6
+                            else
+                                valid <- code >= 0 && not (isLowSurrogate code)
+
+        valid
+
+    /// The text of a string element. Text with an unpaired surrogate escape is not valid text.
+    let text (element: JsonElement) =
+        if element.ValueKind = JsonValueKind.String then
+            let raw = JsonMarshal.GetRawUtf8Value(element)
+
+            if Unicode.Utf8.IsValid raw && pairedEscapes (raw.Slice(1, raw.Length - 2)) 0x5Cuy then
+                Some(element.GetString() |> nonNull)
+            else
+                None
+        else
+            None
+
+    let internal validPropertyName (property: JsonProperty) =
+        let raw = JsonMarshal.GetRawUtf8PropertyName property
+        Unicode.Utf8.IsValid raw && pairedEscapes raw 0x5Cuy
+
+    let internal uniqueProperty (name: string) (root: JsonElement) =
+        let mutable found = ValueNone
+        let mutable repeated = false
+        let mutable properties = root.EnumerateObject()
+
+        while not repeated && properties.MoveNext() do
+            let property = properties.Current
+
+            if validPropertyName property && property.NameEquals name then
+                if found.IsSome then
+                    repeated <- true
+                else
+                    found <- ValueSome property.Value
+
+        if repeated then
+            Error("$." + name + " is repeated")
+        else
+            Ok found
+
+    let private inspectObject path (seen: HashSet<string>) onProperty (element: JsonElement) =
+        let mutable properties = element.EnumerateObject()
+        let mutable error = None
+
+        while error.IsNone && properties.MoveNext() do
+            let property = properties.Current
+
+            if validPropertyName property then
+                let name = property.Name
+
+                error <-
+                    if seen.Add name then
+                        onProperty name property.Value
+                    else
+                        Some(path + "." + name + " is repeated")
+            else
+                error <- Some(path + " is not valid JSON")
+
+        error
+
+    let private inspectArray (element: JsonElement) onItem =
+        let mutable items = element.EnumerateArray()
+        let mutable error = None
+        let mutable index = 0
+
+        while error.IsNone && items.MoveNext() do
+            error <- onItem index items.Current
+            index <- index + 1
+
+        error
+
     let rec private noDuplicates path (element: JsonElement) : string option =
         match element.ValueKind with
         | JsonValueKind.Object ->
-            let seen = HashSet<string>(StringComparer.Ordinal)
-
-            element.EnumerateObject()
-            |> Seq.tryPick (fun prop ->
-                let next = path + "." + prop.Name
-
-                if not (seen.Add prop.Name) then
-                    Some(next + " is repeated")
-                else
-                    noDuplicates next prop.Value)
-        | JsonValueKind.Array ->
-            element.EnumerateArray()
-            |> Seq.indexed
-            |> Seq.tryPick (fun (i, item) -> noDuplicates $"%s{path}[%d{i}]" item)
+            inspectObject
+                path
+                (HashSet<string>(StringComparer.Ordinal))
+                (fun name item -> noDuplicates (path + "." + name) item)
+                element
+        | JsonValueKind.Array -> inspectArray element (fun index item -> noDuplicates $"%s{path}[%d{index}]" item)
         | _ -> None
 
     let rec private buildShape unionFormat (visiting: Type list) (target: Type) : Shape =
@@ -134,14 +255,15 @@ module StrictJson =
         then
             let tag, caseName = Option.get unionFormat
 
-            let cases =
-                FSharpType.GetUnionCases(target, true)
-                |> Array.map (fun case ->
-                    let fields = case.GetFields()
-                    let required, byName = recordShape unionFormat (target :: visiting) fields
-                    byName.Add(tag, Leaf stringLeaf)
-                    caseName case.Name, Record(Array.append [| tag |] required, byName))
-                |> Map.ofArray
+            let unionCases = FSharpType.GetUnionCases(target, true)
+            let cases = Dictionary<string, Shape>(unionCases.Length, StringComparer.Ordinal)
+
+            for case in unionCases do
+                let fields = case.GetFields()
+                let required, byName = recordShape unionFormat (target :: visiting) fields
+                let index = byName.Count
+                byName.Add(tag, struct (index, Leaf stringLeaf))
+                cases.Add(caseName case.Name, Record(Array.append [| struct (tag, index) |] required, byName))
 
             TaggedUnion(tag, cases)
         elif typeof<IEnumerable>.IsAssignableFrom target then
@@ -158,8 +280,10 @@ module StrictJson =
             Leaf noDuplicates
 
     and private recordShape unionFormat visiting (fields: PropertyInfo array) =
-        let byName = Dictionary<string, Shape>(StringComparer.Ordinal)
-        let required = ResizeArray<string>()
+        let byName =
+            Dictionary<string, struct (int * Shape)>(fields.Length, StringComparer.Ordinal)
+
+        let required = ResizeArray<struct (string * int)>()
 
         for prop in fields do
             let name =
@@ -168,61 +292,13 @@ module StrictJson =
                 | attr -> attr.Name
 
             let ft = prop.PropertyType
-            byName[name] <- buildShape unionFormat visiting ft
+            let index = byName.Count
+            byName.Add(name, struct (index, buildShape unionFormat visiting ft))
 
             if not (isOption ft) && ft <> typeof<JsonElement> then
-                required.Add name
+                required.Add(struct (name, index))
 
         required.ToArray(), byName
-
-    let private codeUnit (raw: ReadOnlySpan<byte>) start =
-        let mutable code = 0us
-        let mutable consumed = 0
-        Utf8Parser.TryParse(raw.Slice(start, 4), &code, &consumed, 'X') |> ignore
-        char code
-
-    // JsonDocument verifies escape syntax, but GetString fails on an unpaired surrogate escape.
-    let private pairedEscapes (raw: ReadOnlySpan<byte>) =
-        let finish = raw.Length - 1
-        let mutable offset = 1
-        let mutable valid = true
-
-        while valid && offset < finish do
-            let slash = raw.Slice(offset, finish - offset).IndexOf(0x5Cuy)
-
-            if slash < 0 then
-                offset <- finish
-            else
-                offset <- offset + slash + 2
-
-                if raw[offset - 1] = byte 'u' then
-                    let code = codeUnit raw offset
-                    offset <- offset + 4
-
-                    if Char.IsHighSurrogate code then
-                        valid <-
-                            offset + 6 <= finish
-                            && raw[offset] = 0x5Cuy
-                            && raw[offset + 1] = byte 'u'
-                            && Char.IsLowSurrogate(codeUnit raw (offset + 2))
-
-                        offset <- offset + 6
-                    else
-                        valid <- not (Char.IsLowSurrogate code)
-
-        valid
-
-    /// The text of a string element. Text with an unpaired surrogate escape is not valid text.
-    let text (element: JsonElement) =
-        if element.ValueKind = JsonValueKind.String then
-            let raw = JsonMarshal.GetRawUtf8Value(element)
-
-            if Unicode.Utf8.IsValid raw && pairedEscapes raw then
-                Some(element.GetString() |> nonNull)
-            else
-                None
-        else
-            None
 
     let internal trySingle (element: JsonElement) =
         if element.ValueKind = JsonValueKind.Number then
@@ -241,18 +317,11 @@ module StrictJson =
             None
 
     let rec private validate shapeOf (path: string) (element: JsonElement) (shape: Shape) : string option =
-        let checkObject (seen: HashSet<string>) onProperty =
+        let checkObject seen onProperty =
             if element.ValueKind <> JsonValueKind.Object then
                 wrongType path
             else
-                element.EnumerateObject()
-                |> Seq.tryPick (fun prop ->
-                    let next = path + "." + prop.Name
-
-                    if not (seen.Add prop.Name) then
-                        Some(next + " is repeated")
-                    else
-                        onProperty next prop)
+                inspectObject path seen onProperty element
 
         match shape with
         | RawElement -> noDuplicates path element
@@ -263,37 +332,81 @@ module StrictJson =
         | TaggedUnion(tag, cases) ->
             if element.ValueKind <> JsonValueKind.Object then
                 wrongType path
+            elif not (pairedEscapes (JsonMarshal.GetRawUtf8Value element) 0x5Cuy) then
+                Some(path + " is not valid JSON")
             else
-                let memberPath = path + "." + tag
+                let memberPath () = path + "." + tag
 
                 match element.TryGetProperty tag with
-                | false, _ -> Some(memberPath + " is required")
+                | false, _ -> Some(memberPath () + " is required")
                 | true, value when value.ValueKind = JsonValueKind.String ->
-                    match text value |> Option.bind cases.TryFind with
-                    | Some shape -> validate shapeOf path element shape
-                    | None -> Some(memberPath + " is not a known case")
-                | _ -> wrongType memberPath
+                    match text value with
+                    | Some name ->
+                        match cases.TryGetValue name with
+                        | true, shape -> validate shapeOf path element shape
+                        | false, _ -> Some(memberPath () + " is not a known case")
+                    | None -> Some(memberPath () + " is not a known case")
+                | _ -> wrongType (memberPath ())
         | Record(required, byName) ->
-            let seen = HashSet<string>(StringComparer.Ordinal)
+            if element.ValueKind <> JsonValueKind.Object then
+                wrongType path
+            else
+                let mutable seen = 0UL
 
-            checkObject seen (fun next prop ->
-                match byName.TryGetValue prop.Name with
-                | false, _ -> Some(next + " is not a known field")
-                | true, fieldShape -> validate shapeOf next prop.Value fieldShape)
-            |> Option.orElseWith (fun () ->
-                required
-                |> Array.tryFind (seen.Contains >> not)
-                |> Option.map (fun name -> path + "." + name + " is required"))
+                let extra =
+                    if byName.Count > 64 then
+                        Array.zeroCreate<bool> (byName.Count - 64)
+                    else
+                        Array.empty
+
+                let contains index =
+                    if index < 64 then
+                        (seen &&& (1UL <<< index)) <> 0UL
+                    else
+                        extra[index - 64]
+
+                let mutable properties = element.EnumerateObject()
+                let mutable error = None
+
+                while error.IsNone && properties.MoveNext() do
+                    let property = properties.Current
+
+                    if validPropertyName property then
+                        let name = property.Name
+                        let next = path + "." + name
+
+                        match byName.TryGetValue name with
+                        | false, _ -> error <- Some(next + " is not a known field")
+                        | true, struct (index, _) when contains index -> error <- Some(next + " is repeated")
+                        | true, struct (index, fieldShape) ->
+                            if index < 64 then
+                                seen <- seen ||| (1UL <<< index)
+                            else
+                                extra[index - 64] <- true
+
+                            error <- validate shapeOf next property.Value fieldShape
+                    else
+                        error <- Some(path + " is not valid JSON")
+
+                let mutable index = 0
+
+                while error.IsNone && index < required.Length do
+                    let struct (name, slot) = required[index]
+
+                    if not (contains slot) then
+                        error <- Some(path + "." + name + " is required")
+
+                    index <- index + 1
+
+                error
         | StringMap itemShape ->
-            checkObject (HashSet<string>(StringComparer.Ordinal)) (fun next prop ->
-                validate shapeOf next prop.Value itemShape)
+            checkObject (HashSet<string>(StringComparer.Ordinal)) (fun name value ->
+                validate shapeOf (path + "." + name) value itemShape)
         | Sequence itemShape ->
             if element.ValueKind <> JsonValueKind.Array then
                 wrongType path
             else
-                element.EnumerateArray()
-                |> Seq.indexed
-                |> Seq.tryPick (fun (i, item) -> validate shapeOf $"%s{path}[%d{i}]" item itemShape)
+                inspectArray element (fun index item -> validate shapeOf $"%s{path}[%d{index}]" item itemShape)
 
     let private tryWireReason (failure: exn | null) =
         Option.ofObj failure
@@ -367,6 +480,28 @@ module StrictJson =
         |> Result.bind (fun root ->
             if root.ValueKind = JsonValueKind.Object then
                 Ok root
+            else
+                Error(kind + " must be a JSON object"))
+
+    /// The callback may use the object until it returns. Clone any element kept beyond that scope.
+    let internal withParsedObject kind (raw: string) consume =
+        let parsed =
+            if not (pairedEscapes (raw.AsSpan()) '\\') then
+                Error(kind + " must be valid JSON")
+            else
+                try
+                    Ok(JsonDocument.Parse(raw, JsonDocumentOptions(AllowDuplicateProperties = false)))
+                with
+                | :? JsonException
+                | :? ArgumentException -> Error(kind + " must be valid JSON")
+
+        parsed
+        |> Result.bind (fun document ->
+            use document = document
+            let root = document.RootElement
+
+            if root.ValueKind = JsonValueKind.Object then
+                Ok(consume root)
             else
                 Error(kind + " must be a JSON object"))
 

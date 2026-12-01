@@ -51,7 +51,6 @@ let private context: ProjectionContext =
       subject = fun _ arguments -> Some arguments
       toolKind = fun _ -> None
       suggest = fun _ _ _ -> None
-      estimateContext = fun session path -> Context.estimate None (Context.build session.settings "" [] path)
       contextWindow = fun _ -> 1000L
       profile = fun _ -> None }
 
@@ -107,7 +106,7 @@ let private observe state (view: SessionView) =
           lastActivityAt = view.session.createdAt
           unfinishedTasks = view.tasks
           todos = None }
-      activePath = activePath view
+      estimatedTokens = Context.estimate None (Context.build view.session.settings "" [] (activePath view))
       state = state
       stepping = false }
 
@@ -4061,6 +4060,31 @@ let private e2eTests =
 
                       let! idle = client.Idle(session, position + 1L)
 
+                      Expect.isFalse idle.stepping "the published Session is idle"
+                      Expect.notEqual idle.head (Some input) "the idle snapshot includes the committed reply"
+
+                      let expectedIdle =
+                          let reply =
+                              { request.messages.Head with
+                                  body = turn "hello back" [] }
+
+                          let overhead = Context.estimate None { request with messages = [] }
+
+                          let replyTokens =
+                              Context.estimate
+                                  None
+                                  { request with
+                                      instructions = ""
+                                      tools = []
+                                      messages = [ reply ] }
+
+                          max 10L overhead + replyTokens
+
+                      Expect.equal
+                          idle.context.estimated_tokens
+                          (Some expectedIdle)
+                          "the idle publication uses the reported input and reply"
+
                       let querySession id query =
                           task {
                               match! client.Ask(Request.Sessions(id, query)) with
@@ -4624,7 +4648,7 @@ let private summaryTests =
                       let session, log, tasks = store.Observe id |> Option.get
                       let view = BackendProjection.ofLog session log tasks
                       let opened = service.ObserveSession id |> Option.get
-                      let estimate = Some(service.Context.estimateContext session (activePath view))
+                      let estimate = Some(service.Host.EstimateContext(session, activePath view))
                       Expect.equal opened.snapshot.context.estimated_tokens estimate "opening loads the active path"
                       Expect.isNone row.snapshot.context.estimated_tokens "metadata contains no context estimate"
 

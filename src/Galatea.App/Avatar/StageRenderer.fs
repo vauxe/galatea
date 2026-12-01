@@ -31,6 +31,7 @@ module StageRenderer =
                 invalidArg "GALATEA_GPU_BACKEND" "Use auto, vulkan, gl, dx12, or metal."
 
         let animator = createAnimator model motionProfile
+        let modelHeight = model.Height
 
         let gpu =
             new GpuRaster.Renderer(model, ?gpu = gpu, ?materialProfile = materialProfile, ?bounds = bounds)
@@ -49,7 +50,7 @@ module StageRenderer =
             yawDelta > 0.35f
             || pitchDelta > 0.35f
             || zoomRatio > 1.25f
-            || panDelta > max 0.05f (model.Height * 0.25f)
+            || panDelta > max 0.05f (modelHeight * 0.25f)
 
         let prepare state =
             match previous with

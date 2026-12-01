@@ -20,6 +20,7 @@
     <Compile Include="TestAgentBackend.fs" />
     <Compile Include="BackendFixture.fs" />
     <Compile Include="BoundedIOTests.fs" />
+    <Compile Include="HttpBodyTests.fs" />
     <Compile Include="HostConfigurationTests.fs" />
     <Compile Include="AgentDirectoryTests.fs" />
     <Compile Include="ProjectConfigurationTests.fs" />

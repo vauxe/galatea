@@ -129,7 +129,7 @@ module GpuRaster =
         extern int avatar_gpu_pose(Handle renderer, float32[] pose, int count)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_texture(Handle renderer, int index, int width, int height, [<In>] Rgba32[] rgba)
+        extern int avatar_gpu_texture(Handle renderer, int index, int width, int height, [<In>] byte[] rgba)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_material(Handle renderer, int index, AvatarMaterialDesc& descriptor)
@@ -150,7 +150,7 @@ module GpuRaster =
         extern int avatar_gpu_sdf_map(Handle renderer, int index, int width, int height, byte[] values)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_normal_map(Handle renderer, int index, int width, int height, [<In>] Rgba32[] rgba)
+        extern int avatar_gpu_normal_map(Handle renderer, int index, int width, int height, [<In>] byte[] rgba)
 
         [<DllImport(Library)>]
         extern void avatar_gpu_reset(Handle renderer)
@@ -228,7 +228,7 @@ module GpuRaster =
         GC.KeepAlive handle
         text
 
-    let private create (model: Model) selection =
+    let private create textureCount materialCount selection =
         GlyphCatalog.validate ()
         NativeLibraries.initialize ()
         let error = StringBuilder(4096)
@@ -237,8 +237,8 @@ module GpuRaster =
             try
                 Native.avatar_gpu_create (
                     Path.Combine(NativeLibraries.AssetDirectory, "shaders"),
-                    model.Textures.Length,
-                    model.Materials.Length,
+                    textureCount,
+                    materialCount,
                     selection,
                     error,
                     error.Capacity
@@ -254,6 +254,10 @@ module GpuRaster =
 
         new Handle(pointer)
 
+    let private check (handle: Handle) result =
+        if result = 0 then
+            invalidOp ("GPU renderer: " + nativeText handle Native.avatar_gpu_error)
+
     /// One worker owns this renderer; calls may move between threads.
     type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?bounds: Vector3 array) =
         do
@@ -261,11 +265,14 @@ module GpuRaster =
                 invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
 
         let gate = obj ()
-        let profile = MaterialProfile.load model materialProfile
-        let handle = create model (Option.defaultValue "" gpu)
+        let modelHeight = model.Height
+        let boneCount = model.Bones.Length
+        let morphCount = model.Morphs.Length
 
         let poseData =
-            Array.zeroCreate<float32> (4 + model.Bones.Length * 20 + model.Morphs.Length)
+            let data = Array.zeroCreate<float32> (4 + boneCount * 20 + morphCount)
+            data[0] <- float32 boneCount
+            data
 
         let sdefBones =
             let seen = Collections.Generic.HashSet<int>()
@@ -286,17 +293,21 @@ module GpuRaster =
             |> Array.tryFindIndex (fun b -> b.Name = "頭")
             |> Option.defaultValue -1
 
+        let materialMorphs = model.Morphs |> Array.map Morph.materials
+
         let hasMaterialMorphs =
-            model.Morphs |> Array.exists (fun m -> (Morph.materials m).Length > 0)
+            materialMorphs |> Array.exists (fun offsets -> offsets.Length > 0)
+
+        let baseAlpha = model.Materials |> Array.map (fun material -> material.Diffuse.W)
 
         let materialFactors =
-            Array.init model.Materials.Length (fun i ->
-                [| 1.f; 1.f; 1.f; model.Materials[i].Diffuse.W; 0.f; 0.f; 0.f; 0.f |])
+            baseAlpha
+            |> Array.map (fun alpha -> [| 1.f; 1.f; 1.f; alpha; 0.f; 0.f; 0.f; 0.f |])
 
-        let morphDiffMulA = Array.create model.Materials.Length 1.f
-        let morphDiffAddA = Array.zeroCreate<float32> model.Materials.Length
-        let morphTexMulA = Array.create model.Materials.Length 1.f
-        let morphTexAddA = Array.zeroCreate<float32> model.Materials.Length
+        let morphDiffMulA = Array.create baseAlpha.Length 1.f
+        let morphDiffAddA = Array.zeroCreate<float32> baseAlpha.Length
+        let morphTexMulA = Array.create baseAlpha.Length 1.f
+        let morphTexAddA = Array.zeroCreate<float32> baseAlpha.Length
 
         let mutable materialMorphDirty = false
         let face = Camera.faceAnchor model
@@ -317,24 +328,27 @@ module GpuRaster =
             | _, _, Some c -> Vector3(c.Position.X, c.Position.Y, face.Z)
             | _ -> face + Vector3(0.f, model.Height * 0.052f, 0.f)
 
-        let isSoftware = Native.avatar_gpu_is_software handle <> 0
-        let mutable disposed = false
+        let handle, description, isSoftware, anisotropy =
+            // Automatic material profiling samples the model's textures before upload.
+            let model =
+                { model with
+                    Textures = Array.copy model.Textures }
 
+            Array.iter TextureImage.validateBuffer model.Textures
+            let profile = MaterialProfile.load model materialProfile
+            let handle = create model.Textures.Length model.Materials.Length (defaultArg gpu "")
+            let check result = check handle result
 
-        let check result =
-            if result = 0 then
-                invalidOp ("GPU renderer: " + nativeText handle Native.avatar_gpu_error)
-
-        do
             try
+                let isSoftware = Native.avatar_gpu_is_software handle <> 0
+
                 Native.avatar_gpu_mesh (handle, model.Vertices.Length, model.Indices, model.Indices.Length)
                 |> check
 
-                // Zero-copy struct upload directly from Rgba32[]; no temporary byte[] allocation.
                 for i in 0 .. model.Textures.Length - 1 do
                     let texture = model.Textures[i]
 
-                    Native.avatar_gpu_texture (handle, i, texture.Width, texture.Height, texture.Pixels)
+                    Native.avatar_gpu_texture (handle, i, texture.Width, texture.Height, texture.Rgba)
                     |> check
 
                 for i in 0 .. model.Materials.Length - 1 do
@@ -598,18 +612,8 @@ module GpuRaster =
                     )
                     |> ignore
 
-                Native.avatar_gpu_skinning (
-                    handle,
-                    rest,
-                    model.Vertices.Length,
-                    morphs,
-                    count,
-                    model.Bones.Length,
-                    model.Morphs.Length
-                )
+                Native.avatar_gpu_skinning (handle, rest, model.Vertices.Length, morphs, count, boneCount, morphCount)
                 |> check
-
-                poseData[0] <- float32 model.Bones.Length
 
                 Native.avatar_gpu_lighting (handle, profile.Lighting) |> check
                 Native.avatar_gpu_post (handle, profile.Post) |> check
@@ -624,7 +628,9 @@ module GpuRaster =
                     match material.Normal with
                     | None -> ()
                     | Some map ->
-                        Native.avatar_gpu_normal_map (handle, material.Index, map.Width, map.Height, map.Pixels)
+                        TextureImage.validateBuffer map
+
+                        Native.avatar_gpu_normal_map (handle, material.Index, map.Width, map.Height, map.Rgba)
                         |> check
 
                     match material.Sdf with
@@ -632,19 +638,23 @@ module GpuRaster =
                     | Some map ->
                         Native.avatar_gpu_sdf_map (handle, material.Index, map.Width, map.Height, map.Samples)
                         |> check
+
+                let description = nativeText handle Native.avatar_gpu_description
+                let anisotropy = Native.avatar_gpu_anisotropy handle
+                handle, description, isSoftware, anisotropy
             with _ ->
                 handle.Dispose()
                 reraise ()
 
-        let description = nativeText handle Native.avatar_gpu_description
-        let anisotropy = Native.avatar_gpu_anisotropy handle
+        let check result = check handle result
+        let mutable disposed = false
 
         let updateMaterialMorphs (weights: float32 array) =
             if hasMaterialMorphs then
                 let mutable anyActive = false
 
                 for m in 0 .. weights.Length - 1 do
-                    if weights[m] > 0.f && (Morph.materials model.Morphs[m]).Length > 0 then
+                    if weights[m] > 0.f && materialMorphs[m].Length > 0 then
                         anyActive <- true
 
                 if anyActive || materialMorphDirty then
@@ -653,7 +663,7 @@ module GpuRaster =
                         f[0] <- 1.f
                         f[1] <- 1.f
                         f[2] <- 1.f
-                        f[3] <- model.Materials[i].Diffuse.W
+                        f[3] <- baseAlpha[i]
                         f[4] <- 0.f
                         f[5] <- 0.f
                         f[6] <- 0.f
@@ -668,7 +678,7 @@ module GpuRaster =
                             let w = weights[m]
 
                             if w > 0.f then
-                                for mo in (Morph.materials model.Morphs[m]) do
+                                for mo in materialMorphs[m] do
                                     let lo = if mo.Material < 0 then 0 else mo.Material
 
                                     let hi =
@@ -698,7 +708,7 @@ module GpuRaster =
 
                         for i in 0 .. materialFactors.Length - 1 do
                             let effDiffA =
-                                Math.Clamp(model.Materials[i].Diffuse.W * morphDiffMulA[i] + morphDiffAddA[i], 0.f, 1.f)
+                                Math.Clamp(baseAlpha[i] * morphDiffMulA[i] + morphDiffAddA[i], 0.f, 1.f)
 
                             let f = materialFactors[i]
                             f[3] <- effDiffA * morphTexMulA[i]
@@ -723,7 +733,7 @@ module GpuRaster =
 
             let matrices, weights = pose.Matrices, pose.MorphWeights
 
-            if matrices.Length <> model.Bones.Length || weights.Length <> model.Morphs.Length then
+            if matrices.Length <> boneCount || weights.Length <> morphCount then
                 invalidArg "pose" "Pose dimensions do not match the uploaded model."
 
             MemoryMarshal.Cast<Matrix4x4, float32>(matrices.AsSpan()).CopyTo(poseData.AsSpan(4))
@@ -741,10 +751,10 @@ module GpuRaster =
             updateMaterialMorphs weights
 
             let target, distance =
-                Camera.targetAndDistance face model.Height fullBounds state width height pixelAspect
+                Camera.targetAndDistance face modelHeight fullBounds state width height pixelAspect
 
             let floorPoint =
-                (Camera.projection face model.Height fullBounds state width height pixelAspect) Vector3.Zero
+                (Camera.projection face modelHeight fullBounds state width height pixelAspect) Vector3.Zero
 
             // Camera-adaptive shadow sphere scale maximizes facial shadow texel density in portraits.
             let shadowScale =
@@ -765,7 +775,7 @@ module GpuRaster =
                         else
                             -Vector3.UnitZ
 
-                    pos, max 0.01f (model.Height * 0.095f), normFwd
+                    pos, max 0.01f (modelHeight * 0.095f), normFwd
                 else
                     headLandmark, 0.f, -Vector3.UnitZ
 
@@ -779,8 +789,8 @@ module GpuRaster =
                floorPoint.X
                floorPoint.Y
                state.Zoom
-               model.Height * 100.f
-               model.Height
+               modelHeight * 100.f
+               modelHeight
                shadowScale
                headPos.X
                headPos.Y

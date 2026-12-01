@@ -39,24 +39,63 @@ module internal StoreSessions =
     let sessionsIn transaction =
         query transaction $"SELECT %s{sessionColumns} FROM sessions ORDER BY created_at;" [] readSession
 
+    let sessionDepthIn transaction (session: Session) =
+        match session.parent with
+        | None -> 0
+        | Some(SessionId parent) ->
+            query transaction """WITH RECURSIVE ancestors(id, parent_id) AS (
+                       SELECT id, parent_id FROM sessions WHERE id = @parent
+                       UNION
+                       SELECT s.id, s.parent_id FROM sessions s JOIN ancestors a ON s.id = a.parent_id)
+                   SELECT count(*) FROM ancestors;""" [ "@parent", box parent ] (fun reader -> reader.GetInt32 0)
+            |> List.exactlyOne
+
     let inputPartsPath = "$." + nameof MessageBody.Input + "[1]"
 
-    let previewColumn =
-        """(SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce(
-                CASE WHEN sessions.parent_id IS NOT NULL AND
-                          (sessions.first_user_id IS NULL OR
-                           EXISTS (SELECT 1 FROM messages WHERE id = sessions.first_user_id AND parent_id IS NOT NULL))
+    let private attachedPreviewId head indexed child =
+        $"""coalesce(CASE WHEN %s{child} AND
+                          (%s{indexed} IS NULL OR
+                           EXISTS (SELECT 1 FROM messages WHERE id = %s{indexed} AND parent_id IS NOT NULL))
                      THEN (WITH RECURSIVE branch(id, parent_id, kind, origin_id, depth) AS (
-                             SELECT id, parent_id, kind, origin_id, 0 FROM messages WHERE id = sessions.head_id
+                             SELECT id, parent_id, kind, origin_id, 0 FROM messages WHERE id = %s{head}
                              UNION ALL
                              SELECT m.id, m.parent_id, m.kind, m.origin_id, b.depth + 1
                              FROM branch b JOIN messages m ON m.id = b.parent_id)
                            SELECT id FROM branch WHERE kind = 'user' OR (kind = 'agent' AND origin_id IS NOT NULL)
                            ORDER BY depth DESC LIMIT 1) END,
-                sessions.first_user_id,
-                (SELECT id FROM messages WHERE session_id = sessions.id AND queued > 0 AND queued = 1
+                %s{indexed})"""
+
+    let queuedPreviewColumn =
+        """(SELECT id FROM messages WHERE session_id = sessions.id AND queued > 0 AND queued = 1
                  AND (kind = 'user' OR (sessions.parent_id IS NOT NULL AND kind = 'agent' AND origin_id IS NOT NULL))
-                 ORDER BY seq LIMIT 1)))"""
+                 ORDER BY seq LIMIT 1)"""
+
+    let previewColumn =
+        "(SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce("
+        + attachedPreviewId "sessions.head_id" "sessions.first_user_id" "sessions.parent_id IS NOT NULL"
+        + ", "
+        + queuedPreviewColumn
+        + "))"
+
+    let attachedPreviewIdIn transaction (session: Session) indexed =
+        let column = attachedPreviewId "@head" "@indexed" "@child"
+
+        query
+            transaction
+            $"SELECT %s{column};"
+            [ "@head", optional (session.head |> Option.map (fun (MessageId id) -> id))
+              "@indexed", optional (indexed |> Option.map (fun (MessageId id) -> id))
+              "@child", box session.parent.IsSome ]
+            (fun reader -> text reader 0 |> Option.map MessageId)
+        |> List.exactlyOne
+
+    let previewPartsIn transaction (MessageId id) =
+        query
+            transaction
+            "SELECT json_extract(body, @parts) FROM messages WHERE id = @id;"
+            [ "@id", box id; "@parts", box inputPartsPath ]
+            (fun reader -> text reader 0 |> Option.map Json.read<Part list>)
+        |> List.tryHead
 
     let todoColumn head =
         $"(SELECT result.body FROM messages tip JOIN messages result ON result.id = tip.last_todo_id WHERE tip.id = %s{head})"
@@ -66,6 +105,15 @@ module internal StoreSessions =
             match Json.read<MessageBody> body |> StoredTodo.ofBody with
             | Some items -> items
             | None -> raise (InvalidDataException "Invalid stored todo pointer."))
+
+    let todosAtIn transaction head =
+        head
+        |> Option.bind (fun (MessageId id) ->
+            let column = todoColumn "@head"
+
+            query transaction $"SELECT %s{column};" [ "@head", box id ] (fun reader -> text reader 0)
+            |> List.exactlyOne
+            |> readTodos)
 
     let readSummaryRow (reader: SqliteDataReader) =
         readSession reader,

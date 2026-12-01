@@ -21,12 +21,8 @@ module ClientProtocol =
 
     let private replyId (root: JsonElement) =
         let memberText name =
-            match
-                root.EnumerateObject()
-                |> Seq.filter (fun prop -> prop.NameEquals(name: string))
-                |> Seq.toList
-            with
-            | [ prop ] -> StrictJson.text prop.Value
+            match StrictJson.uniqueProperty name root with
+            | Ok(ValueSome value) -> StrictJson.text value
             | _ -> None
 
         if root.ValueKind = JsonValueKind.Object then

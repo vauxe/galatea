@@ -854,7 +854,7 @@ module MaterialProfile =
                                 | Some tex when tex.Width > 0 && tex.Height > 0 ->
                                     let tx = min (tex.Width - 1) (int (wrapUv v.UV.X * float32 tex.Width))
                                     let ty = min (tex.Height - 1) (int (wrapUv v.UV.Y * float32 tex.Height))
-                                    let px = tex.Pixels[ty * tex.Width + tx]
+                                    let px = tex[tx, ty]
 
                                     float32 px.R / 255.f,
                                     float32 px.G / 255.f,

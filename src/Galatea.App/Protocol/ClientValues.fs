@@ -80,11 +80,13 @@ module HostJson =
     let caseName (name: string) =
         JsonNamingPolicy.SnakeCaseLower.ConvertName name
 
+    let private wireContracts = WireContract.ConverterFactory(tag, caseName)
+
     let private options =
         let value = JsonSerializerOptions(JsonSerializerOptions.Strict)
         value.RespectRequiredConstructorParameters <- false
         value.Converters.Add(WireValueConverter())
-        value.Converters.Add(WireContract.ConverterFactory())
+        value.Converters.Add wireContracts
 
         JsonFSharpOptions
             .Default()
@@ -101,13 +103,17 @@ module HostJson =
         value.MakeReadOnly true
         value
 
-    let private decoder = StrictJson.Decoder(options, (tag, caseName))
+    let private decoder = wireContracts.Decoder options
 
     let decode<'T> (root: JsonElement) =
         if WireContract.applies typeof<'T> then
-            WireContract.decode options typeof<'T> root |> Result.map unbox<'T>
+            WireContract.decode decoder typeof<'T> root |> Result.map unbox<'T>
         else
             decoder.Decode<'T> root
+
+    let internal decodeProperties<'T> properties =
+        WireContract.decodeProperties decoder typeof<'T> properties
+        |> Result.map unbox<'T>
 
     let serialize (value: 'T) =
         JsonSerializer.Serialize(value, options)

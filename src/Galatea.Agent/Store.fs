@@ -12,12 +12,41 @@ open StoreMessages
 open StoreTasks
 open StoreRecovery
 
+type internal AttachedObservation =
+    { head: MessageId option
+      firstUserId: MessageId option
+      todos: TodoItem list option }
+
+type internal SessionObservationMetadata =
+    { session: Session
+      depth: int
+      lastActivityAt: DateTimeOffset
+      unfinishedTasks: TaskRecord list
+      todos: TodoItem list option
+      indexedPreview: MessageId option
+      queuedPreview: MessageId option
+      queuedIds: MessageId list }
+
+type internal SessionObservationMessages =
+    { attachedPreview: MessageId option
+      preview: (MessageId * Part list option) option
+      extendsCachedHead: bool
+      suffix: Message list
+      queued: Message list }
+
 /// Shared persistent storage for Sessions, messages, and tasks.
 type Store
-    private (directory: string, writeConnection: SqliteConnection, readConnection: SqliteConnection, shared: FileStream)
-    =
+    private
+    (
+        directory: string,
+        writeConnection: SqliteConnection,
+        readConnection: SqliteConnection,
+        observationConnection: SqliteConnection,
+        shared: FileStream
+    ) =
     let writeGate = obj ()
     let readGate = obj ()
+    let observationGate = obj ()
     let historyGate = obj ()
     let historyShutdown = new CancellationTokenSource()
     let historyAdmissions = new CountdownEvent(1)
@@ -35,6 +64,19 @@ type Store
             )
                 .ToString()
         )
+
+    static let openReader directory =
+        let connection = connect directory SqliteOpenMode.ReadOnly
+
+        try
+            connection.Open()
+            use pragmas = connection.CreateCommand()
+            pragmas.CommandText <- "PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;"
+            pragmas.ExecuteNonQuery() |> ignore
+            connection
+        with _ ->
+            connection.Dispose()
+            reraise ()
 
     let transact gate (connection: SqliteConnection) deferred (body: SqliteTransaction -> 'T) =
         lock gate (fun () ->
@@ -183,15 +225,16 @@ type Store
 
                 transaction.Commit()
 
-            let readConnection = connect directory SqliteOpenMode.ReadOnly
+            let readConnection = openReader directory
 
             try
-                readConnection.Open()
+                let observationConnection = openReader directory
 
-                use pragmas = readConnection.CreateCommand()
-                pragmas.CommandText <- "PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;"
-                pragmas.ExecuteNonQuery() |> ignore
-                new Store(directory, writeConnection, readConnection, shared)
+                try
+                    new Store(directory, writeConnection, readConnection, observationConnection, shared)
+                with _ ->
+                    observationConnection.Dispose()
+                    reraise ()
             with _ ->
                 readConnection.Dispose()
                 reraise ()
@@ -226,6 +269,12 @@ type Store
 
     member _.Session(id) =
         read (fun transaction -> sessionIn transaction id)
+
+    member internal _.SessionDepth(current: Session) =
+        if current.parent.IsNone then
+            0
+        else
+            read (fun transaction -> sessionDepthIn transaction current)
 
     member internal _.ChargingSessions(id) =
         read (fun transaction ->
@@ -722,15 +771,11 @@ type Store
 
                 Ok(kept, detached))
 
-    member internal _.TodosAt(head) =
-        head
-        |> Option.bind (fun (MessageId id) ->
-            read (fun transaction ->
-                let column = todoColumn "@head"
-
-                query transaction $"SELECT %s{column};" [ "@head", box id ] (fun reader -> text reader 0)
-                |> List.exactlyOne
-                |> readTodos))
+    member internal _.TodosAt(head: MessageId option) =
+        if head.IsNone then
+            None
+        else
+            read (fun transaction -> todosAtIn transaction head)
 
     /// Metadata and current context for one Session from the same committed snapshot.
     member _.ObserveActive(SessionId id) =
@@ -747,6 +792,97 @@ type Store
                 metadata (unfinishedTasksIn transaction session.id) row,
                 pathIn transaction session.id session.head false false
                 @ queuedIn transaction session.id))
+
+    member internal _.ReadSessionObservation(SessionId id as sessionId, cached: AttachedObservation option) =
+        read (fun transaction ->
+            query
+                transaction
+                $"SELECT %s{sessionColumns}, last_activity_at, first_user_id FROM sessions WHERE id = @id;"
+                [ "@id", box id ]
+                (fun reader -> readSession reader, ofUnix (reader.GetInt64 12), text reader 13 |> Option.map MessageId)
+            |> List.tryHead
+            |> Option.map (fun (session, lastActivity, indexedPreview) ->
+                let sameHead = cached |> Option.filter (fun entry -> entry.head = session.head)
+
+                let queuedPreview =
+                    match sameHead with
+                    | Some { firstUserId = Some _ } -> None
+                    | _ ->
+                        query
+                            transaction
+                            $"SELECT %s{queuedPreviewColumn} FROM sessions WHERE id = @id;"
+                            [ "@id", box id ]
+                            (fun reader -> text reader 0 |> Option.map MessageId)
+                        |> List.exactlyOne
+
+                { session = session
+                  depth = sessionDepthIn transaction session
+                  lastActivityAt = lastActivity
+                  unfinishedTasks = unfinishedTasksIn transaction sessionId
+                  todos =
+                    match sameHead with
+                    | Some entry -> entry.todos
+                    | None -> todosAtIn transaction session.head
+                  indexedPreview = indexedPreview
+                  queuedPreview = queuedPreview
+                  queuedIds = queuedIdsIn transaction sessionId }))
+
+    /// Follow the captured head and message IDs on a reader independent of scheduling reads.
+    member internal _.ReadObservationMessages
+        (snapshot: SessionObservationMetadata, cached: AttachedObservation option, cachedPreview, missingQueued)
+        =
+        transact observationGate observationConnection true (fun transaction ->
+            let current = snapshot.session
+            let cachedHead = cached |> Option.bind _.head
+            let suffix = attachedSuffixIn transaction current.id current.head cachedHead
+
+            let extendsCachedHead =
+                cached.IsSome
+                && (current.head = cachedHead
+                    || (match suffix with
+                        | { body = MessageBody.Summary _ } :: _
+                        | [] -> false
+                        | first :: _ -> first.parent = cachedHead))
+
+            let queued = missingQueued |> List.choose (messageByIdIn transaction current.id)
+
+            if
+                (current.head <> cachedHead && current.head.IsSome && suffix.IsEmpty)
+                || queued.Length <> List.length missingQueued
+            then
+                None
+            else
+                let attachedPreview =
+                    match cached with
+                    | Some entry when current.head = cachedHead -> entry.firstUserId
+                    | Some entry when extendsCachedHead -> entry.firstUserId |> Option.orElse snapshot.indexedPreview
+                    | _ when current.parent.IsNone -> snapshot.indexedPreview
+                    | _ -> attachedPreviewIdIn transaction current snapshot.indexedPreview
+
+                let previewId = attachedPreview |> Option.orElse snapshot.queuedPreview
+
+                let preview =
+                    match previewId, cachedPreview with
+                    | None, _ -> Some None
+                    | Some id, Some(cachedId, _) when id = cachedId -> Some cachedPreview
+                    | Some id, _ ->
+                        let readParts =
+                            List.tryPick (fun (message: Message) ->
+                                match message.body with
+                                | MessageBody.Input(_, parts) when message.id = id -> Some parts
+                                | _ -> None)
+
+                        match readParts queued |> Option.orElseWith (fun () -> readParts suffix) with
+                        | Some parts -> Some(Some(id, Some parts))
+                        | None -> previewPartsIn transaction id |> Option.map (fun parts -> Some(id, parts))
+
+                preview
+                |> Option.map (fun parts ->
+                    { attachedPreview = attachedPreview
+                      preview = parts
+                      extendsCachedHead = extendsCachedHead
+                      suffix = suffix
+                      queued = queued }))
 
     member _.ObserveSummaries(?includeClosed: bool) =
         read (fun transaction ->
@@ -988,6 +1124,9 @@ type Store
                         lock readGate readConnection.Dispose
                     finally
                         try
-                            lock writeGate writeConnection.Dispose
+                            try
+                                lock observationGate observationConnection.Dispose
+                            finally
+                                lock writeGate writeConnection.Dispose
                         finally
                             shared.Dispose())

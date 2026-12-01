@@ -3,6 +3,7 @@
 
 open System
 open System.Numerics
+open System.Runtime.InteropServices
 open Galatea.Avatar
 
 let check name condition =
@@ -10,6 +11,11 @@ let check name condition =
         failwith name
 
     printfn "PASS: %s" name
+
+let textureImage width height (pixels: Rgba32 array) =
+    { Width = width
+      Height = height
+      Rgba = MemoryMarshal.AsBytes(ReadOnlySpan<Rgba32> pixels).ToArray() }
 
 let model doubleSided alpha reverse =
     let vertex x y =
@@ -57,10 +63,7 @@ let checkAlphaBounds () =
 
         let textured =
             { source with
-                Textures =
-                    [| { Width = 1
-                         Height = 1
-                         Pixels = [| Rgba32(255uy, 255uy, 255uy, alpha) |] } |]
+                Textures = [| textureImage 1 1 [| Rgba32(255uy, 255uy, 255uy, alpha) |] |]
                 Materials = [| { source.Materials[0] with Texture = 0 } |] }
 
         let picking scene =
@@ -691,10 +694,7 @@ let checkPaint () =
         let source =
             { source with
                 SourceSha256 = Some fingerprint
-                Textures =
-                    [| { Width = 1
-                         Height = 1
-                         Pixels = [| Rgba32(color.R, color.G, color.B, alpha) |] } |]
+                Textures = [| textureImage 1 1 [| Rgba32(color.R, color.G, color.B, alpha) |] |]
                 Materials =
                     [| { source.Materials[0] with
                            Texture = 0
@@ -1078,13 +1078,13 @@ let checkAnimeAndPipelineExtensions () =
                        { baseTri.Vertices[2] with
                            UV = Vector2(0.2f, 0.3f) } |]
                 Textures =
-                    [| { Width = 2
-                         Height = 2
-                         Pixels =
+                    [| textureImage
+                           2
+                           2
                            [| Rgba32(250uy, 20uy, 20uy, 255uy)
                               Rgba32(20uy, 250uy, 20uy, 255uy)
                               Rgba32(20uy, 250uy, 20uy, 255uy)
-                              Rgba32(20uy, 20uy, 250uy, 255uy) |] } |]
+                              Rgba32(20uy, 20uy, 250uy, 255uy) |] |]
                 Materials =
                     [| { baseTri.Materials[0] with
                            Texture = 0
@@ -1326,9 +1326,7 @@ let checkAnimeAndPipelineExtensions () =
 
             { baseM with
                 Textures =
-                    [| { Width = 2
-                         Height = 1
-                         Pixels = [| Rgba32(240uy, 70uy, 85uy, 255uy); Rgba32(60uy, 210uy, 245uy, 255uy) |] } |]
+                    [| textureImage 2 1 [| Rgba32(240uy, 70uy, 85uy, 255uy); Rgba32(60uy, 210uy, 245uy, 255uy) |] |]
                 Materials =
                     [| { baseM.Materials[0] with
                            Texture = 0
@@ -1406,12 +1404,8 @@ let checkAnimeAndPipelineExtensions () =
                     Name = "spa-test"
                     SourceSha256 = Some spaFingerprint
                     Textures =
-                        [| { Width = 1
-                             Height = 1
-                             Pixels = [| Rgba32(25uy, 30uy, 40uy, 255uy) |] }
-                           { Width = 1
-                             Height = 1
-                             Pixels = [| Rgba32(120uy, 235uy, 250uy, 255uy) |] } |]
+                        [| textureImage 1 1 [| Rgba32(25uy, 30uy, 40uy, 255uy) |]
+                           textureImage 1 1 [| Rgba32(120uy, 235uy, 250uy, 255uy) |] |]
                     Materials =
                         [| { baseM.Materials[0] with
                                Texture = 0
@@ -1553,11 +1547,7 @@ let checkAnimeAndPipelineExtensions () =
 
             let textures, toonIdx =
                 match shadowColorOpt with
-                | Some bottom ->
-                    [| { TextureImage.Width = 1
-                         Height = 2
-                         Pixels = [| Rgba32(255uy, 255uy, 255uy, 255uy); bottom |] } |],
-                    0
+                | Some bottom -> [| textureImage 1 2 [| Rgba32(255uy, 255uy, 255uy, 255uy); bottom |] |], 0
                 | None -> [||], -1
 
             let scene =
@@ -1647,10 +1637,7 @@ let checkAnimeAndPipelineExtensions () =
                                    Position = Vector3(x, y, 0.f)
                                    UV = Vector2(u, 0.5f) } |]
                     Indices = [| 0; 1; 2; 0; 2; 3 |]
-                    Textures =
-                        [| { TextureImage.Width = 256
-                             Height = 1
-                             Pixels = gradPixels } |]
+                    Textures = [| textureImage 256 1 gradPixels |]
                     Materials =
                         [| { baseM.Materials[0] with
                                Count = 6

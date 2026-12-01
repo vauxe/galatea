@@ -6,6 +6,7 @@ open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
 open System.Numerics
+open System.Runtime.CompilerServices
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -217,6 +218,7 @@ let private writePmxFixtureWithIk
     (sharedToons: int list)
     (sdef: Sdef option)
     (ikLimits: (Vector3 * Vector3) option)
+    shareSphere
     path
     (ranges: int list)
     (morphEntries: int list)
@@ -270,8 +272,8 @@ let private writePmxFixtureWithIk
         writer.Write 1uy // Double-sided.
         floats [ 0.f; 0.f; 0.f; 1.f; 1.f ]
         writer.Write textureIndex
-        writer.Write -1
-        writer.Write 0uy
+        writer.Write(if shareSphere then textureIndex else -1)
+        writer.Write(if shareSphere then 1uy else 0uy)
 
         match List.tryItem material sharedToons with
         | Some slot ->
@@ -319,12 +321,40 @@ let private writePmxFixtureWithIk
     writer.Write 0 // Display frames; also completes sparse Morph data.
 
 let private writePmxFixture sharedToons sdef =
-    writePmxFixtureWithIk sharedToons sdef None
+    writePmxFixtureWithIk sharedToons sdef None false
 
 let private writePmxWithSdef = writePmxFixture []
 
 let private writePmx path ranges morphs texture =
     writePmxWithSdef None path ranges morphs (Option.toList texture)
+
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let private loadWithLiveSpring path =
+    let source = Model.load path
+
+    let spring: SecondaryMotion.Spring =
+        { Bone = 0
+          Tip = Vector3.UnitX
+          Stiffness = 4.f
+          Damping = 3.f
+          Gravity = Vector3(0.f, -2.f, 0.f)
+          Radius = 0.04f
+          MaxAngle = 0.6f }
+
+    let motion: SecondaryMotion.Profile =
+        { Springs = [| spring |]
+          Colliders = [||]
+          ExplicitJson = false }
+
+    let evaluator = Animator.Evaluator(source, motion = motion)
+
+    evaluator,
+    [ "model", WeakReference source
+      "textures", WeakReference source.Textures
+      "decoded RGBA", WeakReference source.Textures[0].Rgba
+      "vertices", WeakReference source.Vertices
+      "vertex weights", WeakReference source.Vertices[0].Weights
+      "indices", WeakReference source.Indices ]
 
 let private writeTransparentTga path =
     let header = Array.zeroCreate<byte> 18
@@ -517,7 +547,28 @@ let tests =
         "avatar"
         [ testList
               "unit"
-              [ testCase "multiplicative material morphs interpolate diffuse and texture RGB independently"
+              [ testCaseTask "loaded PMX geometry and textures are collectible during secondary animation"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            writeTransparentTga (Path.Combine(root, "transparent.tga"))
+                            let path = Path.Combine(root, "fixture.pmx")
+                            writePmx path [ 3 ] [] (Some "transparent.tga")
+                            let evaluator, references = loadWithLiveSpring path
+                            let rest = (evaluator.Evaluate Scene.initial).Matrices[0]
+
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                            GC.Collect()
+
+                            for name, reference in references do
+                                Expect.isFalse reference.IsAlive (name + " is collectible")
+
+                            let moved = (evaluator.Evaluate { Scene.initial with Time = 0.2 }).Matrices[0]
+                            Expect.notEqual moved rest "the live solver advances after collection"
+                        })
+
+                testCase "multiplicative material morphs interpolate diffuse and texture RGB independently"
                 <| fun () ->
                     let diffuse = Vector4(0.5f, 0.2f, 0.8f, 0.1f)
                     let texture = Vector4(0.5f, 0.8f, 0.2f, 0.9f)
@@ -1053,6 +1104,64 @@ let tests =
                         (StageDisplay.Pmx(AvatarRenderMode.Graphics, Some AvatarDisplay.Kitty))
                         "Config recomputes effective and preferred modes"
 
+                testCase "texture buffer validation rejects malformed programmatic images"
+                <| fun () ->
+                    let texture: TextureImage =
+                        { Width = 2
+                          Height = 1
+                          Rgba = Array.zeroCreate 8 }
+
+                    TextureImage.validateBuffer texture
+
+                    let malformedImages =
+                        [ { texture with
+                              Rgba = Array.zeroCreate 7 }
+                          { texture with
+                              Rgba = Array.zeroCreate 9 }
+                          { texture with Width = 0; Rgba = [||] }
+                          { texture with Height = -1 }
+                          { texture with
+                              Rgba = Unchecked.defaultof<_> }
+                          { texture with
+                              Width = Int32.MaxValue
+                              Height = Int32.MaxValue } ]
+
+                    for malformed in malformedImages do
+                        Expect.throwsT<ArgumentException>
+                            (fun () -> TextureImage.validateBuffer malformed)
+                            "invalid dimensions or RGBA length are rejected before upload"
+
+                testCaseTask "GPU renderer rejects a truncated albedo before loading the material profile"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "fixture.pmx")
+                            writePmx path [ 3 ] [] None
+                            let loaded = Model.load path
+
+                            let malformed =
+                                { loaded with
+                                    Textures =
+                                        [| { Width = 2
+                                             Height = 1
+                                             Rgba = Array.zeroCreate 4 } |] }
+
+                            // A missing profile also prevents GPU initialization if validation regresses.
+                            let missingProfile = Path.Combine(root, "missing.json")
+
+                            Expect.throwsC
+                                (fun () ->
+                                    use _renderer =
+                                        new GpuRaster.Renderer(malformed, materialProfile = missingProfile)
+
+                                    ())
+                                (fun error ->
+                                    match error with
+                                    | :? ArgumentException as invalid ->
+                                        Expect.equal invalid.ParamName "texture" "the texture fails validation first"
+                                    | _ -> failtestf "Expected ArgumentException, got %O" error)
+                        })
+
                 testCase "texture budget admits the exact total and rejects additional maps"
                 <| fun () ->
                     let budget = TextureBudget()
@@ -1061,15 +1170,18 @@ let tests =
                     Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve 1L) "combined pixel budget"
                     Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve -1L) "negative allocation"
                     budget.Reserve 0L
-                testCaseTask "PMX texture aliases share one albedo image and one budgeted opaque image"
+                testCaseTask "PMX albedo aliases preserve alpha while Toon and sphere share one budgeted opaque copy"
                 <| fun () ->
                     temporary (fun root ->
                         task {
                             writeTransparentTga (Path.Combine(root, "transparent.tga"))
                             let path = Path.Combine(root, "aliases.pmx")
 
-                            writePmxWithSdef
+                            writePmxFixtureWithIk
+                                []
                                 None
+                                None
+                                true
                                 path
                                 [ 3; 0; 0 ]
                                 []
@@ -1083,9 +1195,11 @@ let tests =
                             for material in model.Materials do
                                 Expect.equal material.Texture albedo "albedo aliases share an index"
                                 Expect.equal material.ToonTexture toon "Toon aliases share the opaque index"
+                                Expect.equal material.SphereTexture toon "sphere aliases share the opaque index"
 
-                            Expect.equal model.Textures[albedo].Pixels[0].A 128uy "albedo alpha is preserved"
-                            Expect.equal model.Textures[toon].Pixels[0].A 255uy "Toon alpha is opaque"
+                            let albedoImage, opaqueImage = model.Textures[albedo], model.Textures[toon]
+                            Expect.equal albedoImage[0, 0] (Rgba32(10uy, 20uy, 30uy, 128uy)) "albedo RGBA"
+                            Expect.equal opaqueImage[0, 0] (Rgba32(10uy, 20uy, 30uy, 255uy)) "opaque RGBA"
 
                             let budget = Model.textureBudget model
                             budget.Reserve(268435456L - 2L)
@@ -2847,7 +2961,7 @@ let tests =
                             let path = Path.Combine(root, "locked.pmx")
 
                             let load lo hi =
-                                writePmxFixtureWithIk [] None (Some(lo, hi)) path [ 3 ] [] []
+                                writePmxFixtureWithIk [] None (Some(lo, hi)) false path [ 3 ] [] []
                                 (Model.load path).Bones[0].Ik.Value.Links[0]
 
                             let locked = load Vector3.Zero Vector3.Zero
@@ -3257,8 +3371,16 @@ let tests =
                                     let budget = TextureBudget()
                                     let image = TextureImage.load budget 8192 path
                                     Expect.equal (image.Width, image.Height) (2, 1) "dimensions"
-                                    Expect.equal image.Pixels[0] (Rgba32(255uy, 0uy, 0uy, 255uy)) "red pixel"
-                                    Expect.equal image.Pixels[1] (Rgba32(0uy, 0uy, 255uy, 255uy)) "blue pixel"
+                                    Expect.equal image.PixelCount 2 "pixel count"
+                                    Expect.equal image[0, 0] (Rgba32(255uy, 0uy, 0uy, 255uy)) "red pixel"
+                                    Expect.equal image[1, 0] (Rgba32(0uy, 0uy, 255uy, 255uy)) "blue pixel"
+
+                                    let decoded = TextureImage.decodeUnchecked 2 1 path
+                                    Expect.equal decoded.Rgba image.Rgba "both decoders produce the same RGBA bytes"
+
+                                    let pixels = decoded.Pixels
+                                    decoded.Rgba[7] <- 128uy
+                                    Expect.equal pixels[1].A 128uy "the typed span aliases the decoded byte array"
 
                                     Expect.throwsT<InvalidOperationException>
                                         (fun () -> TextureImage.load budget 1 path |> ignore)
@@ -3316,13 +3438,14 @@ let tests =
                                     let bottom = ramp[0, ramp.Height - 1]
                                     Expect.equal ramp[0, 0] white "the top is lit white"
                                     Expect.notEqual bottom white "the bottom provides the studio shadow tint"
+                                    let pixels = ramp.Pixels.ToArray()
 
                                     Expect.isTrue
-                                        (ramp.Pixels |> Array.forall (fun pixel -> pixel.A = 255uy))
+                                        (pixels |> Array.forall (fun pixel -> pixel.A = 255uy))
                                         "opaque ramp"
 
                                     Expect.isTrue
-                                        (ramp.Pixels
+                                        (pixels
                                          |> Array.pairwise
                                          |> Array.forall (fun (lit, shade) ->
                                              lit.R >= shade.R && lit.G >= shade.G && lit.B >= shade.B))
@@ -3336,14 +3459,14 @@ let tests =
                                 "slots have distinct shadow tints"
 
                             let transitionWidth slot =
-                                ramps[slot].Pixels
+                                ramps[slot].Pixels.ToArray()
                                 |> Array.filter (fun pixel -> pixel <> white && pixel <> shadows[slot])
                                 |> Array.length
 
                             Expect.isGreaterThan (transitionWidth 0) (transitionWidth 9) "soft to crisp transitions"
 
                             let decodedPixels =
-                                model.Textures |> Array.sumBy (fun ramp -> int64 ramp.Pixels.Length)
+                                model.Textures |> Array.sumBy (fun ramp -> int64 ramp.PixelCount)
 
                             let budget = Model.textureBudget model
                             budget.Reserve(268435456L - decodedPixels)
@@ -3405,6 +3528,55 @@ let tests =
                                 })
 
                     }
+                testCaseTask "PMX corruption reports a typed error with its section and reason"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "fixture.pmx")
+
+                            let expectFormat section reason =
+                                Expect.throwsC (fun () -> Model.load path |> ignore) (fun error ->
+                                    match error with
+                                    | :? InvalidDataException as format ->
+                                        Expect.stringContains format.Message section "identifies the PMX section"
+                                        Expect.stringContains format.Message reason "identifies the format error"
+                                    | _ -> failtestf "Expected InvalidDataException, got %O" error)
+
+                            Expect.throwsT<FileNotFoundException>
+                                (fun () -> Model.load path |> ignore)
+                                "missing files are I/O errors"
+
+                            File.WriteAllText(path, "not a PMX")
+                            expectFormat "header" "Expected a PMX model"
+                            File.WriteAllText(path, "PMX ")
+                            expectFormat "header" "Truncated"
+
+                            writePmx path [ 3 ] [] None
+                            let valid = File.ReadAllBytes path
+
+                            // The fixture ends with a four-byte display frame count.
+                            File.WriteAllBytes(path, valid[.. valid.Length - 2])
+                            expectFormat "display frames" "Truncated"
+
+                            let withRigidBodies = Array.append valid [| 1uy; 0uy; 0uy; 0uy |]
+                            File.WriteAllBytes(path, withRigidBodies)
+                            expectFormat "rigid bodies" "Truncated"
+
+                            let withJoints = Array.append valid [| 0uy; 0uy; 0uy; 0uy; 1uy; 0uy; 0uy; 0uy |]
+                            File.WriteAllBytes(path, withJoints)
+                            expectFormat "joints" "Truncated"
+
+                            writePmx path [ 1; 2 ] [] None
+                            expectFormat "materials" "triangle range"
+
+                            writePmx path [ 3 ] [] (Some "../outside.png")
+                            expectFormat "texture" "escapes model directory"
+
+                            writePmx path [ 3 ] [] (Some "broken.png")
+                            expectFormat "texture" "Missing or ambiguous texture"
+                            File.WriteAllText(Path.Combine(root, "broken.png"), "invalid image")
+                            expectFormat "texture" "Unsupported or invalid texture image"
+                        })
                 testCaseTask "PMX admission enforces picking capacity and complete material triangles before assets"
                 <| fun () ->
                     task {

@@ -34,7 +34,6 @@ type internal ProjectionContext =
         toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: SessionId * string -> string -> string -> string list option
-        estimateContext: Session -> Message list -> int64
         contextWindow: Session -> int64
     }
 
@@ -478,13 +477,13 @@ module internal BackendProjection =
             { estimated_tokens = None
               window_tokens = context.contextWindow session } }
 
-    let snapshot context state stepping summary activePath =
+    let snapshot context state stepping summary estimatedTokens =
         let row = snapshotSummary context state stepping summary
 
         { row with
             context =
                 { row.context with
-                    estimated_tokens = Some(context.estimateContext summary.session activePath) } }
+                    estimated_tokens = Some estimatedTokens } }
 
     /// How a listing presents a Session: its activity text and priority (0 needs attention, 1 runs, 2 rests).
     let activity (state: SessionState) (tasks: TaskRecord list) =

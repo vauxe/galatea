@@ -224,7 +224,7 @@ let textures =
         {| index = index
            width = t.Width
            height = t.Height
-           decodedRgbaSha256 = Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(t.Pixels.AsSpan()))) |})
+           decodedRgbaSha256 = Convert.ToHexString(SHA256.HashData(t.Rgba)) |})
 
 let binaryFiles =
     [| yield Path.Combine(NativeLibraries.Directory, "Galatea.App.dll")

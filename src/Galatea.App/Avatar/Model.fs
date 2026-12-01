@@ -135,6 +135,32 @@ type Model =
       Joints: RigidJoint array
       Height: float32 }
 
+type internal RuntimeRig =
+    { Bones: Bone array
+      Height: float32
+      Morphs: Morph array
+      RigidBodies: RigidBody array
+      Joints: RigidJoint array }
+
+module internal RuntimeRig =
+    let ofModel (model: Model) =
+        { Bones = model.Bones
+          Height = model.Height
+          // Name lookups, group targets, and GPU weights all use the original PMX slots.
+          Morphs =
+            model.Morphs
+            |> Array.map (fun morph ->
+                match morph.Data with
+                | MorphData.Vertex _ ->
+                    { morph with
+                        Data = MorphData.Vertex Array.empty }
+                | MorphData.Uv _ ->
+                    { morph with
+                        Data = MorphData.Uv Array.empty }
+                | _ -> morph)
+          RigidBodies = model.RigidBodies
+          Joints = model.Joints }
+
 module Bone =
     let simple name position parent =
         { Name = name
@@ -208,30 +234,41 @@ module Model =
         let width = 0.8 - 0.075 * float slot
         let start = 0.54 - width * 0.5
 
-        let pixels =
-            Array.init toonHeight (fun row ->
-                let position = float row / float (toonHeight - 1)
-                let t = Math.Clamp((position - start) / width, 0.0, 1.0)
-                let shade = t * t * (3.0 - 2.0 * t)
+        let rgba = Array.zeroCreate<byte> (toonHeight * 4)
 
-                let channel tint =
-                    byte (Math.Round(255.0 + shade * float (tint - 255)))
+        for row = 0 to toonHeight - 1 do
+            let position = float row / float (toonHeight - 1)
+            let t = Math.Clamp((position - start) / width, 0.0, 1.0)
+            let shade = t * t * (3.0 - 2.0 * t)
 
-                Rgba32(channel red, channel green, channel blue, 255uy))
+            let channel tint =
+                byte (Math.Round(255.0 + shade * float (tint - 255)))
+
+            let offset = row * 4
+            rgba[offset] <- channel red
+            rgba[offset + 1] <- channel green
+            rgba[offset + 2] <- channel blue
+            rgba[offset + 3] <- 255uy
 
         { Width = 1
           Height = toonHeight
-          Pixels = pixels }
+          Rgba = rgba }
 
     let private findTexture (path: string) =
-        if File.Exists path then
+        let exact =
+            try
+                not (File.GetAttributes(path).HasFlag FileAttributes.Directory)
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> false
+
+        if exact then
             Some path
         else
             let directory = Path.GetDirectoryName(path.AsSpan()).ToString()
+            let name = Path.GetFileName path
 
-            if Directory.Exists directory then
-                let name = Path.GetFileName path
-
+            try
                 match
                     Directory.EnumerateFiles directory
                     |> Seq.filter (fun candidate ->
@@ -241,7 +278,7 @@ module Model =
                 with
                 | [ candidate ] -> Some candidate
                 | _ -> None
-            else
+            with :? DirectoryNotFoundException ->
                 None
 
     let private finiteVec3 (v: Vector3) =
@@ -261,16 +298,12 @@ module Model =
 
         budget
 
-    let load (path: string) =
-        let fileBytes =
-            use input = File.OpenRead path
+    let private formatError section reason =
+        InvalidDataException($"PMX %s{section}: %s{reason}")
 
-            if input.Length > 128L * 1024L * 1024L then
-                invalidOp "PMX file exceeds 128 MiB."
-
-            let buf = Array.zeroCreate<byte> (int input.Length)
-            input.ReadExactly buf
-            buf
+    let private parse (path: string) (section: string ref) (fileBytes: byte array) =
+        let invalid reason =
+            raise (formatError section.Value reason)
 
         let sourceSha256 = Convert.ToHexString(SHA256.HashData fileBytes)
         use stream = new MemoryStream(fileBytes, false)
@@ -280,13 +313,13 @@ module Model =
             let n = r.ReadInt32()
 
             if n < 0 || n > limit then
-                failwithf "Invalid PMX count: %d" n
+                invalid $"Invalid PMX count %d{n}; expected 0 to %d{limit}."
 
             n
 
         let skip n =
             if n < 0 || stream.Position + int64 n > stream.Length then
-                failwith "Truncated PMX data."
+                invalid "Truncated PMX data."
 
             stream.Position <- stream.Position + int64 n
 
@@ -298,18 +331,27 @@ module Model =
         let v4 () =
             Vector4(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle())
 
-        if Encoding.ASCII.GetString(r.ReadBytes 4) <> "PMX " then
-            failwith "Expected a PMX model."
+        let signature = r.ReadBytes 4
+
+        if signature.Length <> 4 then
+            invalid "Truncated PMX signature."
+
+        if Encoding.ASCII.GetString signature <> "PMX " then
+            invalid "Expected a PMX model."
 
         let version = r.ReadSingle()
 
         if version <> 2.0f then
-            failwith "The avatar importer accepts PMX 2.0."
+            invalid "The avatar importer accepts PMX 2.0."
 
-        let globals = r.ReadBytes(int (r.ReadByte()))
+        let headerLength = int (r.ReadByte())
+        let globals = r.ReadBytes headerLength
+
+        if globals.Length <> headerLength then
+            invalid "Truncated PMX header."
 
         if globals.Length <> 8 then
-            failwith "Unsupported PMX header."
+            invalid "Unsupported PMX header."
 
         let encoding = if globals[0] = 0uy then Encoding.Unicode else Encoding.UTF8
 
@@ -318,7 +360,7 @@ module Model =
             let bytes = r.ReadBytes length
 
             if bytes.Length <> length then
-                failwith "Truncated PMX string."
+                invalid "Truncated PMX string."
 
             encoding.GetString bytes
 
@@ -329,7 +371,7 @@ module Model =
             | 2uy, true -> int (r.ReadUInt16())
             | 2uy, false -> int (r.ReadInt16())
             | 4uy, _ -> r.ReadInt32()
-            | _ -> failwith "Unsupported PMX index size."
+            | _ -> invalid "Unsupported PMX index size."
 
         let name = str ()
         str () |> ignore
@@ -351,9 +393,11 @@ module Model =
             let value = r.ReadSingle()
 
             if not (Single.IsFinite value) then
-                failwith "Non-finite PMX vertex attribute or skin weight."
+                invalid "Non-finite PMX vertex attribute or skin weight."
 
             value
+
+        section.Value <- "vertices"
 
         let vertices =
             Array.init (count 1000000) (fun _ ->
@@ -367,7 +411,7 @@ module Model =
                         && Single.IsFinite uv.Y
                     )
                 then
-                    failwith "Non-finite PMX vertex attribute."
+                    invalid "Non-finite PMX vertex attribute."
 
                 for _ in 1 .. 4 * int globals[1] do
                     vertexSingle () |> ignore
@@ -387,10 +431,10 @@ module Model =
                             let center, r0, r1 = v3 (), v3 (), v3 ()
 
                             if not (finiteVec3 center && finiteVec3 r0 && finiteVec3 r1) then
-                                failwith "Non-finite SDEF input."
+                                invalid "Non-finite SDEF input."
 
                             if weight < 0.f || weight > 1.f then
-                                failwith "Invalid SDEF weight."
+                                invalid "Invalid SDEF weight."
 
                             sdef <-
                                 Some
@@ -402,7 +446,7 @@ module Model =
                     | 2uy ->
                         [| index 5 false; index 5 false; index 5 false; index 5 false |],
                         [| vertexSingle (); vertexSingle (); vertexSingle (); vertexSingle () |]
-                    | _ -> failwithf "Unsupported skinning type %d" kind
+                    | _ -> invalid $"Unsupported skinning type %d{kind}."
 
                 let edgeScale = Math.Clamp(vertexSingle (), 0.f, 4.f)
 
@@ -424,12 +468,14 @@ module Model =
         let height = maxY - minY
 
         if not (Single.IsFinite height) || height <= 0.f then
-            failwith "PMX vertex bounds require a finite, positive height."
+            invalid "PMX vertex bounds require a finite, positive height."
+
+        section.Value <- "indices"
 
         let indexCount = count 4000000
 
         if indexCount % 3 <> 0 then
-            failwith "Invalid PMX triangle indices."
+            invalid "Invalid PMX triangle indices."
 
         let indices = Array.zeroCreate<int> indexCount
         let vLen = vertices.Length
@@ -438,24 +484,28 @@ module Model =
             let idx = index 2 true
 
             if idx < 0 || idx >= vLen then
-                failwith "Invalid PMX triangle indices."
+                invalid "Invalid PMX triangle indices."
 
             indices[k] <- idx
+
+        section.Value <- "textures"
 
         let root =
             Path.GetFullPath(
                 Path.GetDirectoryName path
                 |> Option.ofObj
-                |> Option.defaultWith (fun () -> failwith "Missing model directory.")
+                |> Option.defaultWith (fun () -> invalid "Missing model directory.")
             )
             + Path.DirectorySeparatorChar.ToString()
 
         let texturePaths = Array.init (count 1024) (fun _ -> str ())
+        section.Value <- "materials"
+
         let sharedToons = ResizeArray<int>()
 
         let textureIndex value =
             if value < -1 || value >= texturePaths.Length then
-                failwith "Invalid PMX material texture index."
+                invalid "Invalid PMX material texture index."
 
             value
 
@@ -464,7 +514,7 @@ module Model =
                 [| v.X; v.Y; v.Z |]
                 |> Array.exists (fun x -> not (Single.IsFinite x) || x < 0.f || x > 1.f)
             then
-                failwith "PMX material RGB must be finite and between zero and one."
+                invalid "PMX material RGB must be finite and between zero and one."
 
             v
 
@@ -473,7 +523,7 @@ module Model =
         let materialCount = r.ReadInt32()
 
         if materialCount < 1 || materialCount > maximumMaterials then
-            failwithf "Avatar models require 1 to %d materials; found %d." maximumMaterials materialCount
+            invalid $"Avatar models require 1 to %d{maximumMaterials} materials; found %d{materialCount}."
 
         let materials =
             Array.init materialCount (fun _ ->
@@ -485,7 +535,7 @@ module Model =
                 let ambient = color (v3 ())
 
                 if not (Single.IsFinite shininess) || shininess < 0.f then
-                    failwith "Invalid PMX specular exponent."
+                    invalid "Invalid PMX specular exponent."
 
                 let flags = r.ReadByte()
                 let edgeColor = v4 ()
@@ -495,7 +545,7 @@ module Model =
                 let sphereMode = int (r.ReadByte())
 
                 if sphereMode > 2 then
-                    failwith
+                    invalid
                         "Sphere subtexture mode requires additional UV support; this importer supports modes 0, 1, and 2."
 
                 let toonTexture =
@@ -505,19 +555,19 @@ module Model =
                         let shared = int (r.ReadByte())
 
                         if shared > 9 then
-                            failwith "Invalid PMX shared Toon index."
+                            invalid "Invalid PMX shared Toon index."
 
                         if not (sharedToons.Contains shared) then
                             sharedToons.Add shared
 
                         texturePaths.Length + sharedToons.IndexOf shared
-                    | _ -> failwith "Invalid PMX shared Toon flag."
+                    | _ -> invalid "Invalid PMX shared Toon flag."
 
                 str () |> ignore
                 let n = count indices.Length
 
                 if n % 3 <> 0 || n > indices.Length - first then
-                    failwith "Invalid PMX material triangle range."
+                    invalid "Invalid PMX material triangle range."
 
                 let material =
                     { Name = name
@@ -540,7 +590,9 @@ module Model =
                 material)
 
         if first <> indices.Length then
-            failwith "Material ranges do not cover the mesh."
+            invalid "Material ranges do not cover the mesh."
+
+        section.Value <- "bones"
 
         let bones =
             Array.init (count 10000) (fun _ ->
@@ -627,6 +679,8 @@ module Model =
                   TailBone = tailBone
                   Ik = ik })
 
+        section.Value <- "morphs"
+
         let mutable remainingMorphEntries = 1000000
 
         let morphs =
@@ -649,7 +703,7 @@ module Model =
                     | 6uy
                     | 7uy -> MorphData.AdditionalUv
                     | 8uy -> MorphData.Material(Array.zeroCreate n)
-                    | _ -> failwithf "Unsupported morph type %d" kind
+                    | _ -> invalid $"Unsupported morph type %d{kind}."
 
                 let mutable entries = 0
 
@@ -667,7 +721,7 @@ module Model =
                         let delta = v3 ()
 
                         if i < 0 || i >= vertices.Length then
-                            failwith "Invalid morph vertex."
+                            invalid "Invalid morph vertex."
 
                         offsets[entries] <- i, delta
                         entries <- entries + 1
@@ -697,7 +751,7 @@ module Model =
                         let delta = v4 ()
 
                         if i < 0 || i >= vertices.Length then
-                            failwith "Invalid UV morph vertex."
+                            invalid "Invalid UV morph vertex."
 
                         if
                             Single.IsFinite delta.X
@@ -758,6 +812,8 @@ module Model =
                     | MorphData.AdditionalUv -> data })
 
         // Optional trailing PMX sections: DisplayFrames, RigidBodies, Joints.
+        section.Value <- "display frames"
+
         if stream.Position < stream.Length then
             let displayFrames = count 10000
 
@@ -771,7 +827,9 @@ module Model =
                     match r.ReadByte() with
                     | 0uy -> index 5 false |> ignore
                     | 1uy -> index 6 false |> ignore
-                    | kind -> failwithf "Unsupported PMX display element %d" kind
+                    | kind -> invalid $"Unsupported PMX display element %d{kind}."
+
+        section.Value <- "rigid bodies"
 
         let rigidBodies =
             if stream.Position < stream.Length then
@@ -807,6 +865,8 @@ module Model =
             else
                 [||]
 
+        section.Value <- "joints"
+
         let joints =
             if stream.Position < stream.Length then
                 Array.init (count 10000) (fun _ ->
@@ -816,7 +876,7 @@ module Model =
 
                     if kind <> 0uy then
                         // PMX 2.0 defines only 6DOF spring joints; skip unknown extensions safely if bounded.
-                        failwithf "Unsupported PMX joint kind %d" kind
+                        invalid $"Unsupported PMX joint kind %d{kind}."
 
                     let bodyA = index 7 false
                     let bodyB = index 7 false
@@ -840,27 +900,39 @@ module Model =
             else
                 [||]
 
+        section.Value <- "bones"
+
         for i in 0 .. bones.Length - 1 do
             let mutable parent = bones[i].Parent
             let mutable steps = 0
 
             while parent <> -1 do
                 if parent < 0 || parent >= bones.Length || steps >= bones.Length then
-                    failwith "Invalid bone hierarchy."
+                    invalid "Invalid bone hierarchy."
 
                 steps <- steps + 1
                 parent <- bones[parent].Parent
 
+        section.Value <- "vertices"
+
         for v in vertices do
             for i in v.Bones do
                 if i < 0 || i >= bones.Length then
-                    failwith "Invalid skinning bone."
+                    invalid "Invalid skinning bone."
 
+        section.Value <- "texture files"
         let budget = TextureBudget()
+
+        let reserve pixels =
+            if not (budget.TryReserve pixels) then
+                invalid "Avatar textures exceed the combined 256 Mi-pixel budget."
 
         let localPaths =
             texturePaths
             |> Array.map (fun relative ->
+                if relative.Contains '\000' then
+                    invalid "Texture path contains a NUL character."
+
                 let path = Path.GetFullPath(Path.Combine(root, relative.Replace('\\', '/')))
 
                 let within = Path.GetRelativePath(root, path)
@@ -870,10 +942,10 @@ module Model =
                     || within = ".."
                     || within.StartsWith(".." + Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
                 then
-                    failwith "Texture escapes model directory."
+                    invalid "Texture escapes model directory."
 
                 findTexture path
-                |> Option.defaultWith (fun () -> failwithf "Missing or ambiguous texture: %s" relative))
+                |> Option.defaultWith (fun () -> invalid $"Missing or ambiguous texture: %s{relative}."))
 
         let uniquePathIndex =
             Collections.Generic.Dictionary<string, int>(localPaths.Length, StringComparer.Ordinal)
@@ -888,14 +960,14 @@ module Model =
             match uniquePathIndex.TryGetValue p with
             | true, uIdx -> slotToUnique[i] <- uIdx
             | _ ->
-                let struct (w, h) = TextureImage.inspectAndReserve budget 8192 p
+                let struct (w, h) = TextureImage.inspectAndReserve reserve 8192 p
                 let uIdx = uniqueList.Count
                 uniquePathIndex[p] <- uIdx
                 uniqueList.Add(TextureFile(p, w, h))
                 slotToUnique[i] <- uIdx
 
         for i = 0 to sharedToons.Count - 1 do
-            budget.Reserve(int64 toonHeight)
+            reserve (int64 toonHeight)
             slotToUnique[localPaths.Length + i] <- uniqueList.Count
             uniqueList.Add(DefaultToon sharedToons[i])
 
@@ -935,26 +1007,30 @@ module Model =
             else
                 if opaqueIndices[source] < 0 then
                     let original = textures[source]
+                    let mutable alpha = 3
 
-                    if original.Pixels |> Array.forall (fun pixel -> pixel.A = 255uy) then
+                    while alpha < original.Rgba.Length && original.Rgba[alpha] = 255uy do
+                        alpha <- alpha + 4
+
+                    if alpha >= original.Rgba.Length then
                         opaqueIndices[source] <- source
                     else
                         let retainAlpha = albedo.Contains source
 
-                        let pixels =
+                        let rgba =
                             if retainAlpha then
-                                budget.Reserve(int64 original.Pixels.Length)
-                                Array.copy original.Pixels
+                                reserve (int64 original.PixelCount)
+                                Array.copy original.Rgba
                             else
-                                original.Pixels
+                                original.Rgba
 
-                        for i = 0 to pixels.Length - 1 do
-                            let p = pixels[i]
-                            pixels[i] <- Rgba32(p.R, p.G, p.B, 255uy)
+                        while alpha < rgba.Length do
+                            rgba[alpha] <- 255uy
+                            alpha <- alpha + 4
 
                         if retainAlpha then
                             opaqueIndices[source] <- textures.Count
-                            textures.Add { original with Pixels = pixels }
+                            textures.Add { original with Rgba = rgba }
                         else
                             opaqueIndices[source] <- source
 
@@ -983,3 +1059,21 @@ module Model =
           RigidBodies = rigidBodies
           Joints = joints
           Height = height }
+
+    let load (path: string) =
+        let fileBytes =
+            use input = File.OpenRead path
+
+            if input.Length > 128L * 1024L * 1024L then
+                invalidOp "PMX file exceeds 128 MiB."
+
+            let buf = Array.zeroCreate<byte> (int input.Length)
+            input.ReadExactly buf
+            buf
+
+        let section = ref "header"
+
+        try
+            parse path section fileBytes
+        with :? EndOfStreamException as error when section.Value <> "texture files" ->
+            raise (InvalidDataException($"PMX %s{section.Value}: Truncated PMX data.", error))

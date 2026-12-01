@@ -274,6 +274,12 @@ module Context =
         else
             None
 
+    let private clearedResult (MessageId id) callId =
+        let tombstone =
+            $"[Result cleared. session_query SQL: SELECT body FROM messages WHERE id='%s{id}']"
+
+        MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned [ Part.Text tombstone ]))
+
     let internal applyMicrocompact (plan: Microcompaction option) (path: Message list) =
         match plan with
         | None -> path
@@ -282,13 +288,8 @@ module Context =
             |> List.map (fun message ->
                 match message.body with
                 | MessageBody.Result(callId, _) when Set.contains message.id plan.cleared ->
-                    let (MessageId id) = message.id
-
-                    let tombstone =
-                        $"[Result cleared. session_query SQL: SELECT body FROM messages WHERE id='%s{id}']"
-
                     { message with
-                        body = MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned [ Part.Text tombstone ])) }
+                        body = clearedResult message.id callId }
                 | _ -> message)
 
     let internal trimForCompaction (messages: Message list) : Message list option =
@@ -337,25 +338,41 @@ module Context =
         + int64 tool.description.Length
         + int64 tool.schema.Length
 
-    let private messageTokens (message: Message) =
-        charsToTokens (bodyChars message.body) + messageOverhead
+    let private bodyTokens body =
+        charsToTokens (bodyChars body) + messageOverhead
+
+    let internal messageTokens (message: Message) = bodyTokens message.body
+
+    let internal clearedResultTokens id callId = clearedResult id callId |> bodyTokens
+
+    let internal fixedTokens instructionLength tools =
+        charsToTokens (int64 instructionLength + List.sumBy toolChars tools)
+
+    let internal estimateTokens fixedTokens messageTokens reportedInput =
+        max fixedTokens (defaultArg reportedInput fixedTokens) + messageTokens
+
+    let internal reportedInput (message: Message) =
+        match message.body with
+        | MessageBody.Assistant turn when turn.usage.input > 0L -> Some turn.usage.input
+        | _ -> None
 
     /// A reported count covers the input before its assistant turn. Replay that turn and the suffix.
     let private estimateWithAnchor anchor instructionLength tools (messages: Message list) =
-        let fixedTokens =
-            charsToTokens (int64 instructionLength + List.sumBy toolChars tools)
+        let fixedTokens = fixedTokens instructionLength tools
 
         let anchored =
             anchor
             |> Option.bind (fun id ->
                 match messages |> List.skipWhile (fun message -> message.id <> id) with
-                | ({ body = MessageBody.Assistant turn } :: _ as suffix) when turn.usage.input > 0L ->
-                    Some(max turn.usage.input fixedTokens + List.sumBy messageTokens suffix)
-                | _ -> None)
+                | first :: _ as suffix ->
+                    reportedInput first
+                    |> Option.map (fun input ->
+                        estimateTokens fixedTokens (List.sumBy messageTokens suffix) (Some input))
+                | [] -> None)
 
         match anchored with
         | Some tokens -> tokens, true
-        | None -> fixedTokens + List.sumBy messageTokens messages, false
+        | None -> estimateTokens fixedTokens (List.sumBy messageTokens messages) None, false
 
     let internal estimateInput anchor instructionLength tools messages =
         estimateWithAnchor anchor instructionLength tools messages |> fst

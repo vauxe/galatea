@@ -70,6 +70,66 @@ let private pmxTests =
               Expect.equal (lid 0.f) 0.f "fresh lids"
               Expect.isGreaterThan (lid 0.5f) (lid 0.f) "fatigue droop"
               Expect.isGreaterThan (lid 1.f) (lid 0.5f) "continuous fatigue"
+          testCase "runtime morph slots preserve expression weights, VMD tracks and group targets"
+          <| fun () ->
+              let source =
+                  { morphModel with
+                      Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+                      Morphs =
+                          [| Morph.vertex "困る" [| 0, Vector3.UnitX |]
+                             { Name = "material"
+                               Data =
+                                 MorphData.Material
+                                     [| { Material = 0
+                                          IsAdditive = true
+                                          Diffuse = Vector4.One
+                                          Specular = Vector3.Zero
+                                          Shininess = 0.f
+                                          Ambient = Vector3.Zero
+                                          EdgeColor = Vector4.Zero
+                                          EdgeSize = 0.f
+                                          TextureTint = Vector4.Zero } |] }
+                             { Name = "uv"
+                               Data = MorphData.Uv [| 0, Vector2.UnitY |] }
+                             { Name = "move"
+                               Data =
+                                 MorphData.Bone
+                                     [| { Bone = 0
+                                          Translation = Vector3.UnitX * 4.f
+                                          Rotation = Quaternion.Identity } |] }
+                             { Name = "group"
+                               Data = MorphData.Group [| 0, 0.5f; 1, 0.25f; 2, 0.75f; 3, 0.5f |] } |] }
+
+              let rig = RuntimeRig.ofModel source
+
+              let names morphs =
+                  Array.map (fun (morph: Morph) -> morph.Name) morphs
+
+              Expect.equal (names rig.Morphs) (names source.Morphs) "names and slots"
+              Expect.isEmpty (Morph.vertices rig.Morphs[0]) "vertex offsets are upload data"
+              Expect.isEmpty (Morph.uvs rig.Morphs[2]) "UV offsets are upload data"
+
+              for slot in [ 1; 3; 4 ] do
+                  Expect.equal rig.Morphs[slot] source.Morphs[slot] "material, bone and group offsets stay in place"
+
+              let clip: Vmd.Clip =
+                  { ModelName = source.Name
+                    MaxFrame = 30
+                    BoneTracks = [||]
+                    MorphTracks =
+                      [| { Morph = 2
+                           Keys = [| { Frame = 0; Weight = 0.125f } |] }
+                         { Morph = 4
+                           Keys = [| { Frame = 0; Weight = 0.f }; { Frame = 30; Weight = 1.f } |] } |] }
+
+              let pose =
+                  Animator.Evaluator(source, vmd = clip).Evaluate
+                      { Scene.initial with
+                          Time = 0.5
+                          Expression = Expression.Troubled }
+
+              Expect.equal pose.MorphWeights [| 0.9f; 0.125f; 0.5f; 0.25f; 0.5f |] "weights at original GPU slots"
+              Expect.equal pose.Matrices [| Matrix4x4.CreateTranslation Vector3.UnitX |] "group-driven bone transform"
           testCase "gaze and morph damping snaps first reset and discontinuous frames"
           <| fun () ->
               let evaluator = Animator.Evaluator morphModel

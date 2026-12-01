@@ -46,8 +46,8 @@ module SecondaryMotion =
     let private finite (v: Vector3) =
         Single.IsFinite v.X && Single.IsFinite v.Y && Single.IsFinite v.Z
 
-    let private validateLimits maxSprings maxColliders allowChains (model: Model) (profile: Profile) =
-        if not (Single.IsFinite model.Height) || model.Height <= 0.f then
+    let private validateLimits maxSprings maxColliders allowChains (bones: Bone array) height (profile: Profile) =
+        if not (Single.IsFinite height) || height <= 0.f then
             invalidArg "motion" "Secondary motion requires positive finite model height."
 
         if profile.Springs.Length > maxSprings || profile.Colliders.Length > maxColliders then
@@ -58,7 +58,7 @@ module SecondaryMotion =
         let seen = HashSet<int>()
 
         let bone i =
-            if i < 0 || i >= model.Bones.Length then
+            if i < 0 || i >= bones.Length then
                 invalidArg "motion" "Invalid secondary-motion bone."
 
         let maxAngleLimit = if allowChains then 1.55f else 1.2f
@@ -66,20 +66,17 @@ module SecondaryMotion =
         for s in profile.Springs do
             bone s.Bone
 
-            if
-                not (seen.Add s.Bone)
-                || (not allowChains && model.Bones[s.Bone].RotationSource >= 0)
-            then
+            if not (seen.Add s.Bone) || (not allowChains && bones[s.Bone].RotationSource >= 0) then
                 invalidArg "motion" "Spring bones must be unique and cannot inherit another bone's rotation."
 
             if
                 not (finite s.Tip && finite s.Gravity)
-                || s.Tip.Length() < model.Height * 0.0001f
-                || s.Tip.Length() > model.Height
-                || s.Gravity.Length() > model.Height * 20.f
+                || s.Tip.Length() < height * 0.0001f
+                || s.Tip.Length() > height
+                || s.Gravity.Length() > height * 20.f
                 || not (Single.IsFinite s.Stiffness && s.Stiffness >= 0.f && s.Stiffness <= 400.f)
                 || not (Single.IsFinite s.Damping && s.Damping >= 0.f && s.Damping <= 50.f)
-                || not (Single.IsFinite s.Radius && s.Radius >= 0.f && s.Radius <= model.Height * 0.2f)
+                || not (Single.IsFinite s.Radius && s.Radius >= 0.f && s.Radius <= height * 0.2f)
                 || not (Single.IsFinite s.MaxAngle && s.MaxAngle > 0.f && s.MaxAngle <= maxAngleLimit)
             then
                 invalidArg "motion" "Invalid spring length, force, radius, damping, or angular limit."
@@ -89,9 +86,9 @@ module SecondaryMotion =
 
             if
                 not (finite c.Start && finite c.End)
-                || c.Start.Length() > model.Height
-                || c.End.Length() > model.Height
-                || not (Single.IsFinite c.Radius && c.Radius > 0.f && c.Radius <= model.Height * 0.5f)
+                || c.Start.Length() > height
+                || c.End.Length() > height
+                || not (Single.IsFinite c.Radius && c.Radius > 0.f && c.Radius <= height * 0.5f)
             then
                 invalidArg "motion" "Invalid secondary-motion capsule."
 
@@ -102,18 +99,18 @@ module SecondaryMotion =
                 bone parent
                 depth <- depth + 1
 
-                if depth > model.Bones.Length then
+                if depth > bones.Length then
                     invalidArg "motion" "Invalid collision bone hierarchy."
 
                 if seen.Contains parent then
                     invalidArg "motion" "Collision capsules must attach to non-simulated bones."
 
-                parent <- model.Bones[parent].Parent
+                parent <- bones[parent].Parent
 
         profile
 
     let validate (model: Model) (profile: Profile) =
-        validateLimits 64 32 false model profile
+        validateLimits 64 32 false model.Bones model.Height profile
 
     /// Converts authored PMX rigid bodies and spring joints into a bounded spring-and-capsule profile.
     let fromModel (model: Model) : Profile =
@@ -414,7 +411,8 @@ module SecondaryMotion =
                 256
                 96
                 true
-                model
+                model.Bones
+                model.Height
                 { Springs = springs.ToArray()
                   Colliders = selectedColliders
                   ExplicitJson = false }
@@ -593,13 +591,22 @@ module SecondaryMotion =
                 struct (s, t)
 
     /// One animator owns the solver. Time is in seconds; all lengths use model units.
-    type Solver(model: Model, profile: Profile, order: int array) =
-        let profile = validateLimits 256 96 true model profile
+    type Solver
+        internal
+        (
+            bones: Bone array,
+            height: float32,
+            rigidBodies: RigidBody array,
+            joints: RigidJoint array,
+            profile: Profile,
+            order: int array
+        ) =
+        let profile = validateLimits 256 96 true bones height profile
         let springs = profile.Springs
-        let byBone = Array.create model.Bones.Length -1
+        let byBone = Array.create bones.Length -1
         let tips = Array.zeroCreate<Vector3> springs.Length
         let previous = Array.zeroCreate<Vector3> springs.Length
-        let world = Array.zeroCreate<Matrix4x4> model.Bones.Length
+        let world = Array.zeroCreate<Matrix4x4> bones.Length
 
         let capCount = profile.Colliders.Length
         let capA = Array.zeroCreate<Vector3> capCount
@@ -618,7 +625,7 @@ module SecondaryMotion =
                 springs
                 |> Array.map (fun s ->
                     match
-                        model.RigidBodies
+                        rigidBodies
                         |> Array.tryFind (fun rb -> rb.Bone = s.Bone && (rb.Mode = 1uy || rb.Mode = 2uy))
                     with
                     | Some rb when rb.Group < 16uy -> struct (1us <<< int rb.Group, rb.CollisionMask)
@@ -631,11 +638,11 @@ module SecondaryMotion =
                 profile.Colliders
                 |> Array.map (fun c ->
                     let mid = (c.Start + c.End) * 0.5f
-                    let bPos = model.Bones[c.Bone].Position
+                    let bPos = bones[c.Bone].Position
                     let mutable best: RigidBody option = None
                     let mutable bestDist = Single.PositiveInfinity
 
-                    for rb in model.RigidBodies do
+                    for rb in rigidBodies do
                         if rb.Bone = c.Bone && rb.Group < 16uy then
                             let d = ((rb.Position - bPos) - mid).LengthSquared()
 
@@ -662,16 +669,16 @@ module SecondaryMotion =
                 let seenPairs = HashSet<uint64>()
                 let pairs = ResizeArray<struct (int * int)>()
 
-                for j in model.Joints do
+                for j in joints do
                     if
                         pairs.Count < 256
                         && j.BodyA >= 0
-                        && j.BodyA < model.RigidBodies.Length
+                        && j.BodyA < rigidBodies.Length
                         && j.BodyB >= 0
-                        && j.BodyB < model.RigidBodies.Length
+                        && j.BodyB < rigidBodies.Length
                     then
-                        let bA = model.RigidBodies[j.BodyA].Bone
-                        let bB = model.RigidBodies[j.BodyB].Bone
+                        let bA = rigidBodies[j.BodyA].Bone
+                        let bB = rigidBodies[j.BodyB].Bone
 
                         if bA >= 0 && bA < byBone.Length && bB >= 0 && bB < byBone.Length then
                             let iA = byBone[bA]
@@ -681,8 +688,8 @@ module SecondaryMotion =
                                 iA >= 0
                                 && iB >= 0
                                 && iA <> iB
-                                && not (isAncestor model.Bones bA bB)
-                                && not (isAncestor model.Bones bB bA)
+                                && not (isAncestor bones bA bB)
+                                && not (isAncestor bones bB bA)
                             then
                                 let lo = min iA iB
                                 let hi = max iA iB
@@ -733,7 +740,7 @@ module SecondaryMotion =
 
             for idx = 0 to order.Length - 1 do
                 let bone = order[idx]
-                let parent = model.Bones[bone].Parent
+                let parent = bones[bone].Parent
 
                 let posed =
                     if parent < 0 then
@@ -823,7 +830,7 @@ module SecondaryMotion =
                         * Matrix4x4.CreateFromQuaternion(delta)
                         * Matrix4x4.CreateTranslation(root)
 
-                skin[bone] <- Matrix4x4.CreateTranslation(-model.Bones[bone].Position) * world[bone]
+                skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
 
             // Horizontal skirt/cloth cross-joints (横ジョイント): couple sibling pleat tips with PBD distance bounds.
             if crossPairs.Length > 0 then
@@ -853,7 +860,7 @@ module SecondaryMotion =
                     if anyCrossMoved then
                         for idx = 0 to order.Length - 1 do
                             let bone = order[idx]
-                            let parent = model.Bones[bone].Parent
+                            let parent = bones[bone].Parent
 
                             let posed =
                                 if parent < 0 then
@@ -882,7 +889,10 @@ module SecondaryMotion =
                                     * Matrix4x4.CreateFromQuaternion(delta)
                                     * Matrix4x4.CreateTranslation(root)
 
-                            skin[bone] <- Matrix4x4.CreateTranslation(-model.Bones[bone].Position) * world[bone]
+                            skin[bone] <- Matrix4x4.CreateTranslation(-bones[bone].Position) * world[bone]
+
+        new(model: Model, profile: Profile, order: int array) =
+            Solver(model.Bones, model.Height, model.RigidBodies, model.Joints, profile, order)
 
         member _.HasSprings = springs.Length > 0
         member _.Reset() = tick <- None

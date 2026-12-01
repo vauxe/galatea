@@ -69,6 +69,10 @@ module internal Json =
     let parse (raw: string) =
         StrictJson.parseObject "Provider JSON" raw |> Result.mapError Fault.malformed
 
+    let withParsed raw consume =
+        StrictJson.withParsedObject "Provider JSON" raw consume
+        |> Result.mapError Fault.malformed
+
     let field = ProviderJson.field
 
     /// A field that is present and not JSON null.

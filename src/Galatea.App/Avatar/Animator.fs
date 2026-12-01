@@ -41,16 +41,15 @@ module Animator =
             Quaternion.Normalize(Quaternion(axis * sin halfAngle, cos halfAngle))
 
     /// One render worker owns this evaluator and its reusable scratch arrays.
-    type Evaluator(model: Model, ?motion: SecondaryMotion.Profile, ?vmd: Vmd.Clip) =
+    type Evaluator internal (rig: RuntimeRig, ?motion: SecondaryMotion.Profile, ?vmd: Vmd.Clip) =
+        let bones = rig.Bones
+        let morphs = rig.Morphs
+
         let boneIndex name =
-            model.Bones
-            |> Array.tryFindIndex (fun b -> b.Name = name)
-            |> Option.defaultValue -1
+            bones |> Array.tryFindIndex (fun b -> b.Name = name) |> Option.defaultValue -1
 
         let morphIndex name =
-            model.Morphs
-            |> Array.tryFindIndex (fun m -> m.Name = name)
-            |> Option.defaultValue -1
+            morphs |> Array.tryFindIndex (fun m -> m.Name = name) |> Option.defaultValue -1
 
         let leftShoulder = boneIndex "左肩"
         let rightShoulder = boneIndex "右肩"
@@ -82,27 +81,25 @@ module Animator =
         let mouthUMorph = morphIndex "う"
         let mouthEMorph = morphIndex "え"
 
-        let rotations = Array.create model.Bones.Length Quaternion.Identity
-        let translations = Array.zeroCreate<Vector3> model.Bones.Length
-        let locals = Array.create model.Bones.Length Matrix4x4.Identity
-        let world = Array.create model.Bones.Length Matrix4x4.Identity
-        let skin = Array.create model.Bones.Length Matrix4x4.Identity
-        let weights = Array.zeroCreate<float32> model.Morphs.Length
-        let scratchWeights = Array.zeroCreate<float32> model.Morphs.Length
+        let rotations = Array.create bones.Length Quaternion.Identity
+        let translations = Array.zeroCreate<Vector3> bones.Length
+        let locals = Array.create bones.Length Matrix4x4.Identity
+        let world = Array.create bones.Length Matrix4x4.Identity
+        let skin = Array.create bones.Length Matrix4x4.Identity
+        let weights = Array.zeroCreate<float32> morphs.Length
+        let scratchWeights = Array.zeroCreate<float32> morphs.Length
         let mutable lastVmdLoop = -1
         let mutable dampingTime: float option = None
         let mutable smoothedGaze = Vector2.Zero
-        let expressionWeights = Array.zeroCreate<float32> model.Morphs.Length
-        let expressionTargets = Array.zeroCreate<float32> model.Morphs.Length
+        let expressionWeights = Array.zeroCreate<float32> morphs.Length
+        let expressionTargets = Array.zeroCreate<float32> morphs.Length
 
-        let hasGroupMorphs =
-            model.Morphs |> Array.exists (fun m -> (Morph.groups m).Length > 0)
+        let hasGroupMorphs = morphs |> Array.exists (fun m -> (Morph.groups m).Length > 0)
 
-        let hasBoneMorphs =
-            model.Morphs |> Array.exists (fun m -> (Morph.bones m).Length > 0)
+        let hasBoneMorphs = morphs |> Array.exists (fun m -> (Morph.bones m).Length > 0)
 
         let hasGrantsOrIk =
-            model.Bones
+            bones
             |> Array.exists (fun b ->
                 b.Ik.IsSome
                 || (b.RotationSource >= 0 && b.RotationWeight <> 0.f)
@@ -113,16 +110,16 @@ module Animator =
               MorphWeights = weights }
 
         let order =
-            let visited = Array.zeroCreate<byte> model.Bones.Length
+            let visited = Array.zeroCreate<byte> bones.Length
             let indices = ResizeArray<int>()
 
             let pending = Stack<int>()
 
-            for i = 0 to model.Bones.Length - 1 do
+            for i = 0 to bones.Length - 1 do
                 let mutable bone = i
 
                 while bone <> -1 do
-                    if bone < 0 || bone >= model.Bones.Length || visited[bone] = 1uy then
+                    if bone < 0 || bone >= bones.Length || visited[bone] = 1uy then
                         invalidArg "model" "Invalid bone hierarchy."
 
                     if visited[bone] = 2uy then
@@ -130,7 +127,7 @@ module Animator =
                     else
                         pending.Push bone
                         visited[bone] <- 1uy
-                        bone <- model.Bones[bone].Parent
+                        bone <- bones[bone].Parent
 
                 while pending.Count > 0 do
                     let parentFirst = pending.Pop()
@@ -140,44 +137,44 @@ module Animator =
             indices.ToArray()
 
         // PMX 2.0 deformation order: (AfterPhysics, DeformLayer, topological order) so grants after IK read solved IK rotations.
-        let topoRank = Array.zeroCreate<int> model.Bones.Length
+        let topoRank = Array.zeroCreate<int> bones.Length
         do order |> Array.iteri (fun rank boneIdx -> topoRank[boneIdx] <- rank)
 
         let deformOrder =
-            [| 0 .. model.Bones.Length - 1 |]
+            [| 0 .. bones.Length - 1 |]
             |> Array.sortBy (fun i ->
-                let b = model.Bones[i]
+                let b = bones[i]
                 (if b.AfterPhysics then 1 else 0), b.DeformLayer, topoRank[i])
 
         // Minimal topological slices per IK bone: chainSlice updates only links..target inside CCD loops;
         // subtreeSlice syncs downstream child bones once after CCD converges.
         let ikSlices =
-            Array.init model.Bones.Length (fun i ->
-                match model.Bones[i].Ik with
+            Array.init bones.Length (fun i ->
+                match bones[i].Ik with
                 | None -> [||], [||]
-                | Some chain when chain.Target < 0 || chain.Target >= model.Bones.Length -> [||], [||]
+                | Some chain when chain.Target < 0 || chain.Target >= bones.Length -> [||], [||]
                 | Some chain ->
                     let inChain = System.Collections.Generic.HashSet<int>()
                     inChain.Add chain.Target |> ignore
 
                     for link in chain.Links do
-                        if link.Bone >= 0 && link.Bone < model.Bones.Length then
+                        if link.Bone >= 0 && link.Bone < bones.Length then
                             inChain.Add link.Bone |> ignore
 
                     let minRank = inChain |> Seq.map (fun b -> topoRank[b]) |> Seq.min
 
                     for seed in Seq.toArray inChain do
-                        let mutable p = model.Bones[seed].Parent
+                        let mutable p = bones[seed].Parent
 
-                        while p >= 0 && p < model.Bones.Length && topoRank[p] >= minRank do
+                        while p >= 0 && p < bones.Length && topoRank[p] >= minRank do
                             inChain.Add p |> ignore
-                            p <- model.Bones[p].Parent
+                            p <- bones[p].Parent
 
                     let chainSlice = order |> Array.filter inChain.Contains
                     let inSubtree = System.Collections.Generic.HashSet<int>(inChain)
 
                     for b in order do
-                        let p = model.Bones[b].Parent
+                        let p = bones[b].Parent
 
                         if p >= 0 && inSubtree.Contains p then
                             inSubtree.Add b |> ignore
@@ -189,16 +186,16 @@ module Animator =
                     chainSlice, postSlice)
 
         let offsets =
-            model.Bones
+            bones
             |> Array.map (fun b ->
                 b.Position
                 - (if b.Parent < 0 then
                        Vector3.Zero
                    else
-                       model.Bones[b.Parent].Position))
+                       bones[b.Parent].Position))
 
         let inverseBind =
-            model.Bones |> Array.map (fun b -> Matrix4x4.CreateTranslation(-b.Position))
+            bones |> Array.map (fun b -> Matrix4x4.CreateTranslation(-b.Position))
 
         let expandGroupMorphs () =
             if hasGroupMorphs then
@@ -209,20 +206,20 @@ module Animator =
                 while pass < 6 && anyPropagated do
                     anyPropagated <- false
 
-                    for m in 0 .. model.Morphs.Length - 1 do
+                    for m in 0 .. morphs.Length - 1 do
                         let w = scratchWeights[m]
 
-                        if w <> 0.f && (Morph.groups model.Morphs[m]).Length > 0 then
+                        if w <> 0.f && (Morph.groups morphs[m]).Length > 0 then
                             scratchWeights[m] <- 0.f
 
-                            for target, factor in (Morph.groups model.Morphs[m]) do
+                            for target, factor in (Morph.groups morphs[m]) do
                                 if target >= 0 && target < weights.Length && target <> m then
                                     let prev = weights[target]
                                     let next = Math.Clamp(prev + w * factor, 0.f, 2.f)
                                     weights[target] <- next
                                     let applied = next - prev
 
-                                    if applied <> 0.f && (Morph.groups model.Morphs[target]).Length > 0 then
+                                    if applied <> 0.f && (Morph.groups morphs[target]).Length > 0 then
                                         scratchWeights[target] <- scratchWeights[target] + applied
                                         anyPropagated <- true
 
@@ -234,7 +231,7 @@ module Animator =
                 * Matrix4x4.CreateTranslation(offsets[i] + translations[i])
 
             locals[i] <- local
-            let parent = model.Bones[i].Parent
+            let parent = bones[i].Parent
             world[i] <- if parent < 0 then local else local * world[parent]
 
         let updateSliceFk (slice: int array) =
@@ -266,7 +263,7 @@ module Animator =
                 Vector3(0.f, 0.f, MathF.CopySign(angle, axes.Z))
 
         let solveSingleIk ikBone (chain: IkChain) =
-            if chain.Target >= 0 && chain.Target < model.Bones.Length then
+            if chain.Target >= 0 && chain.Target < bones.Length then
                 let chainSlice, postSlice = ikSlices[ikBone]
                 let goal = world[ikBone].Translation
                 let initialEffector = world[chain.Target].Translation
@@ -280,9 +277,9 @@ module Animator =
 
                         if
                             knee.Bone >= 0
-                            && knee.Bone < model.Bones.Length
+                            && knee.Bone < bones.Length
                             && hip.Bone >= 0
-                            && hip.Bone < model.Bones.Length
+                            && hip.Bone < bones.Length
                         then
                             let a = (world[knee.Bone].Translation - world[hip.Bone].Translation).Length()
                             let b = (initialEffector - world[knee.Bone].Translation).Length()
@@ -315,7 +312,7 @@ module Animator =
                                 if
                                     not (preBent && iter <= 3 && linkIdx = 0)
                                     && link.Bone >= 0
-                                    && link.Bone < model.Bones.Length
+                                    && link.Bone < bones.Length
                                 then
                                     let effector = world[chain.Target].Translation
                                     let jointPos = world[link.Bone].Translation
@@ -335,7 +332,7 @@ module Animator =
 
                                             if worldAxis.LengthSquared() > 1e-10f then
                                                 let parentRot =
-                                                    let p = model.Bones[link.Bone].Parent
+                                                    let p = bones[link.Bone].Parent
 
                                                     if p < 0 then
                                                         Quaternion.Identity
@@ -379,7 +376,8 @@ module Animator =
 
         let secondary =
             motion
-            |> Option.map (fun profile -> SecondaryMotion.Solver(model, profile, order))
+            |> Option.map (fun profile ->
+                SecondaryMotion.Solver(bones, rig.Height, rig.RigidBodies, rig.Joints, profile, order))
 
         let needsPrimarySkin =
             match secondary with
@@ -677,11 +675,11 @@ module Animator =
             expandGroupMorphs ()
 
             if hasBoneMorphs then
-                for m in 0 .. model.Morphs.Length - 1 do
+                for m in 0 .. morphs.Length - 1 do
                     let w = weights[m]
 
-                    if w > 0.f && (Morph.bones model.Morphs[m]).Length > 0 then
-                        for bo in (Morph.bones model.Morphs[m]) do
+                    if w > 0.f && (Morph.bones morphs[m]).Length > 0 then
+                        for bo in (Morph.bones morphs[m]) do
                             translations[bo.Bone] <- translations[bo.Bone] + bo.Translation * w
 
                             let scaledRot = scaleRotation bo.Rotation w
@@ -692,7 +690,7 @@ module Animator =
             if hasGrantsOrIk then
                 for idx = 0 to deformOrder.Length - 1 do
                     let i = deformOrder[idx]
-                    let b = model.Bones[i]
+                    let b = bones[i]
 
                     if
                         b.RotationSource >= 0
@@ -721,6 +719,9 @@ module Animator =
                 updateSkinMatrices ()
 
             struct (locals, world, skin)
+
+        new(model: Model, ?motion: SecondaryMotion.Profile, ?vmd: Vmd.Clip) =
+            Evaluator(RuntimeRig.ofModel model, ?motion = motion, ?vmd = vmd)
 
         member _.Reset() =
             dampingTime <- None

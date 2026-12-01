@@ -23,12 +23,12 @@ type internal Presentation =
 /// What the shell read about one Session after a change.
 type internal Observed =
     { summary: SessionSummaryRecord
-      activePath: Message list
+      estimatedTokens: int64
       state: SessionState
       stepping: bool }
 
     member this.Snapshot(context) =
-        BackendProjection.snapshot context this.state this.stepping this.summary this.activePath
+        BackendProjection.snapshot context this.state this.stepping this.summary this.estimatedTokens
 
 module internal Presentation =
     let empty =

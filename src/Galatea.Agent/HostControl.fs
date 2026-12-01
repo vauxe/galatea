@@ -12,6 +12,8 @@ type internal HostControlPorts =
       shutdown: CancellationTokenSource
       publishTask: TaskId -> unit
       cacheInstructions: Session -> InstructionSnapshot -> unit
+      forgetInstructions: SessionId -> unit
+      forgetSession: SessionId -> unit
       requireOpen: SessionId -> Result<Session, string>
       wake: SessionId -> unit
       startInput: StoredMessage -> unit
@@ -46,7 +48,7 @@ type internal HostControl(ports: HostControlPorts) =
             || next.mode <> previous.mode
             || next.instructions <> previous.instructions
         then
-            ports.runtime.InstructionSnapshots.Remove id |> ignore
+            ports.forgetInstructions id
 
     member _.CreateSession
         (
@@ -69,7 +71,7 @@ type internal HostControl(ports: HostControlPorts) =
     member _.DiscardNewSession(id: SessionId) =
         let deleted =
             ports.runtime.Run(fun () ->
-                ports.runtime.InstructionSnapshots.Remove id |> ignore
+                ports.forgetSession id
                 ports.store.DeleteRows id)
 
         match ports.store.DeleteDirectories(if List.isEmpty deleted then [ id ] else deleted) with
@@ -417,13 +419,7 @@ type internal HostControl(ports: HostControlPorts) =
             match stopping with
             | Error refusal -> return Error refusal
             | Ok ids ->
-                let activeWork session =
-                    match ports.runtime.Work.TryGetValue session with
-                    | true, tasks -> tasks |> Seq.filter (fun task -> not task.IsCompleted)
-                    | false, _ -> Seq.empty
-
-                let pending () =
-                    ports.runtime.Run(fun () -> ids |> Seq.collect activeWork |> Seq.toArray)
+                let pending () = ports.runtime.PendingWorkSnapshot ids
 
                 try
                     do! Task.Yield()
@@ -442,7 +438,7 @@ type internal HostControl(ports: HostControlPorts) =
                                 |> List.exists (fun child ->
                                     not (marked.Contains child.id)
                                     || ports.openOrActive child
-                                    || not (Seq.isEmpty (activeWork child.id)))
+                                    || ports.runtime.HasPendingWork(child.id))
                                 ->
                                 Error DeleteSessionError.Stopping
                             | Some _ -> Ok()

@@ -18,11 +18,6 @@ type internal SuspendedTurn =
       settled: TaskCompletionSource<unit> }
 
 [<RequireQualifiedAccess>]
-type internal InstructionSnapshot =
-    | PreparedLength of int
-    | Rendered of string
-
-[<RequireQualifiedAccess>]
 type DeleteSessionError =
     | NotFound
     | ActiveSubtree
@@ -68,7 +63,6 @@ type internal HostRuntime() =
 
     let toolChanges = Dictionary<SessionId, Set<string> -> Set<string>>()
     let promptNotifications = Dictionary<TaskId, TaskCompletionSource<unit>>()
-    let instructionSnapshots = Dictionary<SessionId, string * InstructionSnapshot>()
 
     let stepTokens = Dictionary<SessionId, CancellationTokenSource>()
     let isolatedTurns = Dictionary<SessionId, IsolatedTurn>()
@@ -177,6 +171,34 @@ type internal HostRuntime() =
         )
         |> ignore
 
+    member _.HasPendingWork(?session: SessionId) =
+        lock gate (fun () ->
+            let pending = Seq.exists (fun (task: Task) -> not task.IsCompleted)
+
+            match session with
+            | None -> work.Values |> Seq.exists pending
+            | Some id ->
+                match work.TryGetValue id with
+                | true, tasks -> pending tasks
+                | _ -> false)
+
+    member _.PendingWorkSnapshot(?sessions: SessionId list) =
+        lock gate (fun () ->
+            let groups =
+                match sessions with
+                | None -> work.Values :> seq<_>
+                | Some ids ->
+                    ids
+                    |> Seq.choose (fun id ->
+                        match work.TryGetValue id with
+                        | true, tasks -> Some tasks
+                        | _ -> None)
+
+            groups
+            |> Seq.collect id
+            |> Seq.filter (fun task -> not task.IsCompleted)
+            |> Seq.toArray)
+
     static member WaitForIdle(timeout: TimeSpan, pending: unit -> Task array) =
         task {
             let mutable active = pending ()
@@ -221,7 +243,6 @@ type internal HostRuntime() =
     member _.ActiveAdapterTasks = activeAdapterTasks
     member _.ToolChanges = toolChanges
     member _.PromptNotifications = promptNotifications
-    member _.InstructionSnapshots = instructionSnapshots
     member _.StepTokens = stepTokens
     member _.IsolatedTurns = isolatedTurns
     member _.StepPublications = stepPublications
@@ -233,4 +254,3 @@ type internal HostRuntime() =
         | _ -> ()
 
     member _.ChildWaiters = childWaiters
-    member _.Work = work

@@ -637,63 +637,6 @@ module internal AgentRequests =
                     |> Result.map (HistoryReply.InputDraft >> reply)
         }
 
-    let private handleSync (service: AgentService) request (cancellation: CancellationToken) =
-        result {
-            cancellation.ThrowIfCancellationRequested()
-
-            match request with
-            | Request.Message request ->
-                return! service.ChangeSession((fun () -> message service request), exclusive = true)
-            | Request.Answer(id, session, question, reply) ->
-                return! service.ChangeSession(fun () -> answer service id session question reply)
-            | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ | ControlRequest.Fork _ as request)) ->
-                return! service.ChangeSession((fun () -> control service id request), exclusive = true)
-            | Request.Control(id, request) -> return! service.ChangeSession(fun () -> control service id request)
-            | Request.Rename(id, request) -> return! service.ChangeSession(fun () -> rename service id request)
-            | Request.Sessions(id, query) -> return service.ChangeSession(fun () -> sessions service id query)
-            | Request.Subscribe(id, target) ->
-                return
-                    service.ChangeSession(fun () ->
-                        Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text)))
-            | Request.Profile(id, request) ->
-                let! reply = service.ProfileRequest request
-                return Notification.Profile(id, reply)
-            | Request.Room(id, request) ->
-                let! reply = service.RoomRequest(id, request, prepareMember service)
-                return Notification.Room(id, reply)
-            | Request.HostStatus id ->
-                let! status = service.ChangeSession(fun () -> service.HostStatus cancellation)
-                return Notification.HostStatus(id, status)
-            | Request.Btw _
-            | Request.Settings(_, SettingsRequest.AvailableModels _)
-            | Request.DeleteSession _ -> return invalidOp "This request uses the asynchronous handler."
-            | Request.ReadHistory(id, request) -> return! service.ChangeSession(fun () -> history service id request)
-            | Request.Settings(id, SettingsRequest.Capabilities query) ->
-                let! page =
-                    service.ChangeSession(fun () ->
-                        match query.session_id with
-                        | Some target ->
-                            service.Resolve target
-                            |> Result.bind (fun session ->
-                                Capabilities.page
-                                    (service.ToolCatalog session)
-                                    session.settings.tools
-                                    { query with
-                                        session_id = Some(text session.id) })
-                        | None ->
-                            service.DraftToolCatalog query.profile
-                            |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query))
-
-                return Notification.Capabilities(id, page)
-            | Request.Settings(id, SettingsRequest.Get workdir) ->
-                return!
-                    service.Configuration.Get workdir
-                    |> Result.map (fun output -> Notification.Settings(id, output))
-            | Request.Settings(_, (SettingsRequest.Update _ | SettingsRequest.Reload)) ->
-                return invalidOp "Settings changes use the asynchronous handler."
-            | Request.QuitAgent id -> return Notification.Quitting id
-        }
-
     let private deleteSession (service: AgentService) id target force cancellation =
         task {
             (cancellation: CancellationToken).ThrowIfCancellationRequested()
@@ -726,7 +669,88 @@ module internal AgentRequests =
 
     /// Storage and filesystem work stays off the client loop.
     let handle (service: AgentService) request (cancellation: CancellationToken) =
+        let runSync (run: unit -> Result<Notification, string>) =
+            Task.Run(
+                (fun () ->
+                    cancellation.ThrowIfCancellationRequested()
+                    run ()),
+                cancellation
+            )
+
+        let runAsync (run: unit -> Task<Result<Notification, string>>) =
+            Task.Run<Result<Notification, string>>(run, cancellation)
+
+        let settings id run =
+            runAsync (fun () ->
+                task {
+                    let! outcome = run ()
+                    return outcome |> Result.map (fun output -> Notification.Settings(id, output))
+                })
+
         match request with
+        | Request.Message request ->
+            runSync (fun () -> service.ChangeSession((fun () -> message service request), exclusive = true))
+        | Request.Answer(id, session, question, reply) ->
+            runSync (fun () -> service.ChangeSession(fun () -> answer service id session question reply))
+        | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ | ControlRequest.Fork _ as request)) ->
+            runSync (fun () -> service.ChangeSession((fun () -> control service id request), exclusive = true))
+        | Request.Control(id, request) ->
+            runSync (fun () -> service.ChangeSession(fun () -> control service id request))
+        | Request.Rename(id, request) -> runSync (fun () -> service.ChangeSession(fun () -> rename service id request))
+        | Request.Sessions(id, query) ->
+            runSync (fun () -> service.ChangeSession(fun () -> sessions service id query) |> Ok)
+        | Request.Subscribe(id, target) ->
+            runSync (fun () ->
+                service.ChangeSession(fun () ->
+                    Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text)))
+                |> Ok)
+        | Request.Profile(id, request) ->
+            runSync (fun () ->
+                service.ProfileRequest request
+                |> Result.map (fun reply -> Notification.Profile(id, reply)))
+        | Request.Room(id, request) ->
+            runSync (fun () ->
+                service.RoomRequest(id, request, prepareMember service)
+                |> Result.map (fun reply -> Notification.Room(id, reply)))
+        | Request.HostStatus id ->
+            runSync (fun () ->
+                service.ChangeSession(fun () -> service.HostStatus cancellation)
+                |> Result.map (fun status -> Notification.HostStatus(id, status)))
+        | Request.ReadHistory(id, request) ->
+            runSync (fun () -> service.ChangeSession(fun () -> history service id request))
+        | Request.Settings(id, SettingsRequest.Capabilities query) ->
+            runSync (fun () ->
+                service.ChangeSession(fun () ->
+                    match query.session_id with
+                    | Some target ->
+                        service.Resolve target
+                        |> Result.bind (fun session ->
+                            Capabilities.page
+                                (service.ToolCatalog session)
+                                session.settings.tools
+                                { query with
+                                    session_id = Some(text session.id) })
+                    | None ->
+                        service.DraftToolCatalog query.profile
+                        |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query))
+                |> Result.map (fun page -> Notification.Capabilities(id, page)))
+        | Request.Settings(id, SettingsRequest.Get workdir) ->
+            runSync (fun () ->
+                service.Configuration.Get workdir
+                |> Result.map (fun output -> Notification.Settings(id, output)))
+        | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
+            settings id (fun () -> service.UpdateSettings(expected, edits, cancellation))
+        | Request.Settings(id, SettingsRequest.Reload) -> settings id (fun () -> service.ReloadSettings cancellation)
+        | Request.Settings(id, SettingsRequest.AvailableModels provider) ->
+            runAsync (fun () ->
+                task {
+                    let! models = service.AvailableModels(provider, cancellation)
+
+                    return
+                        models
+                        |> Result.map (fun models ->
+                            Notification.AvailableModels(id, { provider = provider; models = models }))
+                })
         | Request.Btw(id, session, question) ->
             let completion = service.SideQuestion(session, question, cancellation)
 
@@ -734,41 +758,11 @@ module internal AgentRequests =
                 let! answer = completion
                 return answer |> Result.map (fun text -> Notification.Btw(id, session, text))
             }
-        | Request.Settings(id, SettingsRequest.AvailableModels provider) ->
-            Task.Run<Result<Notification, string>>(
-                (fun () ->
-                    task {
-                        let! models = service.AvailableModels(provider, cancellation)
-
-                        return
-                            models
-                            |> Result.map (fun models ->
-                                Notification.AvailableModels(id, { provider = provider; models = models }))
-                    }),
-                cancellation
-            )
-        | Request.QuitAgent _ -> Task.FromResult(handleSync service request cancellation)
         | Request.DeleteSession(id, target, force) ->
-            Task.Run<Result<Notification, string>>(
-                (fun () -> deleteSession service id target force cancellation),
-                cancellation
-            )
-        | Request.Settings(id, (SettingsRequest.Update _ | SettingsRequest.Reload as settings)) ->
-            Task.Run<Result<Notification, string>>(
-                (fun () ->
-                    task {
-                        let! outcome =
-                            match settings with
-                            | SettingsRequest.Update(expected, edits) ->
-                                service.UpdateSettings(expected, edits, cancellation)
-                            | SettingsRequest.Reload -> service.ReloadSettings cancellation
-                            | _ -> invalidOp "Only settings changes use the asynchronous handler."
-
-                        return outcome |> Result.map (fun output -> Notification.Settings(id, output))
-                    }),
-                cancellation
-            )
-        | _ -> Task.Run((fun () -> handleSync service request cancellation), cancellation)
+            runAsync (fun () -> deleteSession service id target force cancellation)
+        | Request.QuitAgent id ->
+            cancellation.ThrowIfCancellationRequested()
+            Task.FromResult(Ok(Notification.Quitting id))
 
     let snapshots (service: AgentService) mode () =
         [ Notification.Host

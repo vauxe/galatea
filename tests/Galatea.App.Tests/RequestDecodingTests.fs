@@ -348,6 +348,11 @@ let tests =
 
               Expect.isError (decode ",\"reasoning_effort\":3") "other types are refused"
 
+              for patch in [ None; Some None; Some(Some "low") ] do
+                  let request = binding None patch None None
+                  let encoded = ClientProtocol.encode request
+                  Expect.equal (Protocol.decode 4096 encoded) (Ok request) "binding patch round-trips"
+
               let idle =
                   message (MessageTarget.Session "s") (fun message ->
                       { message with
@@ -400,6 +405,46 @@ let tests =
 
               refuses None "$.id is repeated" """{"kind":"quit_agent","id":"x","id":"y"}"""
               refuses None "$ must be an object" "[1]"
+
+          testCase "escaped duplicate names retain id-first correlation"
+          <| fun () ->
+              refuses None "$.id is repeated" """{"kind":"quit_agent","id":"1","\u0069d":"2"}"""
+
+              refuses
+                  (Some "m")
+                  "$.text is repeated"
+                  """{"kind":"message","text":"a","\u0074ext":"b","session":"main","id":"m"}"""
+
+              refuses None "$.id is required" """{"kind":"message","text":"a","\u0074ext":"b","session":"main"}"""
+
+              refuses
+                  (Some "s")
+                  "$.values.model is repeated"
+                  """{"kind":"settings","id":"s","operation":"update","expected_version":"v","values":{"model":{},"\u006dodel":{}}}"""
+
+          testCase "flattened message target fields are selected strictly"
+          <| fun () ->
+              refuses
+                  (Some "m")
+                  "$ requires exactly one of session and session_id."
+                  """{"kind":"message","id":"m","text":"x","session":"main","session_id":"s"}"""
+
+              refuses
+                  (Some "m")
+                  "$.workdir is not a known field"
+                  """{"kind":"message","id":"m","text":"x","session_id":"s","workdir":"/tmp"}"""
+
+              refuses (Some "m") "$.session cannot be null" """{"kind":"message","id":"m","text":"x","session":null}"""
+
+          testCase "surrogate escapes are refused in wire property names and values"
+          <| fun () ->
+              refuses None "$.id must be valid text." """{"kind":"quit_agent","id":"\uD800"}"""
+              refuses (Some "m") "$ is not valid JSON" """{"kind":"quit_agent","\uD800":0,"id":"m"}"""
+
+              refuses
+                  (Some "m")
+                  "$.text has the wrong value type"
+                  """{"kind":"message","id":"m","text":"\uDC00","session":"main"}"""
 
           testCase "message idle overrides require an idle flag and a positive budget"
           <| fun () ->

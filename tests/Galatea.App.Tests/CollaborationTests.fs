@@ -1495,6 +1495,233 @@ let private creationTests =
                               Task.FromResult())
                   }) ]
 
+let private withRouterTurn body =
+    withDirectory "room-turn-" (fun root ->
+        task {
+            use store = ChannelStore.Open root
+            let isolated = ConcurrentDictionary<string, string>()
+            let notifications = ConcurrentQueue<Notification>()
+
+            let driver =
+                { send =
+                    fun session receipt _ ->
+                        Expect.isTrue (isolated.TryAdd(session, receipt)) "one isolated turn per Session"
+                        Ok()
+                  admission =
+                    fun session ->
+                        if isolated.ContainsKey session then
+                            Error IsolatedSendError.Busy
+                        else
+                            Ok()
+                  wakeOrdinary = fun _ -> failtest "no ordinary input"
+                  status =
+                    fun _ ->
+                        Some
+                            { state = SessionRunState.Idle
+                              question = None }
+                  isolatedInput =
+                    fun session ->
+                        match isolated.TryGetValue session with
+                        | true, receipt -> Some receipt
+                        | _ -> None
+                  head = fun _ -> Some "assistant"
+                  attached = fun _ _ -> false }
+
+            use router = new ChannelRouter(store, driver, notifications.Enqueue, raise)
+
+            let request command =
+                let prepare =
+                    function
+                    | RoomMemberSpec.ExistingSession(session, Some handle) ->
+                        Ok(ExistingMember(ChannelRouting.memberOf session handle false))
+                    | _ -> failtest "use an existing member with a handle"
+
+                router.Request(requestId (), command, prepare, fun _ -> failtest "no staged Sessions")
+
+            let create title mode members =
+                let specs =
+                    members
+                    |> List.map (fun name -> RoomMemberSpec.ExistingSession(name, Some name))
+
+                request (RoomRequest.Create(title, mode, specs)) |> ok |> created
+
+            let origin = create "Origin" RoomMode.Banter [ "alpha"; "beta" ]
+            let destination = create "Destination" RoomMode.Mention [ "alpha" ]
+
+            request (RoomRequest.Post(origin.room_id, "@alpha", DeliveryIntent.Auto))
+            |> ok
+            |> ignore
+
+            do! eventually 5. "isolated room delivery dispatched" (fun () -> isolated.ContainsKey "alpha")
+
+            let event event = router.OnEvent("alpha", event)
+
+            let attach () =
+                event (ChannelMemberEvent.Input isolated["alpha"])
+
+            let finish () =
+                let removed, _ = isolated.TryRemove "alpha"
+                Expect.isTrue removed "the isolated turn was active"
+                event ChannelMemberEvent.StateChanged
+
+            let deltas () =
+                notifications.ToArray()
+                |> Array.choose (function
+                    | Notification.RoomDelta(room, memberId, handle, text) -> Some(room, memberId, handle, text)
+                    | _ -> None)
+
+            do! body store router request origin destination event attach finish deltas
+        })
+
+let private turnTests =
+    testList
+        "room turn/unit"
+        [ for name, destinations, notice, expected, followUp in
+              [ "plain final reply", [], false, [ "final reply" ], true
+                "post to origin", [ true ], false, [ "explicit post" ], true
+                "post to another room", [ false ], false, [], false
+                "post here then elsewhere", [ true; false ], false, [ "explicit post" ], true
+                "notice after posting here", [ true ], true, [ "explicit post" ], false
+                "notice after final reply", [], true, [], false ] do
+              testCaseTask name
+              <| fun () ->
+                  withRouterTurn (fun store router request origin destination event attach finish deltas ->
+                      task {
+                          event (ChannelMemberEvent.Delta "before attachment")
+                          attach ()
+                          event (ChannelMemberEvent.Delta "after attachment")
+                          event (ChannelMemberEvent.Assistant("assistant", Some "earlier reply"))
+
+                          for here in destinations do
+                              let room = if here then origin else destination
+
+                              router.Send("alpha", "assistant", "#" + room.room_id, "explicit post", [])
+                              |> ok
+                              |> ignore
+
+                          if notice then
+                              event ChannelMemberEvent.Notice
+
+                          event (ChannelMemberEvent.Assistant("assistant", Some "final reply"))
+                          event (ChannelMemberEvent.Delta "latest")
+                          finish ()
+
+                          let timeline = request (RoomRequest.History(origin.room_id, None)) |> ok |> history
+
+                          let replies =
+                              timeline
+                              |> List.filter (fun message -> message.sender_kind = RoomActorKind.Agent)
+
+                          Expect.equal
+                              (List.map _.content replies)
+                              expected
+                              "settlement writes the expected agent messages"
+
+                          let notices =
+                              timeline
+                              |> List.filter (fun message -> message.sender_kind = RoomActorKind.System)
+
+                          Expect.equal
+                              notices.Length
+                              (if followUp then 0 else 1)
+                              "cancelled Banter turns publish one notice"
+
+                          let pending = store.ActiveDeliveries() |> List.map _.sessionId
+
+                          Expect.equal
+                              pending
+                              (if followUp then [ "beta" ] else [])
+                              "settlement controls the Banter batch"
+
+                          let other =
+                              request (RoomRequest.History(destination.room_id, None)) |> ok |> history
+
+                          let expectedOther =
+                              if List.contains false destinations then
+                                  [ "explicit post" ]
+                              else
+                                  []
+
+                          Expect.equal
+                              (List.map _.content other)
+                              expectedOther
+                              "cross-room posts are retained in their destination"
+
+                          let memberId = origin.members.Head.member_id
+                          let delta text = origin.room_id, memberId, "alpha", text
+
+                          let expectedDeltas =
+                              if destinations.IsEmpty then
+                                  [| delta "after attachment"; delta "latest" |]
+                              else
+                                  [| delta "after attachment" |]
+
+                          Expect.equal
+                              (deltas ())
+                              expectedDeltas
+                              "deltas require attachment and stop after an explicit post"
+                      })
+
+          testCaseTask "a notice before attachment survives the receipt and final assistant reply"
+          <| fun () ->
+              withRouterTurn (fun store _ request origin _ event attach finish _ ->
+                  task {
+                      event ChannelMemberEvent.Notice
+                      attach ()
+                      event (ChannelMemberEvent.Assistant("assistant", Some "would be a reply"))
+                      finish ()
+
+                      let timeline = request (RoomRequest.History(origin.room_id, None)) |> ok |> history
+
+                      Expect.sequenceEqual
+                          (List.map _.sender_kind timeline)
+                          [ RoomActorKind.User; RoomActorKind.System ]
+                          "failure still cancels the reply"
+
+                      Expect.isEmpty (store.ActiveDeliveries()) "failure cancels the rest of the Banter batch"
+                  })
+
+          for change in [ "delete"; "remove"; "mute"; "archive"; "remove Session" ] do
+              testCaseTask $"late deltas stop after %s{change}"
+              <| fun () ->
+                  withRouterTurn (fun store router request origin _ event attach finish deltas ->
+                      task {
+                          attach ()
+                          event (ChannelMemberEvent.Delta "live")
+
+                          let memberId = origin.members.Head.member_id
+
+                          match change with
+                          | "delete" -> request (RoomRequest.Delete origin.room_id) |> ok |> ignore
+                          | "remove Session" -> router.RemoveSession("alpha", false)
+                          | _ ->
+                              let fields =
+                                  match change with
+                                  | "remove" ->
+                                      { patch with
+                                          members = [ RoomMemberEdit.Remove memberId ] }
+                                  | "mute" ->
+                                      { patch with
+                                          members = [ RoomMemberEdit.SetMuted(memberId, true) ] }
+                                  | _ -> { patch with archived = Some true }
+
+                              let edit = RoomRequest.Edit(origin.room_id, fields)
+                              Expect.isError (request edit) "membership and archive edits require a settled exchange"
+                              event ChannelMemberEvent.Notice
+                              finish ()
+                              request edit |> ok |> ignore
+
+                          event (ChannelMemberEvent.Delta "stale")
+
+                          Expect.equal
+                              (deltas ())
+                              [| origin.room_id, memberId, "alpha", "live" |]
+                              "only the active room receives deltas"
+
+                          Expect.isEmpty (store.ActiveDeliveries()) "the affected room exchange is gone"
+                          Expect.isFalse router.HasReadyWork "revocation also clears the in-memory turn"
+                      }) ]
+
 let private routingTests =
     testList
         "room routing/unit"
@@ -3000,6 +3227,7 @@ let tests =
           migrations
           indexTests
           creationTests
+          turnTests
           routingTests
           toolTests
           recoveryTests ]
