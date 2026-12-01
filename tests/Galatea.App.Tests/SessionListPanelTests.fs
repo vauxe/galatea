@@ -77,8 +77,8 @@ let private withSessionPanel entries check =
                 ClientPanel.create
                     (PanelId 0L)
                     initial.selected
-                    (PanelState.Workspace
-                        { SessionBrowserState.Empty with
+                    (PanelPage.Workspace
+                        { WorkspaceModel.Empty with
                             page = Some("", panelResponse entries) })
 
             { initial with panel = Some panel }
@@ -114,14 +114,16 @@ let private withSessionPanel entries check =
             app.Post(fun () ->
                 state <-
                     state
-                    |> ClientPanels.update (fun panel ->
-                        { ClientPanel.acceptSessions SessionsQuery.empty (panelResponse nextEntries) panel with
+                    |> PanelRouter.update (fun panel ->
+                        { ClientPanel.updateSessions
+                              (WorkspaceModel.accept SessionsQuery.empty (panelResponse nextEntries))
+                              panel with
                             request = None }))
 
         let updateStatus request notice =
             app.Post(fun () ->
                 state <-
-                    ClientPanels.update
+                    PanelRouter.update
                         (fun panel ->
                             { panel with
                                 request = request
@@ -167,6 +169,14 @@ let private existingTests =
                 let initial =
                     ClientState.create (absolutePath "/project") "draft"
                     |> ClientPresentationFixture.initialize 100 24
+                    |> PanelRouter.openPanel (
+                        PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics ItemInspectionState.empty)
+                    )
+
+                let panel = initial.panel.Value
+
+                let itemKey =
+                    ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some ReaderSlot.Body)
 
                 let reader =
                     TranscriptState().SetEntries
@@ -186,7 +196,7 @@ let private existingTests =
                                 readers =
                                     initial.interaction.readers
                                         .Add(ReaderKey.Conversation "draft", reader)
-                                        .Add((ReaderKey.Panel("draft", PanelKind.Item, None)), reader) } }
+                                        .Add(itemKey, reader) } }
 
                 let bounds key =
                     match key with
@@ -196,7 +206,7 @@ let private existingTests =
                               Y = 1
                               Width = 98
                               Height = 18 }
-                    | "item:display" ->
+                    | key when key = panel.keyScope.key "reader-body" ->
                         Some
                             { X = 51
                               Y = 3
@@ -213,8 +223,7 @@ let private existingTests =
 
                 let conversation = prepared.interaction.readers[ReaderKey.Conversation "draft"]
 
-                let item =
-                    prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Item, None))]
+                let item = prepared.interaction.readers[itemKey]
 
                 let repeated =
                     ClientPresentation.prepareReaderLayouts
@@ -238,10 +247,7 @@ let private existingTests =
                 let updated = ClientPresentationFixture.initialize 100 24 prepared
 
                 Expect.isTrue
-                    (obj.ReferenceEquals(
-                        item.Rows[0],
-                        updated.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Item, None))].Rows[0]
-                    ))
+                    (obj.ReferenceEquals(item.Rows[0], updated.interaction.readers[itemKey].Rows[0]))
                     "source reconciliation retains the prepared cache"
             testCase "rendering panels keeps the client snapshot and emits no interaction actions"
             <| fun () ->
@@ -292,9 +298,9 @@ let private existingTests =
                 for name in
                     [ PanelKind.Workspace
                       PanelKind.Search
-                      PanelKind.Reference
+                      PanelKind.Rewind
                       PanelKind.Settings
-                      PanelKind.Help ] do
+                      PanelKind.Close ] do
                     let snapshot =
                         { initial with
                             panel =
@@ -302,7 +308,7 @@ let private existingTests =
                                     ClientPanel.create
                                         (PanelId 0L)
                                         initial.selected
-                                        ((PanelState.tryCreate name |> Option.get))
+                                        ((PanelRouter.tryCreate name "" |> Option.get))
                                 ) }
 
                     for width, height in [ 80, 20; 30, 8 ] do
@@ -396,10 +402,7 @@ let private existingTests =
                     |> List.map QueryResponseFixtures.entry
 
                 let rows =
-                    SessionListPresentation.rows
-                        (ClientState.create (absolutePath "/project") "draft")
-                        entries
-                        Set.empty
+                    WorkspaceRows.rows (ClientState.create (absolutePath "/project") "draft") entries Set.empty
 
                 Expect.equal (rows |> List.map _.id) [ "one"; "two"; "three" ] "IDs remain routing keys"
                 Expect.stringContains rows[0].label "会议计划" "title wins"
@@ -416,7 +419,7 @@ let private existingTests =
                                   { snapshot "one" SessionRunState.Idle with
                                       title = Some "新标题" } ] }
 
-                let refreshed = SessionListPresentation.rows renamed entries Set.empty
+                let refreshed = WorkspaceRows.rows renamed entries Set.empty
                 Expect.stringContains refreshed[0].label "新标题" "live Session update overrides loaded panel row"
 
             testCase "rows keep children nested and promote live attention"
@@ -428,7 +431,7 @@ let private existingTests =
                       item "root-c" None "Project C" "Idle" 2 30L ]
 
                 let initial =
-                    SessionListPresentation.rows (ClientState.create (absolutePath "/project") "draft") loaded Set.empty
+                    WorkspaceRows.rows (ClientState.create (absolutePath "/project") "draft") loaded Set.empty
 
                 Expect.equal
                     (initial |> List.map _.id)
@@ -438,7 +441,7 @@ let private existingTests =
                 Expect.stringStarts initial[2].label "▸ Project A" "a parent offers a disclosure"
 
                 let expanded =
-                    SessionListPresentation.rows
+                    WorkspaceRows.rows
                         (ClientState.create (absolutePath "/project") "draft")
                         loaded
                         (Set.singleton "root-a")
@@ -469,7 +472,7 @@ let private existingTests =
                                             TaskRunState.Waiting ]
                                       SessionRecords.empty ] }
 
-                let updated = SessionListPresentation.rows live loaded (Set.singleton "root-a")
+                let updated = WorkspaceRows.rows live loaded (Set.singleton "root-a")
 
                 Expect.equal
                     (updated |> List.map _.id)
@@ -478,7 +481,7 @@ let private existingTests =
 
                 Expect.stringContains updated[3].label "Needs resolution: shell" "live Call names the activity"
 
-                let collapsed = SessionListPresentation.rows live loaded Set.empty
+                let collapsed = WorkspaceRows.rows live loaded Set.empty
                 Expect.equal (collapsed |> List.map _.id) [ "root-b"; "root-c"; "root-a" ] "collapse hides child"
                 Expect.stringStarts collapsed[2].label "▸ Project A" "parent shows collapsed state"
 
@@ -833,7 +836,8 @@ let private existingTests =
 
                                     let isEditor () =
                                         presentation.FocusedNode
-                                        |> Option.exists (fun node -> node.MetricName = "rename:entry:title")
+                                        |> Option.exists (fun node ->
+                                            node.MetricName = opened.panel.Value.keyScope.key "title")
 
                                     let focused () =
                                         presentation.FocusedNode |> Option.map _.MetricName
@@ -1104,6 +1108,20 @@ module private PanelInteraction =
 
     open Galatea.App.ClientPanelTestFixture
 
+    let private workspace rooms =
+        let state = sessions ()
+
+        let request =
+            state.pending
+            |> Map.toSeq
+            |> Seq.pick (fun (id, pending) ->
+                match pending.request with
+                | Request.Room(_, RoomRequest.List) -> Some id
+                | _ -> None)
+
+        ClientTransition.update 0L (ClientEvent.Received(Notification.Room(request, RoomReply.Listed rooms))) state
+        |> fst
+
     let tests =
         testList
             "session list gestures/unit"
@@ -1119,8 +1137,8 @@ module private PanelInteraction =
                   let only =
                       state
                       |> panelState (
-                          PanelState.Workspace
-                              { SessionBrowserState.Empty with
+                          PanelPage.Workspace
+                              { WorkspaceModel.Empty with
                                   page =
                                       Some(
                                           "",
@@ -1131,6 +1149,7 @@ module private PanelInteraction =
                                                   last_activity = 0L } ]
                                             cursor = None }
                                       ) }
+
                       )
 
                   let unchanged, effects = invoke "Right" (main PanelKind.Workspace) only
@@ -1143,7 +1162,79 @@ module private PanelInteraction =
                   let deleted, _ = invoke "d" (main PanelKind.Workspace) (sessions ())
                   Expect.isSome deleted.panel.Value.sessions.Value.deletion "inline confirmation opens"
                   let screen, _ = frame 110 40 ignore deleted
-                  Expect.stringContains screen "[Force delete]" "confirmation action retained" ]
+                  Expect.stringContains screen "[Force delete]" "confirmation action retained"
+              testCase "Workspace list Enter is inert during Session deletion confirmation"
+              <| fun () ->
+                  let deleted, _ = invoke "d" (main PanelKind.Workspace) (workspace [])
+
+                  for row in [ WorkspaceRowId.Session "root"; WorkspaceRowId.NewRoom RoomTemplate.Roleplay ] do
+                      let confirmed =
+                          PanelRouter.update
+                              (ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row }))
+                              deleted
+
+                      let actions = ResizeArray<ClientAction>()
+                      let _, tree = frame 110 40 actions.Add confirmed
+                      press "Enter" (find (main PanelKind.Workspace) tree)
+                      Expect.isEmpty actions "refocusing the list cannot activate its selected row"
+              testCase "Workspace n creates a blank room or private Session according to the selected row"
+              <| fun () ->
+                  let state = workspace []
+
+                  let room =
+                      { room_id = "room-1"
+                        title = "Room"
+                        mode = RoomMode.Banter
+                        archived = false
+                        handles = []
+                        updated_at = 0L }
+
+                  for row, snapshot, expected in
+                      [ WorkspaceRowId.Room room.room_id,
+                        workspace [ room ],
+                        ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank)
+                        WorkspaceRowId.NewRoom RoomTemplate.Roleplay,
+                        state,
+                        ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank)
+                        WorkspaceRowId.Session "root", state, ClientAction.NewSession "" ] do
+                      snapshot
+                      |> PanelRouter.update (
+                          ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
+                      )
+                      |> expectAction "n" (main PanelKind.Workspace) expected
+              testCase "Workspace n opens a blank room while Rooms are loading"
+              <| fun () ->
+                  let loading =
+                      sessions ()
+                      |> PanelRouter.update (
+                          ClientPanel.updateSessions (fun browser ->
+                              { browser with
+                                  workspaceStart = WorkspaceStart.Rooms })
+                      )
+
+                  let screen, _ = frame 110 40 ignore loading
+                  Expect.stringContains screen "Loading rooms" "the Rooms placeholder is visible"
+
+                  expectAction
+                      "n"
+                      (main PanelKind.Workspace)
+                      (ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank))
+                      loading
+              testCase "Workspace focused pagination shows loading while another page is requested"
+              <| fun () ->
+                  let pending =
+                      sessions ()
+                      |> PanelRouter.update (
+                          ClientPanel.updateSessions (fun browser ->
+                              { browser with
+                                  focusedRow = Some(WorkspaceRowId.MoreSessions "older") })
+                      )
+                      |> apply (ClientAction.SearchSessions(Some "older"))
+
+                  Expect.isSome pending.panel.Value.request "the next page is in flight"
+                  let screen, _ = frame 110 40 ignore pending
+                  Expect.stringContains screen "Loading more sessions" "the selected pagination row reports loading"
+                  Expect.isFalse (screen.Contains "Selected Session is unavailable") "pagination is still valid" ]
 
 
 let tests =

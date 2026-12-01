@@ -38,11 +38,12 @@ let private waitUntil (presentation: TestPresentation) (cancellation: Cancellati
         return ()
     }
 
-let private focusActions (presentation: TestPresentation) cancellation =
+let private itemScope: PanelKeyScope = { id = PanelId 0L }
+
+let private focusActions (presentation: TestPresentation) key cancellation =
     task {
         let focused () =
-            presentation.FocusedNode
-            |> Option.exists (fun node -> node.MetricName = "item:list")
+            presentation.FocusedNode |> Option.exists (fun node -> node.MetricName = key)
 
         let mutable observations = 0
 
@@ -63,14 +64,17 @@ let private withItemMenu source selected contextText code check =
 
         let panel =
             ClientPanel.create
-                (PanelId 0L)
+                itemScope.id
                 initial.selected
-                (PanelState.Item
-                    { ItemInspectionState.empty with
-                        itemId = source.id
-                        text = contextText
-                        fromSelection = selected
-                        codeBlock = code })
+                (PanelPage.Item(
+                    ItemPanelState.init
+                        ItemMode.Actions
+                        { ItemInspectionState.empty with
+                            itemId = source.id
+                            text = contextText
+                            fromSelection = selected
+                            codeBlock = code }
+                ))
 
         let mutable state =
             { initial with
@@ -129,7 +133,7 @@ let private withItemMenu source selected contextText code check =
 
 let private activateAction (presentation: TestPresentation) cancellation index =
     task {
-        do! focusActions presentation cancellation
+        do! focusActions presentation (itemScope.key "actions") cancellation
 
         for _ in 1..index do
             presentation.Push "\u001b[B"
@@ -270,7 +274,8 @@ let tests =
                                             Expect.isFalse
                                                 (seen.ToArray()
                                                  |> Array.exists (function
-                                                     | ClientAction.OpenPanel PanelKind.Diagnostics -> true
+                                                     | ClientAction.PanelMessage(_, PanelMsg.Item ItemMsg.Details) ->
+                                                         true
                                                      | _ -> false))
                                                 "copy does not open diagnostics"
                                     })
@@ -431,7 +436,8 @@ let tests =
                                                 (seen.ToArray()
                                                  |> Array.exists (function
                                                      | ClientAction.ToggleDetails _
-                                                     | ClientAction.OpenPanel PanelKind.Diagnostics -> true
+                                                     | ClientAction.PanelMessage(_, PanelMsg.Item ItemMsg.Details) ->
+                                                         true
                                                      | _ -> false))
                                                 "copy does not disclose or inspect the tool"
                                     })

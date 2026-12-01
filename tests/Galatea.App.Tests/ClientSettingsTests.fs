@@ -247,14 +247,14 @@ let private integrationTests =
                   Expect.equal gateway.saved.Value.key_env (Some "GATEWAY_KEY") "existing credential reference reused") ]
 
 let private filter text =
-    act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.SettingsFilter, text)))
+    act (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.SettingsFilter, text)))
     >> fst
 
 let private settingsLayout terminalLink (state: ClientSnapshot) dispatch =
     let panel = state.panel.Value
 
     let content =
-        TerminalPanels.render dispatch (TerminalTheme.createForBackground None) terminalLink state panel 100 35
+        PanelView.render dispatch (TerminalTheme.createForBackground None) terminalLink state panel 100 35
 
     let bounds =
         { X = 0
@@ -280,11 +280,11 @@ let private tryRenderedList (state: ClientSnapshot) dispatch =
 
     let key =
         if state.panel.Value.name = PanelKind.Settings then
-            PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+            PanelKeys.list PanelKind.Settings "settings-fields"
         else
-            PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
+            PanelKeys.list PanelKind.SettingsDetail ""
 
-    match UiLayout.tryFind (fun node -> node.Element.Key = key) layout with
+    match UiLayout.tryFind (fun node -> node.Element.Key = state.panel.Value.keyScope.key key) layout with
     | Some { Element = { Node = ListBox spec } } -> Some spec
     | _ -> None
 
@@ -369,21 +369,21 @@ let private unitTests =
 
               Expect.equal
                   state.focusOrigin.key
-                  (Some(PanelControlKey.scroll PanelKind.Status PanelScroll.Content))
+                  (Some(state.panel.Value.keyScope.key "scroll"))
                   "Status owns a reading target"
 
               let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) initial
 
               Expect.equal
                   config.focusOrigin.key
-                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  (Some(config.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
                   "Config opens on its list"
 
               let context, _ = act (ClientAction.OpenPanel PanelKind.Context) initial
 
               Expect.equal
                   context.focusOrigin.key
-                  (Some(PanelControlKey.scroll PanelKind.Context PanelScroll.Content))
+                  (Some(context.panel.Value.keyScope.key "scroll"))
                   "Context owns a reading target"
 
               let model, _ = act ClientAction.OpenModelSettings initial
@@ -391,7 +391,7 @@ let private unitTests =
 
               Expect.equal
                   model.focusOrigin.key
-                  (Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main))
+                  (Some(model.panel.Value.keyScope.key (PanelKeys.list PanelKind.ModelPicker "")))
                   "Model focuses the list"
 
           testCase "Config filters across groups and matches descriptions"
@@ -565,7 +565,7 @@ let private unitTests =
                     []
                     CompanionSettingField.Color, { current with Color = StageColor.Mono }, []
                     CompanionSettingField.Emotes, { current with Emotes = false }, [] ] do
-                  match act (ClientAction.StepSetting(PanelField.Companion field, 1)) config with
+                  match act (ClientAction.StepSetting(FormField.Companion field, 1)) config with
                   | pending, [ ClientEffect.SavePreferences(operation, requested) ] ->
                       Expect.equal requested.companion expected $"%A{field} requests the new option"
 
@@ -593,7 +593,7 @@ let private unitTests =
                               companion = companion }
                       companionPacks = [ "deepseek" ] }
 
-              let character = PanelField.Companion CompanionSettingField.Character
+              let character = FormField.Companion CompanionSettingField.Character
               let filtered = filter "Companion" configured
               let events = ResizeArray<ClientAction>()
               let spec = renderedList filtered events.Add
@@ -615,9 +615,9 @@ let private unitTests =
 
               let key =
                   { panel = PanelKind.Settings
-                    slot = PanelListSlot.SettingsFields }
+                    slot = "settings-fields" }
 
-              Expect.equal (selected.panel.Value.listSelections.TryFind key) (Some character.key) "Companion row key"
+              Expect.equal (selected.panel.Value.selectedList key) (Some character.key) "Companion row key"
 
               Expect.stringContains
                   (settingsFooter None selected)
@@ -629,7 +629,11 @@ let private unitTests =
               Expect.isEmpty events "activating the paused row dispatches nothing"
 
               let picker, _ = activateRow "Avatar model" (filter "Avatar model" configured)
-              let pending, effects = act (ClientAction.PathPicker PathPickerAction.Clear) picker
+
+              let pending, effects =
+                  act
+                      (ClientAction.PanelMessage(picker.panel.Value.scope, PanelMsg.PathPicker PathPickerAction.Clear))
+                      picker
 
               let restored =
                   match effects with
@@ -666,7 +670,7 @@ let private unitTests =
 
               let expectBlocked field snapshot =
                   let next, effects =
-                      act (ClientAction.StepSetting(PanelField.Companion field, 1)) snapshot
+                      act (ClientAction.StepSetting(FormField.Companion field, 1)) snapshot
 
                   Expect.isEmpty effects "hidden or read-only rows cannot save"
                   Expect.equal next.preferences snapshot.preferences "blocked edit preserves preferences"
@@ -739,7 +743,7 @@ let private unitTests =
               Expect.isEmpty effects "color shortcut is consumed during display save"
               Expect.equal blocked.preferencesPending saving.preferencesPending "same pending operation"
 
-              let _, effects = act (ClientAction.StepSetting(PanelField.Notifications, 1)) blocked
+              let _, effects = act (ClientAction.StepSetting(FormField.Notifications, 1)) blocked
               Expect.isEmpty effects "Config also waits for the shortcut"
 
               let failed, effects =
@@ -787,7 +791,7 @@ let private unitTests =
                   hidden
                   |> act ClientAction.Escape
                   |> fst
-                  |> act (ClientAction.StepSetting(PanelField.Notifications, 1))
+                  |> act (ClientAction.StepSetting(FormField.Notifications, 1))
 
               let pending =
                   visibleConfig |> act (ClientAction.Avatar(AvatarAction.SetUiHidden true)) |> fst
@@ -901,7 +905,7 @@ let private unitTests =
               Expect.isTrue (contains "Avatar display" (rows state "draws the avatar")) "description is searchable"
 
               let _, effects =
-                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Color, 1)) state
+                  act (ClientAction.StepSetting(FormField.Avatar AvatarSettingField.Color, 1)) state
 
               match effects with
               | [ ClientEffect.SavePreferences(_, saved) ] ->
@@ -922,7 +926,7 @@ let private unitTests =
           <| fun () ->
               let origin = configuration None |> filter "Avatar display"
 
-              let scrollKey = PanelControlKey.scroll PanelKind.Settings PanelScroll.Content
+              let scrollKey = origin.panel.Value.keyScope.key "scroll"
 
               let terminal = origin.interaction.terminal
 
@@ -942,9 +946,9 @@ let private unitTests =
 
               let key =
                   { panel = PanelKind.ChoicePicker
-                    slot = PanelListSlot.Main }
+                    slot = "" }
 
-              Expect.equal (picker.panel.Value.listSelections.TryFind key) (Some "auto") "current value selected"
+              Expect.equal (picker.panel.Value.selectedList key) (Some "auto") "current value selected"
 
               let cancelled, effects = act ClientAction.Escape picker
               Expect.isEmpty effects "Escape makes no writes"
@@ -954,13 +958,18 @@ let private unitTests =
 
               Expect.equal
                   cancelled.focusOrigin.key
-                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  (Some(cancelled.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
                   "original list focused"
 
               let confirmed, effects =
                   act
-                      (ClientAction.ChoicePicker(
-                          ChoicePickerAction.Confirm(ChoiceValue.AvatarDisplay(AvatarDisplay.Cell CellDisplay.Chars))
+                      (ClientAction.PanelMessage(
+                          picker.panel.Value.scope,
+                          PanelMsg.ChoicePicker(
+                              ChoicePickerAction.Confirm(
+                                  (SettingChoice.AvatarDisplay(AvatarDisplay.Cell CellDisplay.Chars)).key
+                              )
+                          )
                       ))
                       picker
 
@@ -977,7 +986,7 @@ let private unitTests =
           testCase "Backdrop dim steps by five, clamps, and accepts an exact percent"
           <| fun () ->
               let state = configuration None
-              let dim = PanelField.BackdropDim
+              let dim = FormField.BackdropDim
 
               let saved (pending, effects) expected =
                   match effects with
@@ -1029,13 +1038,13 @@ let private unitTests =
 
               Expect.equal
                   editing.focusOrigin.key
-                  (Some(PanelControlKey.entry PanelKind.BackdropDim dim))
+                  (Some(editing.panel.Value.keyScope.key (PanelKeys.entry PanelKind.BackdropDim dim)))
                   "focus numeric editor"
 
               Expect.equal (ClientState.pageText dim "" editing) "60" "starts at the current value"
 
               let set value =
-                  act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(dim, value))) editing
+                  act (ClientAction.UpdatePanel(PanelAction.SetFieldText(dim, value))) editing
                   |> fst
 
               for invalid in [ ""; "-1"; "101"; "34.5" ] do
@@ -1057,13 +1066,13 @@ let private unitTests =
               Expect.equal applied.panel.Value.scope state.panel.Value.scope "restores the Config page"
 
               Expect.equal
-                  (ClientState.pageText PanelField.SettingsFilter "" applied)
+                  (ClientState.pageText FormField.SettingsFilter "" applied)
                   "Backdrop dim"
                   "original filter restored"
 
           testCase "exact Backdrop dim follows and replaces an in-flight inline change"
           <| fun () ->
-              let dim = PanelField.BackdropDim
+              let dim = FormField.BackdropDim
               let state = configuration None |> filter "Backdrop dim"
               let saving, effects = act (ClientAction.StepSetting(dim, 1)) state
 
@@ -1081,9 +1090,9 @@ let private unitTests =
 
               let submit value state =
                   state
-                  |> act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(dim, value)))
+                  |> act (ClientAction.UpdatePanel(PanelAction.SetFieldText(dim, value)))
                   |> fst
-                  |> act ClientAction.SubmitBackdropDim
+                  |> act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.BackdropDim BackdropDimMsg.Save))
 
               let queued, effects = submit "42" editing
               Expect.isEmpty effects "exact value waits behind the first write"
@@ -1103,6 +1112,19 @@ let private unitTests =
               Expect.isNone
                   restored.preferencesPending.Value.queuedBackdropDim
                   "matching the in-flight target clears the queue"
+
+              let latest, effects = reopened |> submit "43"
+
+              Expect.isEmpty effects "a newer edit also waits behind the in-flight write"
+
+              let flushed, effects =
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) latest
+
+              match effects with
+              | [ ClientEffect.SavePreferences(_, write) ] ->
+                  Expect.equal write.backdropDim 43 "the newest value replaces the earlier queued edit"
+                  Expect.isNone flushed.preferencesPending.Value.queuedBackdropDim "no superseded edit remains queued"
+              | other -> failtestf "Expected just the latest queued write, got %A" other
 
               for result in [ Ok(); Error "first write failed" ] do
                   let pending, effects =
@@ -1128,7 +1150,7 @@ let private unitTests =
 
               let listKey =
                   { panel = PanelKind.SettingsDetail
-                    slot = PanelListSlot.Main }
+                    slot = "" }
 
               for preset in ProviderPresets.all do
                   let opened, effects = activateRow preset.label providers
@@ -1136,26 +1158,26 @@ let private unitTests =
                   Expect.equal opened.coveredPanels.Length 2 "Config and Providers are covered"
 
                   match opened.panel.Value.state with
-                  | PanelState.SettingsDetail(SettingsDetail.AddProvider value, _) ->
+                  | PanelPage.SettingsDetail { detail = SettingsDetail.AddProvider value } ->
                       Expect.equal value preset "correct preset"
                   | other -> failtestf "Expected the provider form, got %A" other
 
                   let read = DetailForms.read opened.panel.Value
-                  Expect.equal (read (DetailFieldId.Provider ProviderField.Kind)) preset.kind.key "preset dialect"
-                  Expect.equal (read (DetailFieldId.Provider ProviderField.Name)) preset.name "preset name"
+                  Expect.equal (read (ConfigFieldId.Provider ProviderField.Kind)) preset.kind.key "preset dialect"
+                  Expect.equal (read (ConfigFieldId.Provider ProviderField.Name)) preset.name "preset name"
 
                   Expect.equal
-                      (read (DetailFieldId.Provider ProviderField.KeyEnvironment))
+                      (read (ConfigFieldId.Provider ProviderField.KeyEnvironment))
                       (defaultArg preset.keyEnvironment "")
                       "preset credential variable"
 
                   Expect.equal
-                      (read (DetailFieldId.Provider ProviderField.BaseUrl))
+                      (read (ConfigFieldId.Provider ProviderField.BaseUrl))
                       (defaultArg preset.baseUrl "")
                       "preset endpoint"
 
                   if preset.kind = ProviderKind.ChatGpt then
-                      let auth = DetailFieldId.Provider ProviderField.AuthFile
+                      let auth = ConfigFieldId.Provider ProviderField.AuthFile
                       Expect.equal (read auth) (AgentDirectory.defaultChatGptAuthPath ()) "default auth path"
 
                       let spec =
@@ -1168,7 +1190,7 @@ let private unitTests =
                   Expect.equal closed.panel.Value.scope providers.panel.Value.scope "back to Providers"
 
                   Expect.equal
-                      (closed.panel.Value.listSelections.TryFind listKey)
+                      (closed.panel.Value.selectedList listKey)
                       (Some("preset:" + preset.name))
                       "back to the originating preset row"
 
@@ -1176,18 +1198,18 @@ let private unitTests =
 
                   let settingsList =
                       { panel = PanelKind.Settings
-                        slot = PanelListSlot.SettingsFields }
+                        slot = "settings-fields" }
 
                   Expect.equal returned.panel.Value.scope config.panel.Value.scope "back to Config"
 
                   Expect.equal
                       returned.focusOrigin.key
-                      (Some settingsList.terminalKey)
+                      (Some(returned.panel.Value.keyScope.key (settingsList.terminalKey)))
                       "focus returns to the settings list"
 
                   Expect.equal
-                      (returned.panel.Value.listSelections.TryFind settingsList)
-                      (Some((PanelField.SettingsRow SettingsRowId.Providers).key))
+                      (returned.panel.Value.selectedList settingsList)
+                      (Some((FormField.SettingsRow SettingsRowId.Providers).key))
                       "Providers stays selected"
 
           testCase "Config saves notification choices live without restarting the avatar"
@@ -1196,7 +1218,7 @@ let private unitTests =
               let state = configuration None |> act (ClientAction.DisableAvatar problem) |> fst
 
               let changed, effects =
-                  act (ClientAction.StepSetting(PanelField.Notifications, 1)) state
+                  act (ClientAction.StepSetting(FormField.Notifications, 1)) state
 
               Expect.equal changed.panel.Value.name PanelKind.Settings "step stays in the list"
 
@@ -1286,7 +1308,7 @@ let private unitTests =
 
               Expect.equal
                   opened.focusOrigin.key
-                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  (Some(opened.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
                   "Avatar focuses Model in Config"
 
               let reconnected, effects = ClientTransition.update 0L ClientEvent.Reconnected opened
@@ -1420,7 +1442,7 @@ let private unitTests =
               let initial = ClientState.create (Path.GetTempPath()) "main"
 
               let opened, effects =
-                  act (ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir)) initial
+                  act (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir)) initial
 
               let id =
                   match effects with
@@ -1441,10 +1463,7 @@ let private unitTests =
               let cancelled, _ = act ClientAction.Escape opened
               Expect.isNone cancelled.panel "Escape closes the picker"
 
-              Expect.equal
-                  (ClientNavigation.origin cancelled).region
-                  FocusRegion.Composer
-                  "Escape restores composer focus"
+              Expect.equal cancelled.focusOrigin.region FocusRegion.Composer "Escape restores composer focus"
 
               let directory = Path.Combine(Path.GetTempPath(), "galatea-cd")
 
@@ -1456,10 +1475,7 @@ let private unitTests =
 
               Expect.isNone applied.panel "confirmation closes the picker"
 
-              Expect.equal
-                  (ClientNavigation.origin applied).region
-                  FocusRegion.Composer
-                  "confirmation restores composer focus"
+              Expect.equal applied.focusOrigin.region FocusRegion.Composer "confirmation restores composer focus"
 
               Expect.equal
                   (ClientState.conversation applied).workdir
@@ -1473,7 +1489,7 @@ let private unitTests =
                       act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create "/project" "main")
 
                   let id, _ = sent effects
-                  let covered = act (ClientAction.OpenPanel PanelKind.Help) opened |> fst
+                  let covered = act (ClientAction.OpenPanel PanelKind.Close) opened |> fst
 
                   let event =
                       if succeeded then
@@ -1513,7 +1529,7 @@ let private unitTests =
                       act (ClientAction.OpenPanel PanelKind.Settings) (ClientState.create "/project" "main")
 
                   let firstId, _ = sent effects
-                  let covered = act (ClientAction.OpenPanel PanelKind.Help) first |> fst
+                  let covered = act (ClientAction.OpenPanel PanelKind.Close) first |> fst
                   let second, effects = act (ClientAction.OpenPanel PanelKind.Settings) covered
                   let replacedId, _ = sent effects
 
@@ -1527,7 +1543,7 @@ let private unitTests =
                       refreshed.pending[replacedId].current
                       "only the active instance's old read is superseded"
 
-                  let covered = act (ClientAction.OpenPanel PanelKind.Help) refreshed |> fst
+                  let covered = act (ClientAction.OpenPanel PanelKind.Close) refreshed |> fst
                   let third, effects = act (ClientAction.OpenPanel PanelKind.Settings) covered
                   let thirdId, _ = sent effects
 
@@ -1619,10 +1635,7 @@ let private unitTests =
 
               let movedState =
                   act
-                      (ClientAction.UpdatePanel(
-                          PanelOwner.Active,
-                          PanelAction.SetField(PanelField.Default SettingField.Model, moved)
-                      ))
+                      (ClientAction.UpdatePanel(PanelAction.SetField(FormField.Default SettingField.Model, moved)))
                       readyFirst
                   |> fst
 
@@ -1634,7 +1647,7 @@ let private unitTests =
                       movedState
 
               Expect.equal
-                  (ClientEditors.pageEditor late.panel.Value (PanelField.Default SettingField.Model) "").Cursor
+                  (ClientEditors.pageEditor late.panel.Value (FormField.Default SettingField.Model) "").Cursor
                   1
                   "a dismissed read cannot reset a newer field"
 
@@ -1645,18 +1658,17 @@ let private unitTests =
 
               let edited =
                   first
-                  |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                  |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
                   |> act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false)))
                   |> fst
                   |> act (
                       ClientAction.UpdatePanel(
-                          PanelOwner.Active,
-                          PanelAction.SetFieldText(PanelField.Detail(DetailFieldId.Model ModelField.Model), "keep")
+                          PanelAction.SetFieldText(FormField.Detail(ConfigFieldId.Model ModelField.Model), "keep")
                       )
                   )
                   |> fst
 
-              let covered = act (ClientAction.OpenPanel PanelKind.Help) edited |> fst
+              let covered = act (ClientAction.OpenPanel PanelKind.Close) edited |> fst
 
               let disconnected =
                   ClientTransition.update 0L (ClientEvent.Disconnected "offline") covered |> fst
@@ -1666,7 +1678,7 @@ let private unitTests =
               let returned = act ClientAction.ClosePanel disconnected |> fst
 
               Expect.equal
-                  (ClientState.pageText (PanelField.Detail(DetailFieldId.Model ModelField.Model)) "" returned)
+                  (ClientState.pageText (FormField.Detail(ConfigFieldId.Model ModelField.Model)) "" returned)
                   "keep"
                   "navigation preserves the unsaved editor"
 
@@ -1698,7 +1710,7 @@ let private unitTests =
                   |> ClientTransition.update 0L (ClientEvent.Disconnected "offline")
 
               Expect.isNone
-                  (CommandAvailability.reason offline (ClientAction.OpenAvatarSettings AvatarSettingField.Model))
+                  (CommandRegistry.reason offline (ClientAction.OpenAvatarSettings AvatarSettingField.Model))
                   "Avatar settings command stays available offline"
 
               let opened, openingEffects =
@@ -1710,11 +1722,11 @@ let private unitTests =
 
               Expect.equal
                   opened.focusOrigin.key
-                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  (Some(opened.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
                   "Avatar focuses its setting in Config"
 
               let pick field value =
-                  ClientSettingsActions.applyPickedPath (PanelField.Avatar field) value
+                  SettingsActions.applyPickedPath (FormField.Avatar field) value
 
               let relativeEdit, relativeEffects =
                   pick AvatarSettingField.Model "relative.pmx" opened
@@ -1742,7 +1754,7 @@ let private unitTests =
               Expect.isSome saving.preferencesPending "save is tracked as single-flight pending"
 
               let blocked, blockedEffects =
-                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Display, 1)) saving
+                  act (ClientAction.StepSetting(FormField.Avatar AvatarSettingField.Display, 1)) saving
 
               Expect.isEmpty blockedEffects "concurrent avatar edits wait for the active save"
 
@@ -1790,7 +1802,7 @@ let private unitTests =
                   | _ -> failtestf "Expected an avatar save, got %A" effects
 
               let withDisplay, displayPrefs =
-                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Display, -1)) withRunning
+                  act (ClientAction.StepSetting(FormField.Avatar AvatarSettingField.Display, -1)) withRunning
                   ||> applySave
 
               Expect.equal
@@ -1858,7 +1870,7 @@ let private unitTests =
                   |> act (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
 
               let pickModel =
-                  ClientSettingsActions.applyPickedPath (PanelField.Avatar AvatarSettingField.Model)
+                  SettingsActions.applyPickedPath (FormField.Avatar AvatarSettingField.Model)
 
               let invalid, effects = pickModel "relative.pmx" configured
               Expect.isEmpty effects "relative Model is refused"
@@ -1945,18 +1957,27 @@ module private PanelInteraction =
               <| fun () ->
                   let state = initial () |> openPanel PanelKind.Settings
                   let filtered = state |> routeFocused "/" |> fst |> typeFocused "mod" |> fst
-                  let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
-                  Expect.equal filtered.focusOrigin.key (Some filter) "slash enters the filter"
+                  let filter = PanelKeys.entry PanelKind.Settings FormField.SettingsFilter
+
+                  Expect.equal
+                      filtered.focusOrigin.key
+                      (Some(filtered.panel.Value.keyScope.key (filter)))
+                      "slash enters the filter"
 
                   let covered, _ = routeFocused "Alt+P" filtered
                   Expect.equal covered.panel.Value.name PanelKind.ModelPicker "global shortcut covers Config"
                   let returned, _ = routeFocused "Esc" covered
                   Expect.equal returned.panel.Value.scope state.panel.Value.scope "Escape returns to the same Config"
-                  Expect.equal returned.focusOrigin.key (Some filter) "filter regains focus"
+
+                  Expect.equal
+                      returned.focusOrigin.key
+                      (Some(returned.panel.Value.keyScope.key (filter)))
+                      "filter regains focus"
+
                   let typed, _ = typeFocused "el" returned
 
                   Expect.equal
-                      (ClientState.pageText PanelField.SettingsFilter "" typed)
+                      (ClientState.pageText FormField.SettingsFilter "" typed)
                       "model"
                       "typing appends in the editor"
 
@@ -1969,18 +1990,18 @@ module private PanelInteraction =
 
                   Expect.equal
                       returned.focusOrigin.key
-                      (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                      (Some(returned.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
                       "the subpage returns to the current tab's list"
               testCase "scrolled Config clicks resolve the exact visible row and action"
               <| fun () ->
                   let key =
                       { panel = PanelKind.Settings
-                        slot = PanelListSlot.SettingsFields }
+                        slot = "settings-fields" }
 
-                  let field = PanelField.Session SettingField.ReasoningEffort
+                  let field = FormField.Session SettingField.ReasoningEffort
 
                   let select field =
-                      ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(key, field))
+                      ClientAction.UpdatePanel(PanelAction.SelectList(key, field))
 
                   let state = initial () |> openPanel PanelKind.Settings |> apply (select field.key)
                   let terminal = state.interaction.terminal
@@ -2000,7 +2021,7 @@ module private PanelInteraction =
                   match list.Element.Node with
                   | ListBox spec ->
                       let view = UiPrepare.update state.interaction.terminal.View tree
-                      let offset = view.ListIndexAt(key.terminalKey, spec, 0)
+                      let offset = view.ListIndexAt(list.Element.Key, spec, 0)
                       Expect.isGreaterThan offset 0 "the displayed list is scrolled"
 
                       let indexOf label =
@@ -2012,8 +2033,8 @@ module private PanelInteraction =
                       let start, _ = Option.get spec.ValueColumns[index]
                       let previous = list.Bounds.X + 2 + TextWidth.measure (row.Substring(0, start))
                       let following = list.Bounds.X + 2 + TextWidth.measure row - 1
-                      let tools = PanelField.Session SettingField.Tools
-                      let instructions = PanelField.SettingsRow SettingsRowId.SessionInstructions
+                      let tools = FormField.Session SettingField.Tools
+                      let instructions = FormField.SettingsRow SettingsRowId.SessionInstructions
 
                       for label, index, column, expected in
                           [ "Reasoning effort",
@@ -2037,7 +2058,7 @@ module private PanelInteraction =
                           Expect.isTrue (list.Clip.Contains(column, y)) "the click falls inside the visible list"
                           Expect.stringContains (screen.Split('\n')[y]) label "the clicked row is on screen"
                           actions.Clear()
-                          Expect.equal (clickAt column y tree state) key.terminalKey "the Config list owns the hit"
+                          Expect.equal (clickAt column y tree state) list.Element.Key "the Config list owns the hit"
 
                           Expect.equal
                               (actions |> Seq.collect actionsOnly |> List.ofSeq)
@@ -2049,21 +2070,23 @@ module private PanelInteraction =
                   let state =
                       initial ()
                       |> openPanel PanelKind.Settings
-                      |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                      |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
                       |> apply (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider None)))
 
-                  let field = DetailFieldId.Provider ProviderField.Kind
+                  let field = ConfigFieldId.Provider ProviderField.Kind
                   let _, tree = frame 20 40 ignore state
 
                   for direction in [ -1; 1 ] do
                       let key =
-                          inPanel PanelKind.SettingsDetail (PanelButton.StepChoice(field, direction))
+                          inPanel
+                              PanelKind.SettingsDetail
+                              (("detail:choice:" + field.key + (if direction < 0 then ":previous" else ":next")))
 
                       let arrow = find key tree
                       Expect.equal arrow.Clip.Width 3 "the full arrow remains visible"
 
                       match clickActions 20 key state with
-                      | [ ClientAction.UpdatePanel(_, PanelAction.SetFieldText(PanelField.Detail actual, _)) ] ->
+                      | [ ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Detail actual, _)) ] ->
                           Expect.equal actual field "the arrow cycles the provider kind"
                       | actions -> failtestf "Expected an arrow action, got %A" actions ]
 

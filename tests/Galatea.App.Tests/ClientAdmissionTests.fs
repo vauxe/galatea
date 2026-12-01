@@ -209,22 +209,20 @@ let tests =
                     let id =
                         firstEffects
                         |> List.pick (function
-                            | ClientEffect.SearchPaths(id, "main", _, "old", 120) -> Some id
+                            | ClientEffect.SearchPaths(id, _, "old", 120) -> Some id
                             | _ -> None)
 
                     let result = ClientEvent.PathsFound(id, [ "old.txt" ])
                     let unchanged, staleEffects = ClientTransition.update 0L result repeated
                     Expect.isEmpty staleEffects "a late result starts no work"
 
-                    Expect.isEmpty
-                        (ClientComposer.referenceCandidates unchanged)
-                        "the newer search still owns the query"
+                    Expect.isEmpty (ComposerTray.referenceCandidates unchanged) "the newer search still owns the query"
 
                     let dismissed, _ = edit "plain text" repeated
                     let dismissed, _ = ClientTransition.update 0L result dismissed
 
                     Expect.isNone dismissed.panel "removing the reference token closes its picker"
-                    Expect.isNone dismissed.interaction.referenceOrigin "the reference origin ends with the token"
+                    Expect.isNone dismissed.interaction.reference "the reference origin ends with the token"
 
                 testCase "message text limit counts UTF-8 bytes at the boundary"
                 <| fun () ->

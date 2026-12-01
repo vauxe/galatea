@@ -19,17 +19,20 @@ module internal ClientManagementReplies =
     let profileReply id reply =
         finish id (fun pending next ->
             let complete update =
-                ClientPanels.reply pending id (fun panel ->
+                PanelRouter.reply pending id (fun panel ->
                     { update panel with
                         request = None
                         notice = None })
 
             let updateList update =
-                ClientPanels.map (fun panel ->
+                PanelRouter.map (fun panel ->
                     match panel.state with
-                    | PanelState.Profiles names ->
+                    | PanelPage.Profiles local ->
                         { panel with
-                            state = PanelState.Profiles(update names) }
+                            state =
+                                PanelPage.Profiles
+                                    { local with
+                                        names = update local.names } }
                     | _ -> panel)
 
             match reply with
@@ -37,16 +40,19 @@ module internal ClientManagementReplies =
                 complete
                     (fun panel ->
                         match panel.state with
-                        | PanelState.ChannelDetail(ChannelDetail.Edit editor) ->
+                        | PanelPage.RoomEditor(ChannelDetail.Edit editor) ->
+                            { panel with
+                                state = PanelPage.RoomEditor(ChannelDetail.Edit { editor with profiles = Some names }) }
+                        | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } ->
                             { panel with
                                 state =
-                                    PanelState.ChannelDetail(ChannelDetail.Edit { editor with profiles = Some names }) }
-                        | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) ->
+                                    PanelPage.SettingsDetail(
+                                        ConfigDetailModel.Create(SettingsDetail.SessionProfile names, None)
+                                    ) }
+                        | PanelPage.Profiles local ->
                             { panel with
-                                state = PanelState.SettingsDetail(SettingsDetail.SessionProfile names, None) }
-                        | _ ->
-                            { panel with
-                                state = PanelState.Profiles names })
+                                state = PanelPage.Profiles { local with names = names } }
+                        | _ -> panel)
                     next,
                 []
             | ProfileReply.Found profile when
@@ -56,25 +62,31 @@ module internal ClientManagementReplies =
                 ->
                 let update (panel: ClientPanel) =
                     match pending.context, panel.state with
-                    | RequestContext.RoomProfile index, PanelState.ChannelDetail(ChannelDetail.Edit editor) when
+                    | RequestContext.RoomProfile index, PanelPage.RoomEditor(ChannelDetail.Edit editor) when
                         List.contains index editor.drafts
                         ->
                         { panel with
-                            state = PanelState.ChannelDetail(ChannelDetail.Edit { editor with profiles = None }) }
-                        |> DetailForms.mergeValues (DetailForms.roomProfile index profile)
+                            state =
+                                PanelPage.RoomEditor(
+                                    ChannelDetail.Edit(
+                                        RoomEditorModel.seed
+                                            (RoomForms.roomProfile index profile)
+                                            { editor with profiles = None }
+                                    )
+                                ) }
                     | _ -> panel
 
                 complete update next, []
             | ProfileReply.Found profile ->
-                let active = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+                let active = next.panel |> Option.exists (PanelRouter.matchesRequest pending id)
 
                 let loaded =
                     complete
                         (fun panel ->
                             { panel with
                                 state =
-                                    PanelState.ProfileDetail(
-                                        ProfileDetail.Edit(profile.name, profile.permission_mode)
+                                    PanelPage.ProfileDetail(
+                                        ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))
                                     ) }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
@@ -93,8 +105,8 @@ module internal ClientManagementReplies =
                         (fun panel ->
                             { panel with
                                 state =
-                                    PanelState.ProfileDetail(
-                                        ProfileDetail.Edit(profile.name, profile.permission_mode)
+                                    PanelPage.ProfileDetail(
+                                        ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))
                                     ) }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
@@ -104,17 +116,17 @@ module internal ClientManagementReplies =
             | ProfileReply.Deleted name ->
                 let removed (panel: ClientPanel) =
                     match panel.state with
-                    | PanelState.ProfileDetail(ProfileDetail.Edit(original, _) | ProfileDetail.ConfirmDelete original) ->
+                    | PanelPage.ProfileDetail { mode = ProfileDetail.Edit(original, _) | ProfileDetail.ConfirmDelete original } ->
                         original = name
                     | _ -> false
 
                 let changed =
-                    ClientPanels.complete pending id next |> updateList (List.filter ((<>) name))
+                    PanelRouter.complete pending id next |> updateList (List.filter ((<>) name))
 
                 let changed =
                     { changed with
                         coveredPanels = changed.coveredPanels |> List.filter (fst >> removed >> not) }
-                    |> ClientPanels.evictClosedReaders
+                    |> PanelRouter.evictClosed
 
                 if changed.panel |> Option.exists removed then
                     closePanel changed
@@ -122,24 +134,7 @@ module internal ClientManagementReplies =
                     changed, [])
 
     let hostStatus id status =
-        finish id (fun pending next ->
-            let active = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
-            let next = ClientPanels.complete pending id next
-
-            if active then
-                { next with hostStatus = Some status }, []
-            else
-                next, [])
-
-    let deleteRefusal (problem: ProtocolProblem) (pending: PendingRequest) panel =
-        match pending.request with
-        | Request.DeleteSession(_, session, false) when problem.code = ProblemCode.ActiveSubtree ->
-            ClientPanel.updateSessions
-                (fun browser ->
-                    { browser with
-                        deletion = Some(SessionDeletion.ForceSubtree session) })
-                panel
-        | _ -> panel
+        finish id (fun pending next -> PanelRouter.acceptHostStatus pending id status next, [])
 
     let private subtree root (state: ClientSnapshot) =
         let snapshots =
@@ -160,7 +155,7 @@ module internal ClientManagementReplies =
                     if snapshot.root = root && snapshot.session <> root then
                         yield root, snapshot.session
 
-                for status in Option.toList state.hostStatus do
+                for status in PanelRouter.statusSnapshots state do
                     for session in status.sessions do
                         for parent in Option.toList session.parent do
                             yield parent, session.session
@@ -194,21 +189,7 @@ module internal ClientManagementReplies =
         let keepSession id = not (ids.Contains id)
         let filter map = Map.filter (fun key _ -> keep key) map
 
-        let panelUpdate =
-            ClientPanel.updateSessions (fun browser ->
-                { browser with
-                    page =
-                        browser.page
-                        |> Option.map (fun (query, page) ->
-                            query,
-                            { page with
-                                entries = List.filter (fun entry -> keepSession entry.snapshot.session) page.entries })
-                    expandedSessions = Set.difference browser.expandedSessions ids
-                    deletion =
-                        browser.deletion
-                        |> Option.filter (function
-                            | SessionDeletion.Confirm(id, _)
-                            | SessionDeletion.ForceSubtree id -> keepSession id) })
+        let panelUpdate = ClientPanel.updateSessions (WorkspaceModel.remove ids)
 
         let pending, retired =
             state.pending |> Map.partition (fun _ request -> keep request.target)
@@ -247,7 +228,7 @@ module internal ClientManagementReplies =
             | EditorKey.RoomAnswer _ -> true
             | EditorKey.Message target
             | EditorKey.Shell target
-            | EditorKey.Panel(target, _) -> keep target
+            | EditorKey.PrivateAnswer(target, _, _) -> keep target
 
         let interaction = state.interaction
         let feedback = state.feedback
@@ -274,11 +255,6 @@ module internal ClientManagementReplies =
                 pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
                 metadataRefresh = List.filter keep state.metadataRefresh
                 recordProgress = state.recordProgress |> Map.filter (fun (target, _, _) _ -> keep target)
-                hostStatus =
-                    state.hostStatus
-                    |> Option.map (fun status ->
-                        { status with
-                            sessions = List.filter (fun row -> keepSession row.session) status.sessions })
                 coveredPanels = state.coveredPanels |> List.filter (fun (panel, _) -> keep panel.owner)
                 interaction =
                     { interaction with
@@ -289,9 +265,8 @@ module internal ClientManagementReplies =
                                 match key with
                                 | ReaderKey.Channel _ -> true
                                 | ReaderKey.Conversation target
-                                | ReaderKey.Panel(target, _, _) -> keep target)
+                                | ReaderKey.Panel(_, target, _, _) -> keep target)
                         clipboardPending = interaction.clipboardPending |> Option.filter (fun data -> keep data.target)
-                        referenceOrigin = interaction.referenceOrigin |> Option.filter (fst >> keep)
                         historyPositions = Map.filter keepEditor interaction.historyPositions }
                 feedback =
                     { feedback with
@@ -302,7 +277,15 @@ module internal ClientManagementReplies =
                         actionOwner =
                             feedback.actionOwner
                             |> Option.filter (fun owner -> not selectedDeleted || channelFeedback owner) } }
-            |> ClientPanels.map panelUpdate
+            |> PanelRouter.map panelUpdate
+            |> PanelRouter.mapStatus (fun local ->
+                { local with
+                    snapshot =
+                        local.snapshot
+                        |> Option.map (fun status ->
+                            { status with
+                                sessions = List.filter (fun row -> keepSession row.session) status.sessions }) })
+            |> PanelRouter.evictClosed
 
         let next =
             if selectedDeleted then
@@ -321,7 +304,7 @@ module internal ClientManagementReplies =
                         { next.interaction with
                             focusIntent = FocusIntent.Composer }
                     presentationUpdates = next.presentationUpdates.Add id }
-                |> ClientPanels.showConversation
+                |> PanelRouter.showConversation
             else
                 next
 
@@ -338,7 +321,7 @@ module internal ClientManagementReplies =
         let next =
             match state.pending.TryFind id with
             | Some pending ->
-                ClientPanels.complete
+                PanelRouter.complete
                     pending
                     id
                     { state with
@@ -352,9 +335,9 @@ module internal ClientManagementReplies =
                 feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback }
 
         match next.panel with
-        | Some({ state = PanelState.Workspace _
-                 request = None } as panel) when next.connected ->
-            let query = sessionQuery panel
+        | Some { state = PanelPage.Workspace browser
+                 request = None } when next.connected ->
+            let query = WorkspaceModel.query browser
             let id, next = requestId next
 
             let next, refreshed =

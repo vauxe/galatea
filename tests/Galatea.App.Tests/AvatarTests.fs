@@ -4933,9 +4933,9 @@ let tests =
 
                                 let field =
                                     if folder then
-                                        PanelField.Session SettingField.Workdir
+                                        FormField.Session SettingField.Workdir
                                     else
-                                        PanelField.Avatar AvatarSettingField.Model
+                                        FormField.Avatar AvatarSettingField.Model
 
                                 let loading, effects = act (ClientAction.BrowseSetting field) config
 
@@ -4985,19 +4985,13 @@ let tests =
                                 presentation.Attach ui
                                 let running = ui.RunAsync token
                                 let tree = PathPicker.listKey.terminalKey
-                                let filter = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
-                                let button = PanelControlKey.button PanelKind.PathPicker
-                                let home = button PanelButton.PathHome
+                                let filter = PanelKeys.entry PanelKind.PathPicker FormField.PathFilter
+                                let button = PanelKeys.button PanelKind.PathPicker
+                                let home = button "path-home"
 
-                                let target =
-                                    button (
-                                        if folder then
-                                            PanelButton.PathHidden
-                                        else
-                                            PanelButton.PathClear
-                                    )
+                                let target = button (if folder then "path-hidden" else "path-clear")
 
-                                let last = if folder then target else button PanelButton.PathAllFiles
+                                let last = if folder then target else button "path-all-files"
 
                                 let press keys expected =
                                     presentation.Push keys
@@ -5021,7 +5015,7 @@ let tests =
                                                     "initial row matches the listing"
 
                                                 if folder then
-                                                    let disabled = button PanelButton.PathSelectFolder
+                                                    let disabled = button "path-select-folder"
                                                     let! _ = presentation.WaitForBounds(disabled, token)
                                                     do! presentation.WaitFor("Reading local filesystem…", token)
 
@@ -5109,14 +5103,13 @@ let tests =
                                             peer.Connection
                                             cancellation.Token
 
-                                    let clearPath = PanelControlKey.button PanelKind.PathPicker PanelButton.PathClear
-                                    let homePath = PanelControlKey.button PanelKind.PathPicker PanelButton.PathHome
+                                    let clearPath = PanelKeys.button PanelKind.PathPicker "path-clear"
+                                    let homePath = PanelKeys.button PanelKind.PathPicker "path-home"
 
                                     let tree = PathPicker.listKey.terminalKey
-                                    let pathEntry = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
+                                    let pathEntry = PanelKeys.entry PanelKind.PathPicker FormField.PathFilter
 
-                                    let avatarList =
-                                        PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                                    let avatarList = PanelKeys.list PanelKind.Settings "settings-fields"
 
                                     let enterSettingsList () =
                                         presentation.WaitForFocusedMetric(avatarList, cancellation.Token)

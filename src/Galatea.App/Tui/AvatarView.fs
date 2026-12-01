@@ -174,7 +174,7 @@ type internal AvatarView
         let now = liveClock.At timestamp
 
         let struct (input, output, changed) =
-            runner.Publish(timestamp, snapshot, noteActivity)
+            runner.Publish(timestamp, DirectorInput.project snapshot, noteActivity)
 
         agentActive <- input.IsThinking || input.IsRunningTool || input.IsStreaming
 

@@ -10,6 +10,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
+open Galatea.App.TerminalInteractionTests
 
 let update event state = ClientTransition.update 0L event state
 let act action state = update (ClientEvent.Act action) state
@@ -18,16 +19,16 @@ let apply action state = act action state |> fst
 let receive event state =
     update (ClientEvent.Received event) state
 
-let field id = PanelField.Detail id
+let field id = FormField.Detail id
 
 let set key text =
-    apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(key, text)))
+    apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(key, text)))
 
-let listKey = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+let listKey = PanelKeys.list PanelKind.Settings "settings-fields"
 
-let filterKey = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+let filterKey = PanelKeys.entry PanelKind.Settings FormField.SettingsFilter
 
-let pickerKey = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+let pickerKey = PanelKeys.list PanelKind.ModelPicker ""
 
 let settings =
     { SettingsFixtures.defaults with
@@ -48,7 +49,7 @@ let initial () =
 let config () =
     initial ()
     |> apply (ClientAction.OpenPanel PanelKind.Settings)
-    |> ClientPanels.update (fun panel ->
+    |> PanelRouter.update (fun panel ->
         { ClientPanel.acceptSettings settings panel with
             request = None })
 
@@ -64,7 +65,7 @@ let session () =
 let openPicker state =
     state
     |> apply ClientAction.OpenModelSettings
-    |> ClientPanels.update (fun panel ->
+    |> PanelRouter.update (fun panel ->
         { ClientPanel.acceptSettings settings panel with
             request = None })
 
@@ -145,7 +146,7 @@ let frame width height dispatch state =
     String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ], tree
 
 let find key tree =
-    UiLayout.tryFind (fun node -> node.Element.Key = key) tree
+    UiLayout.tryFind (fun node -> matchesMetric key node.Element.Key) tree
     |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
 
 let rec nodes (node: Arranged) =
@@ -181,6 +182,13 @@ let configure (node: Arranged) =
 let rec actionsOnly action =
     match action with
     | ClientAction.PanelGesture(_, actions) -> List.collect actionsOnly actions
+    | ClientAction.PanelMessage(_, PanelMsg.Config message) -> [ PanelCommands.config message ]
+    | ClientAction.PanelMessage(_, PanelMsg.ConfigDetail message)
+    | ClientAction.PanelMessage(_, PanelMsg.Profiles message) -> [ ClientAction.Detail message ]
+    | ClientAction.PanelMessage(_, PanelMsg.BackdropDim message) -> [ PanelCommands.backdropDim message ]
+    | ClientAction.PanelMessage(_, PanelMsg.QuickSetup message) -> [ PanelCommands.quickSetup message ]
+    | ClientAction.PanelMessage(_, PanelMsg.ModelPicker message) -> [ PanelCommands.modelPicker message ]
+    | ClientAction.PanelMessage(_, PanelMsg.Tools message) -> [ PanelCommands.tools message ]
     | action -> [ action ]
 
 let press key node =
@@ -194,7 +202,7 @@ let tryPressFocused key focusedKey tree =
     let chord = KeyChord.tryParse key |> Option.get
 
     let binding =
-        UiLayout.path focusedKey tree
+        UiLayout.path (find focusedKey tree).Element.Key tree
         |> Option.defaultWith (fun () -> failtestf "Missing focused control %s" focusedKey)
         |> List.rev
         |> List.tryPick (fun node -> (configure node).TryFind chord)
@@ -208,10 +216,9 @@ let tryPressFocused key focusedKey tree =
 let select key state =
     apply
         (ClientAction.UpdatePanel(
-            PanelOwner.Active,
             PanelAction.SelectList(
                 { panel = PanelKind.Settings
-                  slot = PanelListSlot.SettingsFields },
+                  slot = "settings-fields" },
                 key
             )
         ))

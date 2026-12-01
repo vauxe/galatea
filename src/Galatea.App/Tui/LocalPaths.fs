@@ -248,7 +248,7 @@ module internal PathPickerIO =
                 | Ok(_, false) -> Error "The path no longer exists."
                 | Ok(attributes, true) when attributes.HasFlag FileAttributes.Directory -> list path None cancellation
                 | Ok _ when not (File.Exists path) -> Error "The file no longer exists."
-                | Ok _ when PathPickerTarget.matchesFile target path -> Ok(PathPickerReadResult.Selected path)
+                | Ok _ when PathPicker.matchesFile target path -> Ok(PathPickerReadResult.Selected path)
                 | Ok _ ->
                     match target with
                     | PathPickerKind.Folder -> Error "Choose a folder."

@@ -10,15 +10,13 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
-open Galatea.Tui.TerminalClientRuntime
+open Galatea.Tui.ClientRuntime
 open Galatea.TestSupport
 
 /// Exercise resource admission through the same event loop that owns input and frames.
 type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
     let peer = new ClientConnectionFixture()
     let lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-    let reconnect = new SemaphoreSlim(0, 1)
-    let changed = new SemaphoreSlim(0, 1)
     let terminal = TerminalInteractionTests.TestPresentation()
 
     let owner =
@@ -31,8 +29,6 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
             "source",
             peer.Connection,
             lifetime,
-            reconnect,
-            changed,
             AvatarView.create,
             ?readPathPicker = readPathPicker
         )
@@ -95,8 +91,6 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
                     finally
                         (peer :> IDisposable).Dispose()
                         lifetime.Dispose()
-                        reconnect.Dispose()
-                        changed.Dispose()
                 }
                 :> Task
             )
@@ -181,20 +175,19 @@ let private integrationTests =
 
                   use client = new ClientOwner((fun _ -> Ok()), readPathPicker = read)
                   let terminal = client.Terminal
-                  let field = PanelField.Avatar AvatarSettingField.Model
-                  let button = PanelControlKey.button PanelKind.PathPicker
+                  let field = FormField.Avatar AvatarSettingField.Model
+                  let button = PanelKeys.button PanelKind.PathPicker
 
                   let act action =
                       client.Invoke(fun run -> run.Act action)
 
-                  let browse action = act (ClientAction.PathPicker action)
+                  let browse action =
+                      client.Invoke(fun run ->
+                          run.Act(ClientAction.PanelMessage(run.State.panel.Value.scope, PanelMsg.PathPicker action)))
+
                   let shown text = terminal.WaitFor(text, deadline.Token)
 
-                  let controls =
-                      [ PanelButton.PathClear
-                        PanelButton.PathHome
-                        PanelButton.PathHidden
-                        PanelButton.PathAllFiles ]
+                  let controls = [ "path-clear"; "path-home"; "path-hidden"; "path-all-files" ]
 
                   let bounds () =
                       task {
@@ -337,10 +330,10 @@ let private integrationTests =
                   for _ in 1..2 do
                       let! id =
                           client.Invoke(fun run ->
-                              run.Act(ClientAction.StepSetting(PanelField.Notifications, 1))
+                              run.Act(ClientAction.StepSetting(FormField.Notifications, 1))
                               let pending = run.State.preferencesPending.Value
 
-                              run.Act(ClientAction.StepSetting(PanelField.Notifications, -1))
+                              run.Act(ClientAction.StepSetting(FormField.Notifications, -1))
 
                               Expect.equal
                                   run.State.preferencesPending
@@ -387,31 +380,43 @@ let private integrationTests =
                       check ()
 
                   for kind, field in
-                      [ PanelKind.Settings, PanelField.SettingsFilter
-                        PanelKind.Search, PanelField.Query
-                        PanelKind.Tools, PanelField.CapabilityQuery
-                        PanelKind.Workspace, PanelField.WorkspaceQuery ] do
+                      [ PanelKind.Settings, Some FormField.SettingsFilter
+                        PanelKind.Search, None
+                        PanelKind.Tools, Some FormField.CapabilityQuery
+                        PanelKind.Workspace, Some FormField.WorkspaceQuery ] do
                       for key in [ "\u001b"; "\u0003" ] do
                           do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel kind))
 
-                          if kind <> PanelKind.Search then
-                              do! client.Invoke(fun run -> run.Act(ClientAction.FocusPanelFilter field))
+                          let queryText (state: ClientSnapshot) =
+                              match state.panel with
+                              | Some { state = PanelPage.Search local } -> local.query.Text
+                              | _ ->
+                                  field
+                                  |> Option.map (fun field -> ClientState.pageText field "" state)
+                                  |> Option.defaultValue ""
 
-                          do! client.Focus(PanelControlKey.entry kind field)
+                          match field with
+                          | Some field ->
+                              do! client.Invoke(fun run -> run.Act(ClientAction.FocusPanelFilter field))
+                              do! client.Focus(PanelKeys.entry kind field)
+                          | None ->
+                              do!
+                                  waitFor
+                                      (fun state ->
+                                          state.panel
+                                          |> Option.exists (fun panel ->
+                                              state.focusOrigin.key = Some(panel.keyScope.key "query")))
+                                      "Search focuses its own editor"
+
                           client.Push "test filter"
 
-                          do!
-                              waitFor
-                                  (fun state -> ClientState.pageText field "" state = "test filter")
-                                  "the editor receives typing"
+                          do! waitFor (fun state -> queryText state = "test filter") "the editor receives typing"
 
                           client.Push key
 
                           do!
                               waitFor
-                                  (fun state ->
-                                      (state.panel |> Option.map _.name) = Some kind
-                                      && ClientState.pageText field "" state = "")
+                                  (fun state -> (state.panel |> Option.map _.name) = Some kind && queryText state = "")
                                   "the first key clears the filter and leaves its panel open"
 
                           client.Push key
@@ -763,20 +768,22 @@ let private copyTests =
                   terminal.Resize(20, 24)
                   do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel PanelKind.Rename))
 
-                  let editor = PanelControlKey.entry PanelKind.Rename PanelField.SessionTitle
+                  let! opened = client.Snapshot(token)
+                  let scope = opened.panel.Value.keyScope
+                  let editor = scope.key "title"
                   do! terminal.WaitForFocusedMetric(editor, token)
                   terminal.Push("sample\u001b[1;2H")
-                  let! selection = terminal.WaitForBounds(editor + ":copy-selection", token)
-                  let! retry = terminal.WaitForBounds("copy.frame.retry", token)
-                  let! escape = terminal.WaitForBounds("rename:escape", token)
+                  let! selection = terminal.WaitForBounds(scope.key "copy-selection", token)
+                  let! retry = terminal.WaitForBounds(scope.key "retry-copy", token)
+                  let! escape = terminal.WaitForBounds(scope.key "escape", token)
 
                   for label, bounds in [ "[Esc Close]", escape; "[Copy selection]", selection; "[Retry copy]", retry ] do
                       let row = terminal.Screen.Split('\n')[bounds.Y]
                       Expect.equal (row.Substring(bounds.X, label.Length)) label "the whole control fits on screen"
 
                   click terminal retry
-                  do! terminal.WaitForNoBounds("copy.frame.retry", token)
-                  let! selection = terminal.WaitForBounds(editor + ":copy-selection", token)
+                  do! terminal.WaitForNoBounds(scope.key "retry-copy", token)
+                  let! selection = terminal.WaitForBounds(scope.key "copy-selection", token)
                   click terminal selection
 
                   do!
@@ -785,9 +792,9 @@ let private copyTests =
                           (fun _ -> Task.FromResult(copies.Count = 3))
                           "selection copy reaches the clipboard"
 
-                  let! escape = terminal.WaitForBounds("rename:escape", token)
+                  let! escape = terminal.WaitForBounds(scope.key "escape", token)
                   click terminal escape
-                  do! terminal.WaitForNoBounds("rename:escape", token)
+                  do! terminal.WaitForNoBounds(scope.key "escape", token)
 
                   Expect.sequenceEqual
                       copies
@@ -812,10 +819,10 @@ let private copyTests =
 
                   use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                   let terminal = client.Terminal
-                  let key = PanelControlKey.entry PanelKind.Rename PanelField.SessionTitle
-                  let copyKey = key + ":copy-selection"
-
                   do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel PanelKind.Rename))
+                  let! opened = client.Snapshot(deadline.Token)
+                  let key = opened.panel.Value.keyScope.key "title"
+                  let copyKey = opened.panel.Value.keyScope.key "copy-selection"
                   do! terminal.WaitForFocusedMetric(key, deadline.Token)
                   terminal.Push "alpha beta"
                   do! terminal.WaitForEditorCursor(10, deadline.Token)

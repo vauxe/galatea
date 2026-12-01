@@ -138,8 +138,8 @@ let private composer text (state: ClientSnapshot) =
     state
     |> apply (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text))
 
-let private field key value =
-    apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.Detail key, value)))
+let private roomField key value =
+    apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Room key, value)))
 
 let private problem id text =
     Notification.Problem
@@ -181,7 +181,7 @@ let private manageRoom snapshot state =
 
 let private browserIds (state: ClientSnapshot) =
     match state.panel |> Option.map _.state with
-    | Some(PanelState.Workspace _) -> state.roomSummaries |> List.map _.room_id
+    | Some(PanelPage.Workspace _) -> state.roomSummaries |> List.map _.room_id
     | other -> failtestf "Expected channel list, got %A" other
 
 let private withPrivateRecovery (state: ClientSnapshot) =
@@ -268,9 +268,9 @@ let private unitTests =
               let snapshot = room [ memberFixture "me" ]
               let drawer, effects = act (ClientAction.OpenWorkspaceRooms) (baseState ())
               let id = channelRequest (RoomRequest.List) effects
-              let back = PanelControlKey.scroll PanelKind.Workspace PanelScroll.Content
+              let back = drawer.panel.Value.keyScope.key "scroll"
 
-              let list = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
+              let list = PanelKeys.list PanelKind.Workspace ""
 
               let focus key (state: ClientSnapshot) =
                   { state with
@@ -281,7 +281,10 @@ let private unitTests =
                                       FocusedKey = key
                                       FocusedRegion = FocusRegion.Panel.key } } }
 
-              Expect.equal drawer.focusOrigin.key (Some list) "initial empty list receives focus"
+              Expect.equal
+                  drawer.focusOrigin.key
+                  (Some(drawer.panel.Value.keyScope.key (list)))
+                  "initial empty list receives focus"
 
               for initial in [ drawer; focus back drawer ] do
                   let browser =
@@ -479,7 +482,7 @@ let private unitTests =
                   let reconnected, _ = ClientTransition.update 0L ClientEvent.Reconnected disconnected
 
                   let suggestions =
-                      CommandSuggestions.omni
+                      OmniPalette.completion
                           { OmniPaletteState.create () with
                               editor = TextEditor "retry" }
                           reconnected
@@ -570,15 +573,13 @@ let private unitTests =
 
               Expect.isSome (ClientState.userApprovalCall id initial) "fixture has a colliding call"
 
-              Expect.isTrue
-                  (PanelControls.questionIsApproval (Some privateApproval) initial)
-                  "private question is an approval"
+              Expect.isTrue (Question.isApproval (Some privateApproval) initial) "private question is an approval"
 
               let prompt = question id "Authorize this suggestion?" [ "Deny"; "Approve once" ]
               let opened, _ = enter (room [ waiting "reviewer" prompt ]) initial
 
               Expect.isFalse
-                  (PanelControls.questionIsApproval (Some privateApproval) opened)
+                  (Question.isApproval (Some privateApproval) opened)
                   "the dock uses the active channel prompt even when the private approval shares its ID"
 
           testCase "incoming room questions stay in the footer until explicitly opened"
@@ -591,7 +592,7 @@ let private unitTests =
               Expect.isNone closed.panel "Escape dismisses the dock"
 
               Expect.equal
-                  (ClientBottomPane.supporting 100 closed).action
+                  (BottomChrome.supporting 100 closed).action
                   (Some FooterAction.Question)
                   "a group without humans still offers Answer question"
 
@@ -608,7 +609,7 @@ let private unitTests =
                       unchanged
 
               Expect.isNone incoming.panel "the incoming question does not open the dock"
-              Expect.equal (ClientChannels.questions incoming |> List.length) 2 "both questions remain accessible"
+              Expect.equal (QuestionActions.questions incoming |> List.length) 2 "both questions remain accessible"
               let selected = apply (ClientAction.OpenRoomQuestion beta.session_id) incoming
 
               Expect.equal
@@ -619,7 +620,7 @@ let private unitTests =
               Expect.equal (selected.panel |> Option.map _.name) (Some PanelKind.Question) "the dock opens explicitly"
 
               let question =
-                  ClientChannels.currentQuestion selected
+                  QuestionActions.currentQuestion selected
                   |> Option.map (fun (_, _, question) -> question)
 
               Expect.equal question beta.question "the dock displays the selected member's question"
@@ -666,7 +667,7 @@ let private unitTests =
                   let app, running = startView terminal render token
 
                   let key sid =
-                      PanelControlKey.button PanelKind.Question (PanelButton.OpenMemberSession sid)
+                      PanelKeys.button PanelKind.Question (("detail:open-member-session:" + sid))
 
                   do!
                       withAsyncCleanup
@@ -747,7 +748,7 @@ let private unitTests =
                   let app, running = startView terminal render token
 
                   let key sid =
-                      PanelControlKey.button PanelKind.Question (PanelButton.SubmitAnswer(sid, "shared"))
+                      PanelKeys.button PanelKind.Question (("submit-answer:" + sid + ":" + "shared"))
 
                   do!
                       withAsyncCleanup
@@ -1001,24 +1002,24 @@ let private unitTests =
               Expect.equal (ClientState.composerEditor returned).Text "private draft" "draft survives"
 
               Expect.equal
-                  (ClientBottomPane.supporting 100 returned)
-                  (ClientBottomPane.supporting 100 initial)
+                  (BottomChrome.supporting 100 returned)
+                  (BottomChrome.supporting 100 initial)
                   "private footer unchanged"
 
               Expect.equal
-                  (ClientChrome.horizonSpans palette 100 0 returned)
-                  (ClientChrome.horizonSpans palette 100 0 initial)
+                  (BottomChrome.horizonSpans palette 100 0 returned)
+                  (BottomChrome.horizonSpans palette 100 0 initial)
                   "private Horizon unchanged"
 
               let ordinary = returned |> composer "" |> apply (ClientAction.TypeComposerText "@")
-              Expect.isEmpty (ClientComposer.referenceMembers ordinary) "private completion never includes members"
-              let search = ordinary.panel.Value.referenceSearch.Value.id
+              Expect.isEmpty (ComposerTray.referenceMembers ordinary) "private completion never includes members"
+              let search = ordinary.interaction.reference.Value.queryId
 
               let found, _ =
                   ClientTransition.update 0L (ClientEvent.PathsFound(search, [ "script.fs" ])) ordinary
 
               Expect.equal
-                  (ClientComposer.referenceCandidates found)
+                  (ComposerTray.referenceCandidates found)
                   [ "script.fs" ]
                   "private path completion keeps its order"
 
@@ -1215,7 +1216,8 @@ let private unitTests =
                   (withHistory.interaction.reader withHistory.readerKey).Layout(60, 4).Scroll(-9)
 
               let scrolled =
-                  withHistory |> apply (ClientAction.SetReader(withHistory.readerKey, reader))
+                  withHistory
+                  |> ClientTransition.commitPreparedReaders (Map.ofList [ withHistory.readerKey, reader ])
 
               let privateView =
                   scrolled |> apply (ClientAction.OpenChannelSession alpha.session_id)
@@ -1318,14 +1320,17 @@ let private unitTests =
                   let panel = state.panel.Value
 
                   Expect.equal
-                      panel.state
-                      (PanelState.ChannelDetail(ChannelDetail.Edit(RoomEditor.Empty(RoomEditorMode.Manage current))))
+                      (match panel.state with
+                       | PanelPage.RoomEditor(ChannelDetail.Edit model) ->
+                           PanelPage.RoomEditor(ChannelDetail.Edit { model with fields = Map.empty })
+                       | page -> page)
+                      (PanelPage.RoomEditor(ChannelDetail.Edit(RoomEditorModel.Empty(RoomEditorMode.Manage current))))
                       "server snapshot is baseline"
 
                   Expect.isNone panel.request "request completed"
 
                   Expect.equal
-                      (DetailForms.channelValues panel)
+                      (RoomForms.channelValues panel)
                       (Ok(current.title, current.mode, current.archived))
                       "server values seed every field"
 
@@ -1335,7 +1340,7 @@ let private unitTests =
 
               let editing, effects =
                   detail
-                  |> field (DetailFieldId.Channel ChannelField.Title) "B"
+                  |> roomField (RoomField.Room ChannelField.Title) "B"
                   |> channel ChannelAction.Save
 
               let id =
@@ -1361,7 +1366,7 @@ let private unitTests =
 
               let _, effects =
                   saved
-                  |> field (DetailFieldId.Channel ChannelField.Title) "A"
+                  |> roomField (RoomField.Room ChannelField.Title) "A"
                   |> channel ChannelAction.Save
 
               channelRequest
@@ -1383,7 +1388,7 @@ let private unitTests =
               let saving, effects =
                   listed [ snapshot ] (baseState ())
                   |> manage (ChannelAction.CreateTemplate RoomTemplate.Blank)
-                  |> field (DetailFieldId.Channel ChannelField.Title) "In flight"
+                  |> roomField (RoomField.Room ChannelField.Title) "In flight"
                   |> channel ChannelAction.Save
 
               let id =
@@ -1409,7 +1414,7 @@ let private unitTests =
 
               let editing, effects =
                   manageRoom snapshot (baseState ())
-                  |> field (DetailFieldId.Channel ChannelField.Title) "New title"
+                  |> roomField (RoomField.Room ChannelField.Title) "New title"
                   |> manage (ChannelAction.ToggleMuted reviewer.member_id)
                   |> channel ChannelAction.Save
 
@@ -1446,12 +1451,12 @@ let private unitTests =
               let editing =
                   listed [] (baseState ())
                   |> manage (ChannelAction.CreateTemplate RoomTemplate.Roundtable)
-                  |> field (DetailFieldId.Channel ChannelField.Title) "My workspace"
-                  |> field (DetailFieldId.ChannelMember(0, ChannelMemberField.RolePrompt)) "Review new changes."
-                  |> field (DetailFieldId.ChannelMember(0, ChannelMemberField.Workdir)) "/tmp/room-draft"
+                  |> roomField (RoomField.Room ChannelField.Title) "My workspace"
+                  |> roomField (RoomField.Member(0, ChannelMemberField.RolePrompt)) "Review new changes."
+                  |> roomField (RoomField.Member(0, ChannelMemberField.Workdir)) "/tmp/room-draft"
                   |> manage ChannelAction.Add
-                  |> field (DetailFieldId.ChannelMember(2, ChannelMemberField.Handle)) "planner"
-                  |> field (DetailFieldId.ChannelMember(2, ChannelMemberField.RolePrompt)) "Plan the next step."
+                  |> roomField (RoomField.Member(2, ChannelMemberField.Handle)) "planner"
+                  |> roomField (RoomField.Member(2, ChannelMemberField.RolePrompt)) "Plan the next step."
 
               let picking, effects = channel (ChannelAction.PickExisting None) editing
               let id = sends effects |> List.exactlyOne |> Request.id
@@ -1521,7 +1526,7 @@ let private unitTests =
                   | requests -> failtestf "Expected a Session answer, got %A" requests
 
               let other = EditorKey.RoomAnswer("other", worker.session_id, "q")
-              let privateKey = EditorKey.Panel(worker.session_id, PanelField.QuestionAnswer "q")
+              let privateKey = EditorKey.PrivateAnswer(worker.session_id, worker.session_id, "q")
 
               let state =
                   submitted
@@ -1618,6 +1623,44 @@ let private unitTests =
               channelRequest (RoomRequest.Post("room", "Restored post", DeliveryIntent.Auto)) retry
               |> ignore
 
+          testCase "a room workdir picker returns its path and focus to the opening draft"
+          <| fun () ->
+              let editing = manageRoom (room []) (baseState ()) |> manage ChannelAction.Add
+              let picker, effects = channel (ChannelAction.ChooseDirectory 0) editing
+
+              let id =
+                  effects
+                  |> List.pick (function
+                      | ClientEffect.ReadPathPicker(id, _) -> Some id
+                      | _ -> None)
+
+              match (fst picker.coveredPanels.Head).state with
+              | PanelPage.RoomEditor(ChannelDetail.Edit editor) ->
+                  Expect.equal
+                      editor.pendingWorkdirDraft
+                      (Some(picker.panel.Value.scope, 0))
+                      "the room draft owns the pending path"
+              | _ -> failtest "Expected the covered Room Editor"
+
+              let path = System.IO.Path.GetFullPath "/room/project"
+
+              let returned, effects =
+                  ClientTransition.update
+                      0L
+                      (ClientEvent.PathPickerRead(id, Ok(PathPickerReadResult.Selected path)))
+                      picker
+
+              let field = RoomField.Member(0, ChannelMemberField.Workdir)
+              Expect.equal returned.panel.Value.scope editing.panel.Value.scope "returns to the same Room Editor"
+              Expect.equal (RoomForms.read returned.panel.Value field) path "only the opening draft receives the path"
+
+              Expect.equal
+                  returned.focusOrigin.key
+                  (Some(editing.panel.Value.keyScope.key (PanelKeys.entry PanelKind.RoomEditor (FormField.Room field))))
+                  "workdir regains focus"
+
+              Expect.isEmpty effects "path selection does not save the room"
+
           testCase "a profile with a removed provider prefills the role prompt and the Room Editor saves"
           <| fun () ->
               let editing = manageRoom (room []) (baseState ()) |> manage ChannelAction.Add
@@ -1645,15 +1688,14 @@ let private unitTests =
               let ready = note (Notification.Profile(id, ProfileReply.Found profile)) loading
 
               Expect.equal
-                  (DetailForms.read ready.panel.Value (DetailFieldId.ChannelMember(0, ChannelMemberField.RolePrompt)))
+                  (RoomForms.read ready.panel.Value (RoomField.Member(0, ChannelMemberField.RolePrompt)))
                   profile.system_prompt
                   "prompt is copied"
 
               Expect.equal ready.panel.Value.scope editing.panel.Value.scope "there is one sheet"
 
               let ready =
-                  ready
-                  |> field (DetailFieldId.ChannelMember(0, ChannelMemberField.Handle)) "reviewer"
+                  ready |> roomField (RoomField.Member(0, ChannelMemberField.Handle)) "reviewer"
 
               let saving, effects = channel ChannelAction.Save ready
 
@@ -1679,6 +1721,55 @@ let private unitTests =
               Expect.isNone saved.panel.Value.notice "the editor has no save error"
               Expect.equal saved.channels["room"].snapshot.members snapshot.members "the editor accepts the new member"
 
+          testCase "the Room strip counts hidden members and pending questions at 80 by 24"
+          <| fun () ->
+              let members =
+                  [ yield!
+                        [ 1..8 ]
+                        |> List.map (fun index -> agent (sprintf "reviewer-%02d" index) SessionRunState.Idle)
+                    yield waiting "last" (approval "pending") ]
+
+              let opened, _ = enter (room members) (baseState ())
+              let palette = TerminalTheme.createForBackground None
+              let element = TranscriptPane.render palette ignore 0 false opened 80 24 id
+
+              let bounds =
+                  { Rect.Empty with
+                      Width = 80
+                      Height = 24 }
+
+              let tree = UiLayout.arrange UiViewState.Empty "" element bounds bounds
+              let buffer = CellBuffer(80, 24)
+              let theme = TerminalTheme.theme palette
+
+              UiDraw.draw
+                  theme
+                  (UiPrepare.update UiViewState.Empty tree)
+                  ""
+                  (System.Collections.Generic.HashSet())
+                  ValueNone
+                  theme.Text
+                  buffer
+                  tree
+              |> ignore
+
+              let strip =
+                  UiLayout.tryFind (fun node -> node.Element.Key = "room.members") tree
+                  |> Option.get
+
+              let count =
+                  members
+                  |> List.filter (fun member_ ->
+                      UiLayout.tryFind (fun node -> node.Element.Key = "room:member:" + member_.member_id) tree
+                      |> Option.isNone)
+                  |> List.length
+
+              Expect.isGreaterThan count 0 "some member badges are folded"
+              let row = buffer.RowText strip.Bounds.Y
+              Expect.stringContains row "[▲ 1 pending]" "the primary approvals action stays visible"
+              Expect.stringContains row (sprintf "[+%d (!1)]" count) "the overflow badge counts the hidden approval"
+              Expect.stringContains row "[Manage]" "the Room management action stays visible"
+
           testCase "the palette can jump to the fallback Session while keeping its recovery actions private"
           <| fun () ->
               let initial =
@@ -1689,7 +1780,7 @@ let private unitTests =
               let opened, _ = enter (room [ memberFixture "me" ]) initial
 
               let choices (query: string) state =
-                  CommandSuggestions.omni
+                  OmniPalette.completion
                       { OmniPaletteState.create () with
                           editor = TextEditor query }
                       state
@@ -2121,15 +2212,15 @@ let private interactions =
 
                                   do!
                                       view.WaitForFocusedMetric(
-                                          PanelControlKey.list
+                                          PanelKeys.list
                                               PanelKind.Question
-                                              (PanelListSlot.RoomQuestionChoices(reviewer.session_id, "review")),
+                                              (("answer:" + reviewer.session_id + ":" + "review")),
                                           token
                                       )
 
                                   view.Push "\u001b[C"
                                   do! view.WaitFor("Choose a direction", token)
-                                  let questionButton = PanelControlKey.button PanelKind.Question
+                                  let questionButton = PanelKeys.button PanelKind.Question
 
                                   let pressQuestionButton button =
                                       task {
@@ -2139,23 +2230,23 @@ let private interactions =
                                           view.Push "\r"
                                       }
 
-                                  do! pressQuestionButton (PanelButton.StepWaitingMember(beta.session_id, -1))
+                                  do! pressQuestionButton (("detail:previous-member:" + beta.session_id))
 
                                   do! view.WaitFor("Authorize shell?", token)
 
-                                  do! pressQuestionButton (PanelButton.StepWaitingMember(reviewer.session_id, 1))
+                                  do! pressQuestionButton (("detail:next-member:" + reviewer.session_id))
 
                                   do! view.WaitFor("Choose a direction", token)
 
-                                  do! pressQuestionButton (PanelButton.StepWaitingMember(beta.session_id, -1))
+                                  do! pressQuestionButton (("detail:previous-member:" + beta.session_id))
 
                                   do! view.WaitFor("Authorize shell?", token)
 
                                   do!
                                       view.WaitForFocusedMetric(
-                                          PanelControlKey.list
+                                          PanelKeys.list
                                               PanelKind.Question
-                                              (PanelListSlot.RoomQuestionChoices(reviewer.session_id, "review")),
+                                              (("answer:" + reviewer.session_id + ":" + "review")),
                                           token
                                       )
 
@@ -2168,15 +2259,15 @@ let private interactions =
                                           | _ -> None)
 
                                   do! view.WaitFor("Answer awaiting confirmation", token)
-                                  do! pressQuestionButton (PanelButton.StepWaitingMember(reviewer.session_id, 1))
+                                  do! pressQuestionButton (("detail:next-member:" + reviewer.session_id))
 
                                   do! view.WaitFor("Choose a direction", token)
 
                                   do!
                                       view.WaitForFocusedMetric(
-                                          PanelControlKey.list
+                                          PanelKeys.list
                                               PanelKind.Question
-                                              (PanelListSlot.RoomQuestionChoices(beta.session_id, "review")),
+                                              (("answer:" + beta.session_id + ":" + "review")),
                                           token
                                       )
 
@@ -2205,13 +2296,17 @@ let private interactions =
 
                                   do!
                                       view.WaitForNoBounds(
-                                          questionButton (PanelButton.StepWaitingMember(reviewer.session_id, 1)),
+                                          questionButton (("detail:next-member:" + reviewer.session_id)),
                                           token
                                       )
 
                                   let openReviewer () =
                                       task {
-                                          do! pressQuestionButton (PanelButton.OpenMemberSession reviewer.session_id)
+                                          do!
+                                              pressQuestionButton (
+                                                  ("detail:open-member-session:" + reviewer.session_id)
+                                              )
+
                                           do! confirmSession first (Some reviewer.session_id)
                                           do! view.WaitFor("Return to room #Review", token)
                                       }
@@ -2342,24 +2437,23 @@ let private managementJourney =
                                   terminal.Push "\u001b[B\u001b[1;3C"
                                   do! terminal.WaitFor("◇ New room", token)
 
-                                  let button = PanelControlKey.button PanelKind.RoomEditor
-                                  do! click terminal token (button (PanelButton.EditRoomMember 0))
+                                  let button = PanelKeys.button PanelKind.RoomEditor
+                                  do! click terminal token (button (("edit-room-member:" + string<int> 0)))
                                   do! terminal.WaitFor("Role / Persona prompt", token)
-                                  let folder = DetailFieldId.ChannelMember(0, ChannelMemberField.Workdir)
-                                  do! terminal.TabToMetric(button (PanelButton.BrowseDetail folder), token)
+                                  let folder = RoomField.Member(0, ChannelMemberField.Workdir)
+                                  do! terminal.TabToMetric(button (("detail:browse:" + folder.key)), token)
                                   terminal.Push "\r"
                                   do! terminal.WaitFor("Choose Working directory", token)
                                   do! terminal.WaitForAbsent("Reading local filesystem…", token)
 
-                                  let choose =
-                                      PanelControlKey.button PanelKind.PathPicker PanelButton.PathSelectFolder
+                                  let choose = PanelKeys.button PanelKind.PathPicker "path-select-folder"
 
                                   do! terminal.TabToMetric(choose, token)
                                   terminal.Push "\r"
 
                                   do!
                                       terminal.WaitForFocusedMetric(
-                                          PanelControlKey.entry PanelKind.RoomEditor (PanelField.Detail folder),
+                                          PanelKeys.entry PanelKind.RoomEditor (FormField.Room folder),
                                           token
                                       )
 
@@ -2507,8 +2601,9 @@ let private noticeJourney =
                       withAsyncCleanup
                           (fun () ->
                               task {
-                                  let retry = "notice:button:retry-admission:unconfirmed"
-                                  let restore = "notice:button:restore-recovered:recovered"
+                                  let privateScope = state.panel.Value.keyScope
+                                  let retry = privateScope.key "retry-admission:unconfirmed"
+                                  let restore = privateScope.key "restore-recovered:recovered"
                                   let! _ = terminal.WaitForBounds(retry, token)
                                   let! _ = terminal.WaitForBounds(restore, token)
                                   state <- apply ClientAction.HandleInterrupt opened
@@ -2516,7 +2611,7 @@ let private noticeJourney =
                                   do! terminal.WaitFor("Recovered drafts in other chats.", token)
                                   do! terminal.WaitForNoBounds(retry, token)
                                   do! terminal.WaitForNoBounds(restore, token)
-                                  do! terminal.WaitForNoBounds("notice:button:copy-recovered:recovered", token)
+                                  do! terminal.WaitForNoBounds(privateScope.key "copy-recovered:recovered", token)
 
                                   let submitted, effects =
                                       opened |> composer "Channel recovery marker" |> act ClientAction.ComposerEnter
@@ -2528,8 +2623,11 @@ let private noticeJourney =
 
                                   state <- submitted |> composer "newer typing" |> refusal id "Post refused." |> notice
                                   app.Invalidate()
-                                  let! _ = terminal.WaitForBounds("notice:button:restore-recovered:" + id, token)
-                                  let! _ = terminal.WaitForBounds("notice:button:copy-recovered:" + id, token)
+                                  let channelScope = state.panel.Value.keyScope
+                                  let restore = channelScope.key ("restore-recovered:" + id)
+                                  let copy = channelScope.key ("copy-recovered:" + id)
+                                  let! _ = terminal.WaitForBounds(restore, token)
+                                  let! _ = terminal.WaitForBounds(copy, token)
 
                                   state <-
                                       state
@@ -2538,8 +2636,8 @@ let private noticeJourney =
 
                                   app.Invalidate()
                                   do! terminal.WaitFor("room Review", token)
-                                  do! terminal.WaitForNoBounds("notice:button:restore-recovered:" + id, token)
-                                  do! terminal.WaitForNoBounds("notice:button:copy-recovered:" + id, token)
+                                  do! terminal.WaitForNoBounds(restore, token)
+                                  do! terminal.WaitForNoBounds(copy, token)
                                   return ()
                               })
                           (fun () -> stopView app running)
@@ -2574,7 +2672,7 @@ let private workspaceAndCockpit =
     let editorText state = (ClientState.composerEditor state).Text
 
     let changeQuery query =
-        apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.WorkspaceQuery, query)))
+        apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.WorkspaceQuery, query)))
 
     let render width height =
         ClientPanelTestFixture.frame width height ignore
@@ -2589,7 +2687,7 @@ let private workspaceAndCockpit =
               Expect.stringContains screen "+ New: Tech Roundtable (Mention)" "coding template visible"
               Expect.stringContains screen "+ Custom room…" "custom template visible"
 
-              let key = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
+              let key = PanelKeys.list PanelKind.Workspace ""
 
               match (ClientPanelTestFixture.find key tree).Element.Node with
               | ListBox spec ->
@@ -2691,7 +2789,7 @@ let private workspaceAndCockpit =
 
               let removed = note (Notification.RoomDeleted "room") onRoom
               let _, tree = render 110 40 removed
-              let key = PanelControlKey.list PanelKind.Workspace PanelListSlot.Main
+              let key = PanelKeys.list PanelKind.Workspace ""
 
               match (ClientPanelTestFixture.find key tree).Element.Node with
               | ListBox spec -> Expect.stringContains spec.Items[spec.Selected] "session-a" "Session A is highlighted"
@@ -2759,10 +2857,7 @@ let private workspaceAndCockpit =
                   opened
                   |> note (Notification.Sessions(id, sessionPage (Some "more") [ "old" ]))
                   |> apply (
-                      ClientAction.UpdatePanel(
-                          PanelOwner.Active,
-                          PanelAction.SetWorkspaceRow(Some(WorkspaceRowId.MoreSessions "more"))
-                      )
+                      ClientAction.UpdatePanel(PanelAction.SetWorkspaceRow(Some(WorkspaceRowId.MoreSessions "more")))
                   )
 
               let paging, effects = act (ClientAction.SearchSessions(Some "more")) first
@@ -2938,8 +3033,7 @@ let private workspaceAndCockpit =
               let b =
                   apply (ClientAction.AppendQuestionAnswer(bravo.session_id, "shared", "Bravo text")) b
 
-              let answer =
-                  PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer "shared")
+              let answer = "question:entry:answer:shared"
 
               let b =
                   { b with
@@ -2947,7 +3041,7 @@ let private workspaceAndCockpit =
                           { b.interaction with
                               terminal =
                                   { b.interaction.terminal with
-                                      FocusedKey = answer
+                                      FocusedKey = b.panel.Value.keyScope.key answer
                                       FocusedRegion = FocusRegion.Panel.key } } }
 
               let same, _ = ClientPanelTestFixture.routeFocused "Left" b

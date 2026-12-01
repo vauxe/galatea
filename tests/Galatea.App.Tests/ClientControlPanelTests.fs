@@ -55,7 +55,8 @@ let private initial panelName =
                     workdir = selected.binding.workdir }
                  |> ConversationState.bind (selected.session))
             )
-        panel = Some(ClientPanel.create (PanelId 0L) created.selected ((PanelState.tryCreate panelName |> Option.get))) }
+        panel =
+            Some(ClientPanel.create (PanelId 0L) created.selected ((PanelRouter.tryCreate panelName "" |> Option.get))) }
 
 let private postAndWaitForFrame (app: UiApp) (token: CancellationToken) update =
     let committed =
@@ -156,7 +157,7 @@ let private existingTests =
                                 avatar = Some avatar } }
 
                 let omni query snapshot =
-                    CommandSuggestions.omni
+                    OmniPalette.completion
                         { OmniPaletteState.create () with
                             editor = TextEditor query }
                         snapshot
@@ -169,8 +170,7 @@ let private existingTests =
                 let slashed, _ =
                     ClientTransition.update 0L (ClientEvent.Act(ClientAction.InsertComposerText "/")) state
 
-                let slash =
-                    CommandSuggestions.slash slashed |> Option.get |> CommandCompletion.matches
+                let slash = CommandRegistry.slash slashed |> Option.get |> CommandCompletion.matches
 
                 Expect.isFalse
                     (slash |> List.exists (fun choice -> choice.name = "Hide UI"))
@@ -202,13 +202,16 @@ let private existingTests =
 
                 let key =
                     { panel = PanelKind.Settings
-                      slot = PanelListSlot.SettingsFields }
-
-                Expect.equal config.focusOrigin.key (Some key.terminalKey) "Config opens on its settings list"
+                      slot = "settings-fields" }
 
                 Expect.equal
-                    (config.panel.Value.listSelections.TryFind key)
-                    (Some((PanelField.Avatar AvatarSettingField.Display).key))
+                    config.focusOrigin.key
+                    (Some(config.panel.Value.keyScope.key (key.terminalKey)))
+                    "Config opens on its settings list"
+
+                Expect.equal
+                    (config.panel.Value.selectedList key)
+                    (Some((FormField.Avatar AvatarSettingField.Display).key))
                     "Display is selected"
 
             testCaseTask "Config filters the full list while editors receive digits"
@@ -233,12 +236,12 @@ let private existingTests =
                         withAsyncCleanup
                             (fun () ->
                                 task {
-                                    let list = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                                    let list = PanelKeys.list PanelKind.Settings "settings-fields"
                                     do! presentation.WaitForFocusedRegion("composer", token)
                                     presentation.Push "/config\r"
                                     do! presentation.WaitForFocusedMetric(list, token)
 
-                                    let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                                    let filter = PanelKeys.entry PanelKind.Settings FormField.SettingsFilter
                                     presentation.Push "/1234"
                                     do! presentation.WaitForFocusedMetric(filter, token)
                                     do! shown presentation token "⌕ 1234 (0/"
@@ -255,7 +258,7 @@ let private existingTests =
                                     presentation.Push "/Backdrop"
                                     do! shown presentation token "Backdrop dim"
                                     presentation.Push "\u001b[B\r"
-                                    let number = PanelControlKey.entry PanelKind.BackdropDim PanelField.BackdropDim
+                                    let number = PanelKeys.entry PanelKind.BackdropDim FormField.BackdropDim
                                     do! presentation.WaitForFocusedMetric(number, token)
                                     presentation.Push "\u001537"
                                     do! shown presentation token "▸ 37"
@@ -296,14 +299,11 @@ let private existingTests =
 
                     let filter state =
                         state
-                        |> act (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                        |> act (ClientAction.FocusPanelFilter FormField.SettingsFilter)
                         |> act (
-                            ClientAction.UpdatePanel(
-                                PanelOwner.Active,
-                                PanelAction.SetFieldText(PanelField.SettingsFilter, "Token budget")
-                            )
+                            ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.SettingsFilter, "Token budget"))
                         )
-                        |> act (ClientAction.FocusPanelList PanelListSlot.SettingsFields)
+                        |> act (ClientAction.FocusPanelList "settings-fields")
 
                     let childConfig =
                         initial |> act (ClientAction.OpenPanel PanelKind.Settings) |> filter
@@ -323,7 +323,7 @@ let private existingTests =
                     let back = budget |> act close
                     Expect.equal back.panel.Value.name PanelKind.Settings "first Escape returns to root Config"
                     let cleared = back |> act ClientAction.Escape
-                    Expect.equal (ClientState.pageText PanelField.SettingsFilter "" cleared) "" "root filter clears"
+                    Expect.equal (ClientState.pageText FormField.SettingsFilter "" cleared) "" "root filter clears"
                     let restored = cleared |> act close
                     Expect.equal restored.selected "child-id" "third Escape restores the child session"
                     Expect.equal restored.panel.Value.name PanelKind.Settings "child Config is restored"
@@ -335,19 +335,19 @@ let private existingTests =
 
 
                     Expect.equal
-                        (ClientState.pageText PanelField.SettingsFilter "" restored)
+                        (ClientState.pageText FormField.SettingsFilter "" restored)
                         "Token budget"
                         "the child filter is retained"
 
                     Expect.equal
                         restored.focusOrigin.key
-                        (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                        (Some(restored.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
                         "the restored Config list receives focus"
 
                     let clearedChild = restored |> act ClientAction.Escape
 
                     Expect.equal
-                        (ClientState.pageText PanelField.SettingsFilter "" clearedChild)
+                        (ClientState.pageText FormField.SettingsFilter "" clearedChild)
                         ""
                         "child filter clears"
 
@@ -391,7 +391,7 @@ let private existingTests =
                                 do! shown presentation token "Token budget"
                                 do! shown presentation token "1000"
 
-                                let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                                let key = PanelKeys.list PanelKind.Settings "settings-fields"
 
                                 do! presentation.TabToMetric(key, token)
                                 presentation.Push(String.replicate 5 "\u001b[B")
@@ -473,7 +473,7 @@ let private existingTests =
                     let settled = initial PanelKind.Settings
 
                     let pending =
-                        ClientPanels.update
+                        PanelRouter.update
                             (fun panel ->
                                 { panel with
                                     request = Some "settings-get" })
@@ -486,10 +486,12 @@ let private existingTests =
                                     task {
                                         do! shown presentation token "Loading"
 
-                                        let headerRow () =
-                                            presentation.Bounds "settings:heading" |> Option.map _.Y
+                                        let key = pending.panel.Value.keyScope.key "heading"
 
-                                        let! loadingBounds = presentation.WaitForBounds("settings:heading", token)
+                                        let headerRow () =
+                                            presentation.Bounds key |> Option.map _.Y
+
+                                        let! loadingBounds = presentation.WaitForBounds(key, token)
 
                                         let loadingY = Some loadingBounds.Y
                                         do! replace settled
@@ -517,8 +519,7 @@ let private existingTests =
                             do!
                                 act (
                                     ClientAction.UpdatePanel(
-                                        PanelOwner.Active,
-                                        PanelAction.SetFieldText(PanelField.SettingsFilter, description)
+                                        PanelAction.SetFieldText(FormField.SettingsFilter, description)
                                     )
                                 )
 
@@ -528,8 +529,8 @@ let private existingTests =
 
                             let key =
                                 ({ panel = PanelKind.Settings
-                                   slot = PanelListSlot.SettingsFields }
-                                : PanelListKey)
+                                   slot = "settings-fields" }
+                                : ListSelection)
                                     .terminalKey
 
                             do! presentation.TabToMetric(key, token)
@@ -557,18 +558,16 @@ let private existingTests =
             <| fun () ->
                 let state =
                     ClientState.create "/work" "draft"
-                    |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
+                    |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get))
 
                 inspect state (fun presentation token act _ snapshot ->
                     task {
                         do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
 
                         let entry =
-                            PanelControlKey.entry
-                                PanelKind.SettingsDetail
-                                (PanelField.Detail DetailFieldId.Instructions)
+                            PanelKeys.entry PanelKind.SettingsDetail (FormField.Detail ConfigFieldId.Instructions)
 
-                        let save = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Save
+                        let save = PanelKeys.button PanelKind.SettingsDetail "detail:save"
 
                         do! presentation.TabToMetric(entry, token)
                         presentation.Push("first\rsecond")
@@ -577,7 +576,7 @@ let private existingTests =
                             TestWait.Until(
                                 (fun () ->
                                     ClientState.pageText
-                                        (PanelField.Detail DetailFieldId.Instructions)
+                                        (FormField.Detail ConfigFieldId.Instructions)
                                         ""
                                         (fst (snapshot ())) = "first\nsecond"),
                                 2000
@@ -617,8 +616,10 @@ let private existingTests =
             <| fun () ->
                 let start =
                     initial PanelKind.Settings
-                    |> ClientPanels.openPanel (
-                        PanelState.SettingsDetail(SettingsDetail.Provider None, Some SettingsFixtures.defaults)
+                    |> PanelRouter.openPanel (
+                        PanelPage.SettingsDetail(
+                            ConfigDetailModel.Create(SettingsDetail.Provider None, Some SettingsFixtures.defaults)
+                        )
                     )
 
                 inspect start (fun presentation token _ replace snapshot ->
@@ -626,25 +627,22 @@ let private existingTests =
                         do! shown presentation token "[‹]"
                         do! shown presentation token "openai"
 
-                        let field = PanelField.Detail(DetailFieldId.Provider ProviderField.Kind)
+                        let field = FormField.Detail(ConfigFieldId.Provider ProviderField.Kind)
 
                         do!
                             replace (
                                 ClientPanelUpdate.update
-                                    PanelOwner.Active
+
                                     (PanelAction.SetFieldText(field, "unexpected"))
                                     start
-                                |> ClientPanels.update (fun panel ->
+                                |> PanelRouter.update (fun panel ->
                                     { panel with
                                         notice = Some "Unexpected form value." })
                             )
 
                         do! shown presentation token "Unexpected form value."
 
-                        let key =
-                            PanelControlKey.button
-                                PanelKind.SettingsDetail
-                                (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind))
+                        let key = PanelKeys.button PanelKind.SettingsDetail ("detail:choice:provider:kind")
 
                         do! click presentation token key
 
@@ -764,7 +762,7 @@ let private existingTests =
 
                         do! replace state
 
-                        do! presentation.TabToMetric(PanelControlKey.list PanelKind.Status PanelListSlot.Main, token)
+                        do! presentation.TabToMetric(state.panel.Value.keyScope.key "sessions", token)
 
                         presentation.Push "\u001b[B\r"
                         do! shown presentation token "retained-arguments.txt"
@@ -774,7 +772,7 @@ let private existingTests =
 
                         Expect.equal
                             opened.panel.Value.state
-                            (PanelState.Call "task/one")
+                            (PanelPage.Call { callId = "task/one" })
                             "the task row opens its alias"
 
                         let outcome =
@@ -810,7 +808,7 @@ let private existingTests =
                         (view
                          |> ConversationState.providerChoice (BindingChoice.Inherited(Some "openai"))
                          |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
-                    |> ClientPanels.update (
+                    |> PanelRouter.update (
                         ClientPanel.acceptSettings
                             { snapshot with
                                 config =
@@ -821,7 +819,7 @@ let private existingTests =
 
                 inspect state (fun presentation token _ _ snapshot ->
                     task {
-                        let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                        let key = PanelKeys.list PanelKind.ModelPicker ""
                         do! shown presentation token "remote"
                         do! presentation.TabToMetric(key, token)
                         presentation.Push "\u001b[B\u001b[B\u001b[C\r"
@@ -854,19 +852,19 @@ let private existingTests =
 
                 let state =
                     initial PanelKind.Settings
-                    |> ClientPanels.showConversation
+                    |> PanelRouter.showConversation
                     |> ClientConversations.change "draft" (fun view ->
                         (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
                     |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
                     |> ClientTransition.update 0L (ClientEvent.Act ClientAction.ComposerEnter)
                     |> fst
-                    |> ClientPanels.update (ClientPanel.acceptSettings catalog)
+                    |> PanelRouter.update (ClientPanel.acceptSettings catalog)
 
                 Expect.equal state.panel.Value.name PanelKind.ModelPicker "/model opens the picker"
 
                 inspect state (fun presentation token _ _ snapshot ->
                     task {
-                        let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                        let key = PanelKeys.list PanelKind.ModelPicker ""
                         do! presentation.TabToMetric(key, token)
                         presentation.Push "\u001b[B\r"
 
@@ -920,8 +918,7 @@ let private existingTests =
                             do!
                                 actOnLoop (
                                     ClientAction.UpdatePanel(
-                                        PanelOwner.Active,
-                                        PanelAction.SetFieldText(PanelField.CapabilityQuery, query)
+                                        PanelAction.SetFieldText(FormField.CapabilityQuery, query)
                                     )
                                 )
 
@@ -930,8 +927,7 @@ let private existingTests =
                         do! shown presentation token "MCP · workspace-files"
                         do! shown presentation token "1,024 UTF-8 bytes"
 
-                        let key =
-                            PanelControlKey.scroll PanelKind.Tools (PanelScroll.ToolDetails entry.name)
+                        let key = PanelKeys.scroll PanelKind.Tools ("tool:" + entry.name)
 
                         do! presentation.TabToMetric(key, token)
                         presentation.Push "\u001b[6~\u001b[6~"
@@ -949,12 +945,12 @@ let private existingTests =
 
                 let state =
                     initial PanelKind.Settings
-                    |> ClientPanels.update (
+                    |> PanelRouter.update (
                         PanelInteraction.update (
                             PanelAction.SelectList(
                                 { panel = PanelKind.Settings
-                                  slot = PanelListSlot.SettingsFields },
-                                (PanelField.Session SettingField.Tools).key
+                                  slot = "settings-fields" },
+                                (FormField.Session SettingField.Tools).key
                             )
                         )
                     )
@@ -972,10 +968,9 @@ let private existingTests =
 
                 inspect state (fun presentation token _ _ snapshot ->
                     task {
-                        let settingsKey =
-                            PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                        let settingsKey = PanelKeys.list PanelKind.Settings "settings-fields"
 
-                        let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                        let toolsKey = PanelKeys.list PanelKind.Tools "capabilities"
                         do! presentation.TabToMetric(settingsKey, token)
                         presentation.Push "\r"
                         do! shown presentation token "◇ Allowed tools"
@@ -1003,15 +998,18 @@ let private existingTests =
                         do! presentation.TabToMetric(settingsKey, token)
                         let returned, _ = snapshot ()
 
-                        Expect.equal returned.focusOrigin.key (Some settingsKey) "focus returns to the settings list"
+                        Expect.equal
+                            returned.focusOrigin.key
+                            (Some(returned.panel.Value.keyScope.key (settingsKey)))
+                            "focus returns to the settings list"
 
                         let key =
                             { panel = PanelKind.Settings
-                              slot = PanelListSlot.SettingsFields }
+                              slot = "settings-fields" }
 
                         Expect.equal
-                            (returned.panel.Value.listSelections.TryFind key)
-                            (Some (PanelField.Session SettingField.Tools).key)
+                            (returned.panel.Value.selectedList key)
+                            (Some (FormField.Session SettingField.Tools).key)
                             "the Allowed tools row stays selected"
                     })
 
@@ -1020,10 +1018,14 @@ let private existingTests =
                 let act action =
                     ClientTransition.update 0L (ClientEvent.Act action)
 
-                let state = initial PanelKind.Tools |> ClientPanels.showConversation
+                let state = initial PanelKind.Tools |> PanelRouter.showConversation
                 let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) state
-                let tools = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
-                Expect.equal opened.focusOrigin.key (Some tools) "list gets focus while loading"
+                let tools = PanelKeys.list PanelKind.Tools "capabilities"
+
+                Expect.equal
+                    opened.focusOrigin.key
+                    (Some(opened.panel.Value.keyScope.key (tools)))
+                    "list gets focus while loading"
 
                 let id =
                     effects
@@ -1050,21 +1052,19 @@ let private existingTests =
                         ))
                         opened
 
-                Expect.equal loaded.focusOrigin.key (Some tools) "the checklist gets focus when results arrive"
+                Expect.equal
+                    loaded.focusOrigin.key
+                    (Some(loaded.panel.Value.keyScope.key (tools)))
+                    "the checklist gets focus when results arrive"
 
                 let filtered, _ =
-                    act
-                        (ClientAction.UpdatePanel(
-                            PanelOwner.Active,
-                            PanelAction.SetFieldText(PanelField.CapabilityQuery, "read")
-                        ))
-                        loaded
+                    act (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.CapabilityQuery, "read"))) loaded
 
                 let cleared, _ = act ClientAction.Escape filtered
                 Expect.equal cleared.panel.Value.name PanelKind.Tools "first Escape keeps the checklist open"
 
                 Expect.equal
-                    (ClientState.pageText PanelField.CapabilityQuery "" cleared)
+                    (ClientState.pageText FormField.CapabilityQuery "" cleared)
                     ""
                     "search clears from the list"
 
@@ -1090,7 +1090,7 @@ let private existingTests =
                         initial PanelKind.ModelPicker
                         |> ClientConversations.change "draft" (fun view ->
                             view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
-                        |> ClientPanels.update (
+                        |> PanelRouter.update (
                             ClientPanel.acceptSettings
                                 { saved with
                                     config =
@@ -1104,7 +1104,7 @@ let private existingTests =
                             task {
                                 do! shown presentation token "1. fixture · ✓"
                                 do! shown presentation token "1. local-plan"
-                                let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                                let key = PanelKeys.list PanelKind.ModelPicker ""
                                 do! presentation.TabToMetric(key, token)
                                 presentation.Push "\u001b[B\u001b[B"
                                 do! shown presentation token "Loading ChatGPT models…"
@@ -1156,7 +1156,7 @@ let private existingTests =
                         initial PanelKind.ModelPicker
                         |> ClientConversations.change "draft" (fun view ->
                             (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
-                        |> ClientPanels.update (
+                        |> PanelRouter.update (
                             ClientPanel.acceptSettings
                                 { SettingsFixtures.defaults with
                                     provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
@@ -1167,7 +1167,7 @@ let private existingTests =
                         do!
                             inspect state (fun presentation token _ _ snapshot ->
                                 task {
-                                    let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                                    let key = PanelKeys.list PanelKind.ModelPicker ""
                                     do! shown presentation token "[x] Also save as default for new chats"
                                     do! shown presentation token "1. fixture · ✓"
                                     do! presentation.TabToMetric(key, token)
@@ -1180,7 +1180,7 @@ let private existingTests =
                                         presentation.Push "\u001b[B\u001b[B\r"
                                         do! shown presentation token "Custom model ID"
 
-                                        let custom = PanelControlKey.entry PanelKind.ModelPicker PanelField.CustomModel
+                                        let custom = PanelKeys.entry PanelKind.ModelPicker FormField.CustomModel
 
                                         do! presentation.TabToMetric(custom, token)
                                         presentation.Push "\u0001\u000bcustom-id\r"
@@ -1242,8 +1242,9 @@ let private existingTests =
                     task {
                         do! shown presentation token "refused message"
                         do! shown presentation token "Restore to empty composer"
-                        let! _ = presentation.WaitForBounds("notice:button:copy-recovered:request", token)
-                        do! click presentation token "notice:button:restore-recovered:request"
+                        let scope = initial.panel.Value.keyScope
+                        let! _ = presentation.WaitForBounds(scope.key "copy-recovered:request", token)
+                        do! click presentation token (scope.key "restore-recovered:request")
 
                         let! restored =
                             TestWait.Until(
@@ -1356,8 +1357,8 @@ let private existingTests =
                                 Some
                                     { state.panel.Value with
                                         state =
-                                            PanelState.Workspace
-                                                { SessionBrowserState.Empty with
+                                            PanelPage.Workspace
+                                                { WorkspaceModel.Empty with
                                                     focusedRow = Some(WorkspaceRowId.Session "root")
                                                     page =
                                                         Some(
@@ -1415,7 +1416,7 @@ let private existingTests =
                             (view |> ConversationState.bind (child.session)))
 
                     let horizon =
-                        ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 100 0 state
+                        BottomChrome.horizonSpans (TerminalTheme.createForBackground None) 100 0 state
                         |> List.map _.Text
                         |> String.concat ""
 
@@ -1479,7 +1480,7 @@ let private existingTests =
                         inspect state (fun terminal token _ _ snapshot ->
                             task {
                                 do! shown terminal token "Restore a prior prompt to the composer"
-                                do! terminal.TabToMetric("rewind:list", token)
+                                do! terminal.TabToMetric(state.panel.Value.keyScope.key "prompts", token)
                                 terminal.Push "\r"
 
                                 let! sent =
@@ -1529,7 +1530,7 @@ let private existingTests =
                         inspect state (fun presentation token _ _ _ ->
                             task {
                                 do! shown presentation token "0 subsequent turn(s)"
-                                do! presentation.TabToMetric("rewind:list", token)
+                                do! presentation.TabToMetric(state.panel.Value.keyScope.key "prompts", token)
 
                                 Expect.stringContains
                                     (presentation.FocusedListItem |> Option.defaultValue "")
@@ -1581,7 +1582,7 @@ let private existingTests =
                                                 "check"
                                                 TaskRunState.Waiting ]
                                           SessionRecords.empty ] }
-                        |> ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenCall "task/approval-call"))
+                        |> ClientActions.actOpenCall "task/approval-call"
                         |> fst
 
                     do!
@@ -1642,6 +1643,17 @@ let private existingTests =
                 } ] ]
 
 
+let private profileNames (panel: ClientPanel) =
+    match panel.state with
+    | PanelPage.Profiles local -> local.names
+    | _ -> failtest "Expected Profiles"
+
+let private profileMode (panel: ClientPanel) =
+    match panel.state with
+    | PanelPage.ProfileDetail local -> local.mode
+    | _ -> failtest "Expected Profile detail"
+
+
 module private PanelInteraction =
 
     open System
@@ -1662,12 +1674,12 @@ module private PanelInteraction =
                   <| fun () ->
                       expectAction
                           key
-                          (PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities)
+                          (PanelKeys.list PanelKind.Tools "capabilities")
                           (ClientAction.ToggleTool "read")
                           (tools ())
               testCase "Tools r refreshes and m loads more"
               <| fun () ->
-                  let key = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                  let key = PanelKeys.list PanelKind.Tools "capabilities"
                   expectAction "r" key ClientAction.SearchCapabilities (tools ())
                   expectAction "m" key (ClientAction.RefreshCapabilities("", Some "more")) (tools ())
               for key, expected in
@@ -1679,7 +1691,12 @@ module private PanelInteraction =
                   testCase ("Profiles " + key + " acts on selected profile")
                   <| fun () ->
                       let state = profiles ()
-                      Expect.equal state.focusOrigin.key (Some(main PanelKind.Profiles)) "profile list first"
+
+                      Expect.equal
+                          state.focusOrigin.key
+                          (Some(state.panel.Value.keyScope.key (main PanelKind.Profiles)))
+                          "profile list first"
+
                       expectAction key (main PanelKind.Profiles) (ClientAction.Detail expected) state
                       let next, _ = invoke key (main PanelKind.Profiles) state
 
@@ -1695,7 +1712,7 @@ module private PanelInteraction =
                           let picked =
                               let picker =
                                   match next.panel.Value.state with
-                                  | PanelState.PathPicker value -> value
+                                  | PanelPage.PathPicker value -> value
                                   | _ -> failtest "picker"
 
                               let id, _, _ = picker.reading.Value
@@ -1715,7 +1732,7 @@ module private PanelInteraction =
                       | "d" ->
                           Expect.equal
                               next.panel.Value.state
-                              (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete "reviewer"))
+                              (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "reviewer")))
                               "direct confirmation"
                       | _ -> ()
               testCase "profile delete cancellation restores its exact list or edited form"
@@ -1735,8 +1752,10 @@ module private PanelInteraction =
 
                   let edited =
                       listed
-                      |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
-                      |> set (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
+                      |> PanelRouter.openPanel (
+                          PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                      )
+                      |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved name"
 
                   let confirmed =
                       edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
@@ -1751,7 +1770,7 @@ module private PanelInteraction =
                   Expect.equal
                       (ClientEditors.pageText
                           cancelled.panel.Value
-                          (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName))
+                          (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName))
                           "")
                       "Unsaved name"
                       "unsaved form preserved"
@@ -1776,10 +1795,7 @@ module private PanelInteraction =
                               deleting
                           |> fst
 
-                      Expect.equal
-                          deleted.panel.Value.state
-                          (PanelState.Profiles [])
-                          "successful deletion returns to updated list"
+                      Expect.equal (profileNames deleted.panel.Value) [] "successful deletion returns to updated list"
               testCase "Profiles keybar keeps Esc close visible at 84x24"
               <| fun () ->
                   let screen, _ = frame 84 24 ignore (profiles ())
@@ -1790,22 +1806,28 @@ module private PanelInteraction =
                       "all profile shortcuts fit on one row"
               testCase "empty Profiles keeps initial list focus and n opens New profile"
               <| fun () ->
-                  let state = profiles () |> panelState (PanelState.Profiles [])
+                  let state = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
                   let screen, _ = frame 110 40 ignore state
                   Expect.stringContains screen "No profiles saved yet." "empty state"
 
                   let focused = resolveFocused state
-                  Expect.equal focused.focusOrigin.key (Some(main PanelKind.Profiles)) "empty list is focusable"
+
+                  Expect.equal
+                      focused.focusOrigin.key
+                      (Some(focused.panel.Value.keyScope.key (main PanelKind.Profiles)))
+                      "empty list is focusable"
+
                   let created, _ = routeFocused "n" state
-                  Expect.equal created.panel.Value.state (PanelState.ProfileDetail ProfileDetail.New) "n creates"
+
+                  Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n creates"
               testCase "Profiles n stays scoped to its list target"
               <| fun () ->
-                  let empty = profiles () |> panelState (PanelState.Profiles [])
+                  let empty = profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
                   let scroll = routeFocused "Shift+Tab" empty |> fst
 
                   Expect.equal
                       scroll.focusOrigin.key
-                      (Some(PanelControlKey.scroll PanelKind.Profiles PanelScroll.Content))
+                      (Some(empty.panel.Value.keyScope.key "scroll"))
                       "keyboard reaches scroll body"
 
                   let unchanged, effects = routeFocused "n" scroll
@@ -1816,8 +1838,10 @@ module private PanelInteraction =
                   <| fun () ->
                       let edited =
                           profiles ()
-                          |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
-                          |> set (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName)) "Unsaved"
+                          |> PanelRouter.openPanel (
+                              PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                          )
+                          |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) "Unsaved"
 
                       let confirmation =
                           edited |> apply (ClientAction.Detail DetailAction.ConfirmProfileDelete)
@@ -1851,9 +1875,11 @@ module private PanelInteraction =
                               waiting
 
                       Expect.isFalse
-                          (ClientPanels.exists
+                          (PanelRouter.exists
                               (fun panel ->
-                                  panel.state = PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))
+                                  match panel.state with
+                                  | PanelPage.ProfileDetail { mode = ProfileDetail.Edit("reviewer", _) } -> true
+                                  | _ -> false)
                               deleted)
                           "no active or covered editor can recreate the profile"
 
@@ -1863,7 +1889,8 @@ module private PanelInteraction =
                           else
                               deleted
 
-                      Expect.equal listed.panel.Value.state (PanelState.Profiles []) "returns to cleaned list"
+                      Expect.equal (profileNames listed.panel.Value) [] "returns to cleaned list"
+
                       let _, effects = routeFocused "Ctrl+S" listed
                       Expect.isEmpty effects "Save after the late reply cannot recreate the profile"
               testCase "delayed Tools refresh preserves active filter focus and r m remain text"
@@ -1896,14 +1923,16 @@ module private PanelInteraction =
 
                   Expect.equal
                       replied.focusOrigin.key
-                      (Some(PanelControlKey.entry PanelKind.Tools PanelField.CapabilityQuery))
+                      (Some(
+                          replied.panel.Value.keyScope.key (PanelKeys.entry PanelKind.Tools FormField.CapabilityQuery)
+                      ))
                       "reply leaves filter focused"
 
                   let typed, effects = typeFocused "rm" replied
                   Expect.isEmpty effects "typing r m never refreshes or pages"
 
                   Expect.equal
-                      (ClientEditors.pageText typed.panel.Value PanelField.CapabilityQuery "")
+                      (ClientEditors.pageText typed.panel.Value FormField.CapabilityQuery "")
                       "rm"
                       "filter receives both letters"
               for loading in [ false; true ] do
@@ -1913,18 +1942,22 @@ module private PanelInteraction =
                           if loading then
                               initial () |> openPanel PanelKind.Profiles
                           else
-                              profiles () |> panelState (PanelState.Profiles [])
+                              profiles () |> panelState (PanelPage.Profiles(ProfilesModel.Create []))
 
                       let focused = resolveFocused state
-                      Expect.equal focused.focusOrigin.key (Some(main PanelKind.Profiles)) "list owns initial focus"
+
+                      Expect.equal
+                          focused.focusOrigin.key
+                          (Some(focused.panel.Value.keyScope.key (main PanelKind.Profiles)))
+                          "list owns initial focus"
+
                       let _, tree = frame 110 40 ignore focused
 
-                      find (PanelControlKey.button PanelKind.Profiles PanelButton.NewProfile) tree
-                      |> ignore
+                      find (PanelKeys.button PanelKind.Profiles "detail:new") tree |> ignore
 
                       let created, effects = routeFocused "n" focused
 
-                      Expect.equal created.panel.Value.state (PanelState.ProfileDetail ProfileDetail.New) "n opens form"
+                      Expect.equal (profileMode created.panel.Value) ProfileDetail.New "n opens form"
 
                       Expect.isEmpty effects "opening the form sends no mutation"
 
@@ -1943,13 +1976,20 @@ module private PanelInteraction =
                           Expect.equal replied.panel created.panel "late list reply preserves the new form"
 
                           Expect.isTrue
-                              (ClientPanels.exists (fun panel -> panel.state = PanelState.Profiles [ "late" ]) replied)
+                              (PanelRouter.exists
+                                  (fun panel ->
+                                      match panel.state with
+                                      | PanelPage.Profiles { names = [ "late" ] } -> true
+                                      | _ -> false)
+                                  replied)
                               "covered list receives its reply"
 
               for kind, create, field, letters, emptyNote in
                   [ PanelKind.Profiles,
-                    (fun () -> profiles () |> panelState (PanelState.Profiles [ "reviewer"; "nswd" ])),
-                    PanelField.ProfileFilter,
+                    (fun () ->
+                        profiles ()
+                        |> panelState (PanelPage.Profiles(ProfilesModel.Create [ "reviewer"; "nswd" ]))),
+                    FormField.ProfileFilter,
                     "nswd",
                     "No matching profiles." ] do
                   for activate in [ "/"; "Up" ] do
@@ -1971,7 +2011,7 @@ module private PanelInteraction =
 
                               Expect.equal
                                   filtering.focusOrigin.key
-                                  (Some(PanelControlKey.entry kind field))
+                                  (Some(filtering.panel.Value.keyScope.key (PanelKeys.entry kind field)))
                                   "filter receives focus"
 
                               let filtered, effects = typeFocused letters filtering
@@ -1992,7 +2032,12 @@ module private PanelInteraction =
                               Expect.equal (find (main kind) tree).Bounds.Y row "filter does not move rows"
                               let accepted, effects = routeFocused accept filtered
                               Expect.isEmpty effects "local filter acceptance sends no request"
-                              Expect.equal accepted.focusOrigin.key (Some(main kind)) "returns to list"
+
+                              Expect.equal
+                                  accepted.focusOrigin.key
+                                  (Some(accepted.panel.Value.keyScope.key (main kind)))
+                                  "returns to list"
+
                               let cleared, _ = routeFocused "Esc" accepted
 
                               Expect.equal
@@ -2000,7 +2045,11 @@ module private PanelInteraction =
                                   ""
                                   "first Escape clears"
 
-                              Expect.equal cleared.focusOrigin.key (Some(main kind)) "clear restores list focus"
+                              Expect.equal
+                                  cleared.focusOrigin.key
+                                  (Some(cleared.panel.Value.keyScope.key (main kind)))
+                                  "clear restores list focus"
+
                               Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
 
                               let unmatched = typeFocused "unmatched" filtering |> fst

@@ -9,6 +9,7 @@ open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.TerminalInteractionTests
 open Galatea.App.ClientPresentationFixture
 open Galatea.TestSupport
 
@@ -20,7 +21,7 @@ let private act action state =
     transition (ClientEvent.Act action) state
 
 let private updatePage action (state: ClientSnapshot) =
-    act (ClientAction.UpdatePanel(PanelOwner.Active, action)) state
+    act (ClientAction.UpdatePanel(action)) state
 
 let private sentId effects =
     effects
@@ -29,7 +30,7 @@ let private sentId effects =
         | _ -> None)
 
 let rec private findList key (element: Element) =
-    if element.Key = key then
+    if matchesMetric key element.Key then
         match element.Node with
         | ListBox spec -> Some spec
         | _ -> None
@@ -66,7 +67,7 @@ let private referencePicker state =
     let id =
         effects
         |> List.pick (function
-            | ClientEffect.SearchPaths(id, _, _, "", 0) -> Some id
+            | ClientEffect.SearchPaths(id, _, "", 0) -> Some id
             | _ -> None)
 
     opened
@@ -80,7 +81,17 @@ let private referenceList state dispatch =
         { dispatch = dispatch
           palette = TerminalTheme.createForBackground None }
 
-    ClientPresentationFixture.renderPanels actions state 68 18
+    TerminalClientView.render
+        { columns = 68
+          lines = 18
+          palette = actions.palette
+          terminalLink = None
+          pulse = 0
+          dispatch = actions.dispatch
+          nextCompanionDisplay = _.Next
+          nextCompanionCharacter = None
+          renderAvatar = None }
+        state
     |> findList "reference:completion"
     |> Option.get
 
@@ -114,7 +125,7 @@ let tests =
                             initial
                             |> act (ClientAction.OpenPanel PanelKind.Workspace)
                             |> fst
-                            |> updatePage (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "original"))
+                            |> updatePage (PanelAction.SetFieldText(FormField.WorkspaceQuery, "original"))
                             |> fst
 
                         let sessions, effects = act (ClientAction.OpenPanel PanelKind.Workspace) filtered
@@ -142,7 +153,7 @@ let tests =
                             "return to original page identity"
 
                         Expect.equal
-                            (ClientState.pageText PanelField.WorkspaceQuery "" returned)
+                            (ClientState.pageText FormField.WorkspaceQuery "" returned)
                             "original"
                             "restore original query"
 
@@ -180,7 +191,8 @@ let tests =
                             ItemState.Complete
 
                     let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened = ClientPanels.openPanel (PanelState.Search None) initial
+
+                    let opened = PanelRouter.openPanel (PanelPage.Search(SearchState.init ())) initial
 
                     let page =
                         { snapshot = Some 1L
@@ -192,7 +204,10 @@ let tests =
                             panel =
                                 Some
                                     { opened.panel.Value with
-                                        state = PanelState.Search(Some page) } }
+                                        state =
+                                            PanelPage.Search
+                                                { SearchState.init () with
+                                                    page = Some page } } }
 
                     let actions =
                         { dispatch = (fun action -> state <- act action state |> fst)
@@ -200,7 +215,7 @@ let tests =
 
                     let list =
                         ClientPresentationFixture.renderPanels actions state 68 18
-                        |> findList "search:list"
+                        |> findList (state.panel.Value.keyScope.key "results")
                         |> Option.defaultWith (fun () -> failtest "missing results")
 
                     Expect.equal list.Items.Length 1 "legacy result remains visible"
@@ -217,7 +232,7 @@ let tests =
                     list.OnFocus 1
                     let selected = opened |> act queued[0] |> fst
 
-                    let keyboard = ClientComposer.acceptReference selected |> Option.get
+                    let keyboard = ComposerTray.acceptReference selected |> Option.get
 
                     let keyboardCompleted = act keyboard selected |> fst
 
@@ -241,7 +256,7 @@ let tests =
                     let list = referenceList opened queued.Add
                     list.OnActivate 0
                     let pointer = queued[0]
-                    let keyboard = ClientComposer.acceptReference opened |> Option.get
+                    let keyboard = ComposerTray.acceptReference opened |> Option.get
                     let closed = opened |> act ClientAction.ClosePanel |> fst
 
                     let reopened =
@@ -268,13 +283,14 @@ let tests =
                         ClientState.create (absolutePath "/project") "draft"
                         |> act (ClientAction.OpenPanel PanelKind.Workspace)
                         |> fst
-                        |> updatePage (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "original"))
+                        |> updatePage (PanelAction.SetFieldText(FormField.WorkspaceQuery, "original"))
                         |> fst
-                        |> ClientPanels.update (fun panel ->
-                            { ClientPanel.acceptSessions
-                                  { SessionsQuery.empty with
-                                      query = Some "original" }
-                                  { entries = []; cursor = Some "next" }
+                        |> PanelRouter.update (fun panel ->
+                            { ClientPanel.updateSessions
+                                  (WorkspaceModel.accept
+                                      { SessionsQuery.empty with
+                                          query = Some "original" }
+                                      { entries = []; cursor = Some "next" })
                                   panel with
                                 request = None })
 
@@ -286,7 +302,7 @@ let tests =
                           palette = TerminalTheme.createForBackground None }
 
                     let loadMore =
-                        TerminalPanels.render
+                        PanelView.render
                             actions.dispatch
                             actions.palette
                             None
@@ -311,7 +327,7 @@ let tests =
                                     bounds
 
                             let node =
-                                UiLayout.tryFind (fun node -> node.Element.Key = "workspace:list") tree
+                                UiLayout.tryFind (fun node -> matchesMetric "workspace:list" node.Element.Key) tree
                                 |> Option.get
 
                             match node.Element.Node with
@@ -370,18 +386,31 @@ let tests =
 
                 testCase "a nested browser starts fresh and preserves its covered filter"
                 <| fun () ->
+                    let edit query (state: ClientSnapshot) =
+                        act
+                            (ClientAction.PanelMessage(
+                                state.panel.Value.scope,
+                                PanelMsg.Search(SearchMsg.Edit(TextEditor query))
+                            ))
+                            state
+
+                    let query (panel: ClientPanel) =
+                        match panel.state with
+                        | PanelPage.Search local -> local.query.Text
+                        | page -> failtestf "Expected Search, got %A" page
+
                     let original =
                         ClientState.create (absolutePath "/project") "draft"
                         |> act (ClientAction.OpenPanel PanelKind.Search)
                         |> fst
-                        |> updatePage (PanelAction.SetFieldText(PanelField.Query, "original"))
+                        |> edit "original"
                         |> fst
 
                     let originalId = original.panel.Value.scope
 
                     let reopened =
                         original
-                        |> act (ClientAction.OpenPanel PanelKind.Help)
+                        |> act (ClientAction.OpenPanel PanelKind.Close)
                         |> fst
                         |> act (ClientAction.OpenPanel PanelKind.Search)
                         |> fst
@@ -391,16 +420,12 @@ let tests =
                         original.panel.Value.scope
                         "nested browsers own distinct views"
 
-                    Expect.equal
-                        (ClientState.pageText PanelField.Query "" reopened)
-                        ""
-                        "the nested browser starts with an empty filter"
+                    Expect.equal (query reopened.panel.Value) "" "the nested browser starts with an empty filter"
 
-                    let edited, _ =
-                        updatePage (PanelAction.SetFieldText(PanelField.Query, "nested")) reopened
+                    let edited, _ = edit "nested" reopened
 
                     Expect.equal
-                        (ClientEditors.pageText (fst edited.coveredPanels[1]) PanelField.Query "")
+                        (query (fst edited.coveredPanels[1]))
                         "original"
                         "the covered editor keeps its own text"
 
@@ -416,23 +441,21 @@ let tests =
                         (Some originalId)
                         "Back restores the original browser instance"
 
-                    Expect.equal
-                        (ClientState.pageText PanelField.Query "" returned)
-                        "original"
-                        "Back restores the original query"
+                    Expect.equal (query returned.panel.Value) "original" "Back restores the original query"
 
                 testCaseTask "returning to a covered panel retains its wheel position in the next frame"
                 <| fun () ->
                     task {
                         let device = TestTerminalDevice(24, 6)
-                        let scrollKey = PanelControlKey.scroll PanelKind.Settings PanelScroll.Content
-                        let backKey = PanelControlKey.button PanelKind.Settings PanelButton.Cancel
 
                         let mutable state =
                             ClientState.create (absolutePath "/project") "draft"
                             |> act (ClientAction.OpenPanel PanelKind.Settings)
                             |> fst
 
+                        let scope = state.panel.Value.keyScope
+                        let scrollKey = scope.key "scroll"
+                        let backKey = scope.key "cancel"
                         let dispatch action () = state <- act action state |> fst
 
                         let view () =
@@ -441,16 +464,16 @@ let tests =
                                     [ Ui.button "Back" ignore |> Ui.key backKey
                                       for row in 1..6 do
                                           Ui.text (sprintf "row %d" row)
-                                      Ui.button "Bottom" ignore |> Ui.key "settings:bottom" ]
+                                      Ui.button "Bottom" ignore |> Ui.key (scope.key "bottom") ]
                                 |> Ui.scroll
                                 |> Ui.key scrollKey
                                 |> Ui.fixedHeight 4
                                 |> Ui.region FocusRegion.Panel.key
                                 |> Ui.bind (fun bindings ->
-                                    bindings.Bind("x", dispatch (ClientAction.OpenPanel PanelKind.Help)))
+                                    bindings.Bind("x", dispatch (ClientAction.OpenPanel PanelKind.Close)))
                             else
                                 Ui.button "Cover" (dispatch ClientAction.ClosePanel)
-                                |> Ui.key "help:cover"
+                                |> Ui.key (state.panel.Value.keyScope.key "cover")
                                 |> Ui.region FocusRegion.Panel.key
 
                         let app =
@@ -502,7 +525,7 @@ let tests =
                     let state = ClientState.create (absolutePath "/project") "draft"
 
                     let opened =
-                        ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get)) state
+                        PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)) state
 
                     let frame =
                         { state = opened
@@ -518,12 +541,14 @@ let tests =
                     let label = "Workspace   directory"
 
                     let items =
-                        [ "path", (label, PanelControls.emphasized "blocked"), ignore
-                          "missing", ("Provider", PanelControls.subdued "custom fallback"), ignore ]
+                        [ "path", (label, PanelWidgets.emphasized "blocked"), ignore
+                          "missing", ("Provider", PanelWidgets.subdued "custom fallback"), ignore ]
 
                     let list =
-                        PanelControls.renderMenuList frame PanelListSlot.SettingsFields items
-                        |> findList (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
+                        items
+                        |> List.map PanelListRow.Item
+                        |> PanelWidgets.renderGroupedMenuList frame "settings-fields" frame.height id
+                        |> findList (PanelKeys.list PanelKind.Settings "settings-fields")
                         |> Option.defaultWith (fun () -> failtest "missing settings list")
 
                     let firstSplit, firstTone = list.ValueColumns[0].Value
@@ -556,26 +581,25 @@ let tests =
                         ClientAction.PanelGesture(
                             settings.panel.Value.scope,
                             [ ClientAction.UpdatePanel(
-                                  PanelOwner.Active,
-                                  PanelAction.SetFieldText((PanelField.Session SettingField.Model), "candidate")
+                                  PanelAction.SetFieldText((FormField.Session SettingField.Model), "candidate")
                               ) ]
                         )
 
                     let accepted = settings |> act edit |> fst
 
                     Expect.equal
-                        (ClientState.pageText (PanelField.Session SettingField.Model) "" accepted)
+                        (ClientState.pageText (FormField.Session SettingField.Model) "" accepted)
                         "candidate"
                         "active Settings accept edits"
 
-                    let covered = settings |> act (ClientAction.OpenPanel PanelKind.Help) |> fst
+                    let covered = settings |> act (ClientAction.OpenPanel PanelKind.Close) |> fst
                     let unchanged, effects = act edit covered
                     Expect.equal unchanged covered "covered Settings cannot change the shared configuration draft"
                     Expect.isEmpty effects "the rejected edit has no effects"
                     let returned = covered |> act ClientAction.ClosePanel |> fst |> act edit |> fst
 
                     Expect.equal
-                        (ClientState.pageText (PanelField.Session SettingField.Model) "" returned)
+                        (ClientState.pageText (FormField.Session SettingField.Model) "" returned)
                         "candidate"
                         "return restores the Settings action owner"
 
@@ -651,7 +675,7 @@ let tests =
 
                     Expect.equal
                         refreshed.panel.Value.state
-                        (PanelState.Question(Some(question "next")))
+                        (PanelPage.Question(QuestionModel.Private(Some(question "next"))))
                         "refresh shows the current question"
 
                     let returned = refreshed |> act ClientAction.ClosePanel |> fst
@@ -677,7 +701,7 @@ let tests =
 
                     let original =
                         original
-                        |> updatePage (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "keep"))
+                        |> updatePage (PanelAction.SetFieldText(FormField.WorkspaceQuery, "keep"))
                         |> fst
 
                     let originalId = original.panel.Value.scope
@@ -689,10 +713,7 @@ let tests =
                         |> act (
                             ClientAction.PanelGesture(
                                 id,
-                                [ ClientAction.UpdatePanel(
-                                      PanelOwner.Active,
-                                      PanelAction.SetFieldText(PanelField.WorkspaceQuery, "stale")
-                                  ) ]
+                                [ ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.WorkspaceQuery, "stale")) ]
                             )
                         )
                         |> fst
@@ -700,19 +721,19 @@ let tests =
                     let covered = stale originalId attention
 
                     Expect.equal
-                        (ClientEditors.pageText (fst covered.coveredPanels.Head) PanelField.WorkspaceQuery "")
+                        (ClientEditors.pageText (fst covered.coveredPanels.Head) FormField.WorkspaceQuery "")
                         "keep"
                         "covered filter is unchanged"
 
                     Expect.equal
-                        (ClientState.pageText PanelField.WorkspaceQuery "" covered)
+                        (ClientState.pageText FormField.WorkspaceQuery "" covered)
                         ""
                         "attention has independent fields"
 
                     let returned = covered |> act ClientAction.ClosePanel |> fst |> stale attentionId
 
                     Expect.equal
-                        (ClientState.pageText PanelField.WorkspaceQuery "" returned)
+                        (ClientState.pageText FormField.WorkspaceQuery "" returned)
                         "keep"
                         "dismissed callback cannot modify the returning page"
 
@@ -730,7 +751,7 @@ let tests =
                         "reopening allocates a new event owner"
 
                     Expect.equal
-                        (ClientState.pageText PanelField.WorkspaceQuery "" reopened)
+                        (ClientState.pageText FormField.WorkspaceQuery "" reopened)
                         ""
                         "a fresh browser never accepts a dismissed control's edit"
 
@@ -743,7 +764,7 @@ let tests =
 
                     let original =
                         original
-                        |> updatePage (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "original"))
+                        |> updatePage (PanelAction.SetFieldText(FormField.WorkspaceQuery, "original"))
                         |> fst
 
                     let previousModel =
@@ -755,11 +776,11 @@ let tests =
                             panel =
                                 Some
                                     { original.panel.Value with
-                                        state = PanelState.Workspace previousModel
+                                        state = PanelPage.Workspace previousModel
                                         listSelections =
                                             Map.ofList
                                                 [ { panel = PanelKind.Workspace
-                                                    slot = PanelListSlot.Main },
+                                                    slot = "" },
                                                   "session-a" ] }
                             interaction =
                                 { original.interaction with
@@ -767,7 +788,7 @@ let tests =
                                         { original.interaction.terminal with
                                             View =
                                                 original.interaction.terminal.View.WithScroll(
-                                                    original.panel.Value.listViewKey PanelListSlot.Main,
+                                                    original.panel.Value.listViewKey "",
                                                     7
                                                 ) } } }
 
@@ -782,7 +803,7 @@ let tests =
                                         { attention.interaction.terminal with
                                             View =
                                                 attention.interaction.terminal.View.WithScroll(
-                                                    attention.panel.Value.listViewKey PanelListSlot.Main,
+                                                    attention.panel.Value.listViewKey "",
                                                     2
                                                 ) } } }
 
@@ -794,7 +815,7 @@ let tests =
                         "original browser remains open"
 
                     Expect.equal
-                        (ClientState.pageText PanelField.WorkspaceQuery "" restored)
+                        (ClientState.pageText FormField.WorkspaceQuery "" restored)
                         "original"
                         "original query returns"
 
@@ -807,12 +828,12 @@ let tests =
 
                     Expect.equal
                         restored.panel.Value.listSelections[{ panel = PanelKind.Workspace
-                                                              slot = PanelListSlot.Main }]
+                                                              slot = "" }]
                         "session-a"
                         "selection identity returns"
 
                     Expect.equal
-                        restored.interaction.terminal.View.Scrolls[restored.panel.Value.listViewKey PanelListSlot.Main]
+                        restored.interaction.terminal.View.Scrolls[restored.panel.Value.listViewKey ""]
                         7
                         "browser scroll returns"
 
@@ -821,7 +842,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "draft"
                     let status = initial |> act (ClientAction.OpenPanel PanelKind.Status) |> fst
                     let tools = status |> act (ClientAction.OpenPanel PanelKind.Tools) |> fst
-                    let call = tools |> act (ClientAction.OpenCall "call-id") |> fst
+                    let call = tools |> ClientActions.actOpenCall "call-id" |> fst
                     let settings = call |> act (ClientAction.OpenPanel PanelKind.Settings) |> fst
                     let backCall = settings |> act ClientAction.ClosePanel |> fst
 
@@ -885,7 +906,7 @@ let tests =
                             opened
 
                     let typed, _ =
-                        updatePage (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "  project/sub  ")) loaded
+                        updatePage (PanelAction.SetFieldText(FormField.WorkspaceQuery, "  project/sub  ")) loaded
 
                     let _, staleEffects = act (ClientAction.SearchSessions(Some "30")) typed
                     Expect.isEmpty staleEffects "an earlier search cursor cannot page the new query"
@@ -916,7 +937,7 @@ let tests =
 
                     let filtered =
                         opened
-                        |> updatePage (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "hello"))
+                        |> updatePage (PanelAction.SetFieldText(FormField.WorkspaceQuery, "hello"))
                         |> fst
                         |> act ClientAction.ClosePanel
                         |> fst

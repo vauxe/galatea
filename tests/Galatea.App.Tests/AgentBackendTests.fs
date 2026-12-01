@@ -2239,12 +2239,7 @@ let private e2eTests =
 
                       let field key value =
                           let effects =
-                              act (
-                                  ClientAction.UpdatePanel(
-                                      PanelOwner.Active,
-                                      PanelAction.SetFieldText(PanelField.Detail key, value)
-                                  )
-                              )
+                              act (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Detail key, value)))
 
                           Expect.isEmpty effects "editing stays local"
 
@@ -2255,17 +2250,17 @@ let private e2eTests =
                       | other -> failtestf "Expected settings snapshot, got %A" other
 
                       Expect.isEmpty (detail (DetailAction.Open SettingsDetail.Shell)) "shell form opens locally"
-                      field DetailFieldId.ShellPassEnv "VALID_NAME\ninvalid-name"
+                      field ConfigFieldId.ShellPassEnv "VALID_NAME\ninvalid-name"
                       let! rejected = detail DetailAction.Save |> roundTrip
                       let error = problemOf rejected
                       Expect.equal state.panel.Value.notice (Some error) "host validator error remains inline"
 
                       Expect.equal
-                          (DetailForms.read state.panel.Value DetailFieldId.ShellPassEnv)
+                          (DetailForms.read state.panel.Value ConfigFieldId.ShellPassEnv)
                           "VALID_NAME\ninvalid-name"
                           "host error preserves edit"
 
-                      field DetailFieldId.ShellPassEnv "VALID_NAME"
+                      field ConfigFieldId.ShellPassEnv "VALID_NAME"
                       let! saved = detail DetailAction.Save |> roundTrip
 
                       match saved with
@@ -2285,7 +2280,7 @@ let private e2eTests =
                       | other -> failtestf "Expected empty profiles, got %A" other
 
                       Expect.isEmpty (detail DetailAction.NewProfile) "new form opens locally"
-                      field (DetailFieldId.Profile ProfileField.Name) "Invalid Name"
+                      field (ConfigFieldId.Profile ProfileField.Name) "Invalid Name"
                       Expect.isEmpty (detail DetailAction.Save) "invalid name is rejected before sending"
 
                       Expect.stringContains
@@ -2293,12 +2288,12 @@ let private e2eTests =
                           "lowercase ASCII"
                           "inline validation explains the name rule"
 
-                      field (DetailFieldId.Profile ProfileField.Name) "reviewer"
-                      field (DetailFieldId.Profile ProfileField.DisplayName) "Reviewer"
-                      field (DetailFieldId.Profile ProfileField.SystemPrompt) "One line\nAnother line"
-                      field (DetailFieldId.ProfileTools ToolSelectionField.Mode) "list"
-                      field (DetailFieldId.Profile ProfileField.PermissionMode) "ask"
-                      field (DetailFieldId.Profile ProfileField.RawPrompt) "true"
+                      field (ConfigFieldId.Profile ProfileField.Name) "reviewer"
+                      field (ConfigFieldId.Profile ProfileField.DisplayName) "Reviewer"
+                      field (ConfigFieldId.Profile ProfileField.SystemPrompt) "One line\nAnother line"
+                      field (ConfigFieldId.ProfileTools ToolSelectionField.Mode) "list"
+                      field (ConfigFieldId.Profile ProfileField.PermissionMode) "ask"
+                      field (ConfigFieldId.Profile ProfileField.RawPrompt) "true"
                       let! saved = detail DetailAction.Save |> roundTrip
 
                       let profile =
@@ -2321,7 +2316,7 @@ let private e2eTests =
                           Expect.equal existing profile "Get reloads the saved profile"
                       | other -> failtestf "Expected profile Get, got %A" other
 
-                      field (DetailFieldId.Profile ProfileField.DisplayName) "Updated Reviewer"
+                      field (ConfigFieldId.Profile ProfileField.DisplayName) "Updated Reviewer"
                       let! _ = detail DetailAction.Save |> roundTrip
                       let! _ = detail (DetailAction.StartProfile false) |> roundTrip
                       Expect.isNone state.panel "Start Session returns to the composer"
@@ -2355,7 +2350,7 @@ let private e2eTests =
                               (fun row -> row.session = session)
                               "host status shows the live Session"
 
-                          Expect.equal state.hostStatus (Some status) "TUI retains the host reply"
+                          Expect.equal (PanelRouter.statusSnapshots state) [ status ] "TUI retains the host reply"
                       | other -> failtestf "Expected host status, got %A" other
 
                       let! _ = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
@@ -2367,7 +2362,7 @@ let private e2eTests =
                       | Notification.Profile(_, ProfileReply.Deleted "reviewer") ->
                           Expect.equal
                               state.panel.Value.state
-                              (PanelState.Profiles [])
+                              (PanelPage.Profiles(ProfilesModel.Create []))
                               "profile disappears from its parent list on success"
                       | other -> failtestf "Expected profile deletion, got %A" other
 

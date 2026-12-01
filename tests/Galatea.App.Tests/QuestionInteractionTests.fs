@@ -189,7 +189,7 @@ let tests =
                     Expect.isFalse (failed.pending.ContainsKey id) "refusal permits correction"
 
                     Expect.equal
-                        (ClientState.panelText (PanelField.QuestionAnswer question.id) "" failed)
+                        (ClientEditors.text (ClientState.answerEditorKey "session" question.id failed) "" failed)
                         "Full"
                         "refused answer stays editable"
                 testCase "resolved or foreign questions cannot redirect an answer"
@@ -238,7 +238,7 @@ let tests =
                             let closed, _ = act ClientAction.ClosePanel disconnected
 
                             Expect.isNone
-                                (CommandAvailability.reason closed (ClientAction.OpenPanel PanelKind.Question))
+                                (CommandRegistry.reason closed (ClientAction.OpenPanel PanelKind.Question))
                                 "recovery remains inspectable offline"
 
                             let connected, automatic = update ClientEvent.Reconnected closed
@@ -253,7 +253,7 @@ let tests =
                                 "another conversation cannot expose this answer"
 
                             Expect.isNone
-                                (CommandAvailability.reason synced (ClientAction.OpenPanel PanelKind.Question))
+                                (CommandRegistry.reason synced (ClientAction.OpenPanel PanelKind.Question))
                                 "recovery does not depend on a shared pending question"
 
                             let opened, _ = act (ClientAction.OpenPanel PanelKind.Question) synced
@@ -310,7 +310,12 @@ let tests =
                         do!
                             inspect 40 12 (initialWith longQuestion) (fun terminal token current ->
                                 task {
-                                    let! awaited2 = terminal.TabToMetric("question:body:display", token)
+                                    let! awaited2 =
+                                        task {
+                                            let! scope = terminal.WaitForPanelScope token
+                                            return! terminal.TabToMetric(scope.key "reader-body", token)
+                                        }
+
                                     awaited2
                                     terminal.Push "\u001b[1;5F"
 
@@ -365,7 +370,11 @@ let tests =
                         do!
                             inspect 80 24 (initialWith approval) (fun terminal token current ->
                                 task {
-                                    do! terminal.TabToMetric("question:body:display", token)
+                                    do!
+                                        task {
+                                            let! scope = terminal.WaitForPanelScope token
+                                            return! terminal.TabToMetric(scope.key "reader-body", token)
+                                        }
 
                                     Expect.isTrue
                                         (terminal.ScreenContains "UNSANDBOXED SHELL")

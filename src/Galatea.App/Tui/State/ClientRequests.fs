@@ -67,39 +67,6 @@ module internal ClientRequests =
         else
             state.feedback
 
-    let retainReferenceOrigin (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    referenceOrigin =
-                        state.interaction.referenceOrigin
-                        |> Option.filter (fun (target, _) ->
-                            ClientPanels.exists
-                                (fun panel -> panel.owner = target && panel.name = PanelKind.Reference)
-                                state) } }
-
-    /// Reference candidates belong to the working directory they were listed in.
-    let invalidateWorkspace (before: ClientSnapshot) (state: ClientSnapshot) =
-        let changed =
-            state.presentationUpdates
-            |> Seq.filter (fun target ->
-                match before.conversations.TryFind target, state.conversations.TryFind target with
-                | Some previous, Some view -> previous.workdir <> view.workdir
-                | _ -> false)
-            |> Set.ofSeq
-
-        if changed.IsEmpty then
-            state
-        else
-            ClientPanels.map
-                (fun panel ->
-                    if changed.Contains panel.owner && panel.name = PanelKind.Reference then
-                        { panel with
-                            state = PanelState.Reference None }
-                    else
-                        panel)
-                state
-
     // Initialization chooses the namespace; allocation is a replayable transition.
     let requestId state =
         let sequence = state.requestSequence + 1L
@@ -167,11 +134,10 @@ module internal ClientRequests =
             |> (fun next ->
                 match panelScope with
                 | Some scope ->
-                    ClientPanels.map
+                    PanelRouter.map
                         (fun panel ->
                             if panel.scope = scope then
-                                { panel with
-                                    request = Some id
+                                { ClientPanel.withRequest (Some id) panel with
                                     notice = None }
                             else
                                 panel)

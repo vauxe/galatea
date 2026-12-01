@@ -93,6 +93,7 @@
     <Compile Include="ClientChannelTests.fs" />
     <Compile Include="ClientQuickSetupTests.fs" />
     <Compile Include="ClientPanelLayoutTests.fs" />
+    <Compile Include="PanelArchitectureTests.fs" />
     <Compile Include="ClientConfigNavigationTests.fs" />
     <Compile Include="ClientConfigEditorTests.fs" />
     <Compile Include="AvatarDirectorTests.fs" />

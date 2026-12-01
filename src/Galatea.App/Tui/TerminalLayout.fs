@@ -1,12 +1,5 @@
 namespace Galatea.Tui
 
-[<RequireQualifiedAccess>]
-type PanelSurface =
-    | DockedGate
-    | BottomSheet
-    | ReferencePopup
-    | InlineShortcuts
-
 type TerminalLayout =
     { composerRows: int
       composerGapRows: int
@@ -18,43 +11,18 @@ type TerminalLayout =
       workRows: int }
 
 module TerminalLayout =
-    let panelSurface =
-        function
-        | PanelKind.ModelPicker
-        | PanelKind.ChoicePicker
-        | PanelKind.BackdropDim
-        | PanelKind.Btw
-        | PanelKind.Question
-        | PanelKind.Rewind
-        | PanelKind.Rename
-        | PanelKind.Close
-        | PanelKind.Leave -> PanelSurface.DockedGate
-        | PanelKind.Reference -> PanelSurface.ReferencePopup
-        | PanelKind.Help -> PanelSurface.InlineShortcuts
-        | PanelKind.Call
-        | PanelKind.Item
-        | PanelKind.Diagnostics
-        | PanelKind.QuickSetup
-        | PanelKind.Settings
-        | PanelKind.SettingsDetail
-        | PanelKind.RoomEditor
-        | PanelKind.Profiles
-        | PanelKind.ProfileDetail
-        | PanelKind.PathPicker
-        | PanelKind.Workspace
-        | PanelKind.Search
-        | PanelKind.Status
-        | PanelKind.Context
-        | PanelKind.Tools
-        | PanelKind.Notice -> PanelSurface.BottomSheet
+    let panelSurface (page: PanelPage) = page.surface
 
-    let isDockedGate name =
-        panelSurface name = PanelSurface.DockedGate
+    let isDockedGate page =
+        match panelSurface page with
+        | PanelSurface.Dock _ -> true
+        | _ -> false
 
-    let isBottomSheet name =
-        panelSurface name = PanelSurface.BottomSheet
+    let isBottomSheet page = panelSurface page = PanelSurface.Sheet
 
-    let hasDrawer (panel: PanelKind option) = panel |> Option.exists isBottomSheet
+    let hasDrawer (panel: ClientPanel option) =
+        panel
+        |> Option.exists (fun panel -> panel.state.meta.transcriptOverlay = TranscriptOverlay.Cover)
 
     let sheetHeight available =
         let available = max 0 available

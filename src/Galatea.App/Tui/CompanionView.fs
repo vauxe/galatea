@@ -386,7 +386,7 @@ type internal CompanionView
     member _.WaitForRenderAsync() = lock renderGate (fun () -> idle.Task)
 
     member _.Resolve(snapshot: ClientSnapshot) =
-        let model, provider = AvatarDirectorBridge.activeCharacterHint snapshot
+        let model, provider = DirectorInput.activeCharacterHint snapshot
 
         CompanionCatalog.resolve snapshot.preferences.companion.Mode model provider (Some "deepseek") packs
         |> Option.filter healthy
@@ -444,7 +444,7 @@ type internal CompanionView
                 this.Resolve snapshot
 
         let struct (input, value, changed) =
-            runner.Publish(getTimestamp (), snapshot, ignore)
+            runner.Publish(getTimestamp (), DirectorInput.project snapshot, ignore)
 
         if not value.Speaking || changed then
             speakingFace <- None

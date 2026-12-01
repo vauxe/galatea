@@ -5,96 +5,32 @@ open Galatea.Avatar
 open Galatea.Protocol
 
 module internal AvatarDirectorBridge =
-    let private activeSession (snapshot: ClientSnapshot) =
-        match snapshot.activeChannel with
-        | Some channel ->
-            channel.snapshot.members
-            |> List.sortBy (fun member_ ->
-                if channel.streams.ContainsKey member_.session_id then
-                    0
-                elif member_.state = Some SessionRunState.Running then
-                    1
-                elif member_.question.IsSome || member_.state = Some SessionRunState.Waiting then
-                    2
-                else
-                    3)
-            |> List.tryPick (fun member_ ->
-                if
-                    channel.streams.ContainsKey member_.session_id
-                    || member_.state = Some SessionRunState.Running
-                    || member_.state = Some SessionRunState.Waiting
-                    || member_.question.IsSome
-                then
-                    snapshot.sessions.TryFind member_.session_id
-                else
-                    None)
-        | None -> ClientState.selectedSession snapshot
-
-    let activeCharacterHint snapshot =
-        let conversation = ClientState.conversation snapshot
-
-        match snapshot.activeChannel, activeSession snapshot with
-        | Some _, Some session ->
-            Some session.binding.model, session.binding.provider |> Option.orElse conversation.provider
-        | _ -> conversation.model, conversation.provider
-
-    let private destructivePanel (panel: ClientPanel) =
-        match panel.state with
-        | PanelState.Close
-        | PanelState.Leave
-        | PanelState.Workspace { deletion = Some _ }
-        | PanelState.ProfileDetail(ProfileDetail.ConfirmDelete _)
-        | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> true
-        | _ -> false
-
-    let private sessionFor (snapshot: ClientSnapshot) =
-        activeSession snapshot
-        |> Option.orElseWith (fun () ->
-            snapshot.activeChannel
-            |> Option.bind (fun channel ->
-                snapshot.director.session
-                |> Option.filter (fun id ->
-                    channel.snapshot.members |> List.exists (fun member_ -> member_.session_id = id))
-                |> Option.bind snapshot.sessions.TryFind))
-
-    let private conversationFor session (snapshot: ClientSnapshot) =
-        session
-        |> Option.map (fun id -> ClientConversations.keyFor id snapshot)
-        |> Option.bind snapshot.conversations.TryFind
-        |> Option.defaultWith (fun () ->
-            if snapshot.activeChannel.IsSome then
-                ClientConversations.fresh snapshot.workdir
-            else
-                ClientState.conversation snapshot)
-
     let private staleCalls =
         function
         | DirectorConnection.Initial -> Set.empty
         | DirectorConnection.Observing calls
         | DirectorConnection.AwaitingRefresh(_, calls) -> calls
 
-    let private connected (snapshot: ClientSnapshot) =
-        snapshot.connected
-        && (match snapshot.director.connection with
+    let private connected (snapshot: Galatea.Tui.DirectorInput) =
+        snapshot.transportConnected
+        && (match snapshot.signals.connection with
             | DirectorConnection.AwaitingRefresh _ -> false
             | _ -> true)
 
-    let private calls session (snapshot: ClientSnapshot) =
+    let private calls (snapshot: Galatea.Tui.DirectorInput) =
         if connected snapshot then
-            session
-            |> Option.map (fun id -> ClientState.activeCalls id snapshot)
-            |> Option.defaultValue []
-            |> List.filter (fun call -> not ((staleCalls snapshot.director.connection).Contains call.call))
+            let stale = staleCalls snapshot.signals.connection
+            snapshot.calls |> List.filter (fun call -> not (stale.Contains call.call))
         else
             []
 
-    let private live (snapshot: ClientSnapshot) (item: ClientItem) =
+    let private live (snapshot: Galatea.Tui.DirectorInput) (item: ClientItem) =
         connected snapshot
         && (item.state = ItemState.Running || item.state = ItemState.Streaming)
         && (item.call
-            |> Option.forall (fun id -> not ((staleCalls snapshot.director.connection).Contains id)))
+            |> Option.forall (fun id -> not ((staleCalls snapshot.signals.connection).Contains id)))
 
-    let private streams (snapshot: ClientSnapshot) (items: ClientItem list) =
+    let private streams (snapshot: Galatea.Tui.DirectorInput) (items: ClientItem list) =
         [ for item in items do
               if
                   item.kind = ItemKind.Assistant
@@ -103,38 +39,23 @@ module internal AvatarDirectorBridge =
               then
                   yield item.id, ClientText.length item.textContent
           if connected snapshot then
-              for channel in Option.toList snapshot.activeChannel do
-                  for KeyValue(id, stream) in channel.streams do
-                      yield "channel:" + id, ClientText.length stream.text ]
+              yield! Map.toList snapshot.roomStreams ]
         |> Map.ofList
 
-    let private modelActive (snapshot: ClientSnapshot) (session: SessionSnapshot option) (items: ClientItem list) =
+    let private modelActive
+        (snapshot: Galatea.Tui.DirectorInput)
+        (session: SessionSnapshot option)
+        (items: ClientItem list)
+        =
         connected snapshot
         && ((session |> Option.exists _.stepping)
-            || (calls (session |> Option.map _.session) snapshot
-                |> List.exists (fun call -> call.state = CallRunState.Running))
+            || (calls snapshot |> List.exists (fun call -> call.state = CallRunState.Running))
             || not (streams snapshot items).IsEmpty
             || (items
                 |> List.exists (fun item ->
                     item.kind = ItemKind.Tool
                     && item.state = ItemState.Running
                     && live snapshot item)))
-
-    let private sending (session: SessionSnapshot option) (snapshot: ClientSnapshot) =
-        snapshot.pending
-        |> Map.exists (fun _ pending ->
-            match pending.request with
-            | Request.Message message ->
-                not message.context_only
-                && (session
-                    |> Option.exists (fun current ->
-                        match message.target with
-                        | MessageTarget.Session id -> id = current.session || pending.target = current.session
-                        | MessageTarget.Selector(selector, _) -> current.parent.IsNone && selector = current.selector))
-            | Request.Room(_, RoomRequest.Post(cid, _, _)) ->
-                snapshot.activeChannel
-                |> Option.exists (fun channel -> channel.snapshot.room_id = cid)
-            | _ -> false)
 
     let private interrupted (item: ClientItem) =
         item.state = ItemState.Interrupted
@@ -152,46 +73,27 @@ module internal AvatarDirectorBridge =
         |> List.sortDescending
         |> List.tryHead
 
-    let private compactRequest session (snapshot: ClientSnapshot) =
-        snapshot.pending
-        |> Map.toList
-        |> List.tryPick (fun (id, pending) ->
-            match pending.request with
-            | Request.Control(_, ControlRequest.Compact(target, _)) when Some target = session -> Some id
-            | _ -> None)
-
-    let advance nowMs (before: ClientSnapshot option) (snapshot: ClientSnapshot) =
-        let session = sessionFor snapshot
+    let advance nowMs (before: Galatea.Tui.DirectorInput option) (snapshot: Galatea.Tui.DirectorInput) =
+        let session = snapshot.session
         let sessionId = session |> Option.map _.session
 
         let same =
             before
             |> Option.exists (fun prior ->
-                prior.active = snapshot.active
-                && (sessionFor prior |> Option.map _.session) = sessionId)
+                prior.surface = snapshot.surface
+                && (prior.session |> Option.map _.session) = sessionId)
 
         let previous = if same then before else None
 
         let memory =
-            previous |> Option.map _.director |> Option.defaultValue DirectorSignals.empty
+            previous |> Option.map _.signals |> Option.defaultValue DirectorSignals.empty
 
-        let conversation = conversationFor sessionId snapshot
-        let items = ConversationItems.ordered conversation
-        let previousSession = previous |> Option.bind sessionFor
-        let previousConversation = previous |> Option.map (conversationFor sessionId)
-
-        let previousItems =
-            previousConversation
-            |> Option.map ConversationItems.ordered
-            |> Option.defaultValue []
-
-        let allCalls =
-            sessionId
-            |> Option.map (fun id -> ClientState.activeCalls id snapshot)
-            |> Option.defaultValue []
+        let items = snapshot.items
+        let previousSession = previous |> Option.bind _.session
+        let previousItems = previous |> Option.map _.items |> Option.defaultValue []
 
         let retainedCalls =
-            [ for call in allCalls do
+            [ for call in snapshot.calls do
                   if call.state = CallRunState.Running then
                       yield call.call
               for item in items do
@@ -200,7 +102,7 @@ module internal AvatarDirectorBridge =
             |> Set.ofList
 
         let connection =
-            if not snapshot.connected then
+            if not snapshot.transportConnected then
                 DirectorConnection.AwaitingRefresh(session, retainedCalls)
             else
                 match memory.connection with
@@ -209,7 +111,7 @@ module internal AvatarDirectorBridge =
                         (match old, session with
                          | Some old, Some current -> not (obj.ReferenceEquals(old, current))
                          | _ -> false)
-                        || (sessionId |> Option.exists snapshot.liveSessions.Contains)
+                        || snapshot.sessionRefreshed
 
                     if refreshed then
                         DirectorConnection.Observing(Set.intersect stale retainedCalls)
@@ -219,7 +121,7 @@ module internal AvatarDirectorBridge =
 
         let observed =
             { snapshot with
-                director =
+                signals =
                     { memory with
                         connection = connection
                         session = sessionId } }
@@ -231,10 +133,9 @@ module internal AvatarDirectorBridge =
         let starting = stepping && not wasStepping
 
         let historyReply =
-            previousConversation
+            previous
             |> Option.exists (fun prior ->
-                prior.historyRequest.IsSome
-                && prior.historyRequest <> conversation.historyRequest)
+                prior.historyRequest.IsSome && prior.historyRequest <> snapshot.historyRequest)
 
         let priorById = previousItems |> List.map (fun item -> item.id, item) |> Map.ofList
         let priorPosition = position previousItems
@@ -263,34 +164,33 @@ module internal AvatarDirectorBridge =
                     || (priorById.TryFind item.id
                         |> Option.exists (fun prior -> prior.state <> item.state)))
 
-        let request = compactRequest sessionId snapshot
+        let request = snapshot.compactRequest
 
         let compactStarting =
             current
             && request.IsSome
             && (memory.compaction |> Option.map _.requestId) <> request
 
-        let cancelled =
-            sessionId |> Option.exists (fun id -> ClientState.hasPendingCancel id snapshot)
-
-        let conditionError =
-            snapshot.feedback.conditions
-            |> Map.exists (fun _ condition ->
-                not condition.dismissed
-                && (condition.target.IsNone || condition.target = Some snapshot.active.target))
+        let cancelled = snapshot.cancelled
 
         let outcomeError =
             (continuing && not starting && not compactStarting && memory.hasError)
             || (changed |> List.exists error)
 
-        let hasError = not snapshot.connected || conditionError || outcomeError
+        let hasError =
+            not snapshot.transportConnected || snapshot.conditionError || outcomeError
+
         let failed = hasError || cancelled || (changed |> List.exists interrupted)
 
         let turn =
             if stepping || wasStepping then
                 let prior =
                     if starting then
-                        { startedMs = if snapshot.nowMs > 0L then snapshot.nowMs else nowMs
+                        { startedMs =
+                            if snapshot.transitionMs > 0L then
+                                snapshot.transitionMs
+                            else
+                                nowMs
                           tools = Set.empty
                           failed = false
                           answered = false
@@ -311,7 +211,7 @@ module internal AvatarDirectorBridge =
                               && (live observed item || prior.boundaryKnown)
                           then
                               yield defaultArg item.call item.id
-                      for call in calls sessionId observed do
+                      for call in calls observed do
                           if
                               not call.target.isModel
                               && (call.state = CallRunState.Running
@@ -336,7 +236,7 @@ module internal AvatarDirectorBridge =
             continuing
             && wasStepping
             && not stepping
-            && not (ClientState.hasQuestions snapshot)
+            && not (snapshot.hasQuestion)
             && not (session |> Option.exists (fun value -> value.state = SessionRunState.Waiting))
             && (turn |> Option.exists (fun turn -> turn.answered && not turn.failed))
 
@@ -395,8 +295,8 @@ module internal AvatarDirectorBridge =
             previous
             |> Option.exists (fun prior -> modelActive prior previousSession previousItems)
 
-        let isSending = sending session snapshot
-        let wasSending = previous |> Option.exists (sending previousSession)
+        let isSending = snapshot.sending
+        let wasSending = previous |> Option.exists _.sending
 
         let lastActivity =
             if active || completed || compacted then
@@ -411,38 +311,41 @@ module internal AvatarDirectorBridge =
             else
                 memory.lastModelActivityMs
 
-        { snapshot with
-            director =
-                { session = sessionId
-                  connection = connection
-                  turn = turn
-                  compaction = compact
-                  hasError = outcomeError && not completed
-                  streamingChunks = memory.streamingChunks + chunks
-                  completedTurns = memory.completedTurns + (if completed then 1 else 0)
-                  completedCompactions = memory.completedCompactions + (if compacted then 1 else 0)
-                  lastTurnDurationSeconds =
-                    if completed then
-                        float ((if snapshot.nowMs > 0L then snapshot.nowMs else nowMs) - turn.Value.startedMs)
-                        / 1000.
-                        |> max 0.
-                    else
-                        memory.lastTurnDurationSeconds
-                  lastTurnToolCount =
-                    if completed then
-                        turn.Value.tools.Count
-                    else
-                        memory.lastTurnToolCount
-                  lastModelActivityMs = lastActivity } }
+        { session = sessionId
+          connection = connection
+          turn = turn
+          compaction = compact
+          hasError = outcomeError && not completed
+          streamingChunks = memory.streamingChunks + chunks
+          completedTurns = memory.completedTurns + (if completed then 1 else 0)
+          completedCompactions = memory.completedCompactions + (if compacted then 1 else 0)
+          lastTurnDurationSeconds =
+            if completed then
+                float (
+                    (if snapshot.transitionMs > 0L then
+                         snapshot.transitionMs
+                     else
+                         nowMs)
+                    - turn.Value.startedMs
+                )
+                / 1000.
+                |> max 0.
+            else
+                memory.lastTurnDurationSeconds
+          lastTurnToolCount =
+            if completed then
+                turn.Value.tools.Count
+            else
+                memory.lastTurnToolCount
+          lastModelActivityMs = lastActivity }
 
-    let observe nowMs now clickRevision inactivitySeconds sleepSeconds (snapshot: ClientSnapshot) =
-        let session = sessionFor snapshot
-        let conversation = conversationFor (session |> Option.map _.session) snapshot
-        let items = ConversationItems.ordered conversation
+    let observe nowMs now clickRevision inactivitySeconds sleepSeconds (snapshot: Galatea.Tui.DirectorInput) =
+        let session = snapshot.session
+        let items = snapshot.items
         let streaming = streams snapshot items
 
         let tools =
-            [ for call in calls (session |> Option.map _.session) snapshot do
+            [ for call in calls snapshot do
                   match call.target with
                   | CallTargetView.Tool identity when call.state = CallRunState.Running -> yield identity
                   | _ -> ()
@@ -450,7 +353,7 @@ module internal AvatarDirectorBridge =
                   if item.kind = ItemKind.Tool && live snapshot item then
                       yield! Option.toList item.toolIdentity ]
 
-        let runningTool = conversation.shellRunning.IsSome || not tools.IsEmpty
+        let runningTool = snapshot.shellRunning || not tools.IsEmpty
         let active = modelActive snapshot session items
 
         let pressure =
@@ -464,27 +367,18 @@ module internal AvatarDirectorBridge =
                         0.f))
             |> Option.defaultValue 0.f
 
-        let conditionError =
-            snapshot.feedback.conditions
-            |> Map.exists (fun _ condition ->
-                not condition.dismissed
-                && (condition.target.IsNone || condition.target = Some snapshot.active.target))
-
         { NowSeconds = now
-          Connected = snapshot.connected
-          HasError = not snapshot.connected || conditionError || snapshot.director.hasError
-          HasDestructiveConfirm =
-            (snapshot.panel |> Option.exists destructivePanel)
-            || (session |> Option.bind _.question |> Option.exists QuestionSnapshot.isApproval)
-            || (ClientState.channelQuestions snapshot
-                |> List.exists (fun (_, _, question) -> QuestionSnapshot.isApproval question))
-          HasQuestion = ClientState.hasQuestions snapshot
-          HasSetupPrompt =
-            ClientState.modelUnconfigured snapshot
-            || (snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.QuickSetup))
+          Connected = snapshot.transportConnected
+          HasError =
+            not snapshot.transportConnected
+            || snapshot.conditionError
+            || snapshot.signals.hasError
+          HasDestructiveConfirm = snapshot.hasDestructiveConfirm
+          HasQuestion = snapshot.hasQuestion
+          HasSetupPrompt = snapshot.hasSetupPrompt
           IsThinking =
             ((connected snapshot && (session |> Option.exists _.stepping))
-             || snapshot.director.compaction.IsSome)
+             || snapshot.signals.compaction.IsSome)
             && streaming.IsEmpty
             && not runningTool
           IsRunningTool = runningTool
@@ -495,24 +389,21 @@ module internal AvatarDirectorBridge =
                 | ToolIdentity.Mcp _ -> true
                 | _ -> false)
           IsStreaming = not streaming.IsEmpty
-          StreamingChunkCount = snapshot.director.streamingChunks
-          IsTypingComposer =
-            (ClientState.composerEditor snapshot).Length > 0
-            || (snapshot.activeChannel.IsNone && not conversation.attachments.IsEmpty)
-            || (snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference))
-          IsBrowsingPanel = snapshot.panel.IsSome || ClientState.omniPaletteVisible snapshot
+          StreamingChunkCount = snapshot.signals.streamingChunks
+          IsTypingComposer = snapshot.typingComposer
+          IsBrowsingPanel = snapshot.browsing
           ContextPressure = pressure
-          LastTurnDurationSeconds = snapshot.director.lastTurnDurationSeconds
-          LastTurnToolCount = snapshot.director.lastTurnToolCount
-          CompletedTurnRevision = snapshot.director.completedTurns
-          CompactCompletedRevision = snapshot.director.completedCompactions
+          LastTurnDurationSeconds = snapshot.signals.lastTurnDurationSeconds
+          LastTurnToolCount = snapshot.signals.lastTurnToolCount
+          CompletedTurnRevision = snapshot.signals.completedTurns
+          CompactCompletedRevision = snapshot.signals.completedCompactions
           ClickRevision = clickRevision
           InactivitySeconds = inactivitySeconds
           CacheAgeSeconds =
-            if active || sending session snapshot then
+            if active || snapshot.sending then
                 None
             else
-                snapshot.director.lastModelActivityMs
+                snapshot.signals.lastModelActivityMs
                 |> Option.map (fun last -> float (nowMs - last) / 1000.)
           CacheWarnSeconds = min 240. (sleepSeconds * 0.8)
           InactivitySleepSeconds = sleepSeconds }
@@ -542,9 +433,9 @@ type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
 
     member _.IsLipSilent(now) = AvatarDirector.isLipSilent now director
 
-    member _.Publish(timestamp, snapshot: ClientSnapshot, onActivity) =
+    member _.Publish(timestamp, snapshot: Galatea.Tui.DirectorInput, onActivity) =
         let now = clock.Snapshot.At timestamp
-        let nextIdentity = snapshot.active, snapshot.director.session
+        let nextIdentity = snapshot.surface, snapshot.signals.session
         let changed = identity <> Some nextIdentity
 
         if identity.IsNone then

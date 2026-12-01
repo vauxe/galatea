@@ -28,7 +28,7 @@ type PanelActions =
       palette: TerminalPalette }
 
 let renderPanels (actions: PanelActions) (state: ClientSnapshot) width height =
-    TerminalPanels.render actions.dispatch actions.palette None state state.panel.Value width height
+    PanelView.render actions.dispatch actions.palette None state state.panel.Value width height
 
 let internal preparePanels (actions: PanelActions) (state: ClientSnapshot) width height =
-    TerminalPanels.prepare actions.dispatch actions.palette None state state.panel.Value width height
+    PanelView.prepare actions.dispatch actions.palette None state state.panel.Value width height

@@ -14,13 +14,13 @@ open Galatea.TestSupport
 open Galatea.App.ClientConfigTestFixture
 
 let private multilineTargets =
-    [ SettingsDetail.Instructions, DetailFieldId.Instructions, ".md"
-      SettingsDetail.Rules, DetailFieldId.Rules RuleGroup.Allow, ".txt"
-      SettingsDetail.Rules, DetailFieldId.Rules RuleGroup.Ask, ".txt"
-      SettingsDetail.Rules, DetailFieldId.Rules RuleGroup.Deny, ".txt"
-      SettingsDetail.Shell, DetailFieldId.ShellPassEnv, ".txt"
-      SettingsDetail.Mount None, DetailFieldId.Mount MountField.Arguments, ".txt"
-      SettingsDetail.Mount None, DetailFieldId.Mount MountField.Environment, ".txt" ]
+    [ SettingsDetail.Instructions, ConfigFieldId.Instructions, ".md"
+      SettingsDetail.Rules, ConfigFieldId.Rules RuleGroup.Allow, ".txt"
+      SettingsDetail.Rules, ConfigFieldId.Rules RuleGroup.Ask, ".txt"
+      SettingsDetail.Rules, ConfigFieldId.Rules RuleGroup.Deny, ".txt"
+      SettingsDetail.Shell, ConfigFieldId.ShellPassEnv, ".txt"
+      SettingsDetail.Mount None, ConfigFieldId.Mount MountField.Arguments, ".txt"
+      SettingsDetail.Mount None, ConfigFieldId.Mount MountField.Environment, ".txt" ]
 
 let private formTests =
     testList
@@ -39,23 +39,27 @@ let private formTests =
                 (fun () ->
                     config ()
                     |> detail (SettingsDetail.Provider None)
-                    |> set (field (DetailFieldId.Provider ProviderField.Kind)) "chatgpt"),
+                    |> set (field (ConfigFieldId.Provider ProviderField.Kind)) "chatgpt"),
                 ClientAction.Detail DetailAction.Save
                 "Profile.New",
                 (fun () ->
                     initial ()
-                    |> ClientPanels.openPanel (PanelState.ProfileDetail ProfileDetail.New)),
+                    |> PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create ProfileDetail.New))),
                 ClientAction.Detail DetailAction.Save
                 "Profile.Edit",
                 (fun () ->
                     initial ()
-                    |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", None)))),
+                    |> PanelRouter.openPanel (
+                        PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
+                    )),
                 ClientAction.Detail DetailAction.Save
                 "QuickSetup",
                 (fun () ->
                     initial ()
-                    |> ClientPanels.openPanel (
-                        PanelState.QuickSetup(Some settings, Galatea.App.Common.ProviderPresets.openAi)
+                    |> PanelRouter.openPanel (
+                        PanelPage.QuickSetup(
+                            QuickSetupModel.Create(Some settings, Galatea.App.Common.ProviderPresets.openAi)
+                        )
                     )),
                 ClientAction.SaveQuickSetup ] do
               testCase ("Ctrl+S saves from every control in " + label)
@@ -79,15 +83,22 @@ let private formTests =
                 "SessionProfile", (fun () -> config () |> detail (SettingsDetail.SessionProfile []))
                 "Settings", config
                 "Composer", initial
-                "Profiles", (fun () -> initial () |> ClientPanels.openPanel (PanelState.Profiles [ "reviewer" ]))
+                "Profiles",
+                (fun () ->
+                    initial ()
+                    |> PanelRouter.openPanel (PanelPage.Profiles(ProfilesModel.Create [ "reviewer" ])))
                 "Profile.Loading",
                 (fun () ->
                     initial ()
-                    |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Loading "reviewer")))
+                    |> PanelRouter.openPanel (
+                        PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Loading "reviewer"))
+                    ))
                 "Profile.ConfirmDelete",
                 (fun () ->
                     initial ()
-                    |> ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.ConfirmDelete "reviewer"))) ] do
+                    |> PanelRouter.openPanel (
+                        PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "reviewer"))
+                    )) ] do
               testCase ("Ctrl+S stays unbound outside editable forms in " + label)
               <| fun () ->
                   let actions = ResizeArray<ClientAction>()
@@ -100,30 +111,30 @@ let private formTests =
 
                   Expect.isEmpty actions "no save or other action is dispatched"
           for target, id in
-              [ SettingsDetail.TokenBudget, DetailFieldId.TokenBudget
-                SettingsDetail.Provider None, DetailFieldId.Provider ProviderField.Name
-                SettingsDetail.Provider None, DetailFieldId.Provider ProviderField.AuthFile ] do
+              [ SettingsDetail.TokenBudget, ConfigFieldId.TokenBudget
+                SettingsDetail.Provider None, ConfigFieldId.Provider ProviderField.Name
+                SettingsDetail.Provider None, ConfigFieldId.Provider ProviderField.AuthFile ] do
               testCase (sprintf "Enter saves scalar field %A / %A" target id)
               <| fun () ->
                   let state =
                       if target = SettingsDetail.TokenBudget then
                           session ()
                           |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                          |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                          |> PanelRouter.update (ClientPanel.acceptSettings settings)
                       else
                           config ()
 
                   let state = detail target state
 
                   let state =
-                      if id = DetailFieldId.Provider ProviderField.AuthFile then
-                          state |> set (field (DetailFieldId.Provider ProviderField.Kind)) "chatgpt"
+                      if id = ConfigFieldId.Provider ProviderField.AuthFile then
+                          state |> set (field (ConfigFieldId.Provider ProviderField.Kind)) "chatgpt"
                       else
                           state
 
                   let actions = ResizeArray<ClientAction>()
                   let screen, tree = frame 110 50 actions.Add state
-                  let key = PanelControlKey.entry PanelKind.SettingsDetail (field id)
+                  let key = PanelKeys.entry PanelKind.SettingsDetail (field id)
                   Expect.isTrue (tryPressFocused "Enter" key tree) "field handles Enter"
 
                   Expect.equal
@@ -136,8 +147,10 @@ let private formTests =
           <| fun () ->
               let state =
                   initial ()
-                  |> ClientPanels.openPanel (
-                      PanelState.QuickSetup(Some settings, Galatea.App.Common.ProviderPresets.openAi)
+                  |> PanelRouter.openPanel (
+                      PanelPage.QuickSetup(
+                          QuickSetupModel.Create(Some settings, Galatea.App.Common.ProviderPresets.openAi)
+                      )
                   )
 
               let actions = ResizeArray<ClientAction>()
@@ -173,10 +186,10 @@ let private formTests =
                   let state = config () |> detail (SettingsDetail.Provider None)
                   let actions = ResizeArray<ClientAction>()
                   let _, tree = frame 110 50 actions.Add state
-                  let id = DetailFieldId.Provider ProviderField.Kind
+                  let id = ConfigFieldId.Provider ProviderField.Kind
 
                   let control =
-                      PanelControlKey.button PanelKind.SettingsDetail (PanelButton.CycleChoice id)
+                      PanelKeys.button PanelKind.SettingsDetail (("detail:choice:" + id.key))
 
                   Expect.isTrue (tryPressFocused key control tree) "choice handles key"
                   let emitted = actions |> Seq.toList |> List.collect actionsOnly
@@ -201,7 +214,7 @@ let private formTests =
 
                           withSession root
                           |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                          |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                          |> PanelRouter.update (ClientPanel.acceptSettings settings)
                       else
                           config ()
 
@@ -242,21 +255,21 @@ let private formTests =
                   let state = config () |> detail target
                   let screen, tree = frame 110 40 ignore state
 
-                  match (find (PanelControlKey.entry PanelKind.SettingsDetail (field id)) tree).Element.Node with
+                  match (find (PanelKeys.entry PanelKind.SettingsDetail (field id)) tree).Element.Node with
                   | Edit spec ->
                       Expect.equal spec.MinimumRows 5 "five-row contract"
 
                       Expect.isGreaterThanOrEqual
-                          (find (PanelControlKey.entry PanelKind.SettingsDetail (field id)) tree).Bounds.Height
+                          (find (PanelKeys.entry PanelKind.SettingsDetail (field id)) tree).Bounds.Height
                           5
                           "actual well rows"
                   | _ -> failtest "expected well"
 
                   let editLabel =
                       match id with
-                      | DetailFieldId.Mount MountField.Arguments -> "[Edit Args in $EDITOR]"
-                      | DetailFieldId.Mount MountField.Environment -> "[Edit Env in $EDITOR]"
-                      | DetailFieldId.Rules group -> "[Edit " + group.key + " rules in $EDITOR]"
+                      | ConfigFieldId.Mount MountField.Arguments -> "[Edit Args in $EDITOR]"
+                      | ConfigFieldId.Mount MountField.Environment -> "[Edit Env in $EDITOR]"
+                      | ConfigFieldId.Rules group -> "[Edit " + group.key + " rules in $EDITOR]"
                       | _ -> "[Edit in $EDITOR]"
 
                   Expect.stringContains screen editLabel "external action visible"
@@ -266,10 +279,10 @@ let private formTests =
           <| fun () ->
               let state = config () |> detail (SettingsDetail.Mount None)
               let screen, tree = frame 40 12 ignore state
-              let keybar = find "settings-detail:keybar" tree
+              let keybar = find (state.panel.Value.keyScope.key "keybar") tree
 
-              for button, label in [ PanelButton.Save, "[Save]"; PanelButton.Cancel, "[Cancel]" ] do
-                  let node = find (PanelControlKey.button PanelKind.SettingsDetail button) tree
+              for button, label in [ "detail:save", "[Save]"; "detail:cancel", "[Cancel]" ] do
+                  let node = find (PanelKeys.button PanelKind.SettingsDetail button) tree
                   Expect.isGreaterThan node.Clip.Height 0 "action has visible rows"
                   Expect.isLessThan node.Bounds.Y keybar.Bounds.Y "action is strictly above keybar"
                   Expect.stringContains screen label "action is drawn"
@@ -277,7 +290,7 @@ let private formTests =
               let _, normal = frame 84 24 ignore (config () |> detail SettingsDetail.Instructions)
 
               match
-                  (find (PanelControlKey.entry PanelKind.SettingsDetail (field DetailFieldId.Instructions)) normal)
+                  (find (PanelKeys.entry PanelKind.SettingsDetail (field ConfigFieldId.Instructions)) normal)
                       .Element.Node
               with
               | Edit spec -> Expect.equal spec.MinimumRows 5 "normal viewport retains five-row well"
@@ -288,10 +301,9 @@ let private formTests =
                   let state = config () |> detail SettingsDetail.Instructions
                   let screen, tree = frame width height ignore state
 
-                  let save =
-                      find (PanelControlKey.button PanelKind.SettingsDetail PanelButton.Save) tree
+                  let save = find (PanelKeys.button PanelKind.SettingsDetail "detail:save") tree
 
-                  let keybar = find "settings-detail:keybar" tree
+                  let keybar = find (state.panel.Value.keyScope.key "keybar") tree
                   Expect.isLessThan save.Bounds.Y keybar.Bounds.Y "Save remains above keybar"
                   Expect.stringContains screen "[Save]" "save visible"
                   Expect.stringContains screen "[Cancel]" "cancel visible" ]
@@ -301,7 +313,7 @@ let private externalTests =
         "external editor"
         [ testCase "pending form save refuses opening EDITOR without losing text"
           <| fun () ->
-              let key = field (DetailFieldId.Rules RuleGroup.Allow)
+              let key = field (ConfigFieldId.Rules RuleGroup.Allow)
 
               let state = config () |> detail SettingsDetail.Rules |> set key "shell(git status)"
 
@@ -319,7 +331,7 @@ let private externalTests =
                   "clear refusal"
           testCase "EDITOR return during a pending save survives the ACK closing the form"
           <| fun () ->
-              let key = field (DetailFieldId.Rules RuleGroup.Allow)
+              let key = field (ConfigFieldId.Rules RuleGroup.Allow)
 
               let state = config () |> detail SettingsDetail.Rules |> set key "shell(git status)"
 
@@ -361,7 +373,7 @@ let private externalTests =
               let alerts = apply (ClientAction.OpenPanel PanelKind.Notice) saved
               let actions = ResizeArray<ClientAction>()
               let _, tree = frame 110 40 actions.Add alerts
-              press "Enter" (find (PanelControlKey.button PanelKind.Notice (PanelButton.CopyRecovered draftId)) tree)
+              press "Enter" (find (alerts.panel.Value.keyScope.key ("copy-recovered:" + draftId)) tree)
 
               let _, effects =
                   actions
@@ -378,8 +390,8 @@ let private externalTests =
                 MountField.Environment, 3, "EXPECTED_ENV" ] do
               testCase (sprintf "tabbing from MCP env to %A EDITOR button keeps its explicit target" targetField)
               <| fun () ->
-                  let args = field (DetailFieldId.Mount MountField.Arguments)
-                  let env = field (DetailFieldId.Mount MountField.Environment)
+                  let args = field (ConfigFieldId.Mount MountField.Arguments)
+                  let env = field (ConfigFieldId.Mount MountField.Environment)
 
                   let state =
                       config ()
@@ -393,17 +405,19 @@ let private externalTests =
 
                   let start =
                       { state.interaction.terminal with
-                          FocusedKey = PanelControlKey.entry PanelKind.SettingsDetail env }
+                          FocusedKey = state.panel.Value.keyScope.key (PanelKeys.entry PanelKind.SettingsDetail env) }
 
                   let focused =
                       [ 1..tabCount ]
                       |> List.fold (fun focused _ -> UiFocus.move 1 targets focused) start
 
-                  let expected = DetailFieldId.Mount targetField
+                  let expected = ConfigFieldId.Mount targetField
 
                   Expect.equal
                       focused.FocusedKey
-                      (PanelControlKey.button PanelKind.SettingsDetail (PanelButton.EditExternalField expected))
+                      (state.panel.Value.keyScope.key (
+                          PanelKeys.button PanelKind.SettingsDetail ("detail:external-editor:" + expected.key)
+                      ))
                       "keyboard reaches explicit button"
 
                   press "Enter" (find focused.FocusedKey tree)
@@ -418,7 +432,7 @@ let private externalTests =
                   Expect.equal
                       effects
                       [ ClientEffect.OpenExternalEditor(
-                            ExternalEditTarget.Panel(state.panel.Value.scope, field expected),
+                            ExternalEditTarget.Panel(state.panel.Value.scope, field expected, state.active),
                             state.panel.Value.editors[field expected].Version,
                             expectedText,
                             ".txt"
@@ -430,7 +444,7 @@ let private externalTests =
                   let state = config () |> detail target |> set (field id) "original"
                   let actions = ResizeArray<ClientAction>()
                   let _, tree = frame 110 40 actions.Add state
-                  press "Ctrl+G" (find (PanelControlKey.entry PanelKind.SettingsDetail (field id)) tree)
+                  press "Ctrl+G" (find (PanelKeys.entry PanelKind.SettingsDetail (field id)) tree)
 
                   let pending, effects =
                       actions
@@ -444,7 +458,7 @@ let private externalTests =
                   Expect.equal
                       effects
                       [ ClientEffect.OpenExternalEditor(
-                            ExternalEditTarget.Panel(state.panel.Value.scope, field id),
+                            ExternalEditTarget.Panel(state.panel.Value.scope, field id, state.active),
                             editor.Version,
                             "original",
                             extension
@@ -454,7 +468,7 @@ let private externalTests =
                   let updated, _ =
                       update
                           (ClientEvent.ExternalEditFinished(
-                              ExternalEditTarget.Panel(state.panel.Value.scope, field id),
+                              ExternalEditTarget.Panel(state.panel.Value.scope, field id, state.active),
                               editor.Version,
                               Ok "edited\ntext"
                           ))
@@ -464,27 +478,27 @@ let private externalTests =
 
                   Expect.equal
                       updated.focusOrigin.key
-                      (Some(PanelControlKey.entry PanelKind.SettingsDetail (field id)))
+                      (Some(updated.panel.Value.keyScope.key (PanelKeys.entry PanelKind.SettingsDetail (field id))))
                       "focus returns to field"
           testCase "Edit in EDITOR button targets the primary multiline field"
           <| fun () ->
               let state =
                   config ()
                   |> detail SettingsDetail.Instructions
-                  |> set (field DetailFieldId.Instructions) "original"
+                  |> set (field ConfigFieldId.Instructions) "original"
 
               let actions = ResizeArray<ClientAction>()
               let _, tree = frame 110 40 actions.Add state
-              press "Enter" (find (PanelControlKey.button PanelKind.SettingsDetail PanelButton.EditExternal) tree)
+              press "Enter" (find (PanelKeys.button PanelKind.SettingsDetail "detail:external-editor") tree)
 
               Expect.contains
                   (actions |> Seq.toList |> List.collect actionsOnly)
-                  (ClientAction.OpenPanelExternalEditor(field DetailFieldId.Instructions))
+                  (ClientAction.OpenPanelExternalEditor(field ConfigFieldId.Instructions))
                   "button targets form field"
           for scenario in [ "closed"; "switched"; "changed" ] do
               testCase ("stale return preserves edited text in Alerts when " + scenario)
               <| fun () ->
-                  let key = field DetailFieldId.Instructions
+                  let key = field ConfigFieldId.Instructions
                   let state = config () |> detail SettingsDetail.Instructions |> set key "original"
                   let pending, effects = act (ClientAction.OpenPanelExternalEditor key) state
 
@@ -524,18 +538,17 @@ let private externalTests =
                   let alerts = apply (ClientAction.OpenPanel PanelKind.Notice) recovered
                   let _, tree = frame 110 40 ignore alerts
 
-                  find (PanelControlKey.button PanelKind.Notice (PanelButton.CopyRecovered id)) tree
-                  |> ignore
+                  find (alerts.panel.Value.keyScope.key ("copy-recovered:" + id)) tree |> ignore
           testCase "editor error keeps current form text"
           <| fun () ->
-              let key = field DetailFieldId.Instructions
+              let key = field ConfigFieldId.Instructions
               let state = config () |> detail SettingsDetail.Instructions |> set key "original"
               let editor = state.panel.Value.editors[key]
 
               let updated, _ =
                   update
                       (ClientEvent.ExternalEditFinished(
-                          ExternalEditTarget.Panel(state.panel.Value.scope, key),
+                          ExternalEditTarget.Panel(state.panel.Value.scope, key, state.active),
                           editor.Version,
                           Error "editor failed"
                       ))
@@ -547,26 +560,26 @@ let private externalTests =
           <| fun () ->
               let state =
                   initial ()
-                  |> ClientPanels.openPanel (PanelState.ProfileDetail ProfileDetail.New)
+                  |> PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create ProfileDetail.New))
 
-              let key = field (DetailFieldId.Profile ProfileField.SystemPrompt)
+              let key = field (ConfigFieldId.Profile ProfileField.SystemPrompt)
 
               let state =
-                  ClientPanels.update
-                      (DetailForms.seedValues [ DetailFieldId.Profile ProfileField.SystemPrompt, "prose" ])
+                  PanelRouter.update
+                      (DetailForms.seedValues [ ConfigFieldId.Profile ProfileField.SystemPrompt, "prose" ])
                       state
 
               let _, effects = act (ClientAction.OpenPanelExternalEditor key) state
 
               match effects with
-              | [ ClientEffect.OpenExternalEditor(ExternalEditTarget.Panel(_, actual), _, "prose", ".md") ] ->
+              | [ ClientEffect.OpenExternalEditor(ExternalEditTarget.Panel(_, actual, _), _, "prose", ".md") ] ->
                   Expect.equal actual key "profile prompt target"
               | _ -> failtestf "Unexpected effect %A" effects
 
               let screen, tree = frame 110 50 ignore state
               Expect.stringContains screen "[Edit in $EDITOR]" "profile has editor action"
 
-              match (find (PanelControlKey.entry PanelKind.ProfileDetail key) tree).Element.Node with
+              match (find (PanelKeys.entry PanelKind.ProfileDetail key) tree).Element.Node with
               | Edit spec -> Expect.equal spec.MinimumRows 5 "profile well minimum"
               | _ -> failtest "expected profile well" ]
 
@@ -617,7 +630,7 @@ let private runtimeTest =
                                 terminal.Push "\u001b[B\r"
 
                                 let key =
-                                    PanelControlKey.entry PanelKind.SettingsDetail (field DetailFieldId.Instructions)
+                                    PanelKeys.entry PanelKind.SettingsDetail (field ConfigFieldId.Instructions)
 
                                 do! terminal.WaitForFocusedMetric(key, token)
                                 terminal.Push "panel text\u0007"

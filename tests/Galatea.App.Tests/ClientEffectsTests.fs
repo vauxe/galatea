@@ -47,6 +47,25 @@ let tests =
                   [ "commit first"; "second effect"; "commit failure"; "frame" ]
                   "effects precede their results"
 
+          testCase "publication may enqueue another event without dropping it or reentering the handler"
+          <| fun () ->
+              let observed = ResizeArray<string>()
+              let mutable emit: ClientEvent -> unit = ignore
+
+              let handle =
+                  function
+                  | ClientEvent.Act(ClientAction.Progress name) -> observed.Add name
+                  | _ -> failtest "unexpected event"
+
+              let publish () =
+                  if observed.Count = 1 then
+                      emit (ClientEvent.Act(ClientAction.Progress "published"))
+                      Expect.equal observed.Count 1 "publication finishes before its callback commits"
+
+              emit <- TerminalClient.eventHandler (fun () -> true) handle publish
+              emit (ClientEvent.Act(ClientAction.Progress "first"))
+              Expect.sequenceEqual observed [ "first"; "published" ] "both events commit"
+
           testCase "stopping the host rejects queued and later effect results"
           <| fun () ->
               let mutable running = true

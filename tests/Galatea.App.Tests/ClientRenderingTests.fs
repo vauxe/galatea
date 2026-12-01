@@ -860,7 +860,7 @@ let tests =
                     let idleZero =
                         makeState (makeSession SessionRunState.Idle 0L None (Some 500000L) (Some 850L) 1000L) []
 
-                    let horizon = ClientChrome.horizonSpans palette 96 0 idleZero |> spanText
+                    let horizon = BottomChrome.horizonSpans palette 96 0 idleZero |> spanText
 
                     Expect.stringContains
                         (ClientChrome.identity 80 idleZero)
@@ -868,7 +868,7 @@ let tests =
                         "Session identity remains available outside telemetry"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 80 idleZero).context
+                        (BottomChrome.supporting 80 idleZero).context
                         "project"
                         "footer displays workspace folder"
 
@@ -897,7 +897,7 @@ let tests =
                             sessions = idleZero.sessions.Add("child-01", childSession) }
 
                     Expect.stringContains
-                        (ClientChrome.horizonSpans palette 120 0 withSubagent |> spanText)
+                        (BottomChrome.horizonSpans palette 120 0 withSubagent |> spanText)
                         "◈ 1 subagent"
                         "horizon surfaces active child Session count"
 
@@ -914,7 +914,7 @@ let tests =
                             (makeSession SessionRunState.Running 1240L (Some 50000L) (Some 500000L) (Some 850L) 1000L)
                             []
 
-                    let meteredHorizon = ClientChrome.horizonSpans palette 96 1 metered |> spanText
+                    let meteredHorizon = BottomChrome.horizonSpans palette 96 1 metered |> spanText
 
                     Expect.stringContains meteredHorizon "850/1.0k" "horizon formats estimated context and its window"
 
@@ -936,7 +936,7 @@ let tests =
                                 head = Some "unread" }
                             []
 
-                    let gapHorizon = ClientChrome.horizonSpans palette 96 0 historyGap |> spanText
+                    let gapHorizon = BottomChrome.horizonSpans palette 96 0 historyGap |> spanText
                     Expect.stringContains gapHorizon "History gap" "horizon shows history sync gap badge"
 
                     let noEffortSession = makeSession SessionRunState.Idle 0L None None None 1000L
@@ -950,11 +950,11 @@ let tests =
                             []
 
                     Expect.isFalse
-                        ((ClientChrome.horizonSpans palette 96 0 idleSilent |> spanText).Contains("effort"))
+                        ((BottomChrome.horizonSpans palette 96 0 idleSilent |> spanText).Contains("effort"))
                         "horizon stays free of effort label when reasoning effort is unset"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 80 idleZero).hints
+                        (BottomChrome.supporting 80 idleZero).hints
                         "? keys"
                         "datum advertises the inline shortcut tray"
 
@@ -1369,6 +1369,6 @@ let tests =
                         palette.Foreground
                         "unfocused label stays quiet in the text foreground"
 
-                    let commandNames = ClientCommands.registry |> List.map _.name
+                    let commandNames = CommandRegistry.registry |> List.map _.name
                     Expect.isFalse (List.contains "Preferences" commandNames) "pruned Preferences command"
                     Expect.isFalse (List.contains "Connection setup" commandNames) "pruned Connection setup command" ] ]

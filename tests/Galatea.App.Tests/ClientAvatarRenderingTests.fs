@@ -1010,7 +1010,7 @@ let private cadenceTests =
                   let mutable calls = 0
 
                   let discovery =
-                      TerminalClientRuntime.CompanionDiscovery(
+                      StageController.CompanionDiscovery(
                           (fun () ->
                               let call = Interlocked.Increment(&calls)
 
@@ -1537,8 +1537,8 @@ let private pmxTests =
                       )
 
                   let avatar = AvatarInteraction.create options
-                  let running = AvatarDirectorBridge.advance 0L None (state true)
-                  let idle = AvatarDirectorBridge.advance 0L (Some running) (state false)
+                  let running = AvatarDirectorFixture.advance 0L None (state true)
+                  let idle = AvatarDirectorFixture.advance 0L (Some running) (state false)
 
                   let publishIdleAt elapsed width height =
                       Volatile.Write(&elapsedMs, elapsed)

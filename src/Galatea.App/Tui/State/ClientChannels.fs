@@ -148,7 +148,7 @@ module internal ClientChannels =
 
         if
             state.connected
-            && ClientPanels.exists needsRooms state
+            && PanelRouter.exists needsRooms state
             && not (roomListPending state)
         then
             let id, next = requestId state
@@ -192,27 +192,23 @@ module internal ClientChannels =
                     focusIntent = FocusIntent.Composer }
             channelOpenVersion = state.channelOpenVersion + 1L
             channelReturn = None
-            channelQuestion = None
             feedback =
                 { state.feedback with
                     progress = None
                     actionOwner = None } }
-        |> ClientPanels.showConversation
+        |> PanelRouter.showConversation
 
     let private subscriptionOwner cid =
         operationOwner cid ClientOperation.ChannelSubscription
 
-    let private seedEditor snapshot =
-        DetailForms.seedValues (DetailForms.channelSeed snapshot)
-
     let private editorPanel snapshot =
-        PanelState.ChannelDetail(ChannelDetail.Edit(RoomEditor.Empty(RoomEditorMode.Manage snapshot)))
+        RoomEditorModel.Empty(RoomEditorMode.Manage snapshot)
+        |> RoomEditorModel.seed (RoomForms.channelSeed snapshot)
+        |> ChannelDetail.Edit
+        |> PanelPage.RoomEditor
 
     let manageRoom (view: ChannelView) state =
-        state
-        |> ClientPanels.openPanel (editorPanel view.snapshot)
-        |> ClientPanels.update (seedEditor view.snapshot),
-        []
+        state |> PanelRouter.openPanel (editorPanel view.snapshot), []
 
     let openChannel cid (state: ClientSnapshot) =
         if state.channels.ContainsKey cid then
@@ -220,7 +216,7 @@ module internal ClientChannels =
         elif state.connected && not (state.deletedRooms.Contains cid) then
             { state with
                 channelOpenVersion = state.channelOpenVersion + 1L }
-            |> ClientPanels.openPanel (PanelState.ChannelDetail(ChannelDetail.Loading cid)),
+            |> PanelRouter.openPanel (PanelPage.RoomEditor(ChannelDetail.Loading cid)),
             []
         else
             state, []
@@ -581,27 +577,24 @@ module internal ClientChannels =
         if state.active = ActiveSurface.Channel cid then
             let next =
                 { next with
-                    active = ActiveSurface.Session state.lastSession
-                    channelQuestion = None }
+                    active = ActiveSurface.Session state.lastSession }
 
             match next.panel with
-            | Some { state = PanelState.Workspace _ | PanelState.ChannelDetail _ } ->
+            | Some { state = PanelPage.Workspace _ | PanelPage.RoomEditor _ } ->
                 { next with
                     coveredPanels =
                         next.coveredPanels
-                        |> List.filter (fun (panel, _) ->
-                            panel.name <> PanelKind.Question && panel.name <> PanelKind.Reference) }
-                |> ClientPanels.evictClosedReaders
-            | _ -> ClientPanels.showConversation next
+                        |> List.filter (fun (panel, _) -> panel.name <> PanelKind.Question) }
+                |> PanelRouter.evictClosed
+            | _ -> PanelRouter.showConversation next
         else
             next
 
     let private closeDeletedDetail cid (state: ClientSnapshot) =
         let deleted (panel: ClientPanel) =
             match panel.state with
-            | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete(room, _) | ChannelDetail.Loading room)
-            | PanelState.ChannelDetail(ChannelDetail.Edit { mode = RoomEditorMode.Manage { room_id = room } }) ->
-                room = cid
+            | PanelPage.RoomEditor(ChannelDetail.ConfirmDelete(room, _) | ChannelDetail.Loading room)
+            | PanelPage.RoomEditor(ChannelDetail.Edit { mode = RoomEditorMode.Manage { room_id = room } }) -> room = cid
             | _ -> false
 
         let next =
@@ -609,9 +602,9 @@ module internal ClientChannels =
                 coveredPanels = state.coveredPanels |> List.filter (fst >> deleted >> not) }
 
         if next.panel |> Option.exists deleted then
-            ClientPanels.pop next
+            PanelRouter.pop next
         else
-            ClientPanels.evictClosedReaders next
+            PanelRouter.evictClosed next
 
     let subscriptionFailed cid (problem: ProtocolProblem) (state: ClientSnapshot) =
         if desiredChannelSubscription state <> Some cid then
@@ -627,8 +620,8 @@ module internal ClientChannels =
 
             let next =
                 match next.panel with
-                | Some { state = PanelState.ChannelDetail(ChannelDetail.Loading room) } when room = cid ->
-                    ClientPanels.update
+                | Some { state = PanelPage.RoomEditor(ChannelDetail.Loading room) } when room = cid ->
+                    PanelRouter.update
                         (fun panel ->
                             { panel with
                                 notice = Some problem.text })
@@ -665,8 +658,8 @@ module internal ClientChannels =
                 { state with
                     pending = state.pending.Remove id }
 
-            let ownsPage = state.panel |> Option.exists (ClientPanels.matchesRequest pending id)
-            let completed = ClientPanels.complete pending id next
+            let ownsPage = state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
+            let completed = PanelRouter.complete pending id next
 
             match pending.request, response with
             | Request.Room(_, RoomRequest.List), RoomReply.Listed summaries ->
@@ -700,13 +693,11 @@ module internal ClientChannels =
 
                 next
                 |> saveSummary saved
-                |> ClientPanels.reply pending id (fun panel ->
-                    seedEditor
-                        saved
-                        { panel with
-                            request = None
-                            notice = None
-                            state = editorPanel saved })
+                |> PanelRouter.reply pending id (fun panel ->
+                    { panel with
+                        request = None
+                        notice = None
+                        state = editorPanel saved })
                 |> catchUp cid
             | Request.Room(_, RoomRequest.Create _), RoomReply.Saved snapshot when
                 not (next.deletedRooms.Contains snapshot.room_id)
@@ -734,7 +725,7 @@ module internal ClientChannels =
                         subscribedChannel = Some cid }
 
             match next.panel with
-            | Some { state = PanelState.ChannelDetail(ChannelDetail.Loading room) } when room = cid ->
+            | Some { state = PanelPage.RoomEditor(ChannelDetail.Loading room) } when room = cid ->
                 show cid next |> catchUp cid
             | _ -> catchUp cid next
         | Notification.Room(_, RoomReply.Subscribed None) when (desiredChannelSubscription state).IsNone ->
@@ -746,71 +737,6 @@ module internal ClientChannels =
         | Notification.RoomMessage(cid, _, _, message) -> receiveMessage cid message state, []
         | Notification.RoomDelta(cid, sid, handle, text) -> receiveDelta cid sid handle text state, []
         | _ -> state, []
-
-    let questions = channelQuestions
-
-    let currentQuestion (state: ClientSnapshot) =
-        let waiting = questions state
-
-        waiting
-        |> List.tryFind (fun (sid, _, question) -> state.channelQuestion = Some(sid, question.id))
-        |> Option.orElseWith (fun () -> List.tryHead waiting)
-
-    let private questionKey (sid, _, (question: QuestionSnapshot)) = sid, question.id
-
-    let private selectQuestion key (state: ClientSnapshot) =
-        { state with
-            channelQuestion = Some key
-            interaction =
-                { state.interaction with
-                    focusIntent = FocusIntent.PanelOpened PanelKind.Question } }
-
-    let openQuestion sid (state: ClientSnapshot) =
-        match questions state |> List.tryFind (fun (session, _, _) -> session = sid) with
-        | Some target ->
-            let selected = selectQuestion (questionKey target) state
-
-            match selected.panel with
-            | Some { state = PanelState.Question _ } -> selected, []
-            | _ -> ClientPanels.openPanel (PanelState.Question None) selected, []
-        | None -> state, []
-
-    let stepQuestion delta (state: ClientSnapshot) =
-        let waiting = questions state
-
-        match state.panel, currentQuestion state with
-        | Some { state = PanelState.Question _ }, Some current ->
-            let index =
-                waiting |> List.findIndex (fun row -> questionKey row = questionKey current)
-
-            let target = waiting[(index + delta + waiting.Length) % waiting.Length]
-            selectQuestion (questionKey target) state, []
-        | _ -> state, []
-
-    let selectAnswer sid question value (state: ClientSnapshot) =
-        if
-            currentQuestion state
-            |> Option.exists (fun row -> questionKey row = (sid, question))
-        then
-            { state with
-                roomAnswerOptions = state.roomAnswerOptions.Add((state.active.target, sid, question), value) },
-            []
-        else
-            state, []
-
-    let reconcileQuestion (state: ClientSnapshot) =
-        match state.activeChannel, state.panel, currentQuestion state with
-        | Some _, Some { state = PanelState.Question _ }, Some target ->
-            let key = questionKey target
-
-            match state.channelQuestion with
-            | Some previous when previous <> key -> selectQuestion key state
-            | _ ->
-                { state with
-                    channelQuestion = Some key }
-        | Some _, Some { state = PanelState.Question _ }, None when not (hasQuestions state) ->
-            ClientPanels.pop { state with channelQuestion = None }
-        | _ -> state
 
     let settleAnswer cid sid question (state: ClientSnapshot) =
         change

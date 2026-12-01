@@ -5,7 +5,7 @@ open Galatea.Avatar
 
 type Observation =
     { snapshot: ClientSnapshot option
-      input: DirectorInput option }
+      input: Galatea.Avatar.DirectorInput option }
 
     member this.LastModelActivityAt =
         this.snapshot
@@ -38,6 +38,12 @@ type Observation =
         this.snapshot
         |> Option.exists (fun snapshot -> snapshot.director.compaction.IsSome)
 
+let advance nowMs before (snapshot: ClientSnapshot) =
+    let signals =
+        AvatarDirectorBridge.advance nowMs (Option.map DirectorInput.project before) (DirectorInput.project snapshot)
+
+    { snapshot with director = signals }
+
 let initial = { snapshot = None; input = None }
 
 let observe now clickRevision inactivitySeconds sleepSeconds snapshot previous =
@@ -48,11 +54,16 @@ let observe now clickRevision inactivitySeconds sleepSeconds snapshot previous =
                 |> Option.map _.director
                 |> Option.defaultValue DirectorSignals.empty }
 
-    let committed =
-        AvatarDirectorBridge.advance (int64 (now * 1000.)) previous.snapshot snapshot
+    let committed = advance (int64 (now * 1000.)) previous.snapshot snapshot
 
     let input =
-        AvatarDirectorBridge.observe (int64 (now * 1000.)) now clickRevision inactivitySeconds sleepSeconds committed
+        AvatarDirectorBridge.observe
+            (int64 (now * 1000.))
+            now
+            clickRevision
+            inactivitySeconds
+            sleepSeconds
+            (DirectorInput.project committed)
 
     input,
     { snapshot = Some committed
@@ -85,8 +96,7 @@ let private prepareScenario owner snapshot =
                 |> Option.map _.director
                 |> Option.defaultValue DirectorSignals.empty }
 
-    let next =
-        AvatarDirectorBridge.advance Environment.TickCount64 previous.Value snapshot
+    let next = advance Environment.TickCount64 previous.Value snapshot
 
     previous.Value <- Some next
     next

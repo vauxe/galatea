@@ -14,6 +14,9 @@ open Galatea.TestSupport
 open Galatea.App.ClientConfigTestFixture
 
 
+let private choice action (state: ClientSnapshot) =
+    act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.ChoicePicker action)) state
+
 let tests =
     testList
         "config navigation/unit"
@@ -22,7 +25,11 @@ let tests =
               [ testCase "Config groups the settings in order"
                 <| fun () ->
                     let state = config ()
-                    Expect.equal state.focusOrigin.key (Some listKey) "list owns initial focus"
+
+                    Expect.equal
+                        state.focusOrigin.key
+                        (Some(state.panel.Value.keyScope.key (listKey)))
+                        "list owns initial focus"
 
                     let spec = list state
 
@@ -79,7 +86,12 @@ let tests =
                     let _, tree = frame 84 24 actions.Add state
                     press "/" (find listKey tree)
                     let active = actions |> Seq.fold (fun state action -> apply action state) state
-                    Expect.equal active.focusOrigin.key (Some filterKey) "slash activates filter"
+
+                    Expect.equal
+                        active.focusOrigin.key
+                        (Some(active.panel.Value.keyScope.key (filterKey)))
+                        "slash activates filter"
+
                     let screen, tree = frame 84 24 ignore active
                     Expect.stringContains screen "◇ Config · ⌕ " "editing top rule still names Config"
 
@@ -90,7 +102,7 @@ let tests =
 
                     Expect.equal (find listKey tree).Bounds.Y (find listKey baseline).Bounds.Y "list never shifts"
                     Expect.stringContains screen "[Esc Clear filter]" "active empty filter is visible"
-                    let filtered = set PanelField.SettingsFilter "model" active
+                    let filtered = set FormField.SettingsFilter "model" active
                     let screen, _ = frame 84 24 ignore filtered
 
                     let total =
@@ -110,22 +122,30 @@ let tests =
 
                     Expect.isTrue (keybar.EndsWith "[Esc Clear filter]") "the keybar owns the clear target"
                     let cleared = apply ClientAction.Escape filtered
-                    Expect.equal (ClientState.pageText PanelField.SettingsFilter "" cleared) "" "Escape clears query"
-                    Expect.equal cleared.focusOrigin.key (Some listKey) "Escape restores list"
+                    Expect.equal (ClientState.pageText FormField.SettingsFilter "" cleared) "" "Escape clears query"
+
+                    Expect.equal
+                        cleared.focusOrigin.key
+                        (Some(cleared.panel.Value.keyScope.key (listKey)))
+                        "Escape restores list"
+
                     Expect.isNone (apply ClientAction.Escape cleared).panel "next Escape closes Config"
 
                     let empty =
                         config ()
-                        |> apply (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                        |> apply (ClientAction.FocusPanelFilter FormField.SettingsFilter)
                         |> apply ClientAction.Escape
 
-                    Expect.equal empty.focusOrigin.key (Some listKey) "empty active filter also exits"
+                    Expect.equal
+                        empty.focusOrigin.key
+                        (Some(empty.panel.Value.keyScope.key (listKey)))
+                        "empty active filter also exits"
                 testCase "the Config filter keeps its title and query at 24 columns"
                 <| fun () ->
                     let state =
                         config ()
-                        |> apply (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
-                        |> set PanelField.SettingsFilter "backdrop"
+                        |> apply (ClientAction.FocusPanelFilter FormField.SettingsFilter)
+                        |> set FormField.SettingsFilter "backdrop"
 
                     let actions = ResizeArray<ClientAction>()
                     let screen, tree = frame 24 24 actions.Add state
@@ -142,17 +162,26 @@ let tests =
                         actions.Clear()
                         press key editor
                         let focused = actions |> Seq.fold (fun state action -> apply action state) state
-                        Expect.equal focused.focusOrigin.key (Some listKey) "focus returns to the list"
+
+                        Expect.equal
+                            focused.focusOrigin.key
+                            (Some(focused.panel.Value.keyScope.key (listKey)))
+                            "focus returns to the list"
+
                         let screen, _ = frame 24 24 ignore focused
                         expectHeading screen
                 testCase "returning to an empty filter still focuses SettingsFields"
                 <| fun () ->
-                    let state = config () |> set PanelField.SettingsFilter "no rows match"
+                    let state = config () |> set FormField.SettingsFilter "no rows match"
 
                     let returned =
                         state |> detail SettingsDetail.Instructions |> apply ClientAction.Escape
 
-                    Expect.equal returned.focusOrigin.key (Some listKey) "list focus is restored"
+                    Expect.equal
+                        returned.focusOrigin.key
+                        (Some(returned.panel.Value.keyScope.key (listKey)))
+                        "list focus is restored"
+
                     let actions = ResizeArray<ClientAction>()
                     let screen, tree = frame 84 24 actions.Add returned
                     let target = find listKey tree
@@ -162,7 +191,7 @@ let tests =
 
                     Expect.contains
                         (actions |> Seq.toList |> List.collect actionsOnly)
-                        (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                        (ClientAction.FocusPanelFilter FormField.SettingsFilter)
                         "filter remains reachable"
                 testCase "Up at the first selectable row activates filter"
                 <| fun () ->
@@ -172,7 +201,7 @@ let tests =
 
                     Expect.contains
                         (actions |> Seq.toList |> List.collect actionsOnly)
-                        (ClientAction.FocusPanelFilter PanelField.SettingsFilter)
+                        (ClientAction.FocusPanelFilter FormField.SettingsFilter)
                         "Up reaches filter"
                 for key, expected in
                     [ "Left", SessionPermissionMode.Bypass
@@ -182,7 +211,7 @@ let tests =
                     <| fun () ->
                         let state =
                             config ()
-                            |> select (PanelField.SettingsRow SettingsRowId.SessionPermissionMode).key
+                            |> select (FormField.SettingsRow SettingsRowId.SessionPermissionMode).key
 
                         let actions = ResizeArray<ClientAction>()
                         let _, tree = frame 110 40 actions.Add state
@@ -218,7 +247,7 @@ let tests =
                         let actions = ResizeArray<ClientAction>()
 
                         let selected =
-                            select (PanelField.SettingsRow SettingsRowId.SessionRawPrompt).key state
+                            select (FormField.SettingsRow SettingsRowId.SessionRawPrompt).key state
 
                         let _, tree = frame 110 40 actions.Add selected
                         press key (find listKey tree)
@@ -233,14 +262,14 @@ let tests =
                     let state =
                         session ()
                         |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                        |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                        |> PanelRouter.update (ClientPanel.acceptSettings settings)
 
                     for id in
                         [ SettingsRowId.SessionProfile
                           SettingsRowId.SessionRawPrompt
                           SettingsRowId.SessionInstructions ] do
                         let actions = ResizeArray<ClientAction>()
-                        let state = select (PanelField.SettingsRow id).key state
+                        let state = select (FormField.SettingsRow id).key state
                         let _, tree = frame 110 40 actions.Add state
 
                         for key in [ "Enter"; "Space"; "Left"; "Right" ] do
@@ -249,8 +278,8 @@ let tests =
                         Expect.isEmpty actions "read-only rows have no actions"
                 testCase "General Model opens the same picker and restores the retained Config list"
                 <| fun () ->
-                    let selected = (PanelField.Session SettingField.Model).key
-                    let state = config () |> set PanelField.SettingsFilter "model" |> select selected
+                    let selected = (FormField.Session SettingField.Model).key
+                    let state = config () |> set FormField.SettingsFilter "model" |> select selected
                     let actions = ResizeArray<ClientAction>()
                     let _, tree = frame 110 40 actions.Add state
                     press "Enter" (find listKey tree)
@@ -263,14 +292,21 @@ let tests =
                     let picker = actions |> Seq.fold (fun state action -> apply action state) state
                     let returned = apply ClientAction.Escape picker
                     Expect.equal returned.panel.Value.scope state.panel.Value.scope "covered origin retained"
-                    Expect.equal (ClientState.pageText PanelField.SettingsFilter "" returned) "model" "query retained"
+                    Expect.equal (ClientState.pageText FormField.SettingsFilter "" returned) "model" "query retained"
 
                     Expect.equal
-                        returned.panel.Value.listSelections
-                        state.panel.Value.listSelections
+                        (returned.panel.Value.selectedList
+                            { panel = PanelKind.Settings
+                              slot = "settings-fields" })
+                        (state.panel.Value.selectedList
+                            { panel = PanelKind.Settings
+                              slot = "settings-fields" })
                         "selection retained"
 
-                    Expect.equal returned.focusOrigin.key (Some listKey) "list focus restored"
+                    Expect.equal
+                        returned.focusOrigin.key
+                        (Some(returned.panel.Value.keyScope.key (listKey)))
+                        "list focus restored"
                 for loaded, limit, expected in
                     [ false, None, "Unavailable"; true, None, "No limit"; true, Some 123L, "123" ] do
                     testCase (sprintf "child budget root loaded=%b limit=%A displays %s" loaded limit expected)
@@ -298,8 +334,8 @@ let tests =
                         let state =
                             state
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> ClientPanels.update (ClientPanel.acceptSettings settings)
-                            |> set PanelField.SettingsFilter "Token budget"
+                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
+                            |> set FormField.SettingsFilter "Token budget"
 
                         let screen, _ = frame 84 24 ignore state
 
@@ -335,8 +371,8 @@ let tests =
                         |> receive (Notification.Session root)
                         |> fst
                         |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                        |> set PanelField.SettingsFilter "Token budget"
-                        |> select PanelField.TokenBudget.key
+                        |> set FormField.SettingsFilter "Token budget"
+                        |> select FormField.TokenBudget.key
 
                     let actions = ResizeArray<ClientAction>()
                     let _, tree = frame 84 24 actions.Add state
@@ -356,12 +392,12 @@ let tests =
                         let state =
                             withSession root
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
                             |> detail SettingsDetail.TokenBudget
 
                         let saved, effects =
                             state
-                            |> set (field DetailFieldId.TokenBudget) value
+                            |> set (field ConfigFieldId.TokenBudget) value
                             |> act (ClientAction.Detail DetailAction.Save)
 
                         Expect.contains
@@ -373,7 +409,11 @@ let tests =
                             "Budget semantics"
 
                         Expect.equal saved.panel.Value.name PanelKind.Settings "returns to Config"
-                        Expect.equal saved.focusOrigin.key (Some listKey) "returns to list"
+
+                        Expect.equal
+                            saved.focusOrigin.key
+                            (Some(saved.panel.Value.keyScope.key (listKey)))
+                            "returns to list"
                 for value in [ "-1"; "bad"; "9223372036854775808" ] do
                     testCase ("budget rejects " + value)
                     <| fun () ->
@@ -386,9 +426,9 @@ let tests =
                         let state =
                             withSession root
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
                             |> detail SettingsDetail.TokenBudget
-                            |> set (field DetailFieldId.TokenBudget) value
+                            |> set (field ConfigFieldId.TokenBudget) value
 
                         let refused, effects = act (ClientAction.Detail DetailAction.Save) state
                         Expect.isEmpty effects "invalid budget never sends"
@@ -452,7 +492,7 @@ let tests =
                         other
                         |> apply (ClientAction.SelectSession "other")
                         |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                        |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                        |> PanelRouter.update (ClientPanel.acceptSettings settings)
 
                     let bound, effects =
                         receive (Notification.Accepted(bindId, "root", "control", 0L)) other
@@ -544,7 +584,7 @@ let tests =
                     Expect.equal (ClientState.conversation failed).model (Some "next") "chat binding retained"
                 testCase "Permission mode writes the default only after Bind and preserves rules"
                 <| fun () ->
-                    let field = PanelField.SettingsRow SettingsRowId.SessionPermissionMode
+                    let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
 
                     let permissions =
                         { ConfigForms.emptyPermissions with
@@ -561,15 +601,15 @@ let tests =
                     let openMode source =
                         source
                         |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                        |> ClientPanels.update (ClientPanel.acceptSettings config)
+                        |> PanelRouter.update (ClientPanel.acceptSettings config)
                         |> apply (ClientAction.OpenSettingChoice field)
 
                     let choose mode =
-                        ClientAction.ChoicePicker(ChoicePickerAction.Confirm(ChoiceValue.Permission mode))
+                        choice (ChoicePickerAction.Confirm((SettingChoice.Permission mode).key))
 
-                    let toggle = ClientAction.ChoicePicker ChoicePickerAction.ToggleDefault
+                    let toggle = choice ChoicePickerAction.ToggleDefault >> fst
                     let picker = session () |> openMode
-                    let unchecked, effects = act (choose SessionPermissionMode.Auto) picker
+                    let unchecked, effects = choose SessionPermissionMode.Auto picker
                     let id, request = binding effects
                     Expect.equal request.permission_mode (Some SessionPermissionMode.Auto) "only this chat"
 
@@ -578,8 +618,7 @@ let tests =
 
                     Expect.isEmpty effects "unchecked Bind has no default write"
 
-                    let requested, effects =
-                        picker |> apply toggle |> act (choose SessionPermissionMode.Auto)
+                    let requested, effects = picker |> toggle |> choose SessionPermissionMode.Auto
 
                     let id, _ = binding effects
                     let _, refused = refuse id "permission refused" requested
@@ -612,16 +651,13 @@ let tests =
                                     state = status
                                     stepping = status = SessionRunState.Running }
                             |> openMode
-                            |> apply toggle
+                            |> toggle
 
-                        let _, effects = act (choose SessionPermissionMode.Plan) blocked
+                        let _, effects = choose SessionPermissionMode.Plan blocked
                         Expect.isEmpty effects "no Bind or default write while Plan is unavailable"
 
                     let draft, effects =
-                        initial ()
-                        |> openMode
-                        |> apply toggle
-                        |> act (choose SessionPermissionMode.Bypass)
+                        initial () |> openMode |> toggle |> choose SessionPermissionMode.Bypass
 
                     defaultSave effects |> ignore
 
@@ -652,7 +688,8 @@ let tests =
                 testCase "confirming the displayed draft Permission mode pins it on the first message"
                 <| fun () ->
                     let profiles =
-                        initial () |> ClientPanels.openPanel (PanelState.Profiles [ "bypass-profile" ])
+                        initial ()
+                        |> PanelRouter.openPanel (PanelPage.Profiles(ProfilesModel.Create [ "bypass-profile" ]))
 
                     let draft =
                         profiles
@@ -662,29 +699,30 @@ let tests =
                     Expect.equal view.setup.profile (Some "bypass-profile") "Session will inherit the profile"
                     Expect.isNone view.setup.permissionMode "no explicit draft choice yet"
 
-                    let field = PanelField.SettingsRow SettingsRowId.SessionPermissionMode
+                    let field = FormField.SettingsRow SettingsRowId.SessionPermissionMode
 
                     let picker =
                         draft
                         |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                        |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                        |> PanelRouter.update (ClientPanel.acceptSettings settings)
                         |> apply (ClientAction.OpenSettingChoice field)
 
                     match picker.panel.Value.state with
-                    | PanelState.ChoicePicker { saveDefault = Some false } -> ()
+                    | PanelPage.ChoicePicker { saveDefault = Some false } -> ()
                     | actual -> failtestf "Expected unchecked save-default, got %A" actual
 
                     let key =
                         { panel = PanelKind.ChoicePicker
-                          slot = PanelListSlot.Main }
+                          slot = "" }
 
-                    Expect.equal picker.panel.Value.listSelections[key] "auto" "global Auto is the displayed choice"
+                    Expect.equal
+                        (picker.panel.Value.selectedList key)
+                        (Some "auto")
+                        "global Auto is the displayed choice"
 
                     let confirmed, effects =
-                        act
-                            (ClientAction.ChoicePicker(
-                                ChoicePickerAction.Confirm(ChoiceValue.Permission SessionPermissionMode.Auto)
-                            ))
+                        choice
+                            (ChoicePickerAction.Confirm((SettingChoice.Permission SessionPermissionMode.Auto).key))
                             picker
 
                     Expect.isEmpty effects "confirming for a draft is local"
@@ -716,14 +754,11 @@ let tests =
                     let savePermissions state =
                         state
                         |> apply (
-                            ClientAction.OpenSettingChoice(PanelField.SettingsRow SettingsRowId.SessionPermissionMode)
+                            ClientAction.OpenSettingChoice(FormField.SettingsRow SettingsRowId.SessionPermissionMode)
                         )
-                        |> apply (ClientAction.ChoicePicker ChoicePickerAction.ToggleDefault)
-                        |> act (
-                            ClientAction.ChoicePicker(
-                                ChoicePickerAction.Confirm(ChoiceValue.Permission SessionPermissionMode.Ask)
-                            )
-                        )
+                        |> choice ChoicePickerAction.ToggleDefault
+                        |> fst
+                        |> choice (ChoicePickerAction.Confirm((SettingChoice.Permission SessionPermissionMode.Ask).key))
 
                     let failSave save state =
                         let pending, effects = save state
@@ -797,7 +832,7 @@ let tests =
                         let state =
                             state
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
 
                         let selected, effects =
                             state
@@ -818,7 +853,11 @@ let tests =
                             "no default update"
 
                         Expect.equal selected.panel.Value.name PanelKind.Settings "back to Config"
-                        Expect.equal selected.focusOrigin.key (Some listKey) "list focus"
+
+                        Expect.equal
+                            selected.focusOrigin.key
+                            (Some(selected.panel.Value.keyScope.key (listKey)))
+                            "list focus"
 
                     testCase (sprintf "Advanced model form active=%b preserves chat and limits" active)
                     <| fun () ->
@@ -834,7 +873,7 @@ let tests =
                         let state =
                             state
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                            |> ClientPanels.update (ClientPanel.acceptSettings settings)
+                            |> PanelRouter.update (ClientPanel.acceptSettings settings)
 
                         let picker = openPicker state
                         let screen, _ = frame 110 40 ignore picker
@@ -843,7 +882,7 @@ let tests =
                         let selected, effects =
                             picker
                             |> detail (SettingsDetail.Model false)
-                            |> set (field (DetailFieldId.Model ModelField.Model)) "next"
+                            |> set (field (ConfigFieldId.Model ModelField.Model)) "next"
                             |> act (ClientAction.Detail DetailAction.Save)
 
                         Expect.isFalse
@@ -908,9 +947,9 @@ let tests =
                         Expect.isNone closed.panel.Value.settingField "custom entry closed"
 
                         let actions = ResizeArray<ClientAction>()
-                        let state = set PanelField.CustomModel "custom-s" state
+                        let state = set FormField.CustomModel "custom-s" state
                         let _, tree = frame 110 40 actions.Add state
-                        press "Enter" (find (PanelControlKey.entry PanelKind.ModelPicker PanelField.CustomModel) tree)
+                        press "Enter" (find (PanelKeys.entry PanelKind.ModelPicker FormField.CustomModel) tree)
 
                         let applied, effects =
                             actions
@@ -930,7 +969,7 @@ let tests =
                     let state =
                         config ()
                         |> openPicker
-                        |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
+                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
 
                     let screen, _ = frame 110 40 ignore state
                     Expect.stringContains screen "Quick setup…" "setup remains available"
@@ -940,10 +979,11 @@ let tests =
                     let state = config () |> openPicker
                     let state = detail (SettingsDetail.Model false) state
 
-                    Expect.equal
-                        state.panel.Value.state
-                        (PanelState.SettingsDetail(SettingsDetail.Model false, Some settings))
-                        "advanced form opens"
+                    match state.panel.Value.state with
+                    | PanelPage.SettingsDetail local ->
+                        Expect.equal local.detail (SettingsDetail.Model false) "advanced form opens"
+                        Expect.equal local.settings (Some settings) "advanced form uses the original configuration"
+                    | _ -> failtest "Expected the advanced form"
 
                     Expect.equal
                         (apply ClientAction.Escape state).panel.Value.name

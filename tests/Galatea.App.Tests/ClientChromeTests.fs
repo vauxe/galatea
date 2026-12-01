@@ -121,7 +121,7 @@ let private existingTests =
 
                     for width in [ 32; 80; 120 ] do
                         let horizon =
-                            ClientChrome.horizonSpans (TerminalTheme.createForBackground None) width 0 current
+                            BottomChrome.horizonSpans (TerminalTheme.createForBackground None) width 0 current
                             |> List.map _.Text
                             |> String.concat ""
 
@@ -129,7 +129,7 @@ let private existingTests =
                             Expect.isFalse (horizon.Contains hidden) "launch mode stays out of the horizon"
 
                     let quit =
-                        ClientCommands.registry
+                        CommandRegistry.registry
                         |> List.find (fun command -> command.action = ClientAction.Quit)
 
                     Expect.equal quit.purpose "Exit Galatea" "Quit has one label across host modes"
@@ -167,7 +167,7 @@ let private existingTests =
 
                 let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                let horizon = ClientChrome.horizonSpans palette 100 0 current
+                let horizon = BottomChrome.horizonSpans palette 100 0 current
 
                 let field list (text: string) =
                     list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
@@ -179,12 +179,12 @@ let private existingTests =
                 Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
 
                 let offline = { current with connected = false }
-                let offlineHorizon = ClientChrome.horizonSpans palette 100 0 offline
+                let offlineHorizon = BottomChrome.horizonSpans palette 100 0 offline
                 let label = field offlineHorizon "Offline"
                 Expect.equal label.Style.Foreground palette.Attention "connection problem has attention color"
 
                 for width in [ 1; 2; 18; 38; 78 ] do
-                    let text = ClientChrome.horizonSpans palette width 0 offline |> spanText
+                    let text = BottomChrome.horizonSpans palette width 0 offline |> spanText
                     Expect.isLessThanOrEqual (TextWidth.measure text) width "horizon respects cell budget"
             testCase "optional horizon fields use distinct semantic colors"
             <| fun _ ->
@@ -211,7 +211,7 @@ let private existingTests =
 
                 let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                let horizon = ClientChrome.horizonSpans palette 180 0 current
+                let horizon = BottomChrome.horizonSpans palette 180 0 current
 
                 let field list (text: string) =
                     list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
@@ -222,7 +222,7 @@ let private existingTests =
                 Expect.equal (field horizon " · ").Style.Foreground palette.Muted "separator is secondary"
 
                 Expect.stringContains
-                    (ClientBottomPane.supporting 80 current).context
+                    (BottomChrome.supporting 80 current).context
                     "project · ⌥ topic"
                     "workspace and branch appear below the composer"
 
@@ -233,14 +233,14 @@ let private existingTests =
 
                 for width in [ 18; 38; 80; 180 ] do
                     Expect.isLessThanOrEqual
-                        (ClientChrome.horizonSpans palette width 0 current
+                        (BottomChrome.horizonSpans palette width 0 current
                          |> spanText
                          |> TextWidth.measure)
                         width
                         "colored horizon fits with no context estimate"
 
                     Expect.isLessThanOrEqual
-                        (ClientChrome.horizonSpans palette width 0 current
+                        (BottomChrome.horizonSpans palette width 0 current
                          |> spanText
                          |> TextWidth.measure)
                         width
@@ -268,7 +268,7 @@ let private existingTests =
                         { original with
                             sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                    let spans = ClientChrome.horizonSpans palette 120 0 current
+                    let spans = BottomChrome.horizonSpans palette 120 0 current
                     let context = spans |> List.find (fun span -> span.Text.Trim() = displayed)
                     Expect.equal context.Style.Foreground color (sprintf "context at %d tokens" estimated)
             testCase "state labels keep their colors independently of context"
@@ -293,7 +293,7 @@ let private existingTests =
                             connected = connected
                             sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                    let horizon = ClientChrome.horizonSpans palette 120 0 current
+                    let horizon = BottomChrome.horizonSpans palette 120 0 current
 
                     let badge = horizon |> List.find (fun span -> span.Text = label)
                     let pct = horizon |> List.find (fun span -> span.Text.Trim() = "96%")
@@ -312,7 +312,7 @@ let private existingTests =
                             attention = Set.ofList [ "abcd-one"; "abcd-two" ] }
 
                     for width in [ 38; 78; 118 ] do
-                        let line = ClientChrome.horizonSpans palette width 0 current |> spanText
+                        let line = BottomChrome.horizonSpans palette width 0 current |> spanText
                         Expect.isLessThanOrEqual (TextWidth.measure line) width "fits terminal cells"
 
                     Expect.stringContains (statusText current) "fixture" "Status is independent of footer preferences"
@@ -397,7 +397,7 @@ let private existingTests =
                 let palette = TerminalTheme.createForBackground None
 
                 for width in [ 18; 38; 78; 118 ] do
-                    let line = ClientChrome.horizonSpans palette width 0 disconnected |> spanText
+                    let line = BottomChrome.horizonSpans palette width 0 disconnected |> spanText
                     Expect.isLessThanOrEqual (TextWidth.measure line) width "fits the available columns"
 
                     Expect.stringContains line "Offline" "connection remains visible"
@@ -421,8 +421,8 @@ let private existingTests =
                                     workdir = "/项目/" + System.String('界', 80) }
                             ) }
 
-                let footer = (ClientBottomPane.supporting 108 updated).context
-                let horizon = ClientChrome.horizonSpans palette 108 0 updated |> spanText
+                let footer = (BottomChrome.supporting 108 updated).context
+                let horizon = BottomChrome.horizonSpans palette 108 0 updated |> spanText
                 Expect.isLessThanOrEqual (TextWidth.measure footer) 106 "workspace label fits the footer"
 
                 Expect.stringContains horizon "fixture" "horizon retains active model"
@@ -444,7 +444,7 @@ let private existingTests =
 
                 let waiting (state: ClientSnapshot) =
                     let reader = state.interaction.reader state.readerKey
-                    let tip = ClientChrome.transcriptTip reader state
+                    let tip = TranscriptPane.transcriptTip reader state
                     let height = (ConversationView.layout false tip.IsSome 80 10 reader).height
                     tip |> Option.filter (fun _ -> height < 10)
 
@@ -496,13 +496,12 @@ let private existingTests =
                 let reader = (settled.interaction.reader key).Scroll(-1)
 
                 let scrolled =
-                    ClientTransition.update 4200L (ClientEvent.Act(ClientAction.SetReader(key, reader))) settled
-                    |> fst
+                    ClientTransition.commitPreparedReaders (Map.ofList [ key, reader ]) settled
 
                 Expect.isNone (waiting scrolled) "scrolled readers have no waiting row"
 
                 Expect.stringContains
-                    (ClientChrome.horizonSpans (TerminalTheme.createForBackground None) 80 0 scrolled
+                    (BottomChrome.horizonSpans (TerminalTheme.createForBackground None) 80 0 scrolled
                      |> spanText)
                     "⠋ ↓"
                     "the single pulse moves to the return landmark"
@@ -521,7 +520,7 @@ let private existingTests =
                 let collapsed = streamed.interaction.reader streamed.readerKey
                 let activity = collapsed.Entries |> List.find TranscriptPresentation.isSpinning
                 let expanded = collapsed.SetEntries [ { activity with expanded = true } ]
-                let tip = ClientChrome.transcriptTip expanded streamed
+                let tip = TranscriptPane.transcriptTip expanded streamed
                 Expect.isSome tip "activity supplies a fallback tip"
 
                 let collapsed = ConversationView.layout false tip.IsSome 80 6 collapsed
@@ -544,7 +543,7 @@ let private existingTests =
                 let reasoning = state () |> delta true "trace"
                 let brief = reasoning |> delta false "First line"
                 let reader = brief.interaction.reader brief.readerKey
-                let visible = ClientChrome.conversationLayout brief 80 12 reader
+                let visible = TranscriptPane.conversationLayout brief 80 12 reader
                 Expect.isSome visible.active "the visible active header still has an inline spinner"
 
                 let streamed =
@@ -556,9 +555,9 @@ let private existingTests =
                     (reader.Entries |> List.exists TranscriptPresentation.isSpinning)
                     "reasoning is still active"
 
-                Expect.isNone (ClientChrome.transcriptTip reader streamed) "prose suppresses the fallback tip"
+                Expect.isNone (TranscriptPane.transcriptTip reader streamed) "prose suppresses the fallback tip"
 
-                let viewport = ClientChrome.conversationLayout streamed 80 6 reader
+                let viewport = TranscriptPane.conversationLayout streamed 80 6 reader
                 Expect.isNone viewport.active "reasoning header is above the live viewport"
                 Expect.isFalse viewport.bottomTip "no reserved bottom row"
                 Expect.equal viewport.height 6 "prose keeps the full viewport"
@@ -587,7 +586,7 @@ let private existingTests =
                         { original with
                             sessions = original.sessions.Add(session.session, session) }
 
-                    let line = ClientChrome.horizonSpans palette 80 0 current |> spanText
+                    let line = BottomChrome.horizonSpans palette 80 0 current |> spanText
 
                     Expect.isFalse
                         (line.Contains "New session" || line.Contains "New conversation")
@@ -626,11 +625,11 @@ let private existingTests =
                     { original with
                         sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                let wide = ClientChrome.horizonSpans palette 160 0 current |> spanText
+                let wide = BottomChrome.horizonSpans palette 160 0 current |> spanText
                 Expect.stringContains wide "high" "the selected reasoning effort is shown"
                 Expect.stringContains wide "62%" "context is an approximate percentage"
 
-                let narrow = ClientChrome.horizonSpans palette 80 0 current |> spanText
+                let narrow = BottomChrome.horizonSpans palette 80 0 current |> spanText
                 Expect.isLessThanOrEqual (TextWidth.measure narrow) 80 "fits ordinary terminal width"
                 Expect.stringContains narrow "62%" "context survives an ordinary horizon"
                 Expect.isFalse (narrow.Contains "working") "main activity stays in the conversation"
@@ -641,7 +640,7 @@ let private existingTests =
 
                 let palette = TerminalTheme.createForBackground None
 
-                let unknown = ClientChrome.horizonSpans palette 80 0 original |> spanText
+                let unknown = BottomChrome.horizonSpans palette 80 0 original |> spanText
                 Expect.isFalse (unknown.Contains "%") "unknown estimate creates no percentage"
 
                 let zeroWindow =
@@ -656,7 +655,7 @@ let private existingTests =
                             ) }
 
                 Expect.isFalse
-                    ((ClientChrome.horizonSpans palette 80 0 zeroWindow |> spanText).Contains "%")
+                    ((BottomChrome.horizonSpans palette 80 0 zeroWindow |> spanText).Contains "%")
                     "a zero window never creates a percentage"
 
                 let known =
@@ -670,7 +669,7 @@ let private existingTests =
                                           window_tokens = 1000L } }
                             ) }
 
-                let horizon = ClientChrome.horizonSpans palette 38 0 known |> spanText
+                let horizon = BottomChrome.horizonSpans palette 38 0 known |> spanText
                 Expect.stringContains horizon "62%" "known context is visible at compact width"
                 Expect.isLessThanOrEqual (TextWidth.measure horizon) 38 "horizon fits the row"
             testCase "model, reasoning, and context render in a fixed order in horizon"
@@ -693,7 +692,7 @@ let private existingTests =
                                             reasoning_effort = Some "high" } }
                             ) }
 
-                let line = ClientChrome.horizonSpans palette 120 0 current |> spanText
+                let line = BottomChrome.horizonSpans palette 120 0 current |> spanText
                 Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("high")) "model precedes reasoning"
                 Expect.isTrue (line.IndexOf("high") < line.IndexOf("62%")) "reasoning precedes context"
 
@@ -707,7 +706,7 @@ let private existingTests =
                             ) }
 
                 Expect.stringContains
-                    (ClientChrome.horizonSpans palette 80 0 closed |> spanText)
+                    (BottomChrome.horizonSpans palette 80 0 closed |> spanText)
                     "Closed"
                     "closed state remains explicit in the horizon"
             testCase "permission modes are labeled in the idle footer"
@@ -730,10 +729,10 @@ let private existingTests =
                       SessionPermissionMode.Auto, "auto"
                       SessionPermissionMode.Plan, "plan"
                       SessionPermissionMode.Bypass, "bypass" ] do
-                    let footer = ClientBottomPane.supporting 120 (withMode mode)
+                    let footer = BottomChrome.supporting 120 (withMode mode)
                     Expect.stringContains footer.context label "permission mode has a footer label"
                     let palette = TerminalTheme.createForBackground None
-                    let spans = ClientBottomPane.datumSpans palette 40 (withMode mode)
+                    let spans = BottomChrome.datumSpans palette 40 (withMode mode)
                     let modeSpan = spans |> List.find (fun span -> span.Text = label)
 
                     Expect.equal
@@ -741,7 +740,7 @@ let private existingTests =
                         (ClientChrome.permissionStyle palette mode |> snd)
                         "mode has its own semantic color"
 
-                    let horizon = ClientChrome.horizonSpans palette 120 0 (withMode mode) |> spanText
+                    let horizon = BottomChrome.horizonSpans palette 120 0 (withMode mode) |> spanText
                     Expect.isFalse (horizon.Contains "Plan · read-only") "horizon has no Plan badge"
 
             testCase "long title and path keep session identity and fit within 80 columns"
@@ -775,7 +774,7 @@ let private existingTests =
                                     gitBranchCache = Some("/very/long/nested/project", Some "abcd-one", Some "topic") }
                             ) }
 
-                let horizon = ClientChrome.horizonSpans palette 80 0 current |> spanText
+                let horizon = BottomChrome.horizonSpans palette 80 0 current |> spanText
 
                 Expect.stringContains
                     (statusText current)
@@ -797,7 +796,7 @@ let private existingTests =
                                     gitBranchCache = Some("/project", Some "abcd-one", Some "topic") }
                             ) }
 
-                let line = (ClientBottomPane.supporting 100 current).context
+                let line = (BottomChrome.supporting 100 current).context
                 Expect.stringContains line "project · ⌥ topic" "path and branch are distinct"
 
                 Expect.stringContains (statusText current) "Git branch: topic" "full Status exposes the branch"
@@ -1020,7 +1019,7 @@ module private Presentation =
                                       { session.context with
                                           estimated_tokens = Some ratio } }
                       )
-                      |> ClientChrome.horizonSpans palette 100 0
+                      |> BottomChrome.horizonSpans palette 100 0
 
                   for tokens, color in [ 84000L, palette.Accent; 85000L, palette.Attention; 95000L, palette.Error ] do
                       let spans = horizon tokens
@@ -1125,7 +1124,7 @@ module private ContextBar =
                       initial ()
                       |> ClientConversations.change "draft" (fun view ->
                           (view |> ConversationState.bind ("context-session")))
-                      |> ClientPanels.openPanel (PanelState.Context(Some value))
+                      |> PanelRouter.openPanel (PanelPage.Context(Some value))
 
                   let actions = ResizeArray<ClientAction>()
                   let screen, tree = frame 110 32 actions.Add state
@@ -1136,8 +1135,7 @@ module private ContextBar =
                   Expect.isLessThan breakdown spend "spend follows breakdown vertically"
                   Expect.stringContains screen "cache" "cache summary in title"
 
-                  let bindings =
-                      configured (find (PanelControlKey.scroll PanelKind.Context PanelScroll.Content) tree)
+                  let bindings = configured (find (state.panel.Value.keyScope.key "scroll") tree)
 
                   for key in [ "c"; "t" ] do
                       bindings.TryFind(KeyChord.tryParse key |> Option.get)
@@ -1151,8 +1149,15 @@ module private ContextBar =
                           | action -> [ action ])
                       |> Seq.toList
 
-                  Expect.contains flattened (ClientAction.CompactContext None) "c compacts directly"
-                  Expect.contains flattened ClientAction.BrowseTools "t opens tools directly" ]
+                  Expect.contains
+                      flattened
+                      (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Context ContextMsg.Compact))
+                      "c compacts directly"
+
+                  Expect.contains
+                      flattened
+                      (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Context ContextMsg.BrowseTools))
+                      "t opens tools directly" ]
 
 
 let tests =

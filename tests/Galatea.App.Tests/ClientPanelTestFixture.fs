@@ -7,6 +7,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 open Galatea.TestSupport
+open Galatea.App.TerminalInteractionTests
 
 let act action state =
     ClientTransition.update 0L (ClientEvent.Act action) state
@@ -14,7 +15,7 @@ let act action state =
 let apply action state = act action state |> fst
 
 let set field value =
-    apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(field, value)))
+    apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(field, value)))
 
 let initial () =
     { ClientState.create "/project" "root" with
@@ -25,13 +26,17 @@ let initial () =
 let openPanel kind = apply (ClientAction.OpenPanel kind)
 
 let ready state =
-    ClientPanels.update (fun panel -> { panel with request = None }) state
+    PanelRouter.update (fun panel -> { panel with request = None }) state
 
-let main kind =
-    PanelControlKey.list kind PanelListSlot.Main
+let main kind = PanelKeys.list kind ""
+
+let panelKey local (state: ClientSnapshot) = state.panel.Value.keyScope.key local
+
+let panelMessage message (state: ClientSnapshot) =
+    ClientAction.PanelMessage(state.panel.Value.scope, message)
 
 let panelState value state =
-    ClientPanels.update
+    PanelRouter.update
         (fun panel ->
             { panel with
                 state = value
@@ -87,7 +92,7 @@ let frame width height dispatch state =
     String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ], tree
 
 let find key tree =
-    UiLayout.tryFind (fun node -> node.Element.Key = key) tree
+    UiLayout.tryFind (fun node -> matchesMetric key node.Element.Key) tree
     |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
 
 let rec nodes (node: Arranged) =
@@ -120,10 +125,7 @@ let configure (node: Arranged) =
     node.Element.Configure |> List.iter (fun configure -> configure bindings)
     bindings
 
-let rec actionsOnly action =
-    match action with
-    | ClientAction.PanelGesture(_, actions) -> List.collect actionsOnly actions
-    | action -> [ action ]
+let actionsOnly = ClientConfigTestFixture.actionsOnly
 
 let press key node =
     let chord = KeyChord.tryParse key |> Option.get
@@ -136,7 +138,7 @@ let tryPressFocused key focusedKey tree =
     let chord = KeyChord.tryParse key |> Option.get
 
     let binding =
-        UiLayout.path focusedKey tree
+        UiLayout.path (find focusedKey tree).Element.Key tree
         |> Option.defaultWith (fun () -> failtestf "Missing focused control %s" focusedKey)
         |> List.rev
         |> List.tryPick (fun node -> (configure node).TryFind chord)
@@ -150,7 +152,7 @@ let tryPressFocused key focusedKey tree =
 let resolveFocused state =
     let _, tree = frame 110 40 ignore state
     let targets = UiLayout.focusables (UiFocus.scopeOf tree) ""
-    let requested = ClientNavigation.resolveFocus state.focusOrigin targets
+    let requested = ClientNavigation.resolveFocus state state.focusOrigin targets
 
     UiFocus.resolve targets requested (ClientNavigation.fallback state) state.interaction.terminal
     |> fun terminal -> ClientTransition.commitTerminal terminal state
@@ -281,10 +283,10 @@ let clickActions width key state =
     let _, tree = frame width 40 actions.Add state
     let target = find key tree
     Expect.isTrue (target.Clip.Width > 0 && target.Clip.Height > 0) "control is visible"
-    Expect.equal (clickAt target.Clip.X target.Clip.Y tree state) key "control owns the hit"
+    Expect.equal (clickAt target.Clip.X target.Clip.Y tree state) target.Element.Key "control owns the hit"
     actions |> List.ofSeq |> List.collect actionsOnly
 
-let inPanel kind control = PanelControlKey.button kind control
+let inPanel kind control = PanelKeys.button kind control
 
 let root = QueryResponseFixtures.snapshot "root"
 
@@ -297,8 +299,8 @@ let sessions () =
     initial ()
     |> openPanel PanelKind.Workspace
     |> panelState (
-        PanelState.Workspace
-            { SessionBrowserState.Empty with
+        PanelPage.Workspace
+            { WorkspaceModel.Empty with
                 page =
                     Some(
                         "",
@@ -311,6 +313,7 @@ let sessions () =
                                   last_activity = 1L })
                           cursor = Some "older" }
                     ) }
+
     )
 
 let tools () =
@@ -337,7 +340,7 @@ let tools () =
 let profiles () =
     initial ()
     |> openPanel PanelKind.Profiles
-    |> panelState (PanelState.Profiles [ "reviewer" ])
+    |> panelState (PanelPage.Profiles(ProfilesModel.Create [ "reviewer" ]))
 
 let worker: RoomMember =
     { member_id = "worker" + "-member"
@@ -389,7 +392,7 @@ let manage () =
 let picker () =
     let state, effects =
         initial ()
-        |> act (ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir))
+        |> act (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))
 
     let id =
         effects

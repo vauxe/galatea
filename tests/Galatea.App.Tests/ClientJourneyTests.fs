@@ -260,7 +260,7 @@ let private todoJourney =
                   update (ClientEvent.Received notification)
 
               let note snapshot = receive (Notification.Session snapshot)
-              let layout = ClientComposer.layout 80 24
+              let layout = Composer.layout 80 24
 
               let todo title =
                   Some
@@ -293,7 +293,7 @@ let private todoJourney =
               let expanded = initial |> note a |> act (ClientAction.ToggleTodo root.session)
               Expect.equal (layout expanded).todoRows 2 "update can be expanded"
               let afterSummary = expanded |> note b |> note compacted
-              Expect.equal (ClientComposer.todos afterSummary) b.todos.Value "compaction snapshot still has B"
+              Expect.equal (Composer.todos afterSummary) b.todos.Value "compaction snapshot still has B"
               Expect.equal (layout afterSummary).todoRows 2 "compaction keeps the expansion"
 
               let reconnected =
@@ -302,11 +302,11 @@ let private todoJourney =
                   |> update ClientEvent.Reconnected
                   |> note compacted
 
-              Expect.equal (ClientComposer.todos reconnected) b.todos.Value "reconnect projects committed B"
+              Expect.equal (Composer.todos reconnected) b.todos.Value "reconnect projects committed B"
               let rewound = reconnected |> note a
-              Expect.equal (ClientComposer.todos rewound) a.todos.Value "rewind displays A"
+              Expect.equal (Composer.todos rewound) a.todos.Value "rewind displays A"
               let fork = rewound |> note forked |> act (ClientAction.SelectSession branch.session)
-              Expect.equal (ClientComposer.todos fork) b.todos.Value "fork displays its own copied B"
+              Expect.equal (Composer.todos fork) b.todos.Value "fork displays its own copied B"
               Expect.equal (layout fork).todoRows 1 "session switch resets expansion"
 
               let source =
@@ -549,7 +549,8 @@ let tests =
                             presentation.Push("\u001b[Z")
                             do! presentation.WaitForFocusedMetric("model-picker:button:save-as-default", cancellation)
                             presentation.Push("\u001b[Z")
-                            do! presentation.WaitForFocusedMetric("model-picker:scroll:content", cancellation)
+                            let! scope = presentation.WaitForPanelScope(cancellation)
+                            do! presentation.WaitForFocusedMetric(scope.key "scroll", cancellation)
                             do! expectNoUserRequest reader writer cancellation
                             presentation.Push("\u001b")
                             do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -1125,7 +1126,7 @@ let tests =
                                     presentation.Push("?")
                                     do! presentation.WaitFor("shortcuts", cancellation) |> waitUnit
                                     do! presentation.WaitFor("Ctrl+G edit in $EDITOR", cancellation) |> waitUnit
-                                    let helpKey = PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)
+                                    let helpKey = ComposerTray.shortcutsKey
                                     let! wide = presentation.WaitForBounds(helpKey, cancellation)
                                     Expect.equal wide.Height 12 "wide shortcuts use a single list"
                                     do! presentation.WaitFor("[Esc Close]", cancellation) |> waitUnit
@@ -1248,7 +1249,8 @@ let tests =
                                         |> waitUnit
 
                                     do! presentation.WaitFor("Leave running", cancellation) |> waitUnit
-                                    do! presentation.TabToMetric("leave:button:stop-work", cancellation)
+                                    let! scope = presentation.WaitForPanelScope(cancellation)
+                                    do! presentation.TabToMetric(scope.key "stop", cancellation)
 
                                     let outputStart = presentation.Output.Length
 
@@ -1377,7 +1379,8 @@ let tests =
                                             |> Array.exists (fun r ->
                                                 r.Contains "Connection" && r.Contains "disconnected"))
 
-                                    do! presentation.WaitForBounds("status:button:reconnect", cancellation) |> waitUnit
+                                    let! scope = presentation.WaitForPanelScope(cancellation)
+                                    do! presentation.WaitForBounds(scope.key "reconnect", cancellation) |> waitUnit
 
                                     Expect.isFalse
                                         (presentation.ScreenContains "Copy full status")
@@ -1531,7 +1534,8 @@ let tests =
                                         (presentation.ScreenContains "Copy full notice")
                                         "notice has no copy button"
 
-                                    let key = PanelControlKey.display PanelKind.Notice (Some ReaderSlot.Summary)
+                                    let! scope = presentation.WaitForPanelScope(cancellation)
+                                    let key = scope.key "reader-summary"
                                     let! bounds = presentation.WaitForBounds(key, cancellation)
                                     let excerpt = "First line"
                                     let rows = presentation.Screen.Split('\n')
@@ -2414,12 +2418,22 @@ let tests =
                                     presentation.Push "\u001b"
                                     do! presentation.WaitForFocusedRegion("composer", cancellation)
 
-                                    for command, title, key in
-                                        [ "/status", "◇ Status", "status:scroll:content"
-                                          "/context", "◇ Context", "context:scroll:content"
-                                          "/config", "◇ Config", "settings:list:settings-fields" ] do
+                                    for command, title, legacyKey in
+                                        [ "/status", "◇ Status", None
+                                          "/context", "◇ Context", None
+                                          "/config", "◇ Config", Some "settings:list:settings-fields" ] do
                                         presentation.Push(command + "\r")
                                         do! presentation.WaitFor(title, cancellation)
+
+                                        let! key =
+                                            task {
+                                                match legacyKey with
+                                                | Some key -> return key
+                                                | None ->
+                                                    let! scope = presentation.WaitForPanelScope(cancellation)
+                                                    return scope.key "scroll"
+                                            }
+
                                         do! presentation.WaitForFocusedMetric(key, cancellation)
 
                                         if command <> "/config" then
@@ -2483,7 +2497,9 @@ let tests =
                             do! presentation.WaitFor("Scrub answer 08", cancellation)
                             let! full = presentation.WaitForBounds("conversation", cancellation)
                             presentation.Push "/rewind\r"
-                            do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+                            let! scope = presentation.WaitForPanelScope(cancellation)
+                            let prompts = scope.key "prompts"
+                            do! presentation.WaitForFocusedMetric(prompts, cancellation)
 
                             do!
                                 eventually
@@ -2549,15 +2565,17 @@ let tests =
                             do! presentation.WaitFor("7 subsequent turn(s)", cancellation)
                             do! promptVisible "Scrub oldest prompt"
                             presentation.Push "\u001b"
-                            do! presentation.WaitForNoBounds("rewind:list", cancellation)
+                            do! presentation.WaitForNoBounds(prompts, cancellation)
                             do! presentation.WaitFor("Scrub answer 08", cancellation)
                             presentation.Push "\u001b"
                             do! presentation.WaitFor("Esc Esc rewind", cancellation)
                             presentation.Push "\u001b"
-                            do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+                            let! reopened = presentation.WaitForPanelScope(cancellation)
+                            let prompts = reopened.key "prompts"
+                            do! presentation.WaitForFocusedMetric(prompts, cancellation)
                             do! promptVisible "Scrub prompt 08"
 
-                            let! listBounds = presentation.WaitForBounds("rewind:list", cancellation)
+                            let! listBounds = presentation.WaitForBounds(prompts, cancellation)
                             let rows = presentation.Screen.Split('\n')
 
                             let row =
@@ -2575,7 +2593,7 @@ let tests =
 
                             do! promptVisible "Scrub prompt 07"
                             presentation.Push "\u001b"
-                            do! presentation.WaitForNoBounds("rewind:list", cancellation)
+                            do! presentation.WaitForNoBounds(prompts, cancellation)
                             do! presentation.WaitFor("Scrub answer 08", cancellation)
                         })
                 testCaseTask "in-place rewind keeps timeline visible and can fork before the selected prompt"
@@ -2667,7 +2685,8 @@ let tests =
                                         presentation.WaitFor("Restore a prior prompt to the composer", cancellation)
                                         |> waitUnit
 
-                                    do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+                                    let! scope = presentation.WaitForPanelScope(cancellation)
+                                    do! presentation.WaitForFocusedMetric(scope.key "prompts", cancellation)
 
                                     Expect.isTrue
                                         (presentation.ScreenContains "latest answer")

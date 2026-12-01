@@ -49,7 +49,14 @@ module internal ClientNotifications =
                      |> ConversationState.effortChoice (BindingChoice.Inherited snapshot.binding.reasoning_effort)))
                 next
 
-        next
+        PanelRouter.map
+            (fun panel ->
+                match panel.state with
+                | PanelPage.Rename local when panel.owner = key ->
+                    { panel with
+                        state = PanelPage.Rename(Dialogs.Rename.syncTitle (defaultArg snapshot.title "") local) }
+                | _ -> panel)
+            next
 
     let private resetSessionHistory key (state: ClientSnapshot) =
         let next =
@@ -102,12 +109,12 @@ module internal ClientNotifications =
             next.active = ActiveSurface.Session key
             && question.IsSome
             && previousQuestion <> (question |> Option.map _.id)
-            && next.panel.IsNone
+            && canAutoOpenQuestion next
             && not view.shellMode
             && view.attachments.IsEmpty
             && (editor |> Option.forall (fun value -> value.Length = 0))
         then
-            ClientPanels.openPanel (PanelState.Question question) next
+            PanelRouter.openPanel (PanelPage.Question(QuestionModel.Private question)) next
         else
             next
 
@@ -457,17 +464,20 @@ module internal ClientNotifications =
                 let next =
                     { next with
                         coveredPanels = next.coveredPanels |> List.filter (fst >> matches >> not) }
-                    |> ClientPanels.evictClosedReaders
+                    |> PanelRouter.evictClosed
 
                 if next.selected = pending.target && active then
                     { next with
                         interaction =
                             { next.interaction with
                                 focusIntent = FocusIntent.Composer } }
-                    |> ClientPanels.update (fun panel ->
-                        { panel with
-                            state = PanelState.Rewind None })
-                    |> ClientPanels.showConversation
+                    |> PanelRouter.update (fun panel ->
+                        match panel.state with
+                        | PanelPage.Rewind local ->
+                            { panel with
+                                state = PanelPage.Rewind { local with originScroll = None } }
+                        | _ -> panel)
+                    |> PanelRouter.showConversation
                 else
                     next
             | _ -> next
@@ -485,7 +495,7 @@ module internal ClientNotifications =
                 next.activeChannel.IsNone
                 && panel.owner = pending.target
                 && (match panel.state with
-                    | PanelState.Question(Some value) -> value.id = question
+                    | PanelPage.Question(QuestionModel.Private(Some value)) -> value.id = question
                     | _ -> false)
                 ->
                 closePanel next
@@ -509,7 +519,7 @@ module internal ClientNotifications =
         match state.pending.TryFind id with
         | None -> state, []
         | Some pending ->
-            let active = state.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+            let active = state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
             let next = confirmAdmission id pending state
 
             match pending.request with
@@ -549,17 +559,15 @@ module internal ClientNotifications =
         let state =
             match owned, problem.id with
             | Some pending, Some id ->
-                ClientPanels.reply
-                    pending
-                    id
-                    (fun panel ->
-                        let panel = ClientManagementReplies.deleteRefusal problem pending panel
+                let accept panel =
+                    let updated, outcome = WorkspaceActions.refuse problem pending panel
 
-                        { panel with
-                            request = None
-                            notice = Some problem.text })
-                    state
-            | None, Some id when pending.IsSome -> ClientPanels.complete pending.Value id state
+                    { ClientPanel.withRequest None updated with
+                        notice = Some problem.text },
+                    outcome
+
+                PanelRouter.replyWithFocus pending id accept state
+            | None, Some id when pending.IsSome -> PanelRouter.complete pending.Value id state
             | _ -> state
 
         let pending = owned
@@ -801,7 +809,7 @@ module internal ClientNotifications =
                     | _ -> feedback
 
                 let next =
-                    ClientPanels.mapConfiguration
+                    PanelRouter.mapConfiguration
                         (fun panel ->
                             { ClientPanel.acceptSettings settings panel with
                                 request =
@@ -845,8 +853,8 @@ module internal ClientNotifications =
                             feedback = ClientFeedback.confirm notice saved.feedback }
 
                     let saved =
-                        if state.panel |> Option.exists (ClientPanels.matchesRequest pending id) then
-                            ClientPanels.showConversation saved
+                        if state.panel |> Option.exists (PanelRouter.matchesRequest pending id) then
+                            PanelRouter.showConversation saved
                         else
                             saved
 
@@ -877,32 +885,32 @@ module internal ClientNotifications =
                             (Request.Control(requestId, ControlRequest.Bind(session, binding)))
                             next
                 | RequestContext.DetailSettingsSave selection ->
-                    let matches = ClientPanels.matchesRequest pending id
+                    let matches = PanelRouter.matchesRequest pending id
 
                     let selectRow (panel: ClientPanel) =
                         match selection, panel.state with
-                        | Some row, PanelState.SettingsDetail(SettingsDetail.Collection _, _) when
+                        | Some row, PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } when
                             panel.owner = pending.target
                             ->
                             let list =
                                 { panel = PanelKind.SettingsDetail
-                                  slot = PanelListSlot.Main }
+                                  slot = "" }
 
                             PanelInteraction.update (PanelAction.SelectList(list, row)) panel
                         | _ -> panel
 
                     if state.panel |> Option.exists matches then
                         let closed, effects = closePanel saved
-                        ClientPanels.update selectRow closed, effects
+                        PanelRouter.update selectRow closed, effects
                     else
                         match state.coveredPanels |> List.tryFind (fst >> matches) with
-                        | Some(panel, _) -> ClientPanels.dismissCovered panel.scope selectRow saved, []
+                        | Some(panel, _) -> PanelRouter.dismissCovered panel.scope selectRow saved, []
                         | None -> saved, []
                 | _ -> saved, []
-            elif not (ClientPanels.exists (ClientPanels.matchesRequest pending id) state) then
+            elif not (PanelRouter.exists (PanelRouter.matchesRequest pending id) state) then
                 next, []
             else
-                ClientPanels.reply
+                PanelRouter.reply
                     pending
                     id
                     (fun panel ->
@@ -1002,14 +1010,14 @@ module internal ClientNotifications =
             match reply with
             | HistoryReply.RequestPreview _ -> next, []
             | HistoryReply.Context breakdown ->
-                ClientPanels.reply
+                PanelRouter.reply
                     pending
                     id
                     (fun panel ->
                         { panel with
                             request = None
                             notice = None
-                            state = PanelState.Context(Some breakdown) })
+                            state = PanelPage.Context(Some breakdown) })
                     next,
                 []
             | HistoryReply.InputDraft draft ->
@@ -1025,8 +1033,18 @@ module internal ClientNotifications =
                                         view = HistoryReadView.InputDraft input }) when
                     (editorVersion, text) = version
                     && pending.current
-                    && pending.target = next.selected
-                    && (next.panel |> Option.exists (ClientPanels.matchesRequest pending id))
+                    && next.active = ActiveSurface.Session pending.target
+                    && (conversation next).session = Some session
+                    && (next.panel
+                        |> Option.exists (fun panel ->
+                            PanelRouter.matchesRequest pending id panel
+                            && (match panel.state with
+                                | PanelPage.Rewind local -> rewindSelection local next = Some draft.input
+                                | PanelPage.Item local ->
+                                    ClientConversations.tryItem local.inspection.itemId (conversation next)
+                                    |> Option.bind _.record
+                                    |> Option.exists (fun record -> record.value = draft.input)
+                                | _ -> false)))
                     && input.value = draft.input
                     ->
                     let controlId, next = requestId next
@@ -1037,7 +1055,7 @@ module internal ClientNotifications =
                         (RequestContext.RestorePrompt draft)
                         (Request.Control(controlId, ControlRequest.Rewind(session, draft.input)))
                         next
-                | _ -> ClientPanels.complete pending id next, []
+                | _ -> PanelRouter.complete pending id next, []
             | HistoryReply.RecordText slice ->
                 match pending.recordRead with
                 | Some read -> ClientReads.textReceived pending id read slice next
@@ -1131,13 +1149,20 @@ module internal ClientNotifications =
                         feedback = requestFeedback pending id "History response has no conversation request." next }
                     |> finishHistory pending.target id
                 | _ ->
-                    ClientPanels.reply
+                    PanelRouter.reply
                         pending
                         id
                         (fun panel ->
-                            { ClientPanel.acceptHistory data panel with
-                                request = None
-                                notice = None })
+                            match panel.state with
+                            | PanelPage.Search local ->
+                                { panel with
+                                    state = PanelPage.Search { local with page = Some data }
+                                    request = None
+                                    notice = None }
+                            | _ ->
+                                { panel with
+                                    request = None
+                                    notice = None })
                         next,
                     []
 
@@ -1190,7 +1215,7 @@ module internal ClientNotifications =
                     ->
                     let apply (panel: ClientPanel) =
                         match pending.context, panel.state with
-                        | RequestContext.RoomCandidates append, PanelState.ChannelDetail(ChannelDetail.Edit editor) ->
+                        | RequestContext.RoomCandidates append, PanelPage.RoomEditor(ChannelDetail.Edit editor) ->
                             let previous = if append then editor.candidates else []
 
                             let candidates =
@@ -1202,23 +1227,24 @@ module internal ClientNotifications =
 
                             { panel with
                                 state =
-                                    PanelState.ChannelDetail(
+                                    PanelPage.RoomEditor(
                                         ChannelDetail.Edit
                                             { editor with
                                                 candidates = candidates
                                                 nextSession = data.cursor }
                                     )
+
                                 request = None
                                 notice = None }
                         | _ -> panel
 
-                    ClientPanels.reply pending id apply next, []
+                    PanelRouter.reply pending id apply next, []
                 | Request.Sessions(_, query), true ->
-                    ClientPanels.reply
+                    PanelRouter.reply
                         pending
                         id
                         (fun panel ->
-                            { ClientPanel.acceptSessions query data panel with
+                            { ClientPanel.updateSessions (WorkspaceModel.accept query data) panel with
                                 request = None
                                 notice = None })
                         next,
@@ -1229,7 +1255,7 @@ module internal ClientNotifications =
         match state.pending.TryFind id with
         | Some({ request = Request.Settings(_, SettingsRequest.Capabilities query) } as pending) ->
             let next =
-                ClientPanels.complete
+                PanelRouter.complete
                     pending
                     id
                     { state with
@@ -1284,7 +1310,7 @@ module internal ClientNotifications =
                 match pending.context with
                 | RequestContext.CapabilitySearch(Some search) when
                     updated.status = CapabilityStatus.Ready
-                    && (state.panel |> Option.exists (ClientPanels.matchesRequest pending id))
+                    && (state.panel |> Option.exists (PanelRouter.matchesRequest pending id))
                     ->
                     requestCapabilities search None next
                 | _ -> next, []
@@ -1442,14 +1468,11 @@ module internal ClientNotifications =
         match notification with
         | Notification.Btw(id, session, answer) ->
             match state.pending.TryFind id with
-            | Some({ request = Request.Btw(_, target, question) } as pending) when target = session ->
-                ClientPanels.reply
+            | Some({ request = Request.Btw(_, target, _) } as pending) when target = session ->
+                PanelRouter.acceptBtw
                     pending
                     id
-                    (fun panel ->
-                        { panel with
-                            request = None
-                            state = PanelState.Btw(question, Some answer) })
+                    answer
                     { state with
                         pending = state.pending.Remove id },
                 []
@@ -1498,11 +1521,16 @@ module internal ClientNotifications =
                     next, []
 
             // A step that stops without a stored turn, such as an interrupted request, ends here.
-            if snapshot.stepping then
-                next, effects @ refresh
-            else
-                settleStep snapshot.session (Some "Stopped.") next, effects @ refresh
-        | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
+            let next =
+                if snapshot.stepping then
+                    next
+                else
+                    settleStep snapshot.session (Some "Stopped.") next
+
+            Tools.afterSessionChanged state (next, effects @ refresh)
+        | Notification.Accepted(id, session, input, sequence) ->
+            receivedAccepted id session input sequence state
+            |> Tools.afterSessionChanged state
         | Notification.Problem problem ->
             match problem.id |> Option.bind state.pending.TryFind with
             | Some { request = Request.Settings(id, SettingsRequest.AvailableModels provider) } ->
@@ -1518,9 +1546,9 @@ module internal ClientNotifications =
         | Notification.AvailableModels(id, reply) ->
             receiveAvailableModels id reply.provider (AvailableModelState.Ready reply.models) state
         | Notification.History(id, reply) -> receivedHistory id reply state
-        | Notification.Sessions(id, data) -> receivedSessions id data state
+        | Notification.Sessions(id, data) -> receivedSessions id data state |> Tools.afterSessionChanged state
         | Notification.Capabilities(id, data) -> receivedCapabilities id data state
-        | Notification.ToolCatalogChanged -> invalidateCapabilities state, []
+        | Notification.ToolCatalogChanged -> invalidateCapabilities state |> Tools.initialize false
         | Notification.Renamed(id, _) -> receivedRenamed id state
         | Notification.Message message -> receivedMessage message state
         | Notification.Task task -> receivedTask task state

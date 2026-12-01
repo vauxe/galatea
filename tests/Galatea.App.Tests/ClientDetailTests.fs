@@ -21,13 +21,13 @@ let private openDetail target =
 
 let private collectionList =
     { panel = PanelKind.SettingsDetail
-      slot = PanelListSlot.Main }
+      slot = "" }
 
 let private selectRow row =
-    apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(collectionList, row)))
+    apply (ClientAction.UpdatePanel(PanelAction.SelectList(collectionList, row)))
 
 let private field key value =
-    apply (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.Detail key, value)))
+    apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Detail key, value)))
 
 let private fields values state =
     (state, values) ||> List.fold (fun next (key, value) -> field key value next)
@@ -130,7 +130,7 @@ let private existingTests =
                 let editing =
                     providers
                     |> openDetail (SettingsDetail.Provider(Some "openai"))
-                    |> field (DetailFieldId.Provider ProviderField.Name) "primary"
+                    |> field (ConfigFieldId.Provider ProviderField.Name) "primary"
 
                 let saving, (id, _, patch) = save editing
                 let renamed = snapshotWith patch example
@@ -144,7 +144,9 @@ let private existingTests =
 
                 Expect.equal
                     collection.state
-                    (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Providers, Some renamed))
+                    (PanelPage.SettingsDetail(
+                        ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Providers, Some renamed)
+                    ))
                     "the collection displays the saved version"
 
                 Expect.equal
@@ -154,7 +156,7 @@ let private existingTests =
 
                 Expect.equal
                     returned.focusOrigin.key
-                    (Some collectionList.terminalKey)
+                    (Some(returned.panel.Value.keyScope.key (collectionList.terminalKey)))
                     "focus returns to the collection list"
             testCase "provider CRUD updates both model references in the same versioned write"
             <| fun () ->
@@ -171,7 +173,7 @@ let private existingTests =
                 let editing =
                     providers
                     |> openDetail (SettingsDetail.Provider(Some "openai"))
-                    |> field (DetailFieldId.Provider ProviderField.Name) "primary"
+                    |> field (ConfigFieldId.Provider ProviderField.Name) "primary"
 
                 let saving, (id, version, patch) = save editing
                 Expect.equal version snapshot.version "uses the version at open"
@@ -184,7 +186,7 @@ let private existingTests =
                 Expect.equal refused.panel.Value.scope editing.panel.Value.scope "host refusal keeps editing page"
 
                 Expect.equal
-                    (DetailForms.read refused.panel.Value (DetailFieldId.Provider ProviderField.Name))
+                    (DetailForms.read refused.panel.Value (ConfigFieldId.Provider ProviderField.Name))
                     "primary"
                     "host refusal keeps edited fields"
 
@@ -201,10 +203,10 @@ let private existingTests =
                     updated
                     |> openDetail (SettingsDetail.AddProvider ProviderPresets.chatGpt)
                     |> fields
-                        [ (DetailFieldId.Provider ProviderField.Name), "subscriber"
-                          (DetailFieldId.Provider ProviderField.Kind), "chatgpt"
-                          (DetailFieldId.Provider ProviderField.KeyEnvironment), "DISCARDED"
-                          (DetailFieldId.Provider ProviderField.AuthFile), "/work/auth.json" ]
+                        [ (ConfigFieldId.Provider ProviderField.Name), "subscriber"
+                          (ConfigFieldId.Provider ProviderField.Kind), "chatgpt"
+                          (ConfigFieldId.Provider ProviderField.KeyEnvironment), "DISCARDED"
+                          (ConfigFieldId.Provider ProviderField.AuthFile), "/work/auth.json" ]
 
                 let saving, (id, _, patch) = save adding
                 let added = snapshotWith patch renamed
@@ -242,7 +244,9 @@ let private existingTests =
 
                 Expect.equal
                     returned.panel.Value.state
-                    (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Providers, Some deleted))
+                    (PanelPage.SettingsDetail(
+                        ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Providers, Some deleted)
+                    ))
                     "delete returns to the refreshed provider list"
 
             testCase "default and classifier forms validate limits and clear independently"
@@ -252,18 +256,18 @@ let private existingTests =
                         config example
                         |> openDetail (SettingsDetail.Model classifier)
                         |> fields
-                            [ (DetailFieldId.Model ModelField.Provider), "openai"
-                              (DetailFieldId.Model ModelField.Model), "review"
-                              (DetailFieldId.Model ModelField.ReasoningEffort), "high"
-                              (DetailFieldId.Model ModelField.ContextWindow), "4096"
-                              (DetailFieldId.Model ModelField.MaxTokens), "4096" ]
+                            [ (ConfigFieldId.Model ModelField.Provider), "openai"
+                              (ConfigFieldId.Model ModelField.Model), "review"
+                              (ConfigFieldId.Model ModelField.ReasoningEffort), "high"
+                              (ConfigFieldId.Model ModelField.ContextWindow), "4096"
+                              (ConfigFieldId.Model ModelField.MaxTokens), "4096" ]
 
                     let invalid, effects = detail DetailAction.Save editing
                     Expect.isEmpty effects "invalid context sends no request"
                     Expect.isSome invalid.panel.Value.notice "validation is inline"
 
                     let _, (_, _, patch) =
-                        invalid |> field (DetailFieldId.Model ModelField.MaxTokens) "1024" |> save
+                        invalid |> field (ConfigFieldId.Model ModelField.MaxTokens) "1024" |> save
 
                     let section =
                         if classifier then
@@ -293,8 +297,8 @@ let private existingTests =
                         let _, (_, _, patch) =
                             editing
                             |> fields
-                                [ (DetailFieldId.Model ModelField.ContextWindow), window
-                                  (DetailFieldId.Model ModelField.MaxTokens), tokens ]
+                                [ (ConfigFieldId.Model ModelField.ContextWindow), window
+                                  (ConfigFieldId.Model ModelField.MaxTokens), tokens ]
                             |> save
 
                         Expect.equal
@@ -330,8 +334,8 @@ let private existingTests =
                         auth_file = None } ]
                     |> Map.ofList
 
-                let summary = DetailFieldId.Model ModelField.ReasoningSummary
-                let provider = DetailFieldId.Model ModelField.Provider
+                let summary = ConfigFieldId.Model ModelField.ReasoningSummary
+                let provider = ConfigFieldId.Model ModelField.Provider
 
                 for classifier in [ false; true ] do
                     let section = ConfigForms.modelSection classifier
@@ -387,7 +391,7 @@ let private existingTests =
 
                 let settings = config snapshot
 
-                let unsandboxed = PanelField.SettingsRow SettingsRowId.AllowUnsandboxed
+                let unsandboxed = FormField.SettingsRow SettingsRowId.AllowUnsandboxed
                 let _, effects = act (ClientAction.StepSetting(unsandboxed, 1)) settings
                 let _, _, patch = settingsUpdate effects
 
@@ -404,7 +408,7 @@ let private existingTests =
                     let _, (_, _, patch) =
                         settings
                         |> openDetail SettingsDetail.Rules
-                        |> field (DetailFieldId.Rules group) "read(/work/*)\r\n\r\nshell(git status)"
+                        |> field (ConfigFieldId.Rules group) "read(/work/*)\r\n\r\nshell(git status)"
                         |> save
 
                     let entries = Some [ "read(/work/*)"; "shell(git status)" ]
@@ -420,7 +424,7 @@ let private existingTests =
                 let _, (_, _, patch) =
                     settings
                     |> openDetail SettingsDetail.Shell
-                    |> field DetailFieldId.ShellPassEnv "ONE\nTWO"
+                    |> field ConfigFieldId.ShellPassEnv "ONE\nTWO"
                     |> save
 
                 Expect.equal
@@ -437,11 +441,11 @@ let private existingTests =
                     collection
                     |> openDetail (SettingsDetail.Mount None)
                     |> fields
-                        [ (DetailFieldId.Mount MountField.Prefix), "local"
-                          (DetailFieldId.Mount MountField.Command), "/work/server"
-                          (DetailFieldId.Mount MountField.Arguments), "--flag\n\"\"\n\"two\\nlines\""
-                          (DetailFieldId.Mount MountField.Environment), "SERVER_KEY"
-                          (DetailFieldId.Mount MountField.Url), "https://ignored.test" ]
+                        [ (ConfigFieldId.Mount MountField.Prefix), "local"
+                          (ConfigFieldId.Mount MountField.Command), "/work/server"
+                          (ConfigFieldId.Mount MountField.Arguments), "--flag\n\"\"\n\"two\\nlines\""
+                          (ConfigFieldId.Mount MountField.Environment), "SERVER_KEY"
+                          (ConfigFieldId.Mount MountField.Url), "https://ignored.test" ]
 
                 let saving, (id, _, patch) = save stdio
                 let snapshot = snapshotWith patch example
@@ -472,12 +476,12 @@ let private existingTests =
                         collection
                         |> openDetail (SettingsDetail.Mount(Some 0))
                         |> fields
-                            [ (DetailFieldId.Mount MountField.Transport), "http"
-                              (DetailFieldId.Mount MountField.Url), "https://example.test/mcp"
-                              (DetailFieldId.Mount MountField.Auth), kind
-                              (DetailFieldId.Mount MountField.AuthEnvironment), "TOKEN"
-                              (DetailFieldId.Mount MountField.TokenFile), "/work/token"
-                              (DetailFieldId.Mount MountField.Required), "true" ]
+                            [ (ConfigFieldId.Mount MountField.Transport), "http"
+                              (ConfigFieldId.Mount MountField.Url), "https://example.test/mcp"
+                              (ConfigFieldId.Mount MountField.Auth), kind
+                              (ConfigFieldId.Mount MountField.AuthEnvironment), "TOKEN"
+                              (ConfigFieldId.Mount MountField.TokenFile), "/work/token"
+                              (ConfigFieldId.Mount MountField.Required), "true" ]
                         |> save
 
                     let mount = (snapshotWith patch snapshot).config.mcp.Value |> List.exactlyOne
@@ -506,7 +510,9 @@ let private existingTests =
 
                 Expect.equal
                     returned.panel.Value.state
-                    (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Mcp, Some cleared))
+                    (PanelPage.SettingsDetail(
+                        ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Mcp, Some cleared)
+                    ))
                     "delete returns to the refreshed mount list"
 
             testCase "deleting the last of two MCP mounts selects the previous mount"
@@ -593,7 +599,7 @@ let private existingTests =
 
                     Expect.equal
                         (creating.panel.Value.editors.ContainsKey(
-                            PanelField.Detail(DetailFieldId.Hook HookField.Matcher)
+                            FormField.Detail(ConfigFieldId.Hook HookField.Matcher)
                         ))
                         (group <> HookGroup.Stop)
                         "stop form omits matcher"
@@ -601,9 +607,9 @@ let private existingTests =
                     let saving, (id, _, patch) =
                         creating
                         |> fields
-                            [ (DetailFieldId.Hook HookField.Command), "second"
-                              (DetailFieldId.Hook HookField.Matcher), "edit*"
-                              (DetailFieldId.Hook HookField.Timeout), "5000" ]
+                            [ (ConfigFieldId.Hook HookField.Command), "second"
+                              (ConfigFieldId.Hook HookField.Matcher), "edit*"
+                              (ConfigFieldId.Hook HookField.Timeout), "5000" ]
                         |> save
 
                     let second =
@@ -623,7 +629,7 @@ let private existingTests =
                     let _, (_, _, patch) =
                         collection
                         |> openDetail (SettingsDetail.Hook(group, Some 0))
-                        |> field (DetailFieldId.Hook HookField.Command) "edited"
+                        |> field (ConfigFieldId.Hook HookField.Command) "edited"
                         |> save
 
                     Expect.equal
@@ -645,12 +651,14 @@ let private existingTests =
 
                     Expect.equal
                         returned.panel.Value.state
-                        (PanelState.SettingsDetail(SettingsDetail.Collection SettingsCollection.Hooks, Some moved))
+                        (PanelPage.SettingsDetail(
+                            ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Hooks, Some moved)
+                        ))
                         "move returns to the refreshed hook list"
 
                     let list =
                         { panel = PanelKind.SettingsDetail
-                          slot = PanelListSlot.Main }
+                          slot = "" }
 
                     Expect.equal
                         (returned.panel.Value.listSelections.TryFind list)
@@ -801,7 +809,7 @@ let private existingTests =
 
                 let refused, effects =
                     editing
-                    |> field DetailFieldId.Instructions (String.replicate 23000 "界")
+                    |> field ConfigFieldId.Instructions (String.replicate 23000 "界")
                     |> detail DetailAction.Save
 
                 Expect.isEmpty effects "oversize text never reaches the host"
@@ -811,7 +819,7 @@ let private existingTests =
 
                 let ready, _ =
                     refused
-                    |> field DetailFieldId.Instructions instructions
+                    |> field ConfigFieldId.Instructions instructions
                     |> detail DetailAction.Save
 
                 let browsing, effects = act ClientAction.BrowseTools ready
@@ -922,12 +930,7 @@ let private existingTests =
 
                 let filtered, effects =
                     opened
-                    |> apply (
-                        ClientAction.UpdatePanel(
-                            PanelOwner.Active,
-                            PanelAction.SetFieldText(PanelField.CapabilityQuery, "needle")
-                        )
-                    )
+                    |> apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.CapabilityQuery, "needle")))
                     |> act ClientAction.SearchCapabilities
 
                 let baselineId, baselineQuery = request effects
@@ -1054,12 +1057,7 @@ let private existingTests =
                 let loaded =
                     respond id [ "read"; "grep" ] (Some [ "read"; "grep" ]) opened
                     |> fst
-                    |> apply (
-                        ClientAction.UpdatePanel(
-                            PanelOwner.Active,
-                            PanelAction.SetFieldText(PanelField.CapabilityQuery, "read")
-                        )
-                    )
+                    |> apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.CapabilityQuery, "read")))
 
                 let search state =
                     let loading, effects = act ClientAction.SearchCapabilities state
@@ -1167,8 +1165,10 @@ let private existingTests =
             <| fun () ->
                 let active =
                     ClientState.create "/work" "original"
-                    |> ClientPanels.openPanel (
-                        PanelState.ProfileDetail(ProfileDetail.Edit("reviewer", Some SessionPermissionMode.Bypass))
+                    |> PanelRouter.openPanel (
+                        PanelPage.ProfileDetail(
+                            ProfileForm.Create(ProfileDetail.Edit("reviewer", Some SessionPermissionMode.Bypass))
+                        )
                     )
 
                 let picker, effects = detail (DetailAction.StartProfile true) active
@@ -1206,7 +1206,7 @@ let private existingTests =
                     ClientState.create "/work" "root" |> receive (Notification.Session saved)
 
                 let settings =
-                    ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get)) settings
+                    PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)) settings
 
                 let _, effects =
                     detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) settings
@@ -1230,11 +1230,11 @@ let private existingTests =
                 Expect.equal (ClientState.conversation closed).session (Some "root") "the selected Session has closed"
 
                 Expect.isNone
-                    (CommandAvailability.reason draft ClientAction.CyclePermissionMode)
+                    (CommandRegistry.reason draft ClientAction.CyclePermissionMode)
                     "draft cycling is available"
 
                 Expect.equal
-                    (CommandAvailability.reason closed ClientAction.CyclePermissionMode)
+                    (CommandRegistry.reason closed ClientAction.CyclePermissionMode)
                     (Some "This Session has ended.")
                     "closed Session cycling explains why it is unavailable"
 
@@ -1242,7 +1242,7 @@ let private existingTests =
                 Expect.isEmpty (sent effects) "closed Session cycling sends no binding"
 
                 let settings =
-                    ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get)) closed
+                    PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)) closed
 
                 let _, effects =
                     detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) settings
@@ -1328,7 +1328,23 @@ let private existingTests =
                 let deleting, effects = detail DetailAction.DeleteSession confirming
                 let id = sent effects |> List.exactlyOne |> Request.id
 
+                let scope = deleting.panel.Value.keyScope
+
+                let deleting =
+                    ClientTransition.commitTerminal
+                        { deleting.interaction.terminal with
+                            FocusedKey = scope.key (PanelKeys.button PanelKind.Workspace "detail:confirm-delete") }
+                        deleting
+
                 let failed = refuse id ProblemCode.ActiveSubtree "Force is required." deleting
+                Expect.equal failed.focusOrigin.key (Some(scope.key WorkspaceModel.cancelKey)) "refusal focuses Cancel"
+
+                Expect.equal
+                    failed.panel.Value.sessions.Value.deletion
+                    (Some(SessionDeletion.ForceSubtree "root"))
+                    "force confirmation is distinct"
+
+                Expect.isTrue failed.panel.Value.state.meta.destructive "force confirmation declares destructive mode"
 
                 Expect.isNonEmpty failed.feedback.conditions "the original refusal is visible"
                 let deleting, effects = detail DetailAction.DeleteSession failed
@@ -1481,7 +1497,13 @@ module private ReadOnlyPanels =
                   for kind in [ PanelKind.Status; PanelKind.Context ] do
                       let state = initial () |> apply (ClientAction.OpenPanel kind)
                       let screen, tree = frame 80 24 ignore state
-                      let key = PanelControlKey.scroll kind PanelScroll.Content
+                      let panel = state.panel.Value
+
+                      let key =
+                          match panel.state with
+
+                          | _ -> panel.keyScope.key "scroll"
+
                       let targets = UiLayout.focusables tree ""
 
                       Expect.isTrue
@@ -1525,22 +1547,26 @@ module private ReadOnlyPanels =
                         last_activity = 0L
                         tasks = [] }
 
-                  let state = initial () |> apply (ClientAction.OpenPanel PanelKind.Status)
+                  let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
+
+                  let id =
+                      effects
+                      |> List.pick (function
+                          | ClientEffect.Send(Request.HostStatus id) -> Some id
+                          | _ -> None)
+
+                  let status =
+                      { QueryResponseFixtures.hostStatus with
+                          sessions = [ active ] }
 
                   let state =
-                      { state with
-                          hostStatus =
-                              Some
-                                  { QueryResponseFixtures.hostStatus with
-                                      sessions = [ active ] }
-                          interaction =
-                              { state.interaction with
-                                  terminal =
-                                      { state.interaction.terminal with
-                                          FocusedKey = PanelControlKey.list PanelKind.Status PanelListSlot.Main } } }
+                      ClientTransition.update 0L (ClientEvent.Received(Notification.HostStatus(id, status))) opened
+                      |> fst
+
+                  let scope = state.panel.Value.keyScope
 
                   let screen, tree = frame 40 12 ignore state
-                  let scroll = find (PanelControlKey.scroll PanelKind.Status PanelScroll.Content) tree
+                  let scroll = find (scope.key "scroll") tree
                   let content = scroll.Children.Head
                   let offset = scroll.Bounds.Y - content.Bounds.Y
                   Expect.isGreaterThan offset 0 "focus reveals the lower active Session row"
@@ -1552,7 +1578,7 @@ module private ReadOnlyPanels =
                           (min content.Bounds.Height (offset + scroll.Bounds.Height))
                           content.Bounds.Height
 
-                  let keybar = find "status:keybar" tree
+                  let keybar = find (scope.key "keybar") tree
 
                   Expect.stringContains
                       (screen.Split('\n')[keybar.Bounds.Y])
@@ -1595,7 +1621,11 @@ module private PanelInteraction =
 
                       Expect.equal
                           confirmation.focusOrigin.key
-                          (Some(PanelControlKey.button confirmationKind PanelButton.CancelDelete))
+                          (Some(
+                              confirmation.panel.Value.keyScope.key (
+                                  PanelKeys.button confirmationKind "detail:cancel-delete"
+                              )
+                          ))
                           "safe default focus"
 
                       let screen, _ = frame 110 40 ignore confirmation
@@ -1669,11 +1699,10 @@ module private PanelInteraction =
                   let state = question ()
                   let screen, tree = frame 110 40 ignore state
                   Expect.stringContains screen "✦ Approval required" "approval top rule"
-                  let heading = find "question:heading" tree
+                  let heading = find (panelKey "heading" state) tree
                   Expect.equal heading.Bounds.Height 1 "top rule is one row"
 
-                  let input =
-                      PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer "approval")
+                  let input = "question:entry:answer:approval"
 
                   Expect.equal (find input tree).Bounds.Height 1 "compact custom reason input remains available"
                   Expect.equal (screen.Split("Approval required").Length - 1) 1 "no duplicate body heading"
@@ -1695,36 +1724,51 @@ module private PanelInteraction =
                       let actions = ResizeArray<ClientAction>()
                       let _, tree = frame 110 40 actions.Add state
 
-                      let input =
-                          PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer "approval")
+                      let input = "question:entry:answer:approval"
 
                       Expect.isFalse (tryPressFocused (string<int> number) input tree) "digit remains editor text"
                       Expect.isEmpty actions "no accidental approval"
               for key, expected in
-                  [ "Enter", ClientAction.RewindPrompt "prompt"
-                    "f", ClientAction.ForkBeforePrompt "prompt"
-                    "l", ClientAction.LoadHistory(Some "older", None) ] do
-                  testCase ("Rewind " + key + " uses prompt ListBox")
+                  [ "Enter", RewindMsg.Confirm "prompt"
+                    "f", RewindMsg.Fork "prompt"
+                    "l", RewindMsg.Older "older" ] do
+                  testCase ("Rewind " + key + " uses the scoped prompt picker")
                   <| fun () ->
-                      expectAction key (main PanelKind.Rewind) expected (rewind ())
+                      let state = rewind ()
+                      let sent = ResizeArray<ClientAction>()
+                      let _, tree = frame 110 40 sent.Add state
+                      Expect.isTrue (tryPressFocused key (panelKey "prompts" state) tree) "the shortcut is bound"
+                      let action = panelMessage (PanelMsg.Rewind expected) state
+                      Expect.sequenceEqual sent [ action ] "the prompt picker emits a scoped message"
 
                       if key = "f" then
-                          expectAction key (main PanelKind.Rewind) ClientAction.ClosePanel (rewind ())
+                          let forked, effects = act action state
+                          Expect.isNone forked.panel "keyboard fork closes the panel"
+
+                          Expect.isTrue
+                              (effects
+                               |> List.exists (function
+                                   | ClientEffect.Send(Request.Control(_, ControlRequest.Fork(_, _, Some "prompt"))) ->
+                                       true
+                                   | _ -> false))
+                              "keyboard fork uses the selected prompt boundary"
+
               testCase "Rename uses a one-row scalar input and Enter/Ctrl+S rename"
               <| fun () ->
                   let state = initial () |> openPanel PanelKind.Rename
-                  let input = PanelControlKey.entry PanelKind.Rename PanelField.SessionTitle
+                  let input = state.panel.Value.keyScope.key "title"
+
+                  let submit =
+                      ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rename RenameMsg.Submit)
+
                   let _, tree = frame 80 24 ignore state
                   Expect.equal (find input tree).Bounds.Height 1 "one row"
-                  expectAction "Enter" input ClientAction.SubmitSessionTitle state
+                  expectAction "Enter" input submit state
                   let actions = ResizeArray<ClientAction>()
                   let _, tree = frame 80 24 actions.Add state
                   Expect.isTrue (tryPressFocused "Ctrl+S" input tree) "direct save"
 
-                  Expect.contains
-                      (actions |> Seq.toList |> List.collect actionsOnly)
-                      ClientAction.SubmitSessionTitle
-                      "rename command" ]
+                  Expect.contains (actions |> Seq.toList |> List.collect actionsOnly) submit "rename command" ]
 
 
 let tests =

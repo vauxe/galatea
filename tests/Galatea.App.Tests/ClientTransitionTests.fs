@@ -153,7 +153,8 @@ let private existingTests =
                 Expect.isEmpty effects "completion starts no operation"
 
                 let accepted, effects = apply ClientAction.ComposerTab completed
-                Expect.equal (accepted.panel |> Option.map _.name) (Some PanelKind.Help) "second Tab opens Help"
+                Expect.equal accepted.interaction.shortcuts (Some 0) "second Tab opens Shortcuts"
+                Expect.isNone accepted.panel "Shortcuts leaves the stack empty"
                 Expect.equal (ClientState.composerEditor accepted).Text "" "acceptance clears the slash draft"
                 Expect.isEmpty effects "Help sends no request"
 
@@ -179,7 +180,7 @@ let private existingTests =
 
                 match effects with
                 | [ ClientEffect.Send(Request.HostStatus id) ] ->
-                    Expect.equal (accepted.panel |> Option.bind _.request) (Some id) "Status owns its host query"
+                    Expect.equal (accepted.panel |> Option.bind _.requestId) (Some id) "Status owns its host query"
                 | other -> failtestf "Expected a host status query, got %A" other
 
             testCase "composer Enter accepts a slash command using a repeatable conversation identity"
@@ -566,14 +567,14 @@ let private existingTests =
             testCase "external editor is disabled by a panel or exit drain"
             <| fun () ->
                 let initial = ClientState.create (absolutePath "/project") "main"
-                let covered, _ = apply (ClientAction.OpenPanel PanelKind.Help) initial
+                let covered, _ = apply (ClientAction.OpenPanel PanelKind.Close) initial
                 let exiting, _ = apply (ClientAction.SetExiting true) initial
 
                 for state, reason in
                     [ covered, "Close the current panel first."
                       exiting, "Exiting; cannot open external editor." ] do
                     Expect.equal
-                        (CommandAvailability.reason state ClientAction.OpenExternalEditor)
+                        (CommandRegistry.reason state ClientAction.OpenExternalEditor)
                         (Some reason)
                         "command palette reports the restriction"
 
@@ -679,7 +680,7 @@ let private existingTests =
                     ||> List.fold (fun state old -> context old QueryResponseFixtures.context state)
 
                 match final.panel with
-                | Some { state = PanelState.Context actual
+                | Some { state = PanelPage.Context actual
                          request = None } ->
                     Expect.equal actual (Some newest) "stale reads cannot replace the breakdown"
                 | other -> failtestf "Expected the Context panel, got %A" other
@@ -691,7 +692,7 @@ let private existingTests =
                         connected = true }
 
                 let reload =
-                    ClientCommands.root |> List.find (fun command -> command.name = "reload")
+                    CommandRegistry.root |> List.find (fun command -> command.name = "reload")
 
                 let pending, effects = apply reload.action initial
 
@@ -814,7 +815,7 @@ let private existingTests =
 
                 Expect.isNone accepted.panel "successful edit returns to composer"
 
-                Expect.equal (ClientNavigation.origin accepted).region FocusRegion.Composer "composer receives focus"
+                Expect.equal accepted.focusOrigin.region FocusRegion.Composer "composer receives focus"
 
                 Expect.isNone
                     (FocusReturns.surface accepted.interaction.focusReturns)
@@ -872,13 +873,12 @@ let private existingTests =
                 let initial = ClientState.create (absolutePath "/project") "main"
                 let opened = initial |> step (ClientAction.InsertComposerText "@")
 
-                Expect.equal
-                    (opened.panel |> Option.map _.name)
-                    (Some PanelKind.Reference)
-                    "typing a marker opens the picker"
+                Expect.isSome opened.interaction.reference "typing a marker opens the picker"
+                Expect.isNone opened.panel "the picker leaves the stack empty"
 
                 Expect.equal
-                    opened.interaction.referenceOrigin
+                    (opened.interaction.reference
+                     |> Option.map (fun reference -> reference.target, reference.start))
                     (Some("main", 0))
                     "the transition owns the insertion origin"
 
@@ -888,7 +888,7 @@ let private existingTests =
                     "the marker is inserted once"
 
                 let closed = opened |> step ClientAction.ClosePanel
-                Expect.isNone closed.interaction.referenceOrigin "every close path clears the origin"
+                Expect.isNone closed.interaction.reference "every close path clears the origin"
 
                 Expect.equal
                     closed.interaction.editors[(EditorKey.Message "main")].Text
@@ -1121,10 +1121,17 @@ let private existingTests =
 
                 Expect.isFalse (List.contains ClientEffect.Quit effects) "the prompt does not quit yet"
 
-                let _, kept = apply (ClientAction.Leave false) asked
+                let _, kept =
+                    apply
+                        (ClientAction.PanelMessage(asked.panel.Value.scope, PanelMsg.Leave(LeaveMsg.Leave false)))
+                        asked
+
                 Expect.equal kept [ ClientEffect.Quit ] "keeping the work only leaves"
 
-                let _, stopped = apply (ClientAction.Leave true) asked
+                let _, stopped =
+                    apply
+                        (ClientAction.PanelMessage(asked.panel.Value.scope, PanelMsg.Leave(LeaveMsg.Leave true)))
+                        asked
 
                 Expect.equal
                     stopped
@@ -1156,7 +1163,7 @@ let private existingTests =
 
                 let item =
                     ClientState.create (absolutePath "/project") "main"
-                    |> step (ClientAction.OpenPanel PanelKind.Help)
+                    |> step (ClientAction.OpenPanel PanelKind.Close)
                     |> step (ClientAction.OpenPanel PanelKind.Item)
 
                 let quoted =
@@ -1168,17 +1175,21 @@ let private existingTests =
                         )
                     )
 
-                Expect.equal (quoted.panel |> Option.map _.name) (Some PanelKind.Help) "the covered page returns"
+                Expect.equal (quoted.panel |> Option.map _.name) (Some PanelKind.Close) "the covered page returns"
                 Expect.equal (ClientState.composerEditor quoted).Text "> excerpt\n" "the action inserts the excerpt"
 
-                let typed = step (ClientAction.TypeComposerText "!") quoted
+                let typed =
+                    quoted
+                    |> step ClientAction.ClosePanel
+                    |> step ClientAction.OpenShortcuts
+                    |> step (ClientAction.TypeComposerText "!")
 
                 Expect.equal
                     (ClientState.composerEditor typed).Text
                     "> excerpt\n!"
                     "typing dismisses inline help and preserves the editing key"
 
-                Expect.isNone typed.panel "the inline tray closes on editing"
+                Expect.isNone typed.interaction.shortcuts "the inline tray closes on editing"
 
             testCase "reference completion searches locally and inserts the chosen path as text"
             <| fun () ->
@@ -1194,7 +1205,7 @@ let private existingTests =
 
                 let search query delay =
                     function
-                    | [ ClientEffect.SearchPaths(id, "main", directory, actual, delayMs) ] ->
+                    | [ ClientEffect.SearchPaths(id, directory, actual, delayMs) ] ->
                         Expect.equal directory (absolutePath "/project") "search uses the conversation directory"
                         Expect.equal actual query "search uses the current token"
                         Expect.equal delayMs delay "search uses the expected delay"
@@ -1210,7 +1221,7 @@ let private existingTests =
                 let typedId = search "no" 120 typingEffects
 
                 let stale, _ = typed |> step (ClientEvent.PathsFound(firstId, [ "old.txt" ]))
-                Expect.isEmpty (ClientComposer.referenceCandidates stale) "paths for an older query are ignored"
+                Expect.isEmpty (ComposerTray.referenceCandidates stale) "paths for an older query are ignored"
 
                 let empty, _ = typed |> step (ClientEvent.PathsFound(typedId, []))
 
@@ -1227,23 +1238,33 @@ let private existingTests =
                 let wrongDirectory, _ =
                     moved |> step (ClientEvent.PathsFound(refreshId, [ "old.txt" ]))
 
-                Expect.isEmpty (ClientComposer.referenceCandidates wrongDirectory) "directory changes retire the search"
+                Expect.isEmpty (ComposerTray.referenceCandidates wrongDirectory) "directory changes retire the search"
+
+                let switchedTray, _ =
+                    refreshed
+                    |> step (ClientEvent.Act ClientAction.OpenShortcuts)
+                    |> fst
+                    |> step (ClientEvent.PathsFound(refreshId, [ "docs/note.txt"; "notes/" ]))
+
+                Expect.equal
+                    switchedTray.interaction.shortcuts
+                    (Some 0)
+                    "a late reference reply cannot replace Shortcuts"
+
+                Expect.isNone switchedTray.interaction.reference "only one tray owns the composer"
 
                 let found, _ =
                     refreshed
-                    |> step (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Help))
-                    |> fst
                     |> step (ClientEvent.PathsFound(refreshId, [ "docs/note.txt"; "notes/" ]))
-                    |> fst
-                    |> step (ClientEvent.Act ClientAction.ClosePanel)
 
                 Expect.equal
-                    (ClientComposer.referenceCandidates found)
+                    (ComposerTray.referenceCandidates found)
                     [ "docs/note.txt"; "notes/" ]
                     "current paths are offered"
 
                 let completed, effects =
-                    found |> step (ClientEvent.Act(ClientAction.CompleteReference "docs/note.txt"))
+                    found
+                    |> step (ClientEvent.Act(ClientAction.CompleteReference(refreshId, "docs/note.txt")))
 
                 Expect.isEmpty effects "completion needs no host request"
 
@@ -1253,7 +1274,7 @@ let private existingTests =
                     "the typed query is replaced by the path"
 
                 Expect.isNone completed.panel "the picker closes"
-                Expect.isNone completed.interaction.referenceOrigin "the insertion origin is consumed"
+                Expect.isNone completed.interaction.reference "the insertion origin is consumed"
 
             testCase "reference completion restores the covered docked gate"
             <| fun () ->
@@ -1270,13 +1291,12 @@ let private existingTests =
                     let searchId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.SearchPaths(id, _, _, _, _) -> Some id
+                            | ClientEffect.SearchPaths(id, _, _, _) -> Some id
                             | _ -> None)
 
-                    Expect.equal
-                        (fst picker.coveredPanels.Head).scope
-                        gate.panel.Value.scope
-                        "the gate retains its page identity and state"
+                    Expect.equal picker.panel gate.panel "the gate retains its page identity and state"
+
+                    Expect.equal picker.coveredPanels gate.coveredPanels "references leave the covered stack alone"
 
                     let dismissed, _ = act ClientAction.ComposerDismiss picker
                     Expect.equal dismissed.panel gate.panel "Esc preserves the original gate"
@@ -1390,7 +1410,7 @@ let private existingTests =
                         "keep this draft"
                         "refusal preserves the draft"
 
-                    Expect.isSome (CommandAvailability.messageReason rejected) "the hint shares the admission rule"
+                    Expect.isSome (CommandRegistry.messageReason rejected) "the hint shares the admission rule"
 
             testCase "a newer metadata response survives an older intervening live snapshot"
             <| fun _ ->
@@ -1580,7 +1600,7 @@ let private existingTests =
                     "draft"
                     "navigation preserves the editor"
 
-                let running, effects = ClientActions.actRunShell "shell" "pwd" returned
+                let running, effects = Composer.runShell "shell" "pwd" returned
 
                 Expect.equal
                     running.conversations["main"].shellHistory
@@ -1603,7 +1623,7 @@ let private existingTests =
                     (Some(ShellMetadata.Running "pwd"))
                     "the running item carries its command"
 
-                let refused, effects = ClientActions.actRunShell "another" "echo" running
+                let refused, effects = Composer.runShell "another" "echo" running
 
                 Expect.isEmpty effects "a refused command has no execution"
 
@@ -2107,7 +2127,7 @@ let private existingTests =
 
                 let initial =
                     { initial with
-                        panel = Some(ClientPanel.create (PanelId 1L) "main" PanelState.Tools) }
+                        panel = Some(ClientPanel.create (PanelId 1L) "main" (PanelPage.Tools ToolsModel.Empty)) }
 
                 let pending, effects =
                     apply (ClientAction.RefreshCapabilities("", Some "next")) initial
@@ -2150,9 +2170,7 @@ let private existingTests =
 
                 let initial =
                     initial
-                    |> ClientPanelUpdate.update
-                        PanelOwner.Active
-                        (PanelAction.SetFieldText(PanelField.WorkspaceQuery, "keep"))
+                    |> ClientPanelUpdate.update (PanelAction.SetFieldText(FormField.WorkspaceQuery, "keep"))
 
                 let opened, effects = apply ClientAction.OpenAttention initial
 
@@ -2168,7 +2186,7 @@ let private existingTests =
                 let restored = reopened.panel.Value.sessions.Value
 
                 Expect.equal
-                    (ClientState.pageText PanelField.WorkspaceQuery "" reopened)
+                    (ClientState.pageText FormField.WorkspaceQuery "" reopened)
                     "keep"
                     "prior search is restored"
 
@@ -2449,11 +2467,15 @@ let private existingTests =
 
                 Expect.equal
                     (FocusReturns.surface opened.interaction.focusReturns)
-                    (Some(ClientNavigation.origin initial))
+                    (Some initial.focusOrigin)
                     "origin saved"
 
                 Expect.equal opened.interaction.terminal.FocusedRegion "panel" "panel receives focus intent"
-                Expect.equal opened.interaction.terminal.FocusedKey "" "old control key is not reused"
+
+                Expect.equal
+                    opened.interaction.terminal.FocusedKey
+                    (opened.panel.Value.keyScope.key "query")
+                    "Search focuses its own query instead of reusing the old control"
 
                 let closed, _ = apply ClientAction.ClosePanel opened
 
@@ -2503,7 +2525,7 @@ let private existingTests =
                             { browser.interaction with
                                 terminal =
                                     { browser.interaction.terminal with
-                                        FocusedKey = "workspace:list"
+                                        FocusedKey = browser.panel.Value.keyScope.key "workspace:list"
                                         FocusedRegion = "panel" } } }
 
                 let status = step (ClientAction.OpenPanel PanelKind.Status) browser
@@ -2538,7 +2560,7 @@ let private existingTests =
 
                 Expect.equal
                     restored.interaction.terminal.FocusedKey
-                    "workspace:list"
+                    (browser.panel.Value.keyScope.key "workspace:list")
                     "identity focus survives inspection"
 
                 let settings = step (ClientAction.OpenPanel PanelKind.Settings) browser
@@ -2549,7 +2571,11 @@ let private existingTests =
                     (Some PanelKind.Workspace)
                     "Settings Back restores actual origin"
 
-                Expect.equal restored.interaction.terminal.FocusedKey "workspace:list" "Settings restores focus"
+                Expect.equal
+                    restored.interaction.terminal.FocusedKey
+                    (restored.panel.Value.keyScope.key "workspace:list")
+                    "Settings restores focus"
+
                 let conversation = step ClientAction.JumpToLatest settings
                 Expect.isNone conversation.panel "explicit conversation destination does not restore a browser"
 
@@ -2557,7 +2583,7 @@ let private existingTests =
 
                 let settingsFromStatus = step (ClientAction.OpenPanel PanelKind.Settings) status
 
-                let helpPanel = step (ClientAction.OpenPanel PanelKind.Help) settingsFromStatus
+                let helpPanel = step ClientAction.OpenShortcuts settingsFromStatus
 
                 let settingsAgain = step ClientAction.ClosePanel helpPanel
 
@@ -2582,7 +2608,7 @@ let private existingTests =
 
                 let covered =
                     settingsFromStatus
-                    |> step (ClientAction.OpenPanel PanelKind.Help)
+                    |> step (ClientAction.OpenPanel PanelKind.Close)
                     |> step (ClientAction.OpenPanel PanelKind.Status)
 
                 let received, _ = (ClientTransition.update 0L) response covered
@@ -2590,7 +2616,7 @@ let private existingTests =
 
                 Expect.equal
                     (afterStatus.panel |> Option.map _.name)
-                    (Some PanelKind.Help)
+                    (Some PanelKind.Close)
                     "closing covered status returns through the panel stack"
 
                 let afterPrefs = step ClientAction.ClosePanel afterStatus
@@ -2635,22 +2661,24 @@ let private existingTests =
                       IsEditor = region = "composer"
                       SkipVerticalNavigation = false }
 
+                let scope = focused.panel.Value.keyScope
+
                 let targets =
-                    [ target "settings:scroll:content" "panel"
-                      target "settings:entry:settings-filter" "panel"
-                      target "settings:list:settings-fields" "panel"
+                    [ target (scope.key "scroll") "panel"
+                      target (scope.key "settings:entry:settings-filter") "panel"
+                      target (scope.key "settings:list:settings-fields") "panel"
                       target "main:message" "composer" ]
 
                 Expect.equal focused.interaction.terminal.FocusedRegion "panel" "panel is the requested region"
 
                 Expect.equal
                     focused.interaction.terminal.FocusedKey
-                    "settings:list:settings-fields"
+                    (scope.key "settings:list:settings-fields")
                     "Config opens on its list"
 
                 Expect.equal
                     (ClientNavigation.fallback focused "panel" targets |> Option.map _.Key)
-                    (Some "settings:list:settings-fields")
+                    (Some(scope.key "settings:list:settings-fields"))
                     "fallback prefers the list"
 
             testCase "Git branch refresh coalesces and rejects a stale directory result"

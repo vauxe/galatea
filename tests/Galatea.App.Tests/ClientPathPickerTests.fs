@@ -40,15 +40,17 @@ let private reply result (state, effects) =
 
 let private stateOf (state: ClientSnapshot) =
     match state.panel.Value.state with
-    | PanelState.PathPicker picker -> picker
+    | PanelPage.PathPicker picker -> picker
     | _ -> failtest "Expected path picker"
 
 let private input text state =
-    act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.PathFilter, text))) state
+    act (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.PathFilter, text))) state
     |> fst
 
-let private browse action = act (ClientAction.PathPicker action)
-let private model = PanelField.Avatar AvatarSettingField.Model
+let private browse action (state: ClientSnapshot) =
+    act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.PathPicker action)) state
+
+let private model = FormField.Avatar AvatarSettingField.Model
 
 let private openAvatar field state =
     let avatar, _ = act (ClientAction.OpenAvatarSettings AvatarSettingField.Model) state
@@ -93,7 +95,7 @@ let private existingTests =
                     "parent leads the tree"
 
                 Expect.equal
-                    (opened.panel.Value.listSelections.TryFind PathPicker.listKey)
+                    ((stateOf opened).selectedPath)
                     (Some assets.path)
                     "a populated directory initially selects its first real entry"
 
@@ -125,10 +127,7 @@ let private existingTests =
 
                 let parent = browse PathPickerAction.Parent next |> reply (Ok root) |> fst
 
-                Expect.equal
-                    (parent.panel.Value.listSelections.TryFind PathPicker.listKey)
-                    (Some assets.path)
-                    "Parent highlights the folder just left"
+                Expect.equal ((stateOf parent).selectedPath) (Some assets.path) "Parent highlights the folder just left"
 
                 let backInChild = browse PathPickerAction.Back parent |> reply (Ok children) |> fst
 
@@ -184,7 +183,7 @@ let private existingTests =
                 Expect.equal (rows "" toggled) [ link; hidden; valid; other ] "both toggles reveal extra rows"
 
                 let rejected, noSave = browse (PathPickerAction.Activate other.path) toggled
-                Expect.isSome rejected.panel.Value.notice "incompatible file has an explanation"
+                Expect.isSome (stateOf rejected).notice "incompatible file has an explanation"
                 Expect.isEmpty noSave "incompatible file cannot save"
 
                 let direct = input "~/character.pmx" opened |> browse PathPickerAction.SubmitInput
@@ -197,7 +196,7 @@ let private existingTests =
                 let afterError = direct |> reply (Error "Unreadable folder.") |> fst
                 Expect.equal (stateOf afterError).root.Value.directory directory "failed path preserves the listing"
 
-                Expect.equal afterError.panel.Value.notice (Some "Unreadable folder.") "read failure shown in picker"
+                Expect.equal (stateOf afterError).notice (Some "Unreadable folder.") "read failure shown in picker"
 
                 let cleared, _ = act ClientAction.Escape (fst direct)
                 Expect.equal cleared.panel.Value.name PanelKind.PathPicker "first Escape clears path input"
@@ -235,16 +234,15 @@ let private existingTests =
                         opened
                     |> fst
 
-                let field = PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile)
+                let field = FormField.Detail(ConfigFieldId.Provider ProviderField.AuthFile)
 
                 let editing =
                     act (ClientAction.Detail(DetailAction.Open(SettingsDetail.Provider(Some "openai")))) config
                     |> fst
                     |> act (
                         ClientAction.UpdatePanel(
-                            PanelOwner.Active,
                             PanelAction.SetFieldText(
-                                PanelField.Detail(DetailFieldId.Provider ProviderField.Kind),
+                                FormField.Detail(ConfigFieldId.Provider ProviderField.Kind),
                                 "chatgpt"
                             )
                         )
@@ -269,7 +267,7 @@ let private existingTests =
                     "cancellation restores the provider form"
 
                 Expect.equal
-                    (DetailForms.read cancelled.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
+                    (DetailForms.read cancelled.panel.Value (ConfigFieldId.Provider ProviderField.AuthFile))
                     ""
                     "cancellation preserves the original draft"
 
@@ -283,7 +281,7 @@ let private existingTests =
                 Expect.isEmpty effects "browsing only edits the draft"
 
                 Expect.equal
-                    (DetailForms.read confirmed.panel.Value (DetailFieldId.Provider ProviderField.AuthFile))
+                    (DetailForms.read confirmed.panel.Value (ConfigFieldId.Provider ProviderField.AuthFile))
                     path
                     "chosen path fills the form"
 
@@ -300,7 +298,7 @@ let private existingTests =
             testCase "folder previews filter without confirming and folder confirmation applies to the owning setting"
             <| fun () ->
                 let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
-                let workdir = PanelField.Session SettingField.Workdir
+                let workdir = FormField.Session SettingField.Workdir
                 let folder = Path.Combine(directory, "workspace")
 
                 let opened =
@@ -325,7 +323,7 @@ let private existingTests =
                 Expect.isEmpty effects "a preview cannot select a file"
 
                 Expect.isTrue
-                    (preview.panel.Value.notice
+                    ((stateOf preview).notice
                      |> Option.exists (fun text -> text.Contains("Select this folder")))
                     "preview activation explains folder confirmation"
 
@@ -343,24 +341,24 @@ let private existingTests =
                 Expect.equal selected.panel.Value.name PanelKind.Settings "confirmation returns to Config"
 
                 Expect.equal
-                    (selected.panel.Value.listSelections.TryFind
+                    (selected.panel.Value.selectedList
                         { panel = PanelKind.Settings
-                          slot = PanelListSlot.SettingsFields })
+                          slot = "settings-fields" })
                     (Some workdir.key)
                     "confirmation returns to the same row"
 
             testCase "Model picker clears the configured avatar before its directory loads"
             <| fun () ->
                 for field, kind in
-                    [ PanelField.Detail(DetailFieldId.Provider ProviderField.AuthFile), PathPickerKind.File [ ".json" ]
+                    [ FormField.Detail(ConfigFieldId.Provider ProviderField.AuthFile), PathPickerKind.File [ ".json" ]
                       model, PathPickerKind.File [ ".pmx" ] ] do
                     Expect.equal
-                        (PathPickerTarget.tryCreate field |> Option.map _.kind)
+                        (PathPickerLaunch.tryCreate field |> Option.map _.kind)
                         (Some kind)
                         "other targets are typed"
 
                 Expect.isNone
-                    (PathPickerTarget.tryCreate (PanelField.Avatar AvatarSettingField.Display))
+                    (PathPickerLaunch.tryCreate (FormField.Avatar AvatarSettingField.Display))
                     "the display choice has no picker"
 
                 let path = Path.Combine(directory, "avatar.pmx")
@@ -406,7 +404,7 @@ let private existingTests =
                 Expect.isEmpty (PathPicker.tree "nomatch" picker) "a name filter hides the parent shortcut"
 
                 Expect.equal
-                    (emptyState.panel.Value.listSelections.TryFind PathPicker.listKey)
+                    ((stateOf emptyState).selectedPath)
                     (Some(PathPicker.treeKey PathTreeItem.Parent))
                     "the parent row is initially selected when there are no real entries"
 
@@ -420,26 +418,30 @@ let private existingTests =
                 let atRoot = openAvatar model (initial ()) |> reply (Ok(listing root [])) |> fst
                 Expect.isEmpty (PathPicker.tree "" (stateOf atRoot)) "filesystem roots have no parent row"
 
-                let filter = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
+                let filter = PanelKeys.entry PanelKind.PathPicker FormField.PathFilter
 
                 let focused =
                     ClientTransition.commitTerminal
                         { atRoot.interaction.terminal with
-                            FocusedKey = filter
+                            FocusedKey = atRoot.panel.Value.keyScope.key filter
                             FocusedRegion = FocusRegion.Panel.key }
                         atRoot
 
                 let next = browse PathPickerAction.Home focused |> reply populated |> fst
-                Expect.equal next.focusOrigin.key (Some PathPicker.listKey.terminalKey) "focus returns to the tree"
+
+                Expect.equal
+                    next.focusOrigin.key
+                    (Some(next.panel.Value.keyScope.key (PathPicker.listKey.terminalKey)))
+                    "focus returns to the tree"
 
                 let busy, _ = browse PathPickerAction.Home emptyState
-                let covered = ClientPanels.cover busy |> ClientPanels.pop
+                let covered = PanelRouter.cover busy |> PanelRouter.pop
                 Expect.isNone (stateOf covered).reading "returning to a covered picker releases the canceled read"
 
             testCase "folder and Model actions stay on one row at compact and standard widths"
             <| fun () ->
                 let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) (initial ())
-                let workdir = PanelField.Session SettingField.Workdir
+                let workdir = FormField.Session SettingField.Workdir
 
                 let options =
                     AvatarSettingFields.defaultsForModel (Path.Combine(directory, "avatar.pmx"))
@@ -460,7 +462,7 @@ let private existingTests =
                           Height = 22 }
 
                     let view =
-                        TerminalPanels.render
+                        PanelView.render
                             ignore
                             (TerminalTheme.createForBackground None)
                             None
@@ -472,10 +474,13 @@ let private existingTests =
                     let layout = UiLayout.arrange UiViewState.Empty "" view bounds bounds
 
                     [ for button in buttons do
-                          let key = PanelControlKey.button PanelKind.PathPicker button
+                          let key = PanelKeys.button PanelKind.PathPicker button
 
                           let control =
-                              UiLayout.tryFind (fun node -> node.Element.Key = key) layout |> Option.get
+                              UiLayout.tryFind
+                                  (fun node -> Galatea.App.TerminalInteractionTests.matchesMetric key node.Element.Key)
+                                  layout
+                              |> Option.get
 
                           Expect.equal control.Clip control.Bounds "action fits inside the drawer"
                           Expect.isGreaterThan control.Bounds.Width 0 "action remains reachable"
@@ -483,12 +488,8 @@ let private existingTests =
 
                 for opened, buttons in
                     [ act (ClientAction.BrowseSetting workdir) config,
-                      [ PanelButton.PathHome; PanelButton.PathSelectFolder; PanelButton.PathHidden ]
-                      openAvatar model configured,
-                      [ PanelButton.PathHome
-                        PanelButton.PathClear
-                        PanelButton.PathHidden
-                        PanelButton.PathAllFiles ] ] do
+                      [ "path-home"; "path-select-folder"; "path-hidden" ]
+                      openAvatar model configured, [ "path-home"; "path-clear"; "path-hidden"; "path-all-files" ] ] do
                     let loaded, _ = opened |> reply (Ok(listing directory []))
 
                     for width in [ 36; 76 ] do
@@ -635,8 +636,7 @@ let private existingTests =
                     let shown value =
                         presentation.WaitFor(value, lifetime.Token)
 
-                    let key kind =
-                        PanelControlKey.list kind PanelListSlot.SettingsFields
+                    let key kind = PanelKeys.list kind "settings-fields"
 
                     let running =
                         TerminalClient.runWith
@@ -656,11 +656,8 @@ let private existingTests =
                                     presentation.Push "/Status\r"
                                     do! shown "◇ Status"
 
-                                    do!
-                                        presentation.WaitForFocusedMetric(
-                                            PanelControlKey.scroll PanelKind.Status PanelScroll.Content,
-                                            lifetime.Token
-                                        )
+                                    let! scope = presentation.WaitForPanelScope(lifetime.Token)
+                                    do! presentation.WaitForFocusedMetric(scope.key "scroll", lifetime.Token)
 
                                     presentation.Push "\u001b[C"
                                     do! shown "◇ Status"
@@ -669,11 +666,8 @@ let private existingTests =
                                     presentation.Push "/context\r"
                                     do! shown "◇ Context"
 
-                                    do!
-                                        presentation.WaitForFocusedMetric(
-                                            PanelControlKey.scroll PanelKind.Context PanelScroll.Content,
-                                            lifetime.Token
-                                        )
+                                    let! contextScope = presentation.WaitForPanelScope(lifetime.Token)
+                                    do! presentation.WaitForFocusedMetric(contextScope.key "scroll", lifetime.Token)
 
                                     presentation.Push "\u001b"
                                     do! presentation.WaitForAbsent("◇ Context", lifetime.Token)
@@ -697,7 +691,7 @@ let private existingTests =
 
                                     do! shown "openai / echo"
                                     do! shown "◇ Config"
-                                    let filter = PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter
+                                    let filter = PanelKeys.entry PanelKind.Settings FormField.SettingsFilter
                                     do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
                                     presentation.Push "/"
                                     do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
@@ -721,7 +715,7 @@ let private existingTests =
                                     do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
                                     presentation.Push "/Providers\u001b[B\r"
 
-                                    let providers = PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
+                                    let providers = PanelKeys.list PanelKind.SettingsDetail ""
 
                                     do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
                                     do! shown "+ Add provider"
@@ -817,10 +811,10 @@ module private PanelInteraction =
                   <| fun () ->
                       let loading, effects =
                           if normal then
-                              picker () |> act (ClientAction.PathPicker PathPickerAction.Home)
+                              picker () |> browse PathPickerAction.Home
                           else
                               initial ()
-                              |> act (ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir))
+                              |> act (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))
 
                       let id =
                           effects
@@ -839,7 +833,7 @@ module private PanelInteraction =
 
                       let picker =
                           match cleared.panel.Value.state with
-                          | PanelState.PathPicker picker -> picker
+                          | PanelPage.PathPicker picker -> picker
                           | _ -> failtest "picker expected"
 
                       Expect.isSome picker.reading "filter clear keeps initial I/O"
@@ -861,7 +855,7 @@ module private PanelInteraction =
 
                       let picker =
                           match loaded.panel.Value.state with
-                          | PanelState.PathPicker picker -> picker
+                          | PanelPage.PathPicker picker -> picker
                           | _ -> failtest "picker expected"
 
                       Expect.equal picker.root (Some listing) "delayed listing populates root and entries"
@@ -869,19 +863,16 @@ module private PanelInteraction =
                       let screen, tree = frame 110 40 ignore loaded
                       Expect.stringContains screen "src/" "directory entries render"
 
-                      match
-                          (find (PanelControlKey.button PanelKind.PathPicker PanelButton.PathSelectFolder) tree)
-                              .Element.Node
-                      with
+                      match (find (PanelKeys.button PanelKind.PathPicker "path-select-folder") tree).Element.Node with
                       | Button _ -> ()
                       | _ -> failtest "folder selection must be enabled after loading"
               testCase "PathPicker Alt arrows travel locally while its filter keeps bare Left"
               <| fun () ->
                   let picker =
                       picker ()
-                      |> ClientPanels.update (fun panel ->
+                      |> PanelRouter.update (fun panel ->
                           match panel.state with
-                          | PanelState.PathPicker state ->
+                          | PanelPage.PathPicker state ->
                               let history =
                                   { state with
                                       back = [ { directory = "/"; highlighted = None } ]
@@ -890,7 +881,7 @@ module private PanelInteraction =
                                               highlighted = None } ] }
 
                               { panel with
-                                  state = PanelState.PathPicker history }
+                                  state = PanelPage.PathPicker history }
                           | _ -> panel)
 
                   for chord, expected in [ "Alt+Left", "/"; "Alt+Right", "/project/src" ] do
@@ -907,7 +898,7 @@ module private PanelInteraction =
                   Expect.equal moved.panel.Value.name PanelKind.PathPicker "bare Left stays in the filter"
 
                   Expect.equal
-                      (ClientEditors.pageEditor moved.panel.Value PanelField.PathFilter "").Cursor
+                      (ClientEditors.pageEditor moved.panel.Value FormField.PathFilter "").Cursor
                       2
                       "bare Left moves the filter cursor"
 
@@ -927,7 +918,7 @@ module private PanelInteraction =
 
                   let picker =
                       match cleared.panel.Value.state with
-                      | PanelState.PathPicker picker -> picker
+                      | PanelPage.PathPicker picker -> picker
                       | _ -> failtest "picker expected"
 
                   Expect.isNone picker.reading "Escape cancels the explicit path submission"
@@ -942,22 +933,26 @@ module private PanelInteraction =
                   Expect.isEmpty effects "cancelled path cannot apply a working directory"
               testCase "path filter submit returns to tree and absolute path resolves asynchronously"
               <| fun () ->
-                  let state = picker () |> apply (ClientAction.FocusPanelFilter PanelField.PathFilter)
+                  let state = picker () |> apply (ClientAction.FocusPanelFilter FormField.PathFilter)
 
                   let filtered, effects =
                       invoke
                           "Enter"
-                          (PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter)
-                          (state |> set PanelField.PathFilter "src")
+                          (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
+                          (state |> set FormField.PathFilter "src")
 
                   Expect.isEmpty effects "filter does not read disk"
-                  Expect.equal filtered.focusOrigin.key (Some(main PanelKind.PathPicker)) "returns to tree"
+
+                  Expect.equal
+                      filtered.focusOrigin.key
+                      (Some(filtered.panel.Value.keyScope.key (main PanelKind.PathPicker)))
+                      "returns to tree"
 
                   let _, effects =
                       invoke
                           "Enter"
-                          (PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter)
-                          (state |> set PanelField.PathFilter "~/src")
+                          (PanelKeys.entry PanelKind.PathPicker FormField.PathFilter)
+                          (state |> set FormField.PathFilter "~/src")
 
                   Expect.isTrue
                       (effects

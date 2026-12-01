@@ -112,16 +112,14 @@ let frame width height dispatch state =
     ([ for row in 0 .. height - 1 -> buffer.RowText row ] |> String.concat "\n"), arranged
 
 let find key tree =
-    UiLayout.tryFind (fun node -> node.Element.Key = key) tree
+    UiLayout.tryFind (fun node -> Galatea.App.TerminalInteractionTests.matchesMetric key node.Element.Key) tree
     |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
 
 let text text state =
     apply (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text)) state
 
 let edit field value state =
-    apply
-        (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetField(PanelField.Default field, TextEditor value)))
-        state
+    apply (ClientAction.UpdatePanel(PanelAction.SetField(FormField.Default field, TextEditor value))) state
 
 let configured (node: Arranged) =
     let focus =

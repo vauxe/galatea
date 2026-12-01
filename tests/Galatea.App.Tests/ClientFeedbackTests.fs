@@ -146,13 +146,16 @@ let private existingTests =
                     { ready with
                         panel =
                             Some
-                                { ClientPanel.create (PanelId 0L) ready.selected PanelState.Status with
+                                { ClientPanel.create
+                                      (PanelId 0L)
+                                      ready.selected
+                                      (PanelPage.Status StatusPanelState.init) with
                                     notice = Some "existing panel note" }
                         coveredPanels =
                             [ ClientPanel.create
-                                  (PanelId 0L)
+                                  (PanelId 1L)
                                   ready.selected
-                                  ((PanelState.tryCreate PanelKind.Settings |> Option.get)),
+                                  ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)),
                               { key = None
                                 region = FocusRegion.Panel } ] }
 
@@ -290,9 +293,21 @@ let private existingTests =
                     |> act (ClientAction.Notice "unrelated issue")
 
                 let rename title state =
-                    state
-                    |> ClientEditors.setPanelText state.selected PanelField.SessionTitle title
-                    |> ClientTransition.update 0L (ClientEvent.Act ClientAction.SubmitSessionTitle)
+                    let opened = act (ClientAction.OpenPanel PanelKind.Rename) state
+                    let scope = opened.panel.Value.scope
+
+                    let edit =
+                        ClientAction.PanelMessage(
+                            scope,
+                            PanelMsg.Rename(RenameMsg.Edit(Galatea.Terminal.TextEditor title))
+                        )
+
+                    let edited = act edit opened
+
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Act(ClientAction.PanelMessage(scope, PanelMsg.Rename RenameMsg.Submit)))
+                        edited
 
                 let invalid = rename "title" initial |> fst
                 Expect.stringContains invalid.notice.Value "Send a message" "draft cannot be renamed"

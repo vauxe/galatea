@@ -337,7 +337,7 @@ module internal ClientDrafts =
     let confirmAdmission id (pending: PendingRequest) (state: ClientSnapshot) =
         let restored = admissionUnknown id state && not (state.drafts.ContainsKey id)
 
-        let next = ClientPanels.complete pending id state
+        let next = PanelRouter.complete pending id state
 
         { next with
             pending = next.pending.Remove id

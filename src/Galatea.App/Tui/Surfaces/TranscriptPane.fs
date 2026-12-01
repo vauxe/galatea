@@ -1,0 +1,462 @@
+namespace Galatea.Tui
+
+open System
+open Galatea.Protocol
+open Galatea.Terminal
+
+module internal TranscriptPane =
+    let private safe = OmniPalette.safe
+    let private bindAction = TerminalKeys.bindAction
+
+    let canEmptyBack (state: ClientSnapshot) =
+        let editor = ClientState.composerEditor state
+
+        ClientState.canNavigateWorkspace state
+        && ClientState.composerFocused state
+        && editor.Length = 0
+        && not editor.HasSelection
+        && (state.interaction.reader state.readerKey).Selection.IsNone
+        && state.interaction.historySearch.IsNone
+        && not (ClientState.shellMode state)
+
+    let private parent state =
+        ClientState.selectedSession state |> Option.bind _.parent
+
+    let back (state: ClientSnapshot) =
+        match state.active, state.channelReturn, parent state with
+        | ActiveSurface.Channel _, _, _ -> ClientActions.actOpenWorkspace WorkspaceStart.Rooms state
+        | _, Some _, _ -> ClientChannels.returnToChannel state
+        | _, None, Some id -> ClientState.selectSession true id state
+        | _ -> ClientActions.actOpenPanel PanelKind.Workspace state
+
+    let private children parent (state: ClientSnapshot) =
+        state.sessions
+        |> Map.values
+        |> Seq.filter (fun session -> session.parent = Some parent)
+        |> Seq.toList
+
+    let private adjacent delta selected values =
+        values
+        |> List.tryFindIndex ((=) selected)
+        |> Option.map (fun index -> values[(index + delta + values.Length) % values.Length])
+
+    let private openSibling delta (state: ClientSnapshot) =
+        let members (view: ChannelView) =
+            view.snapshot.members |> List.map _.session_id
+
+        match state.activeChannel with
+        | Some view ->
+            let endpoint = if delta < 0 then List.tryLast else List.tryHead
+
+            match view |> members |> endpoint with
+            | Some id -> ClientChannels.openSession id state
+            | None -> state, []
+        | None ->
+            let peers =
+                match state.channelReturn with
+                | Some returning -> members state.channels[returning.channelId]
+                | None ->
+                    parent state
+                    |> Option.map (fun id -> children id state |> List.map _.session)
+                    |> Option.defaultValue []
+
+            let current = (ClientState.conversation state).session
+
+            match current |> Option.bind (fun id -> adjacent delta id peers) with
+            | Some id when Some id <> current ->
+                let next, effects = ClientState.selectSession state.channelReturn.IsNone id state
+
+                { next with
+                    channelReturn = state.channelReturn },
+                effects
+            | _ -> state, []
+
+    let spatial direction (state: ClientSnapshot) =
+        match direction, state.panel with
+        | SpatialNavigation.Back, Some panel when panel.name = PanelKind.Workspace -> ClientState.closePanel state
+        | _, Some _ -> state, []
+        | _, None when not (ClientState.canNavigateWorkspace state) -> state, []
+        | SpatialNavigation.EmptyBack, None when not (canEmptyBack state) -> state, []
+        | (SpatialNavigation.Back | SpatialNavigation.EmptyBack), None -> back state
+        | SpatialNavigation.Forward, None ->
+            match state.activeChannel with
+            | Some view ->
+                match List.tryHead view.snapshot.members with
+                | Some member_ -> ClientChannels.openSession member_.session_id state
+                | None -> state, []
+            | None when state.channelReturn.IsNone && (parent state).IsNone ->
+                match
+                    (ClientState.conversation state).session
+                    |> Option.bind (fun root ->
+                        children root state
+                        |> List.tryFind (fun child ->
+                            child.state = SessionRunState.Running || child.state = SessionRunState.Waiting))
+                with
+                | Some child -> ClientState.selectSession true child.session state
+                | None -> state, []
+            | None -> state, []
+        | SpatialNavigation.Previous, None -> openSibling -1 state
+        | SpatialNavigation.Next, None -> openSibling 1 state
+
+    let private sessionStrip (palette: TerminalPalette) dispatch width parent children =
+        let button color key label action =
+            ClientChrome.clickChip color key label (fun () -> dispatch action)
+
+        [ yield
+              button palette.SecondaryAccent "strip.workspace" "Workspace" (ClientAction.OpenPanel PanelKind.Workspace)
+          for parentId in Option.toList parent do
+              yield button palette.Accent "strip.parent" "↑ Parent" (ClientAction.SelectSession parentId)
+          for (child: SessionSnapshot) in children do
+              let color =
+                  match child.state with
+                  | SessionRunState.Running -> palette.Accent
+                  | SessionRunState.Waiting -> palette.Attention
+                  | _ -> palette.Foreground
+
+              let title = ClientChrome.abbreviate 16 (safe (SessionDisplay.snapshot child))
+
+              yield
+                  button
+                      color
+                      ("strip.child:" + child.session)
+                      (title + " · " + child.state.key)
+                      (ClientAction.SelectSession child.session) ]
+        |> ClientChrome.fitRow width
+        |> Ui.horizontal
+        |> Ui.key "subagents.strip"
+
+    let private memberStrip (palette: TerminalPalette) dispatch width (view: ChannelView) =
+        let chip color key label action =
+            ClientChrome.clickChip color key label (fun () -> dispatch action)
+
+        let members = view.snapshot.members
+
+        let pending =
+            members |> List.filter (fun member_ -> member_.question.IsSome) |> List.length
+
+        let manage = ClientAction.Channel(ChannelAction.Manage view.snapshot.room_id)
+        let approvals = ClientAction.OpenPanel PanelKind.Question
+
+        let fixedControls =
+            [ yield chip palette.SecondaryAccent "strip.workspace" "Workspace" ClientAction.OpenWorkspaceRooms
+              yield chip palette.SecondaryAccent "strip.manage" "Manage" manage
+              if pending > 0 then
+                  yield chip palette.Attention "room:pending" (sprintf "▲ %d pending" pending) approvals ]
+
+        let badges =
+            [ for member_ in members do
+                  let marker, color =
+                      if member_.question.IsSome then
+                          "▲ ", palette.Attention
+                      elif member_.muted then
+                          "", palette.Muted
+                      elif member_.state = Some SessionRunState.Running then
+                          "● ", palette.Accent
+                      elif member_.pending_wakes > 0 then
+                          "◌ ", palette.Foreground
+                      else
+                          "", palette.Foreground
+
+                  let badge =
+                      chip
+                          color
+                          ("room:member:" + member_.member_id)
+                          (marker + ClientChrome.abbreviate 14 (safe ("@" + member_.handle)))
+                          (if member_.question.IsSome then
+                               ClientAction.OpenRoomQuestion member_.session_id
+                           else
+                               ClientAction.OpenChannelSession member_.session_id)
+
+                  yield badge, member_.question.IsSome ]
+
+        let available = width - List.sumBy UiMeasure.width fixedControls
+
+        let overflow shown =
+            let hidden = List.skip shown badges
+            let pending = hidden |> List.filter snd |> List.length
+
+            let label =
+                if pending > 0 then
+                    sprintf "+%d (!%d)" hidden.Length pending
+                else
+                    sprintf "+%d" hidden.Length
+
+            chip
+                (if pending > 0 then palette.Attention else palette.Muted)
+                "room:overflow"
+                label
+                (if pending > 0 then approvals else manage)
+
+        let shown =
+            if List.sumBy (fst >> UiMeasure.width) badges <= available then
+                List.map fst badges
+            else
+                [ badges.Length - 1 .. -1 .. 0 ]
+                |> List.tryPick (fun count ->
+                    let visible = List.take count badges |> List.map fst
+                    let more = overflow count
+
+                    if List.sumBy UiMeasure.width (more :: visible) <= available then
+                        Some(visible @ [ more ])
+                    else
+                        None)
+                |> Option.defaultValue []
+
+        fixedControls @ shown
+        |> ClientChrome.fitRow width
+        |> Ui.horizontal
+        |> Ui.key "room.members"
+
+    let internal transcriptTip (reader: TranscriptState) (state: ClientSnapshot) =
+        let view = ClientState.conversation state
+
+        if
+            not state.connected
+            || not reader.Follow
+            || state.activeChannel.IsSome
+            || view.shellMode
+        then
+            None
+        else
+            let step =
+                ClientState.selectedSession state
+                |> Option.map (fun session ->
+                    session,
+                    (state.records.TryFind session.session
+                     |> Option.map _.step
+                     |> Option.defaultValue ModelStep.Inactive))
+
+            let hasProse =
+                step
+                |> Option.exists (function
+                    | session, ModelStep.Streaming after ->
+                        let id = "stream:" + RecordProjection.turnAfter session.session after
+                        reader.Entry id |> Option.exists (fun entry -> entry.text <> "")
+                    | _, ModelStep.Inactive -> false)
+
+            match step with
+            | _ when hasProse -> None
+            | _ when reader.Entries |> List.exists TranscriptPresentation.isSpinning -> Some "Working…"
+            | Some(session, step) when
+                session.state = SessionRunState.Running
+                && (session.stepping || step <> ModelStep.Inactive)
+                && not (
+                    ClientState.activeCalls session.session state
+                    |> List.exists (fun call -> not call.target.isModel && call.state = CallRunState.Running)
+                )
+                ->
+                let upstream =
+                    state.turnTimings.TryFind session.session
+                    |> Option.exists (fun timing -> state.nowMs - timing.stepStartedMs >= 12000L)
+
+                if upstream then
+                    let provider = session.binding.provider |> Option.defaultValue "upstream"
+                    Some("Waiting on " + ClientChrome.singleLine provider + "…")
+                else
+                    Some "Waiting for model…"
+            | _ -> None
+
+    let internal conversationLayout (state: ClientSnapshot) width height reader =
+        ConversationView.layout state.activeChannel.IsNone (transcriptTip reader state).IsSome width height reader
+
+    let private conversationWidget (palette: TerminalPalette) dispatch framePulse (snapshot: ClientSnapshot) =
+        let readerKey = snapshot.readerKey
+        let reader = snapshot.interaction.reader readerKey
+
+        let read action =
+            dispatch (ClientAction.Reader(readerKey, action))
+
+        let escape () = dispatch ClientAction.Escape
+
+        let rewindScrub =
+            snapshot.panel
+            |> Option.bind (fun panel ->
+                match panel.state.meta.transcriptOverlay with
+                | TranscriptOverlay.GhostAfter target ->
+                    ConversationItems.ordered (ClientState.conversation snapshot)
+                    |> List.skipWhile (fun item -> item.id <> target)
+                    |> function
+                        | _ :: later -> Some(target, later |> List.map _.id |> Set.ofList)
+                        | [] -> None
+                | _ -> None)
+
+        let pulse = ClientChrome.pulseGlyph framePulse
+
+        let spineTip =
+            transcriptTip reader snapshot
+            |> Option.map (fun description ->
+                [ Ui.span ("  " + pulse + " ") (TerminalTheme.foreground palette.Accent)
+                  Ui.span description (TerminalTheme.foreground palette.Muted) ])
+
+        ConversationView.elementWithChrome
+            "conversation"
+            palette
+            reader
+            read
+            (fun bindings ->
+                TerminalKeys.configureNavigation bindings
+
+                if
+                    ClientState.canChangeComposerSettings snapshot
+                    && snapshot.activeChannel.IsNone
+                    && not (ClientState.shellMode snapshot)
+                then
+                    bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
+                        dispatch ClientAction.CyclePermissionMode)
+
+                bindings.Remove(KeyPress.Of Key.Space)
+                bindings.Remove(KeyPress.Of Key.Escape)
+
+                bindAction bindings KeyActionId.ConversationSelect (fun () -> read ReaderAction.ToggleSelection)
+
+                bindAction bindings KeyActionId.PanelDismiss escape
+
+                if reader.Selection.IsSome then
+                    bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
+                        read ReaderAction.ClearSelection))
+            spineTip
+            pulse
+            rewindScrub
+            snapshot.activeChannel.IsNone
+        |> Ui.inRegion FocusRegion.Conversation
+        |> Ui.fill
+
+    let private workspaceName (workspace: string) =
+        let trimmed = workspace.TrimEnd('/', '\\')
+
+        if String.IsNullOrWhiteSpace trimmed then
+            workspace
+        else
+            match System.IO.Path.GetFileName trimmed with
+            | null
+            | "" -> trimmed
+            | name -> name
+
+    let private landingHero (palette: TerminalPalette) (snapshot: ClientSnapshot) focusable =
+        let view = ClientState.conversation snapshot
+
+        let inherited = ClientState.draft snapshot view.workdir
+        let model = view.model |> Option.orElse inherited.model
+        let effort = view.effort |> Option.orElse inherited.effort
+
+        let lines =
+            [ "◇ Galatea", palette.Accent
+              DisplayText.sanitize true None (workspaceName view.workdir)
+              + (ClientState.gitBranch snapshot
+                 |> Option.map (fun branch -> " · ⌥ " + branch)
+                 |> Option.defaultValue ""),
+              palette.Muted
+              match model with
+              | Some model ->
+                  model
+                  + (effort |> Option.map (fun effort -> " · " + effort) |> Option.defaultValue "")
+                  + " · "
+                  + (ClientState.permissionMode None snapshot).key,
+                  palette.Foreground
+              | None when ClientState.modelUnconfigured snapshot ->
+                  "No model configured. …standing by.", palette.Attention
+                  "Press Enter or /setup (or edit ~/.galatea/config.json).", palette.Muted
+              | None ->
+                  (if snapshot.connected then
+                       "Loading model settings…"
+                   else
+                       "Offline · reconnect to load settings"),
+                  palette.Muted
+              "/ commands · @ files · ! shell · ? shortcuts", palette.Muted ]
+
+        Ui.canvas
+            { Focusable = focusable
+              Measure = fun _ -> lines.Length
+              Draw =
+                fun painter ->
+                    let x =
+                        if painter.Width >= 60 then
+                            max 2 ((painter.Width - 64) / 2)
+                        else
+                            1
+
+                    let y = max 0 ((painter.Height - lines.Length) / 2)
+
+                    for index, (line, color) in List.indexed lines do
+                        painter.Write(x, y + index, DisplayText.sanitize true None line, TerminalTheme.foreground color)
+                        |> ignore }
+
+    let private landing palette snapshot showHero setupEnterEligible onBlankClick =
+        let focusable = not setupEnterEligible
+
+        if showHero then
+            landingHero palette snapshot focusable
+        else
+            Ui.canvas
+                { Focusable = focusable
+                  Measure = fun _ -> 0
+                  Draw = fun _ -> () }
+        |> Ui.key "conversation"
+        |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> onBlankClick ()))
+        |> Ui.inRegion FocusRegion.Conversation
+        |> Ui.fill
+
+    let showsLanding (state: ClientSnapshot) =
+        state.activeChannel.IsNone
+        && (state.interaction.reader state.readerKey).Entries.IsEmpty
+        && (ClientState.conversation state).session.IsNone
+        && state.panel.IsNone
+        && state.interaction.reference.IsNone
+        && not (ClientState.hasQuestions state)
+
+    let render palette dispatch pulse backdropActive (snapshot: ClientSnapshot) columns conversationRows scrim =
+        let reader = snapshot.interaction.reader snapshot.readerKey
+
+        let conversation =
+            match snapshot.activeChannel with
+            | Some view when view.snapshot.latest_seq = 0L && reader.Entries.IsEmpty ->
+                Ui.wrapped (
+                    if view.snapshot.members.IsEmpty then
+                        "Use Manage to add members."
+                    else
+                        "No messages yet."
+                )
+                |> Ui.key "conversation"
+            | _ when showsLanding snapshot ->
+                let hero =
+                    landing palette snapshot (not backdropActive) (Composer.setupEnterEligible snapshot) (fun () ->
+                        dispatch (ClientAction.FocusRegion FocusRegion.Composer))
+
+                if backdropActive then Ui.pointerTransparent hero else hero
+            | _ -> conversationWidget palette dispatch pulse snapshot
+
+        let strip =
+            let width = max 0 (columns - 2)
+
+            match snapshot.activeChannel with
+            | Some view -> Some(memberStrip palette dispatch width view)
+            | None ->
+                let parent = ClientState.selectedSession snapshot |> Option.bind _.parent
+                let children = ClientChrome.childSessions snapshot
+
+                Some(sessionStrip palette dispatch width parent children)
+
+        let padding = if conversationRows >= 8 then 1 else 0
+        let padded = Ui.pad 1 1 0 padding conversation |> Ui.fill
+
+        let occupied = not (snapshot.interaction.reader snapshot.readerKey).Entries.IsEmpty
+
+        Ui.vertical
+            [ for strip in Option.toList strip do
+                  let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
+                  yield row
+              yield padded ]
+        |> Ui.fill
+        |> (if occupied then scrim else id)
+
+    let bindNavigation dispatch (snapshot: ClientSnapshot) bindings =
+        if ClientState.canNavigateWorkspace snapshot then
+            for key, direction in
+                [ KeyActionId.SpaceBack, SpatialNavigation.Back
+                  KeyActionId.SpaceForward, SpatialNavigation.Forward
+                  KeyActionId.SpacePrevious, SpatialNavigation.Previous
+                  KeyActionId.SpaceNext, SpatialNavigation.Next ] do
+                bindAction bindings key (fun () -> dispatch (ClientAction.Navigate direction))
+        elif snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Workspace) then
+            bindAction bindings KeyActionId.SpaceBack (fun () ->
+                dispatch (ClientAction.Navigate SpatialNavigation.Back))

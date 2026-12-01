@@ -10,6 +10,7 @@ let private run argv =
             "Galatea.App"
             [ ClientQuickSetupTests.tests
               ClientPanelLayoutTests.tests
+              PanelArchitectureTests.tests
               ClientConfigNavigationTests.tests
               ClientConfigEditorTests.tests
               AvatarDirectorTests.tests

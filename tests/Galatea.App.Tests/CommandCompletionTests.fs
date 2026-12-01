@@ -98,7 +98,7 @@ module private Presentation =
                   let state = ready () |> typeText "/"
 
                   let names =
-                      CommandSuggestions.slash state
+                      CommandRegistry.slash state
                       |> Option.get
                       |> CommandCompletion.matches
                       |> List.map _.name
@@ -106,7 +106,7 @@ module private Presentation =
                   Expect.isFalse (List.contains "cd" names) "cd is not suggested"
 
                   Expect.isFalse
-                      (ClientCommands.registry |> List.exists (fun command -> command.name = "cd"))
+                      (CommandRegistry.registry |> List.exists (fun command -> command.name = "cd"))
                       "cd is not registered"
               testCase "empty and tied searches rank alphabetically ignoring case"
               <| fun () ->
@@ -128,7 +128,7 @@ module private Presentation =
                   let draft = ClientState.create "/project" "draft" |> typeText "/"
 
                   let matches state =
-                      CommandSuggestions.slash state |> Option.get |> CommandCompletion.matches
+                      CommandRegistry.slash state |> Option.get |> CommandCompletion.matches
 
                   Expect.isFalse
                       (matches draft |> List.exists (fun choice -> choice.name = "stop"))
@@ -153,13 +153,12 @@ module private Presentation =
               <| fun () ->
                   let state = ready () |> typeText "/Model"
 
-                  let matches =
-                      CommandSuggestions.slash state |> Option.get |> CommandCompletion.matches
+                  let matches = CommandRegistry.slash state |> Option.get |> CommandCompletion.matches
 
                   Expect.isTrue
                       (matches
                        |> List.forall (fun choice ->
-                           ClientCommands.registry
+                           CommandRegistry.registry
                            |> List.exists (fun command -> command.name = choice.name)))
                       "registry is the sole slash source"
 
@@ -172,7 +171,7 @@ module private Presentation =
                       { ready () with connected = false } |> act ClientAction.ToggleOmniPalette
 
                   let omni =
-                      CommandSuggestions.omni offline.interaction.omniPalette.Value offline
+                      OmniPalette.completion offline.interaction.omniPalette.Value offline
                       |> CommandCompletion.matches
 
                   Expect.equal omni.Head.action ClientAction.Reconnect "urgent recovery is pinned before A-Z browsing"
@@ -246,7 +245,7 @@ module private Presentation =
                   let state = { state with connected = true } |> act ClientAction.OpenOmniPalette
 
                   let matches =
-                      CommandSuggestions.omni state.interaction.omniPalette.Value state
+                      OmniPalette.completion state.interaction.omniPalette.Value state
                       |> CommandCompletion.matches
 
                   Expect.isTrue

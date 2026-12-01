@@ -413,7 +413,10 @@ module ClientPresentation =
             let query =
                 state.coveredPanels
                 |> List.tryHead
-                |> Option.map (fun (panel, _) -> ClientEditors.pageText panel PanelField.Query "")
+                |> Option.bind (fun (panel, _) ->
+                    match panel.state with
+                    | PanelPage.Search local -> Some local.query.Text
+                    | _ -> None)
                 |> Option.filter (String.IsNullOrEmpty >> not)
 
             match
@@ -526,6 +529,8 @@ module ClientPresentation =
 
     /// Consume the targets reported by conversation owners in this transition.
     let present targets previous (state: ClientSnapshot) =
+        let state = ClientState.syncRewindPreview state
+
         let readers, conversations =
             ((state.interaction.readers, state.conversations), targets)
             ||> Set.fold (fun (readers, conversations) target ->
@@ -615,8 +620,11 @@ module ClientPresentation =
                             Some "conversation"
                         else
                             match key with
-                            | ReaderKey.Panel(owner, panel, slot) when owner = state.selected ->
-                                Some(PanelControlKey.display panel slot)
+                            | ReaderKey.Panel(scope, _, _, slot) ->
+                                state.panel
+                                |> Option.filter (fun active -> active.scope = scope)
+                                |> Option.bind (fun active ->
+                                    slot |> Option.map (PanelWidgets.readerKey >> active.keyScope.key))
                             | _ -> None
 
                     match canvas |> Option.bind bounds with

@@ -211,11 +211,9 @@ let private journeys =
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                  use reconnect = new SemaphoreSlim(0, 1)
-                  use changed = new SemaphoreSlim(0, 1)
 
                   let owner =
-                      TerminalClientRuntime.ClientRun(
+                      ClientRuntime.ClientRun(
                           terminal.Device,
                           (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
                           Some packs.Preferences,
@@ -223,8 +221,6 @@ let private journeys =
                           "main",
                           peer.Connection,
                           lifetime,
-                          reconnect,
-                          changed,
                           (fun _ _ -> failtest "PMX is disabled")
                       )
 
@@ -260,7 +256,10 @@ let private journeys =
                           let warning = snapshot.feedback.progress |> Option.get
                           Expect.equal warning.severity NoticeSeverity.Attention "discovery is attention"
                           Expect.isEmpty snapshot.feedback.conditions "discovery raises no condition"
-                          let input = AvatarDirectorBridge.observe 301000L 301. 0 301. 300. snapshot
+
+                          let input =
+                              AvatarDirectorBridge.observe 301000L 301. 0 301. 300. (DirectorInput.project snapshot)
+
                           Expect.isFalse input.HasError "the director sees a healthy session"
                           let output, _ = AvatarDirector.step input AvatarDirector.initial
                           Expect.equal output.Pose PoseSlot.Doze "the warning does not prevent inactivity sleep"
@@ -310,8 +309,6 @@ let private journeys =
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                  use reconnect = new SemaphoreSlim(0, 1)
-                  use changed = new SemaphoreSlim(0, 1)
                   use release = new ManualResetEventSlim(false)
 
                   let started =
@@ -327,7 +324,7 @@ let private journeys =
                            CompanionEncoder.packagedAtlas.Value)
 
                   let owner =
-                      TerminalClientRuntime.ClientRun(
+                      ClientRuntime.ClientRun(
                           terminal.Device,
                           (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
                           Some packs.Preferences,
@@ -335,8 +332,6 @@ let private journeys =
                           "main",
                           peer.Connection,
                           lifetime,
-                          reconnect,
-                          changed,
                           (fun _ _ -> failtest "PMX is disabled"),
                           companionGlyphAtlas = atlas
                       )
@@ -405,12 +400,10 @@ let private journeys =
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                  use reconnect = new SemaphoreSlim(0, 1)
-                  use changed = new SemaphoreSlim(0, 1)
                   let failure = InvalidOperationException "unexpected companion atlas failure"
 
                   let owner =
-                      TerminalClientRuntime.ClientRun(
+                      ClientRuntime.ClientRun(
                           terminal.Device,
                           (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
                           Some packs.Preferences,
@@ -418,8 +411,6 @@ let private journeys =
                           "main",
                           peer.Connection,
                           lifetime,
-                          reconnect,
-                          changed,
                           (fun _ _ -> failtest "PMX is disabled"),
                           companionGlyphAtlas = lazy (raise failure)
                       )
@@ -465,8 +456,6 @@ let private journeys =
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                  use reconnect = new SemaphoreSlim(0, 1)
-                  use changed = new SemaphoreSlim(0, 1)
 
                   let brokenAtlas =
                       CompanionEncoder.atlas (fun () -> GlyphCatalog.read (Path.Combine(packs.Root, "missing.bin")))
@@ -475,7 +464,7 @@ let private journeys =
                       TaskCompletionSource<TerminalPalette>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                   let owner =
-                      TerminalClientRuntime.ClientRun(
+                      ClientRuntime.ClientRun(
                           terminal.Device,
                           (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
                           Some packs.Preferences,
@@ -483,8 +472,6 @@ let private journeys =
                           "main",
                           peer.Connection,
                           lifetime,
-                          reconnect,
-                          changed,
                           (fun _ _ -> failtest "PMX is disabled"),
                           companionGlyphAtlas = brokenAtlas
                       )
@@ -578,11 +565,9 @@ let private journeys =
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                  use reconnect = new SemaphoreSlim(0, 1)
-                  use changed = new SemaphoreSlim(0, 1)
 
                   let owner =
-                      TerminalClientRuntime.ClientRun(
+                      ClientRuntime.ClientRun(
                           terminal.Device,
                           (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
                           Some packs.Preferences,
@@ -590,8 +575,6 @@ let private journeys =
                           "main",
                           peer.Connection,
                           lifetime,
-                          reconnect,
-                          changed,
                           (fun _ _ -> failtest "PMX is disabled")
                       )
 
@@ -618,7 +601,9 @@ let private journeys =
                           terminal.Push "\u001b[<0;43;13M\u001b[<0;43;13m"
                           do! terminal.WaitFor("Companion disabled (deepseek):", lifetime.Token)
 
-                          let failed = AvatarDirectorBridge.observe 0L 0. 0 0. 300. owner.State
+                          let failed =
+                              AvatarDirectorBridge.observe 0L 0. 0 0. 300. (DirectorInput.project owner.State)
+
                           Expect.isTrue failed.HasError "the render failure reaches the director"
 
                           Expect.isFalse (terminal.ScreenContains "❯ ") "the asset failure keeps viewing mode"
@@ -646,7 +631,10 @@ let private journeys =
 
                           let recovered = owner.State
                           Expect.isEmpty recovered.feedback.conditions "Tab clears the previous render failure"
-                          let input = AvatarDirectorBridge.observe 0L 0. 0 0. 300. recovered
+
+                          let input =
+                              AvatarDirectorBridge.observe 0L 0. 0 0. 300. (DirectorInput.project recovered)
+
                           Expect.isFalse input.HasError "the healthy character sees no error"
 
                           do! terminal.WaitForNoBounds("stage.next", lifetime.Token)
@@ -674,8 +662,6 @@ let private journeys =
                   let terminal = TestPresentation(width = 84, height = 24)
                   use peer = new ClientConnectionFixture()
                   use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                  use reconnect = new SemaphoreSlim(0, 1)
-                  use changed = new SemaphoreSlim(0, 1)
                   let renderers = ConcurrentQueue<Renderer>()
 
                   let create options invalidate =
@@ -684,7 +670,7 @@ let private journeys =
                       new AvatarView(options, renderer, invalidate)
 
                   let owner =
-                      TerminalClientRuntime.ClientRun(
+                      ClientRuntime.ClientRun(
                           terminal.Device,
                           (fun _ _ _ -> Task.FromResult(Ok ClipboardDelivery.Native)),
                           Some packs.Preferences,
@@ -692,8 +678,6 @@ let private journeys =
                           "main",
                           peer.Connection,
                           lifetime,
-                          reconnect,
-                          changed,
                           create
                       )
 
@@ -728,7 +712,7 @@ let private journeys =
                           do!
                               invoke (fun () ->
                                   owner.Act(ClientAction.OpenAvatarSettings AvatarSettingField.Model)
-                                  owner.Act(ClientAction.BrowseSetting(PanelField.Avatar AvatarSettingField.Model)))
+                                  owner.Act(ClientAction.BrowseSetting(FormField.Avatar AvatarSettingField.Model)))
 
                           do! terminal.WaitFor("fixture.pmx", lifetime.Token)
                           do! terminal.WaitForFocusedMetric(PathPicker.listKey.terminalKey, lifetime.Token)
@@ -736,11 +720,14 @@ let private journeys =
                           do!
                               invoke (fun () ->
                                   owner.Act(
-                                      ClientAction.PathPicker(
-                                          if value = "" then
-                                              PathPickerAction.Clear
-                                          else
-                                              PathPickerAction.Activate value
+                                      ClientAction.PanelMessage(
+                                          owner.State.panel.Value.scope,
+                                          PanelMsg.PathPicker(
+                                              if value = "" then
+                                                  PathPickerAction.Clear
+                                              else
+                                                  PathPickerAction.Activate value
+                                          )
                                       )
                                   ))
 
@@ -983,7 +970,7 @@ let private journeys =
 
                           do!
                               presentation.WaitForFocusedMetric(
-                                  PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields,
+                                  PanelKeys.list PanelKind.Settings "settings-fields",
                                   cancellation.Token
                               )
 
@@ -998,7 +985,7 @@ let private journeys =
 
                           do!
                               presentation.WaitForFocusedMetric(
-                                  PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields,
+                                  PanelKeys.list PanelKind.Settings "settings-fields",
                                   cancellation.Token
                               )
 
@@ -1128,7 +1115,7 @@ let private journeys =
 
                                   do!
                                       restarted.WaitForFocusedMetric(
-                                          PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields,
+                                          PanelKeys.list PanelKind.Settings "settings-fields",
                                           restartedLifetime.Token
                                       )
 

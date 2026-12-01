@@ -108,9 +108,14 @@ let private act action state =
     (ClientTransition.update 0L) (ClientEvent.Act action) state
 
 let private rename title state =
-    state
-    |> ClientEditors.setPanelText state.selected PanelField.SessionTitle title
-    |> act ClientAction.SubmitSessionTitle
+    let opened, _ = act (ClientAction.OpenPanel PanelKind.Rename) state
+    let scope = opened.panel.Value.scope
+
+    let edit =
+        ClientAction.PanelMessage(scope, PanelMsg.Rename(RenameMsg.Edit(Galatea.Terminal.TextEditor title)))
+
+    let edited, _ = act edit opened
+    act (ClientAction.PanelMessage(scope, PanelMsg.Rename RenameMsg.Submit)) edited
 
 let private sentMessage effects =
     effects
@@ -205,7 +210,7 @@ let tests =
                     Expect.equal body.title "中文标题 🌟" "preserve Unicode"
 
                     let renameEntry =
-                        ClientCommands.registry
+                        CommandRegistry.registry
                         |> List.find (fun entry -> entry.action = ClientAction.OpenPanel PanelKind.Rename)
 
                     Expect.equal renameEntry.name "rename" "registry advertises rename panel"
@@ -488,7 +493,7 @@ let tests =
                 testCase "one shell action owns a noninteractive effect and shares capture completeness once"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
-                    let running, effects = ClientActions.actRunShell "run" "printf done" initial
+                    let running, effects = Composer.runShell "run" "printf done" initial
 
                     match effects with
                     | [ ClientEffect.RunShell(target, id, directory, command, share) ] ->
@@ -791,7 +796,7 @@ let tests =
                     Expect.equal (ClientState.composerEditor accepted).Text "still typing" "acceptance keeps the draft"
 
                     Expect.stringContains
-                        (ClientBottomPane.supporting 120 accepted).context
+                        (BottomChrome.supporting 120 accepted).context
                         "Permission mode: plan."
                         "footer confirms the permission mode with a draft"
 
@@ -804,14 +809,14 @@ let tests =
 
                     let editing =
                         bound
-                        |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
+                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get))
 
 
                     for start, action, model, effort in
                         [ bound, ClientAction.SetBinding(None, Some "next", None), Some "next", None
                           bound, ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
                           editing,
-                          ClientAction.StepSetting(PanelField.Session SettingField.ReasoningEffort, 1),
+                          ClientAction.StepSetting(FormField.Session SettingField.ReasoningEffort, 1),
                           None,
                           Some None ] do
                         let _, effects = act action start
@@ -1029,8 +1034,8 @@ let tests =
 
                     let cleared, effects =
                         explicit
-                        |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
-                        |> act (ClientAction.StepSetting(PanelField.Session SettingField.ReasoningEffort, 1))
+                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get))
+                        |> act (ClientAction.StepSetting(FormField.Session SettingField.ReasoningEffort, 1))
 
                     let id, _ = sentSettings effects
 

@@ -49,6 +49,13 @@ type TestCell =
 /// The focused control: its key and screen bounds.
 type TestFocus = { MetricName: string; Bounds: Rect }
 
+/// Match a page-local control name when the journey does not know the instance ID.
+let matchesMetric (expected: string) (actual: string) =
+    actual = expected
+    || (PanelKeyScope.tryOwner expected = None
+        && PanelKeyScope.tryOwner actual <> None
+        && actual.Substring(actual.IndexOf(':') + 1) = expected)
+
 /// A terminal in memory for the real client: input is pushed as text and
 /// output is applied to a virtual screen, as a terminal would draw it.
 type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte, ?kitty: bool, ?sixel: bool) =
@@ -136,7 +143,16 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     /// The bounds of any keyed element in the last frame.
     member _.Bounds(key: string) =
-        app |> Option.bind (fun ui -> ui.Bounds key)
+        app
+        |> Option.bind (fun ui ->
+            ui.Bounds key
+            |> Option.orElseWith (fun () ->
+                ui.Targets
+                |> List.choose (fun target -> PanelKeyScope.tryOwner target.Key)
+                |> List.distinct
+                |> List.tryPick (fun id ->
+                    let scope: PanelKeyScope = { id = id }
+                    ui.Bounds(scope.key key))))
 
     /// Screen bytes can arrive before the UI commits the corresponding hit-test layout.
     member this.WaitForBounds(key: string, cancellation: CancellationToken) =
@@ -177,11 +193,34 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
             let elapsed = System.Diagnostics.Stopwatch.StartNew()
             let limit = TimeSpan.FromSeconds 5.
 
-            while (this.FocusedNode |> Option.map _.MetricName) <> Some expected do
+            while not (
+                this.FocusedNode
+                |> Option.exists (fun node -> matchesMetric expected node.MetricName)
+            ) do
                 if elapsed.Elapsed >= limit then
                     failtestf "Expected focused control %s, got %A. Screen:\n%s" expected this.FocusBounds this.Screen
 
                 do! Task.Delay(20, cancellation)
+        }
+
+    member this.WaitForPanelScope(cancellation: CancellationToken) =
+        task {
+            let elapsed = Stopwatch.StartNew()
+
+            let focused () =
+                this.FocusedNode
+                |> Option.bind (fun node -> PanelKeyScope.tryOwner node.MetricName)
+
+            let mutable owner = focused ()
+
+            while owner.IsNone do
+                if elapsed.Elapsed >= TimeSpan.FromSeconds 5. then
+                    failtestf "Expected an instance-scoped focus, got %A. Screen:\n%s" this.FocusBounds this.Screen
+
+                do! Task.Delay(20, cancellation)
+                owner <- focused ()
+
+            return { id = owner.Value }
         }
 
     member this.WaitForFocusedRegion(expected: string, cancellation: CancellationToken) =
@@ -244,7 +283,17 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
         task { return! this.TabTo(expected, (fun () -> this.FocusedRegion), cancellation) }
 
     member this.TabToMetric(expected: string, cancellation: CancellationToken) =
-        task { return! this.TabTo(expected, (fun () -> this.FocusedNode |> Option.map _.MetricName), cancellation) }
+        task {
+            let current () =
+                this.FocusedNode
+                |> Option.map (fun node ->
+                    if matchesMetric expected node.MetricName then
+                        expected
+                    else
+                        node.MetricName)
+
+            return! this.TabTo(expected, current, cancellation)
+        }
 
     member this.WaitForEditorCursor(expected: int, cancellation: CancellationToken) =
         task {
@@ -391,7 +440,7 @@ let private completionTests =
                   [ { name = "Help"
                       description = "Help"
                       disabledReason = None
-                      action = ClientAction.OpenPanel PanelKind.Help }
+                      action = ClientAction.OpenShortcuts }
                     { name = "Sessions"
                       description = "Sessions"
                       disabledReason = None
@@ -468,7 +517,7 @@ let private completionTests =
           testCase "new conversations have one command with an explicit purpose"
           <| fun _ ->
               let commands =
-                  ClientCommands.registry
+                  CommandRegistry.registry
                   |> List.filter (fun entry ->
                       match entry.action with
                       | ClientAction.NewSession _ -> true
@@ -491,21 +540,21 @@ let private completionTests =
                   ClientTransition.update 0L (ClientEvent.Act ClientAction.ToggleOmniPalette) state
 
               let slashNames =
-                  CommandSuggestions.slash slash
+                  CommandRegistry.slash slash
                   |> Option.get
                   |> CommandCompletion.matches
                   |> List.map _.name
 
               let expected =
-                  ClientCommands.registry
-                  |> List.filter (fun command -> (CommandAvailability.reason slash command.action).IsNone)
+                  CommandRegistry.registry
+                  |> List.filter (fun command -> (CommandRegistry.reason slash command.action).IsNone)
                   |> List.map _.name
                   |> List.sortWith (fun a b -> System.StringComparer.OrdinalIgnoreCase.Compare(a, b))
 
               Expect.equal slashNames expected "slash only includes applicable commands, alphabetically"
 
               let omniNames =
-                  CommandSuggestions.omni omni.interaction.omniPalette.Value omni
+                  OmniPalette.completion omni.interaction.omniPalette.Value omni
                   |> CommandCompletion.matches
                   |> List.map _.name
 
@@ -515,7 +564,7 @@ let private completionTests =
           testCase "Help lists the keys to press in each area"
           <| fun _ ->
               let help =
-                  ShortcutTray.entries
+                  ComposerTray.shortcutEntries
                   |> List.map (fun (key, label) -> key + " " + label)
                   |> String.concat "\n"
 
@@ -1984,10 +2033,12 @@ let tests =
                                                 )
 
                                             // Await the committed picker before dismissing it; a queued reply is not a frame.
-                                            let! _ = presentation.WaitForBounds("rewind:list", cancellation.Token)
+                                            let! rewindScope = presentation.WaitForPanelScope(cancellation.Token)
+                                            let prompts = rewindScope.key "prompts"
+                                            let! _ = presentation.WaitForBounds(prompts, cancellation.Token)
                                             presentation.Push "\u001b"
 
-                                            do! presentation.WaitForNoBounds("rewind:list", cancellation.Token)
+                                            do! presentation.WaitForNoBounds(prompts, cancellation.Token)
 
                                             do! presentation.TabToRegion("composer", cancellation.Token)
                                             presentation.Push "\u0004"
@@ -1997,22 +2048,25 @@ let tests =
                                                 running.IsCompleted
                                                 "empty-composer exit preserves pending recovery"
 
-                                            let! _ =
-                                                presentation.WaitForBounds("notice:scroll:content", cancellation.Token)
+                                            let! alertsScope = presentation.WaitForPanelScope(cancellation.Token)
+                                            let alertsScroll = alertsScope.key "scroll"
+                                            let! _ = presentation.WaitForBounds(alertsScroll, cancellation.Token)
 
                                             presentation.Push "\u001b"
 
-                                            do!
-                                                presentation.WaitForNoBounds(
-                                                    "notice:scroll:content",
-                                                    cancellation.Token
-                                                )
+                                            do! presentation.WaitForNoBounds(alertsScroll, cancellation.Token)
 
                                             do! presentation.TabToRegion("composer", cancellation.Token)
                                             presentation.Push "\u001b[27u\u001b[27u"
                                             do! wait "Confirm pending rewind"
 
-                                            do! presentation.WaitForFocusedMetric("rewind:list", cancellation.Token)
+                                            let! reopened = presentation.WaitForPanelScope(cancellation.Token)
+
+                                            do!
+                                                presentation.WaitForFocusedMetric(
+                                                    reopened.key "prompts",
+                                                    cancellation.Token
+                                                )
 
                                             presentation.Push "\r"
 
@@ -2547,7 +2601,10 @@ let tests =
                                     let deadline = DateTime.UtcNow.AddSeconds 3.
 
                                     try
-                                        while presentation.FocusedNode |> Option.map _.MetricName <> Some expected do
+                                        while not (
+                                            presentation.FocusedNode
+                                            |> Option.exists (fun node -> matchesMetric expected node.MetricName)
+                                        ) do
                                             if DateTime.UtcNow >= deadline then
                                                 raise (OperationCanceledException())
 
@@ -2663,16 +2720,17 @@ let tests =
                             do! presentation.WaitFor("❯ rename", cancellation.Token)
                             presentation.Push("\r")
                             do! presentation.WaitFor("Title", cancellation.Token)
-                            do! presentation.TabToMetric("rename:entry:title", cancellation.Token)
+                            let! scope = presentation.WaitForPanelScope(cancellation.Token)
+                            do! presentation.WaitForFocusedMetric(scope.key "title", cancellation.Token)
 
                             let inlineBounds () =
                                 let backBounds =
-                                    presentation.Bounds "rename:heading"
+                                    presentation.Bounds(scope.key "heading")
                                     |> Option.defaultWith (fun () ->
                                         failtestf "Rename form lacks embedded heading: %s" presentation.Screen)
 
                                 let submitBounds =
-                                    presentation.Bounds "rename:button:rename"
+                                    presentation.Bounds(scope.key "rename")
                                     |> Option.defaultWith (fun () ->
                                         failtestf "Rename form lacks Rename button: %s" presentation.Screen)
 
@@ -2906,16 +2964,18 @@ let tests =
                                     task {
                                         let mutable steps = 0
 
-                                        while (presentation.FocusedNode |> Option.map _.MetricName) <> Some target
-                                              && steps < 30 do
+                                        let focused () =
+                                            presentation.FocusedNode
+                                            |> Option.exists (fun node -> matchesMetric target node.MetricName)
+
+                                        while not (focused ()) && steps < 30 do
                                             presentation.Push(key)
                                             do! Task.Delay(30, cancellation.Token)
                                             steps <- steps + 1
 
                                         return
-                                            Expect.equal
-                                                (presentation.FocusedNode |> Option.map _.MetricName)
-                                                (Some target)
+                                            Expect.isTrue
+                                                (focused ())
                                                 (sprintf
                                                     "keyboard can focus %s; bounds=%A"
                                                     target

@@ -1,0 +1,81 @@
+namespace Galatea.Tui
+
+open Galatea.Terminal
+
+open PanelWidgets
+open FormWidgets
+
+module internal ConfigFormView =
+    let private action frame value =
+        renderDispatch frame (ClientAction.Detail value)
+
+    let private command frame key label value =
+        renderButton frame key label (fun () -> action frame value)
+
+    let private detailFieldView frame browse accept (field: FieldSpec<ConfigFieldId>) =
+        let key = FormField.Detail field.id
+
+        fieldView
+            false
+            frame
+            browse
+            { key = key
+              value = DetailForms.read frame.panel field.id
+              placeholder = ""
+              accept = accept
+              choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next)) }
+            field
+
+    let form (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
+        let fields = fields |> List.filter (fun field -> visible field.id)
+
+        let multiline =
+            fields |> List.filter (fun field -> field.input = DetailInput.Multiline)
+
+        let reserved = fields.Length - multiline.Length + 2 + multiline.Length * 2
+        let wellHeight = max 1 ((frame.height - reserved) / max 1 multiline.Length)
+        let fieldFrame = { frame with height = wellHeight + 4 }
+
+        PanelContent.build {
+
+            yield!
+                fields
+                |> List.map (
+                    detailFieldView fieldFrame (ClientAction.BrowseSetting >> renderDispatch frame) (fun () ->
+                        action frame DetailAction.Save)
+                )
+
+            yield
+                buttons (
+                    [ command frame "detail:save" "Save" DetailAction.Save
+                      for field in multiline do
+                          let key, label =
+                              if multiline.Length = 1 then
+                                  "detail:external-editor", "Edit in $EDITOR"
+                              else
+                                  let label =
+                                      match field.id with
+                                      | ConfigFieldId.Mount MountField.Arguments -> "Args"
+                                      | ConfigFieldId.Mount MountField.Environment -> "Env"
+                                      | ConfigFieldId.Rules group -> group.key + " rules"
+                                      | _ -> field.label
+
+                                  ("detail:external-editor:" + field.id.key), "Edit " + label + " in $EDITOR"
+
+                          renderButton frame key label (fun () ->
+                              renderDispatch frame (ClientAction.OpenPanelExternalEditor(FormField.Detail field.id)))
+                      cancel frame ]
+                    @ actions
+                )
+                |> fun bar ->
+                    { PanelContent.empty with
+                        footer = [ bar ] }
+
+            yield
+                renderMenuHint
+                    frame
+                    (if multiline.IsEmpty then
+                         "↑↓ field · Enter/Ctrl+S save · Esc back"
+                     else
+                         "Enter newline · Ctrl+S save · Ctrl+G $EDITOR · Esc back")
+        }

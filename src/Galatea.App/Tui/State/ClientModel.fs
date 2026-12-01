@@ -28,12 +28,6 @@ module SessionDisplay =
 
     let listed (session: SessionListEntry) = snapshot session.snapshot
 
-/// A conversation page as the client displays it: items derived from the page's messages and tasks.
-type HistoryPage =
-    { snapshot: int64 option
-      entries: ClientItem list
-      cursor: string option }
-
 [<RequireQualifiedAccess>]
 type BindingChoice =
     | Inherited of string option
@@ -66,160 +60,9 @@ type HistoryTarget =
     static member displayed record entry = { record = record; entry = Some entry }
 
 [<RequireQualifiedAccess>]
-type SessionDeletion =
-    | Confirm of session: string * force: bool
-    | ForceSubtree of session: string
-
-[<RequireQualifiedAccess>]
-type RoomTemplate =
-    | Roleplay
-    | Roundtable
-    | Blank
-
-[<RequireQualifiedAccess>]
-type WorkspaceRowId =
-    | Room of string
-    | Session of string
-    | NewRoom of RoomTemplate
-    | MoreSessions of string
-
-[<RequireQualifiedAccess>]
-type WorkspaceStart =
-    | Relevant
-    | Rooms
-    | Sessions
-
-type SessionBrowserState =
-    { page: (string * SessionPage) option
-      expandedSessions: Set<string>
-      focusedRow: WorkspaceRowId option
-      workspaceStart: WorkspaceStart
-      attentionOnly: bool
-      deletion: SessionDeletion option }
-
-    static member Empty =
-        { page = None
-          expandedSessions = Set.empty
-          focusedRow = None
-          workspaceStart = WorkspaceStart.Relevant
-          attentionOnly = false
-          deletion = None }
-
-type ReferenceSearch =
-    { id: string
-      query: string
-      paths: string list option }
-
-type ItemInspectionState =
-    { itemId: string
-      text: string
-      fromSelection: bool
-      codeBlock: string option
-      selectedPartIndex: int option }
-
-module ItemInspectionState =
-    let empty =
-        { itemId = ""
-          text = ""
-          fromSelection = false
-          codeBlock = None
-          selectedPartIndex = None }
-
-[<RequireQualifiedAccess>]
 type ExternalEditTarget =
     | Composer of EditorKey
-    | Panel of scope: PanelId * field: PanelField
-
-[<RequireQualifiedAccess>]
-type ModelPickerAction =
-    | ToggleDefault
-    | StepEffort of int
-    | EditCustom of provider: string option
-    | ApplyProvider of provider: string option * model: string
-
-[<RequireQualifiedAccess>]
-type ChoiceValue =
-    | Effort of string
-    | Permission of SessionPermissionMode
-    | RawPrompt of bool option
-    | Notifications of NotificationMode
-    | AvatarDisplay of Galatea.Avatar.AvatarDisplay
-    | Color of Galatea.Avatar.StageColor
-    | CompanionMode of Galatea.Avatar.CompanionMode
-    | CompanionDisplay of Galatea.Avatar.CellDisplay
-    | CompanionEmotes of bool
-    | AllowUnsandboxed of bool
-
-    member this.key =
-        match this with
-        | ChoiceValue.Effort value -> value
-        | ChoiceValue.Permission value -> value.key
-        | ChoiceValue.RawPrompt None -> "profile"
-        | ChoiceValue.RawPrompt(Some value)
-        | ChoiceValue.CompanionEmotes value
-        | ChoiceValue.AllowUnsandboxed value -> if value then "on" else "off"
-        | ChoiceValue.Notifications value -> value.key
-        | ChoiceValue.AvatarDisplay value -> Galatea.Avatar.AvatarOptions.displayKey value
-        | ChoiceValue.Color value -> value.Key
-        | ChoiceValue.CompanionMode value ->
-            match value with
-            | Galatea.Avatar.CompanionMode.Auto -> "auto"
-            | Galatea.Avatar.CompanionMode.Character id -> "character:" + id
-            | Galatea.Avatar.CompanionMode.Off -> "off"
-        | ChoiceValue.CompanionDisplay value -> value.Key
-
-type ChoicePickerState =
-    { field: PanelField
-      saveDefault: bool option }
-
-[<RequireQualifiedAccess>]
-type ChoicePickerAction =
-    | ToggleDefault
-    | Confirm of ChoiceValue
-
-[<RequireQualifiedAccess>]
-type SettingsDetail =
-    | Collection of SettingsCollection
-    | Provider of original: string option
-    | AddProvider of ProviderPreset
-    | Mount of index: int option
-    | Hook of group: HookGroup * index: int option
-    | Model of classifier: bool
-    | TokenBudget
-    | Rules
-    | Shell
-    | SessionProfile of names: string list
-    | Instructions
-
-[<RequireQualifiedAccess>]
-type DetailAction =
-    | Open of SettingsDetail
-    | Save
-    | ClearModel
-    | RemoveProvider of string
-    | RemoveMount of int
-    | RemoveHook of HookGroup * int
-    | MoveHook of HookGroup * int * int
-    | SetSessionProfile of string option
-    | SetSessionPermission of SessionPermissionMode
-    | ToggleRawPrompt
-    | NewProfile
-    | OpenProfile of string
-    | ConfirmProfileDelete
-    | ConfirmProfileDeleteNamed of name: string
-    | DeleteProfile
-    | StartProfileNamed of name: string * chooseDirectory: bool
-    | StartProfile of browse: bool
-    | ConfirmSessionDelete of string
-    | DeleteSession
-    | CancelSessionDelete
-
-[<RequireQualifiedAccess>]
-type ProfileDetail =
-    | New
-    | Loading of name: string
-    | Edit of name: string * savedPermissionMode: SessionPermissionMode option
-    | ConfirmDelete of name: string
+    | Panel of scope: PanelId * field: FormField * origin: ActiveSurface
 
 type ChannelReturn =
     { channelId: string
@@ -238,206 +81,226 @@ type ChannelView =
       historyRequest: string option }
 
 [<RequireQualifiedAccess>]
-type RoomEditorMode =
-    | Create
-    | Manage of RoomSnapshot
-
-[<RequireQualifiedAccess>]
-type RoomEditorSelection =
-    | Inline of int
-    | Member of string
-    | ExistingSessions
-
-type RoomEditor =
-    { mode: RoomEditorMode
-      selection: RoomEditorSelection option
-      drafts: int list
-      nextDraft: int
-      existing: string list
-      members: Map<string, RoomMemberEdit>
-      profiles: string list option
-      candidates: SessionListEntry list
-      nextSession: string option }
-
-    static member Empty mode =
-        { mode = mode
-          selection = None
-          drafts = []
-          nextDraft = 0
-          existing = []
-          members = Map.empty
-          profiles = None
-          candidates = []
-          nextSession = None }
-
-[<RequireQualifiedAccess>]
-type ChannelDetail =
-    | Edit of RoomEditor
-    | Loading of roomId: string
-    | ConfirmDelete of roomId: string * title: string
-
-[<RequireQualifiedAccess>]
-type ChannelAction =
-    | Open of string
-    | Manage of string
-    | CreateTemplate of RoomTemplate
-    | Add
-    | SelectInline of int
-    | ChooseDirectory of int
-    | LoadProfiles of int
-    | PrefillProfile of int * string
-    | RemoveDraftMember of int
-    | PickExisting of string option
-    | ToggleExisting of string
-    | SelectMember of string
-    | Save
-    | ConfirmDelete
-    | RemoveMember of string
-    | ToggleMuted of string
-
-[<RequireQualifiedAccess>]
-type PanelState =
-    | QuickSetup of SettingsSnapshot option * preset: ProviderPreset
-    | Settings of SettingsSnapshot option
-    | ModelPicker of
-        settings: SettingsSnapshot option *
-        effort: string option *
-        customProvider: string option *
-        saveDefault: bool
+type PanelPage =
+    | Workspace of WorkspaceModel
+    | RoomEditor of ChannelDetail
+    | Question of QuestionModel
+    | QuickSetup of QuickSetupModel
+    | Settings of SettingsModel
+    | ModelPicker of ModelPickerModel
     | ChoicePicker of ChoicePickerState
-    | BackdropDim
-    | SettingsDetail of SettingsDetail * SettingsSnapshot option
-    | Profiles of string list
-    | ChannelDetail of ChannelDetail
-    | ProfileDetail of ProfileDetail
+    | BackdropDim of TextEditor
+    | SettingsDetail of ConfigDetailModel
+    | Profiles of ProfilesModel
+    | ProfileDetail of ProfileForm
     | PathPicker of PathPickerState
-    | Reference of ReferenceSearch option
-    | Search of HistoryPage option
-    | Rewind of TranscriptScrollState option
-    | Question of QuestionSnapshot option
-    | Workspace of SessionBrowserState
-    | Status
-    | Context of ContextBreakdownSnapshot option
-    | Tools
-    | Call of string
-    | Item of ItemInspectionState
-    | Diagnostics of ItemInspectionState
-    | Btw of question: string * answer: string option
-    | Help
-    | Notice
-    | Rename
+    | Tools of ToolsModel
+    | Status of StatusPanelState
+    | Rename of RenameState
     | Close
     | Leave
+    | Btw of BtwState
+    | Context of ContextBreakdownSnapshot option
+    | Call of CallPanelState
+    | Item of ItemPanelState
+    | Alerts
+    | Rewind of RewindState
+    | Search of SearchState
 
     member this.kind =
         match this with
-        | PanelState.QuickSetup _ -> PanelKind.QuickSetup
-        | PanelState.Settings _ -> PanelKind.Settings
-        | PanelState.SettingsDetail _ -> PanelKind.SettingsDetail
-        | PanelState.Profiles _ -> PanelKind.Profiles
-        | PanelState.ChannelDetail _ -> PanelKind.RoomEditor
-        | PanelState.ProfileDetail _ -> PanelKind.ProfileDetail
-        | PanelState.ModelPicker _ -> PanelKind.ModelPicker
-        | PanelState.ChoicePicker _ -> PanelKind.ChoicePicker
-        | PanelState.BackdropDim -> PanelKind.BackdropDim
-        | PanelState.PathPicker _ -> PanelKind.PathPicker
-        | PanelState.Reference _ -> PanelKind.Reference
-        | PanelState.Search _ -> PanelKind.Search
-        | PanelState.Rewind _ -> PanelKind.Rewind
-        | PanelState.Question _ -> PanelKind.Question
-        | PanelState.Workspace _ -> PanelKind.Workspace
-        | PanelState.Status -> PanelKind.Status
-        | PanelState.Context _ -> PanelKind.Context
-        | PanelState.Tools -> PanelKind.Tools
-        | PanelState.Call _ -> PanelKind.Call
-        | PanelState.Item _ -> PanelKind.Item
-        | PanelState.Diagnostics _ -> PanelKind.Diagnostics
-        | PanelState.Btw _ -> PanelKind.Btw
-        | PanelState.Help -> PanelKind.Help
-        | PanelState.Notice -> PanelKind.Notice
-        | PanelState.Rename -> PanelKind.Rename
-        | PanelState.Close -> PanelKind.Close
-        | PanelState.Leave -> PanelKind.Leave
+        | PanelPage.Workspace _ -> PanelKind.Workspace
+        | PanelPage.RoomEditor _ -> PanelKind.RoomEditor
+        | PanelPage.Question _ -> PanelKind.Question
+        | PanelPage.QuickSetup _ -> PanelKind.QuickSetup
+        | PanelPage.Settings _ -> PanelKind.Settings
+        | PanelPage.SettingsDetail _ -> PanelKind.SettingsDetail
+        | PanelPage.Profiles _ -> PanelKind.Profiles
+        | PanelPage.ProfileDetail _ -> PanelKind.ProfileDetail
+        | PanelPage.ModelPicker _ -> PanelKind.ModelPicker
+        | PanelPage.ChoicePicker _ -> PanelKind.ChoicePicker
+        | PanelPage.BackdropDim _ -> PanelKind.BackdropDim
+        | PanelPage.PathPicker _ -> PanelKind.PathPicker
+        | PanelPage.Tools _ -> PanelKind.Tools
+        | PanelPage.Status _ -> PanelKind.Status
+        | PanelPage.Rename _ -> PanelKind.Rename
+        | PanelPage.Close -> PanelKind.Close
+        | PanelPage.Leave -> PanelKind.Leave
+        | PanelPage.Btw _ -> PanelKind.Btw
+        | PanelPage.Context _ -> PanelKind.Context
+        | PanelPage.Call _ -> PanelKind.Call
+        | PanelPage.Item { mode = ItemMode.Actions } -> PanelKind.Item
+        | PanelPage.Item { mode = ItemMode.Diagnostics } -> PanelKind.Diagnostics
+        | PanelPage.Alerts -> PanelKind.Notice
+        | PanelPage.Rewind _ -> PanelKind.Rewind
+        | PanelPage.Search _ -> PanelKind.Search
 
-module PanelState =
-    let tryCreate =
-        function
-        | PanelKind.QuickSetup -> Some(PanelState.QuickSetup(None, Galatea.App.Common.ProviderPresets.anthropic))
-        | PanelKind.Settings -> Some(PanelState.Settings None)
-        | PanelKind.Profiles -> Some(PanelState.Profiles [])
-        | PanelKind.Btw
-        | PanelKind.RoomEditor
-        | PanelKind.SettingsDetail
-        | PanelKind.ChoicePicker
-        | PanelKind.BackdropDim
-        | PanelKind.ProfileDetail
-        | PanelKind.PathPicker -> None
-        | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(None, None, None, true))
-        | PanelKind.Reference -> Some(PanelState.Reference None)
-        | PanelKind.Search -> Some(PanelState.Search None)
-        | PanelKind.Rewind -> Some(PanelState.Rewind None)
-        | PanelKind.Question -> Some(PanelState.Question None)
-        | PanelKind.Workspace -> Some(PanelState.Workspace SessionBrowserState.Empty)
-        | PanelKind.Status -> Some(PanelState.Status)
-        | PanelKind.Context -> Some(PanelState.Context None)
-        | PanelKind.Tools -> Some(PanelState.Tools)
-        | PanelKind.Call -> Some(PanelState.Call "")
-        | PanelKind.Item -> Some(PanelState.Item ItemInspectionState.empty)
-        | PanelKind.Diagnostics -> Some(PanelState.Diagnostics ItemInspectionState.empty)
-        | PanelKind.Help -> Some(PanelState.Help)
-        | PanelKind.Notice -> Some(PanelState.Notice)
-        | PanelKind.Rename -> Some(PanelState.Rename)
-        | PanelKind.Close -> Some(PanelState.Close)
-        | PanelKind.Leave -> Some(PanelState.Leave)
+    member this.surface =
+        match this with
+        | PanelPage.Workspace _
+        | PanelPage.RoomEditor _ -> PanelSurface.Sheet
+        | PanelPage.Question _ -> (PanelSurface.Dock None)
+        | PanelPage.ModelPicker _
+        | PanelPage.ChoicePicker _
+        | PanelPage.BackdropDim _ -> (PanelSurface.Dock None)
+        | PanelPage.QuickSetup _
+        | PanelPage.Settings _
+        | PanelPage.SettingsDetail _
+        | PanelPage.Profiles _
+        | PanelPage.ProfileDetail _
+        | PanelPage.PathPicker _
+        | PanelPage.Tools _ -> PanelSurface.Sheet
+        | PanelPage.Status _ -> StatusPanelState.surface
+        | PanelPage.Rename _
+        | PanelPage.Close
+        | PanelPage.Leave -> Dialogs.compact
+        | PanelPage.Btw _ -> Dialogs.Btw.surface
+        | PanelPage.Rewind _ -> RewindState.surface
+        | PanelPage.Context _
+        | PanelPage.Call _
+        | PanelPage.Item _
+        | PanelPage.Alerts
+        | PanelPage.Search _ -> PanelSurface.Sheet
+
+    member this.meta =
+        match this with
+        | PanelPage.Status _ -> StatusPanelState.meta
+        | PanelPage.Rewind local -> RewindState.meta local
+        | PanelPage.Context _
+        | PanelPage.Call _
+        | PanelPage.Item _
+        | PanelPage.Alerts
+        | PanelPage.Search _ ->
+            { PanelMeta.standard with
+                transcriptOverlay = TranscriptOverlay.Cover }
+        | PanelPage.Close -> Dialogs.Close.meta
+        | PanelPage.Leave -> Dialogs.Leave.meta
+        | PanelPage.QuickSetup _ ->
+            { PanelMeta.standard with
+                quickSetup = true
+                transcriptOverlay = TranscriptOverlay.Cover }
+        | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } ->
+            { PanelMeta.standard with
+                destructive = true
+                transcriptOverlay = TranscriptOverlay.Cover }
+        | PanelPage.Workspace local ->
+            { PanelMeta.standard with
+                destructive = local.deletion.IsSome
+                transcriptOverlay = TranscriptOverlay.Cover }
+        | PanelPage.RoomEditor detail ->
+            { PanelMeta.standard with
+                destructive =
+                    match detail with
+                    | ChannelDetail.ConfirmDelete _ -> true
+                    | _ -> false
+                transcriptOverlay = TranscriptOverlay.Cover }
+        | PanelPage.Settings _
+        | PanelPage.SettingsDetail _
+        | PanelPage.Profiles _
+        | PanelPage.ProfileDetail _
+        | PanelPage.PathPicker _
+        | PanelPage.Tools _ ->
+            { PanelMeta.standard with
+                transcriptOverlay = TranscriptOverlay.Cover }
+        | _ -> PanelMeta.standard
 
 [<RequireQualifiedAccess>]
-type AvailableModelState =
-    | Loading of requestId: string
-    | Ready of AvailableModel list
-    | Failed of string
+type PanelMsg =
+    | Status of StatusMsg
+    | Rename of RenameMsg
+    | Close of CloseMsg
+    | Leave of LeaveMsg
+    | Btw of BtwMsg
+    | Context of ContextMsg
+    | Item of ItemMsg
+    | Alerts of AlertsMsg
+    | Rewind of RewindMsg
+    | Search of SearchMsg
+    | Config of SettingsMsg
+    | ConfigDetail of DetailAction
+    | BackdropDim of BackdropDimMsg
+    | QuickSetup of QuickSetupMsg
+    | ModelPicker of ModelPickerMsg
+    | Profiles of DetailAction
+    | Tools of ToolsMsg
+    | PathPicker of PathPickerAction
+    | ChoicePicker of ChoicePickerAction
+    | Read of ReaderSlot * ReaderAction
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
     { scope: PanelId
-      listSelections: Map<PanelListKey, string>
+      listSelections: Map<ListSelection, string>
       view: UiViewState
-      editors: Map<PanelField, TextEditor>
       owner: string
-      state: PanelState
+      state: PanelPage
       request: string option
-      availableModels: (string option * AvailableModelState) option
       notice: string option }
 
     member this.name = this.state.kind
-    member this.listViewKey(slot: PanelListSlot) = PanelControlKey.list this.name slot
+    member this.keyScope: PanelKeyScope = { id = this.scope }
 
-    member this.inspection =
+    member this.requestId =
         match this.state with
-        | PanelState.Item value
-        | PanelState.Diagnostics value -> value
-        | _ -> ItemInspectionState.empty
+        | PanelPage.Status status -> status.request
+        | _ -> this.request
 
-    member this.referenceSearch =
-        match this.state with
-        | PanelState.Reference search -> search
-        | _ -> None
+    member this.listViewKey(slot: string) =
+        this.keyScope.key (PanelKeys.list this.name slot)
+
 
     member this.settings =
         match this.state with
-        | PanelState.QuickSetup(settings, _)
-        | PanelState.Settings settings
-        | PanelState.ModelPicker(settings, _, _, _)
-        | PanelState.SettingsDetail(_, settings) -> settings
+        | PanelPage.QuickSetup model -> model.settings
+        | PanelPage.Settings model -> model.settings
+        | PanelPage.ModelPicker model -> model.settings
+        | PanelPage.SettingsDetail model -> model.settings
         | _ -> None
+
+    member this.availableModels =
+        match this.state with
+        | PanelPage.QuickSetup model -> model.availableModels
+        | PanelPage.ModelPicker model -> model.availableModels
+        | _ -> None
+
+    member this.editors =
+        match this.state with
+        | PanelPage.Settings model -> model.fields
+        | PanelPage.QuickSetup model -> model.fields
+        | PanelPage.SettingsDetail model -> model.fields
+        | PanelPage.ProfileDetail model -> model.fields
+        | _ -> Map.empty
+
+    member this.tryEditor field =
+        match this.state, field with
+        | PanelPage.RoomEditor(ChannelDetail.Edit model), FormField.Room field -> model.fields.TryFind field
+        | PanelPage.Workspace model, FormField.WorkspaceQuery -> Some model.filter
+        | PanelPage.Settings model, FormField.SettingsFilter -> Some model.filter
+        | PanelPage.Tools model, FormField.CapabilityQuery -> Some model.filter
+        | PanelPage.Profiles model, FormField.ProfileFilter -> Some model.filter
+        | PanelPage.PathPicker model, FormField.PathFilter -> Some model.filter
+        | PanelPage.BackdropDim editor, FormField.BackdropDim -> Some editor
+        | PanelPage.ModelPicker model, FormField.CustomModel -> model.customModel |> Option.map snd
+        | _ -> this.editors.TryFind field
 
     member this.settingField =
         match this.state with
-        | PanelState.ModelPicker _ when this.editors.ContainsKey PanelField.CustomModel -> Some PanelField.CustomModel
+        | PanelPage.ModelPicker { customModel = Some _ } -> Some FormField.CustomModel
         | _ -> None
+
+    member this.selectedList key =
+        match this.state, key.slot with
+        | PanelPage.Settings local, "settings-fields" -> local.selected
+        | PanelPage.Tools local, "capabilities" -> local.selected
+        | PanelPage.Profiles local, "" -> local.selected
+        | PanelPage.ModelPicker local, "" -> local.selected
+        | PanelPage.PathPicker local, "" -> local.selectedPath
+        | PanelPage.ChoicePicker local, "" -> local.selected
+        | _ -> this.listSelections.TryFind key
 
     member this.sessions =
         match this.state with
-        | PanelState.Workspace browser -> Some browser
+        | PanelPage.Workspace browser -> Some browser
         | _ -> None
 
     member this.sessionPage = this.sessions |> Option.bind _.page |> Option.map snd
@@ -455,104 +318,113 @@ module ClientPanel =
         { scope = scope
           listSelections = Map.empty
           view = UiViewState.Empty
-          editors = Map.empty
           owner = owner
           state = state
           request = None
-          availableModels = None
           notice = None }
+
+    let withRequest request panel =
+        match panel.state with
+        | PanelPage.Status status ->
+            { panel with
+                state = PanelPage.Status { status with request = request } }
+        | _ -> { panel with request = request }
 
     let updateSessions update panel =
         match panel.state with
-        | PanelState.Workspace browser ->
+        | PanelPage.Workspace browser ->
             { panel with
-                state = PanelState.Workspace(update browser) }
+                state = PanelPage.Workspace(update browser) }
         | _ -> panel
 
-    let acceptSettings settings panel =
+    let withEditors editors panel =
         match panel.state with
-        | PanelState.QuickSetup(_, dialect) ->
+        | PanelPage.Settings model ->
             { panel with
-                state = PanelState.QuickSetup(Some settings, dialect) }
-        | PanelState.Settings _ ->
+                state = PanelPage.Settings { model with fields = editors } }
+        | PanelPage.QuickSetup model ->
             { panel with
-                state = PanelState.Settings(Some settings) }
-        | PanelState.ModelPicker(_, effort, customProvider, saveDefault) ->
+                state = PanelPage.QuickSetup { model with fields = editors } }
+        | PanelPage.SettingsDetail model ->
             { panel with
-                state = PanelState.ModelPicker(Some settings, effort, customProvider, saveDefault) }
-        | PanelState.SettingsDetail(SettingsDetail.Collection _ as detail, _) ->
+                state = PanelPage.SettingsDetail { model with fields = editors } }
+        | PanelPage.ProfileDetail model ->
             { panel with
-                state = PanelState.SettingsDetail(detail, Some settings) }
+                state = PanelPage.ProfileDetail { model with fields = editors } }
         | _ -> panel
+
+    let withEditor field editor panel =
+        match panel.state, field with
+        | PanelPage.RoomEditor(ChannelDetail.Edit model), FormField.Room field ->
+            { panel with
+                state =
+                    PanelPage.RoomEditor(
+                        ChannelDetail.Edit
+                            { model with
+                                fields = model.fields.Add(field, editor) }
+                    ) }
+        | PanelPage.Workspace model, FormField.WorkspaceQuery ->
+            { panel with
+                state = PanelPage.Workspace { model with filter = editor } }
+        | PanelPage.Settings model, FormField.SettingsFilter ->
+            { panel with
+                state = PanelPage.Settings { model with filter = editor } }
+        | PanelPage.Tools model, FormField.CapabilityQuery ->
+            { panel with
+                state = PanelPage.Tools { model with filter = editor } }
+        | PanelPage.Profiles model, FormField.ProfileFilter ->
+            { panel with
+                state = PanelPage.Profiles { model with filter = editor } }
+        | PanelPage.PathPicker model, FormField.PathFilter ->
+            { panel with
+                state = PanelPage.PathPicker { model with filter = editor } }
+        | PanelPage.BackdropDim _, FormField.BackdropDim ->
+            { panel with
+                state = PanelPage.BackdropDim editor }
+        | PanelPage.ModelPicker model, FormField.CustomModel ->
+            let provider = model.customModel |> Option.bind fst
+
+            { panel with
+                state =
+                    PanelPage.ModelPicker
+                        { model with
+                            customModel = Some(provider, editor) } }
+        | _ -> withEditors (panel.editors.Add(field, editor)) panel
+
+    let acceptSettings settings panel =
+        let page =
+            match panel.state with
+            | PanelPage.QuickSetup model -> PanelPage.QuickSetup { model with settings = Some settings }
+            | PanelPage.Settings model -> PanelPage.Settings { model with settings = Some settings }
+            | PanelPage.ModelPicker model -> PanelPage.ModelPicker { model with settings = Some settings }
+            | PanelPage.SettingsDetail({ detail = SettingsDetail.Collection _ } as model) ->
+                PanelPage.SettingsDetail { model with settings = Some settings }
+            | page -> page
+
+        { panel with state = page }
 
     let clearSettingEdit panel =
         match panel.state with
-        | PanelState.ModelPicker _ ->
+        | PanelPage.ModelPicker model ->
             { panel with
-                editors = panel.editors.Remove PanelField.CustomModel }
+                state = PanelPage.ModelPicker { model with customModel = None } }
         | _ -> panel
 
-    let acceptHistory page panel =
-        match panel.state with
-        | PanelState.Search _ ->
-            { panel with
-                state = PanelState.Search(Some page) }
-        | _ -> panel
+    let setAvailableModels value panel =
+        let page =
+            match panel.state with
+            | PanelPage.QuickSetup model -> PanelPage.QuickSetup { model with availableModels = value }
+            | PanelPage.ModelPicker model -> PanelPage.ModelPicker { model with availableModels = value }
+            | page -> page
 
-    let acceptSessions (query: SessionsQuery) (page: SessionPage) =
-        updateSessions (fun browser ->
-            let previous =
-                if query.cursor.IsSome then
-                    browser.page |> Option.map (snd >> _.entries) |> Option.defaultValue []
-                else
-                    []
-
-            let entries =
-                previous @ page.entries
-                |> List.rev
-                |> List.distinctBy _.snapshot.session
-                |> List.rev
-
-            let focusedRow, expanded =
-                match browser.focusedRow, query.cursor with
-                | Some(WorkspaceRowId.MoreSessions selected), Some cursor when selected = cursor ->
-                    let existing = previous |> List.map _.snapshot.session |> Set.ofList
-
-                    let firstNew =
-                        page.entries
-                        |> List.tryFind (fun entry -> not (existing.Contains entry.snapshot.session))
-
-                    match firstNew with
-                    | Some entry ->
-                        let parents =
-                            entries
-                            |> List.map (fun row -> row.snapshot.session, row.snapshot.parent)
-                            |> Map.ofList
-
-                        let rec ancestors id seen =
-                            match parents.TryFind id |> Option.flatten with
-                            | Some parent when parents.ContainsKey parent && not (Set.contains parent seen) ->
-                                ancestors parent (Set.add parent seen)
-                            | _ -> seen
-
-                        let id = entry.snapshot.session
-
-                        Some(WorkspaceRowId.Session id), Set.union browser.expandedSessions (ancestors id Set.empty)
-                    | None -> page.cursor |> Option.map WorkspaceRowId.MoreSessions, browser.expandedSessions
-                | _ -> browser.focusedRow, browser.expandedSessions
-
-            { browser with
-                focusedRow = focusedRow
-                expandedSessions = expanded
-                page = Some(defaultArg query.query "", { page with entries = entries }) })
+        { panel with state = page }
 
 [<RequireQualifiedAccess>]
 type PanelAction =
-    | SetField of PanelField * TextEditor
-    | SetFieldText of PanelField * string
-    | SetPart of int option
+    | SetField of FormField * TextEditor
+    | SetFieldText of FormField * string
     | ClearSelectedField
-    | SelectList of PanelListKey * string
+    | SelectList of ListSelection * string
     | SetWorkspaceRow of WorkspaceRowId option
     | ToggleExpandedSession of string
 
@@ -561,23 +433,30 @@ module internal PanelInteraction =
     let update action (panel: ClientPanel) =
         match action with
         | PanelAction.SelectList(key, value) when key.panel = panel.name ->
-            { panel with
-                listSelections = panel.listSelections.Add(key, value) }
-        | PanelAction.SetPart index ->
-            match panel.state with
-            | PanelState.Item inspection ->
+            match panel.state, key.slot with
+            | PanelPage.Settings local, "settings-fields" ->
                 { panel with
-                    state =
-                        PanelState.Item
-                            { inspection with
-                                selectedPartIndex = index } }
-            | PanelState.Diagnostics inspection ->
+                    state = PanelPage.Settings { local with selected = Some value } }
+            | PanelPage.Tools local, "capabilities" ->
                 { panel with
-                    state =
-                        PanelState.Diagnostics
-                            { inspection with
-                                selectedPartIndex = index } }
-            | _ -> panel
+                    state = PanelPage.Tools { local with selected = Some value } }
+            | PanelPage.Profiles local, "" ->
+                { panel with
+                    state = PanelPage.Profiles { local with selected = Some value } }
+            | PanelPage.ModelPicker local, "" ->
+                { panel with
+                    state = PanelPage.ModelPicker { local with selected = Some value } }
+            | PanelPage.PathPicker local, "" ->
+                { panel with
+                    state = PanelPage.PathPicker { local with selectedPath = Some value } }
+            | PanelPage.ChoicePicker local, "" ->
+                let next, _ = ChoicePicker.update (ChoicePickerAction.Select value) local
+
+                { panel with
+                    state = PanelPage.ChoicePicker next }
+            | _ ->
+                { panel with
+                    listSelections = panel.listSelections.Add(key, value) }
         | PanelAction.SetWorkspaceRow(Some row) ->
             panel
             |> ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
@@ -966,6 +845,7 @@ type SearchReturn =
 type FocusReturn =
     { surface: ClientFocus option
       omni: ClientFocus option
+      shortcuts: ClientFocus option
       avatarOverlay: ClientFocus option
       search: SearchReturn option }
 
@@ -973,6 +853,7 @@ module FocusReturns =
     let empty =
         { surface = None
           omni = None
+          shortcuts = None
           avatarOverlay = None
           search = None }
 
@@ -1032,21 +913,20 @@ type ClientAction =
     | SearchSessions of cursor: string option
     | OpenBrowserSession of string
     | SearchHistory of cursor: string option
+    | SetQuestionDraft of EditorKey * TextEditor
     | AppendQuestionAnswer of session: string * question: string * text: string
     | SubmitQuestionAnswer of session: string * question: string
-    | SubmitSessionTitle
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
-    | FocusPanelFilter of PanelField
-    | FocusPanelList of PanelListSlot
+    | FocusPanelFilter of FormField
+    | FocusPanelList of string
     | StepSetupDialect of int
     | SaveQuickSetup
     | RefreshAvailableModels
     | SelectSetupModel of string
     | ReloadSettings
-    | OpenSettingChoice of PanelField
-    | ChoicePicker of ChoicePickerAction
+    | OpenSettingChoice of FormField
     | SubmitBackdropDim
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
@@ -1061,12 +941,12 @@ type ClientAction =
     | OpenRoomQuestion of session: string
     | SelectRoomAnswer of session: string * question: string * optionId: string
     | BrowseTools
-    | BrowseSetting of PanelField
-    | PathPicker of PathPickerAction
+    | BrowseSetting of FormField
     | SearchCapabilities
     | ToggleTool of string
     | StartEmptyDraftTools
-    | StepSetting of PanelField * int
+    | StepSetting of FormField * int
+    | PanelMessage of scope: PanelId * PanelMsg
     | PanelGesture of scope: PanelId * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
     | NewSession of string
@@ -1076,7 +956,6 @@ type ClientAction =
     | OpenWorkspaceRooms
     | OpenWorkspaceSessions
     | OpenAttention
-    | OpenCall of string
     | InspectConversationItem of id: string
     | Escape
     | HandleInterrupt
@@ -1088,13 +967,12 @@ type ClientAction =
     | RewindPrompt of input: string
     | ForkConversation
     | ForkBeforePrompt of string
-    | ConfirmCloseSession
     | ComposerEnter
     | ComposerTab
     | ComposerDismiss
     | ComposerBackspace
     | OpenExternalEditor
-    | OpenPanelExternalEditor of PanelField
+    | OpenPanelExternalEditor of FormField
     | PasteImage
     | RemoveAttachment of id: string
     | ComposerDelete
@@ -1103,7 +981,6 @@ type ClientAction =
     | RetryFrameCopy
     | PasteComposerText of string
     | SetExiting of bool
-    | SetReader of key: ReaderKey * reader: TranscriptState
     | Reader of key: ReaderKey * action: ReaderAction
     | OpenOmniPalette
     | ToggleOmniPalette
@@ -1122,7 +999,7 @@ type ClientAction =
     | TypeComposerText of string
     | InsertComposerText of string
     | InsertComposerBatch of string
-    | UpdatePanel of owner: PanelOwner * PanelAction
+    | UpdatePanel of PanelAction
     | ClosePanel
     | RetryPending of id: string
     | RestoreRecovered of id: string
@@ -1142,7 +1019,11 @@ type ClientAction =
     | CyclePermissionMode
     | TogglePlanMode
     /// Replaces the `@query` being typed with `@path `.
-    | CompleteReference of path: string
+    | OpenShortcuts
+    | CloseComposerTray
+    | SelectShortcut of index: int
+    | SelectReference of queryId: string * path: string
+    | CompleteReference of queryId: string * path: string
     | CopyLatest
     | CopySelection of readerKey: ReaderKey
     | CopyItem of displayId: string * content: CopyContent
@@ -1161,7 +1042,6 @@ type ClientAction =
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
     | Quit
     /// Leave the background host; with `stop`, first stop the work of every running Session.
-    | Leave of stop: bool
     | QuitAgent
 
 type OmniPaletteState =
@@ -1173,13 +1053,29 @@ module internal OmniPaletteState =
         { editor = TextEditor()
           selectedAction = None }
 
-module internal EmptyEditor =
-    let value = TextEditor()
-
 type PromptSearchState =
     { original: TextEditor
       key: EditorKey
       selected: string option }
+
+type ReferenceState =
+    { target: string
+      panelScope: PanelId option
+      focusReturn: ClientFocus option
+      start: int
+      workdir: string
+      queryId: string
+      query: string
+      paths: string list option
+      selected: string option }
+
+[<RequireQualifiedAccess>]
+type ComposerTray =
+    | None
+    | Slash of index: int
+    | HistorySearch of PromptSearchState
+    | Reference of ReferenceState
+    | Shortcuts of selected: int
 
 type TerminalInteractionState =
     { backtrackPrimed: bool
@@ -1191,15 +1087,28 @@ type TerminalInteractionState =
       exiting: bool
       avatar: AvatarInteraction option
       omniPalette: OmniPaletteState option
-      slashIndex: int
+      composerTray: ComposerTray
       todoExpanded: bool
       slashDismissed: string option
       readers: Map<ReaderKey, TranscriptState>
-      historySearch: PromptSearchState option
       historyPositions: Map<EditorKey, string array * int>
       focusReturns: FocusReturn
-      focusIntent: FocusIntent
-      referenceOrigin: (string * int) option }
+      focusIntent: FocusIntent }
+
+    member this.historySearch =
+        match this.composerTray with
+        | ComposerTray.HistorySearch search -> Some search
+        | _ -> None
+
+    member this.reference =
+        match this.composerTray with
+        | ComposerTray.Reference reference -> Some reference
+        | _ -> None
+
+    member this.shortcuts =
+        match this.composerTray with
+        | ComposerTray.Shortcuts selected -> Some selected
+        | _ -> None
 
     /// The stored reader, or an empty reader that has not been presented.
     member this.reader key =
@@ -1220,15 +1129,13 @@ module TerminalInteractionState =
           exiting = false
           avatar = None
           omniPalette = None
-          slashIndex = 0
+          composerTray = ComposerTray.None
           todoExpanded = false
           slashDismissed = None
           readers = Map.empty
-          historySearch = None
           historyPositions = Map.empty
           focusReturns = FocusReturns.empty
-          focusIntent = FocusIntent.Unchanged
-          referenceOrigin = None }
+          focusIntent = FocusIntent.Unchanged }
 
 type TurnTiming =
     { startedMs: int64
@@ -1294,18 +1201,17 @@ type ClientSnapshot =
         deletedRooms: Set<string>
         subscribedChannel: string option
         channelOpenVersion: int64
-        channelQuestion: (string * string) option
         roomAnswerOptions: Map<string * string * string, string>
         requestPrefix: string
         requestSequence: int64
         panelSequence: int64
+        footerPathPicker: PanelId option
         workdir: string
         conversations: Map<string, ConversationState>
         /// Conversation owners enqueue presentation work; the complete transition drains it.
         presentationUpdates: Set<string>
         sessionInstance: string option
         host: HostSnapshot option
-        hostStatus: HostStatusSnapshot option
         sessions: Map<string, SessionSnapshot>
         /// Messages and tasks read for each Session ID; display items derive from them.
         records: Map<string, SessionRecords>
@@ -1327,6 +1233,13 @@ type ClientSnapshot =
         feedback: ClientFeedback
         attention: Set<string>
     }
+
+    member this.channelQuestion =
+        this.panel
+        |> Option.bind (fun panel ->
+            match panel.state with
+            | PanelPage.Question(QuestionModel.Room selected) -> selected
+            | _ -> None)
 
     member this.selected =
         match this.active with
@@ -1392,7 +1305,7 @@ type ClientEvent =
 [<RequireQualifiedAccess>]
 type ClientEffect =
     /// Lists local paths under a directory whose relative path contains the query.
-    | SearchPaths of id: string * target: string * directory: string * query: string * delayMs: int
+    | SearchPaths of id: string * directory: string * query: string * delayMs: int
     | ReadPathPicker of id: string * PathPickerRead
     | Send of Request
     | Copy of target: string * text: string
@@ -1415,296 +1328,3 @@ type ClientEffect =
     | ReloadCompanionPacks
     | Quit
     | QuitAgent of closeWindow: bool
-
-/// Each retained page has one state record. Navigation and requests hold its identity.
-module internal ClientPanels =
-    let update transform (state: ClientSnapshot) =
-        { state with
-            panel = Option.map transform state.panel }
-
-    let private setView view (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    terminal =
-                        { state.interaction.terminal with
-                            View = view } } }
-
-    let private splitView (panel: ClientPanel) (view: UiViewState) =
-        let accepts (key: string) =
-            key.StartsWith(panel.name.key + ":", StringComparison.Ordinal)
-
-        let partition values =
-            Map.partition (fun key _ -> accepts key) values
-
-        let lists, otherLists = partition view.Lists
-        let scrolls, otherScrolls = partition view.Scrolls
-        let manual, otherManual = Set.partition accepts view.ManualScrolls
-        let horizontal, otherHorizontal = partition view.Horizontal
-        let columns, otherColumns = partition view.EditorColumns
-        let seen, otherSeen = partition view.EditorSeen
-
-        { Lists = lists
-          Scrolls = scrolls
-          ManualScrolls = manual
-          Horizontal = horizontal
-          EditorColumns = columns
-          EditorSeen = seen },
-        { Lists = otherLists
-          Scrolls = otherScrolls
-          ManualScrolls = otherManual
-          Horizontal = otherHorizontal
-          EditorColumns = otherColumns
-          EditorSeen = otherSeen }
-
-    let restoreRewindScroll (panel: ClientPanel) (state: ClientSnapshot) =
-        match panel.state with
-        | PanelState.Rewind(Some origin) ->
-            let key = ReaderKey.Conversation panel.owner
-            let reader = (state.interaction.reader key).RestoreScroll origin
-
-            { state with
-                interaction =
-                    { state.interaction with
-                        readers = state.interaction.readers.Add(key, reader) } }
-        | _ -> state
-
-    let private deactivate (state: ClientSnapshot) =
-        match state.panel with
-        | None -> state, None
-        | Some panel ->
-            let retire request =
-                match request.context with
-                | RequestContext.PrepareRewind _ -> { request with current = false }
-                | _ -> request
-
-            let view, remaining = splitView panel state.interaction.terminal.View
-
-            { setView remaining state with
-                panel = None
-                pending =
-                    match panel.request with
-                    | Some id -> state.pending |> Map.change id (Option.map retire)
-                    | None -> state.pending },
-            Some { panel with view = view }
-
-    let private activate panel (state: ClientSnapshot) =
-        let view = state.interaction.terminal.View
-
-        let merge left right =
-            (left, right) ||> Map.fold (fun acc key value -> Map.add key value acc)
-
-        let next =
-            setView
-                { Lists = merge view.Lists panel.view.Lists
-                  Scrolls = merge view.Scrolls panel.view.Scrolls
-                  ManualScrolls = Set.union view.ManualScrolls panel.view.ManualScrolls
-                  Horizontal = merge view.Horizontal panel.view.Horizontal
-                  EditorColumns = merge view.EditorColumns panel.view.EditorColumns
-                  EditorSeen = merge view.EditorSeen panel.view.EditorSeen }
-                state
-
-        { next with
-            panel = Some { panel with view = UiViewState.Empty }
-            interaction =
-                { next.interaction with
-                    focusIntent = FocusIntent.PanelOpened panel.name } }
-
-    let cover (state: ClientSnapshot) =
-        let next, covered = deactivate state
-
-        match covered with
-        | None -> state
-        | Some panel ->
-            let panel =
-                match panel.state with
-                | PanelState.PathPicker picker when picker.reading.IsSome ->
-                    { panel with
-                        state = PanelState.PathPicker { picker with reading = None } }
-                | _ -> panel
-
-            let focus =
-                FocusReturns.omni state.interaction.focusReturns
-                |> Option.defaultValue state.focusOrigin
-
-            { next with
-                coveredPanels = (panel, focus) :: state.coveredPanels }
-
-    let evictClosedReaders (state: ClientSnapshot) =
-        let remaining =
-            [ yield! Option.toList state.panel
-              for panel, _ in state.coveredPanels -> panel ]
-            |> List.map (fun panel -> panel.owner, panel.name)
-            |> Set.ofList
-
-        let readers =
-            state.interaction.readers
-            |> Map.filter (fun key _ ->
-                match key with
-                | ReaderKey.Panel(owner, kind, _) -> remaining.Contains(owner, kind)
-                | _ -> true)
-
-        { state with
-            interaction =
-                { state.interaction with
-                    readers = readers } }
-
-    let restoreReaders (previous: ClientSnapshot) (state: ClientSnapshot) =
-        let readers =
-            (state.interaction.readers, previous.interaction.readers)
-            ||> Map.fold (fun readers key reader ->
-                match key with
-                | ReaderKey.Panel _ -> readers.Add(key, reader)
-                | _ -> readers)
-
-        { state with
-            interaction =
-                { state.interaction with
-                    readers = readers } }
-        |> evictClosedReaders
-
-    let private returnFocus (state: ClientSnapshot) =
-        FocusReturns.surface state.interaction.focusReturns
-        |> Option.defaultValue
-            { key = None
-              region = FocusRegion.Composer }
-
-    let pop (state: ClientSnapshot) =
-        let next, _ = deactivate state
-
-        match state.coveredPanels with
-        | (panel, focus) :: rest ->
-            let focus =
-                if
-                    panel.name = PanelKind.Settings
-                    && (focus.region <> FocusRegion.Panel || focus.key.IsNone)
-                then
-                    { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
-                      region = FocusRegion.Panel }
-                else
-                    focus
-
-            let next = activate panel { next with coveredPanels = rest }
-
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent = FocusIntent.Return(focus, true) } }
-            |> evictClosedReaders
-        | [] ->
-            { next with
-                interaction =
-                    { next.interaction with
-                        focusIntent = FocusIntent.Return(returnFocus state, false)
-                        focusReturns = FocusReturns.setSurface None next.interaction.focusReturns } }
-            |> evictClosedReaders
-
-    let showConversation state =
-        let state =
-            [ yield! Option.toList state.panel
-              for panel, _ in state.coveredPanels -> panel ]
-            |> List.fold (fun current panel -> restoreRewindScroll panel current) state
-
-        let next, _ = deactivate state
-
-        { next with
-            coveredPanels = []
-            interaction =
-                { next.interaction with
-                    focusIntent =
-                        match next.interaction.focusIntent with
-                        | FocusIntent.Composer -> FocusIntent.Composer
-                        | _ when state.panel.IsSome || not state.coveredPanels.IsEmpty ->
-                            FocusIntent.Return(returnFocus state, false)
-                        | intent -> intent
-                    focusReturns =
-                        next.interaction.focusReturns
-                        |> FocusReturns.setSurface None
-                        |> FocusReturns.setSearch None } }
-        |> evictClosedReaders
-
-    let switch page (state: ClientSnapshot) =
-        let next =
-            if (FocusReturns.search state.interaction.focusReturns).IsSome then
-                showConversation state
-            else
-                let state =
-                    state.panel
-                    |> Option.fold (fun current panel -> restoreRewindScroll panel current) state
-
-                deactivate state |> fst |> evictClosedReaders
-
-        let next =
-            if
-                state.panel.IsNone
-                && next.coveredPanels.IsEmpty
-                && (FocusReturns.surface next.interaction.focusReturns).IsNone
-                && state.interaction.focusIntent <> FocusIntent.Composer
-            then
-                let origin =
-                    FocusReturns.omni state.interaction.focusReturns
-                    |> Option.defaultValue state.focusOrigin
-
-                { next with
-                    interaction =
-                        { next.interaction with
-                            focusReturns = FocusReturns.setSurface (Some origin) next.interaction.focusReturns } }
-            else
-                next
-
-        let sequence = state.panelSequence + 1L
-        activate (ClientPanel.create (PanelId sequence) state.selected page) { next with panelSequence = sequence }
-
-    let openPanel page state = switch page (cover state)
-
-    let map transform (state: ClientSnapshot) =
-        { state with
-            panel = state.panel |> Option.map transform
-            coveredPanels = state.coveredPanels |> List.map (fun (panel, focus) -> transform panel, focus) }
-
-    let mapConfiguration transform state =
-        map
-            (fun panel ->
-                match panel.state with
-                | PanelState.QuickSetup _
-                | PanelState.Settings _
-                | PanelState.ModelPicker _
-                | PanelState.SettingsDetail _ -> transform panel
-                | _ -> panel)
-            state
-
-    let exists predicate (state: ClientSnapshot) =
-        Option.exists predicate state.panel
-        || List.exists (fst >> predicate) state.coveredPanels
-
-    let dismissCovered scope updateParent (state: ClientSnapshot) =
-        match state.coveredPanels |> List.tryFindIndex (fun (panel, _) -> panel.scope = scope) with
-        | Some index ->
-            let above, dismissed = List.splitAt index state.coveredPanels
-
-            let below =
-                match List.tail dismissed with
-                | (parent, focus) :: rest -> (updateParent parent, focus) :: rest
-                | [] -> []
-
-            { state with
-                coveredPanels = above @ below }
-            |> evictClosedReaders
-        | None -> state
-
-    let matchesRequest (pending: PendingRequest) id (panel: ClientPanel) =
-        pending.panelScope = Some panel.scope
-        && panel.owner = pending.target
-        && panel.request = Some id
-
-    let reply pending id transform state =
-        map
-            (fun panel ->
-                if matchesRequest pending id panel then
-                    transform panel
-                else
-                    panel)
-            state
-
-    let complete pending id state =
-        reply pending id (fun panel -> { panel with request = None }) state

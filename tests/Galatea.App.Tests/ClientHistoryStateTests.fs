@@ -217,19 +217,19 @@ let tests =
                     Expect.equal (ClientState.composerEditor search).Text "" "query starts empty"
 
                     Expect.equal
-                        (ClientState.promptHistory search)
+                        (ComposerTray.promptHistory search)
                         [| "review older"; "review newest" |]
                         "oldest at top"
 
                     Expect.equal
-                        (ClientState.selectedPrompt search (ClientState.promptHistory search))
+                        (ComposerTray.selectedPrompt search (ComposerTray.promptHistory search))
                         1
                         "newest selected"
 
                     let older = apply ClientAction.SearchPromptHistory search |> fst
 
                     Expect.equal
-                        (ClientState.selectedPrompt older (ClientState.promptHistory older))
+                        (ComposerTray.selectedPrompt older (ComposerTray.promptHistory older))
                         0
                         "Ctrl+R moves older"
 
@@ -549,10 +549,13 @@ let tests =
                     let search = apply (ClientAction.OpenPanel PanelKind.Search) loading |> fst
 
                     let search =
-                        ClientPanelUpdate.update
-                            PanelOwner.Active
-                            (PanelAction.SetFieldText(PanelField.Query, "needle"))
+                        apply
+                            (ClientAction.PanelMessage(
+                                search.panel.Value.scope,
+                                PanelMsg.Search(SearchMsg.Edit(Galatea.Terminal.TextEditor "needle"))
+                            ))
                             search
+                        |> fst
 
                     let pending, effects = apply (ClientAction.SearchHistory None) search
                     let searchId, _ = sentHistory effects

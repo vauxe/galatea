@@ -92,11 +92,8 @@ let private firstLaunchJourney () =
                         presentation.Push "/context\r"
                         do! shown "Send a message to inspect context usage."
 
-                        do!
-                            presentation.WaitForFocusedMetric(
-                                PanelControlKey.scroll PanelKind.Context PanelScroll.Content,
-                                lifetime.Token
-                            )
+                        let! contextScope = presentation.WaitForPanelScope(lifetime.Token)
+                        do! presentation.WaitForFocusedMetric(contextScope.key "scroll", lifetime.Token)
 
                         presentation.Push "\u001b[B\u001b[6~\u001b"
                         do! presentation.WaitForAbsent("Send a message to inspect context usage.", lifetime.Token)
@@ -105,15 +102,12 @@ let private firstLaunchJourney () =
                         do! replyGet ()
                         do! shown "◇ Quick setup"
 
-                        let kindKey =
-                            PanelControlKey.button
-                                PanelKind.QuickSetup
-                                (PanelButton.CycleChoice(DetailFieldId.Provider ProviderField.Kind))
+                        let kindKey = PanelKeys.button PanelKind.QuickSetup ("detail:choice:provider:kind")
 
                         do! presentation.WaitForFocusedMetric(kindKey, lifetime.Token)
 
                         let modelKey =
-                            PanelControlKey.entry PanelKind.QuickSetup (PanelField.Default SettingField.Model)
+                            PanelKeys.entry PanelKind.QuickSetup (FormField.Default SettingField.Model)
 
                         let! modelBounds = presentation.WaitForBounds(modelKey, lifetime.Token)
                         let x, y = modelBounds.X + 5, modelBounds.Y + 1
@@ -128,7 +122,7 @@ let private firstLaunchJourney () =
                         do! shown "fixture-model"
 
                         let credentialKey =
-                            PanelControlKey.entry PanelKind.QuickSetup (PanelField.Default SettingField.KeyEnvironment)
+                            PanelKeys.entry PanelKind.QuickSetup (FormField.Default SettingField.KeyEnvironment)
 
                         do! presentation.TabToMetric(credentialKey, lifetime.Token)
                         presentation.Push "\u0001\u000bGALATEA_M2_JOURNEY_KEY"
@@ -352,7 +346,7 @@ let tests =
 
                     let selected (state: ClientSnapshot) =
                         match state.panel.Value.state with
-                        | PanelState.QuickSetup(_, preset) -> preset
+                        | PanelPage.QuickSetup { preset = preset } -> preset
                         | actual -> failtestf "Expected Quick Setup, got %A" actual
 
                     let opened = openSetup ()
@@ -510,7 +504,7 @@ let tests =
                     let _, tree = frame 84 24 actions.Add state
 
                     for field in [ SettingField.Model; SettingField.Provider; SettingField.KeyEnvironment ] do
-                        let key = PanelControlKey.entry PanelKind.QuickSetup (PanelField.Default field)
+                        let key = PanelKeys.entry PanelKind.QuickSetup (FormField.Default field)
                         let bindings = configured (find key tree)
 
                         bindings.TryFind(KeyChord.tryParse "Ctrl+A" |> Option.get)
@@ -525,7 +519,7 @@ let tests =
                         "cursor movement keeps text"
 
                     Expect.isGreaterThan
-                        moved.panel.Value.editors[PanelField.Default SettingField.Model].Version
+                        moved.panel.Value.editors[FormField.Default SettingField.Model].Version
                         0L
                         "cursor revision changed"
 
@@ -668,7 +662,7 @@ let tests =
 
                             Expect.stringContains visible expected "explicit default registration shown"
 
-                            let key = PanelControlKey.button PanelKind.QuickSetup PanelButton.CopyAuthCommand
+                            let key = PanelKeys.button PanelKind.QuickSetup "copy-auth-command"
 
                             match (find key tree).Element.Node with
                             | Button spec -> spec.Activate()
@@ -784,8 +778,7 @@ let tests =
                     let manual =
                         apply
                             (ClientAction.UpdatePanel(
-                                PanelOwner.Active,
-                                PanelAction.SetFieldText(PanelField.Default SettingField.Model, "manual")
+                                PanelAction.SetFieldText(FormField.Default SettingField.Model, "manual")
                             ))
                             failed
 
@@ -835,12 +828,44 @@ let tests =
                         (ClientState.conversation complete).model
                         (Some "claude-opus-5-5")
                         "draft uses chosen model"
+                testCase "Quick Setup settles the original draft after the page closes"
+                <| fun () ->
+                    let setup = openSetup ()
+
+                    let save =
+                        ClientAction.PanelMessage(setup.panel.Value.scope, PanelMsg.QuickSetup QuickSetupMsg.Save)
+
+                    let pending, effects = act save setup
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Update _)) -> Some id
+                            | _ -> None)
+
+                    let closed = pending |> apply ClientAction.Escape
+                    Expect.isNone closed.panel "Escape closes the setup page"
+                    let other = closed |> apply (ClientAction.NewSession "other")
+
+                    let complete, effects =
+                        update (ClientEvent.Received(Notification.Settings(id, savedSetup))) other
+
+                    Expect.equal complete.selected "other" "late settlement leaves the user's new draft selected"
+
+                    Expect.equal
+                        complete.conversations[setup.selected].model
+                        (Some "claude-opus-5-5")
+                        "the original draft is bound"
+
+                    Expect.isFalse (complete.pending.ContainsKey id) "the original write retires"
+                    Expect.isEmpty effects "draft binding requires no second host request"
+
                 testCase "empty model picker offers Quick Setup and its action opens the Standard Sheet"
                 <| fun () ->
                     let state =
                         initial ()
                         |> apply ClientAction.OpenModelSettings
-                        |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
+                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
 
                     let actions = ResizeArray<ClientAction>()
                     let screen, tree = frame 84 24 actions.Add state
@@ -848,7 +873,7 @@ let tests =
                     Expect.isFalse (screen.Contains "Current provider") "no dead-end provider"
                     Expect.equal (find "compact.dock" tree).Bounds.Height 5 "two items, checkbox, heading and keybar"
                     Expect.isFalse (screen.Contains "Esc Back") "dock keybar owns dismissal hint"
-                    let list = find (PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main) tree
+                    let list = find (PanelKeys.list PanelKind.ModelPicker "") tree
 
                     match list.Element.Node with
                     | ListBox spec -> spec.OnActivate 0
@@ -858,8 +883,8 @@ let tests =
                     Expect.equal opened.panel.Value.name PanelKind.QuickSetup "direct flow"
 
                     Expect.equal
-                        (TerminalLayout.panelSurface opened.panel.Value.name)
-                        PanelSurface.BottomSheet
+                        (TerminalLayout.panelSurface opened.panel.Value.state)
+                        PanelSurface.Sheet
                         "setup is a Standard Sheet" ]
           testSequenced (
               testList

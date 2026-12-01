@@ -34,7 +34,28 @@ let tests =
         "ui layout"
         [ testList
               "unit"
-              [ testCase "border and selection markers preserve user text"
+              [ testCase "pruning removes only the keys rejected by its predicate across all view fields"
+                <| fun () ->
+                    let keep key = key = "keep"
+
+                    let view =
+                        { Lists = Map.ofList [ "keep", struct (0, 2); "closed", struct (4, 5) ]
+                          Scrolls = Map.ofList [ "keep", 7; "closed", 3 ]
+                          ManualScrolls = Set.ofList [ "keep"; "closed" ]
+                          Horizontal = Map.ofList [ "keep", 9; "closed", 6 ]
+                          EditorColumns = Map.ofList [ "keep", 19; "closed", 23 ]
+                          EditorSeen = Map.ofList [ "keep", struct (19, 2L, 1); "closed", struct (23, 4L, 5) ] }
+
+                    let expected =
+                        { Lists = Map.ofList [ "keep", struct (0, 2) ]
+                          Scrolls = Map.ofList [ "keep", 7 ]
+                          ManualScrolls = Set.singleton "keep"
+                          Horizontal = Map.ofList [ "keep", 9 ]
+                          EditorColumns = Map.ofList [ "keep", 19 ]
+                          EditorSeen = Map.ofList [ "keep", struct (19, 2L, 1) ] }
+
+                    Expect.equal (view.Prune keep) expected "every view field retains its matching value"
+                testCase "border and selection markers preserve user text"
                 <| fun () ->
                     let border =
                         Ui.border

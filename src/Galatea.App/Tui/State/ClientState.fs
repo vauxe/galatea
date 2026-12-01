@@ -63,18 +63,20 @@ module internal ClientState =
         | ClientAction.PostRoomNote -> Some ClientOperation.ChannelPost
         | ClientAction.AnswerQuestion _
         | ClientAction.SubmitQuestionAnswer _ -> Some ClientOperation.Answer
-        | ClientAction.SubmitSessionTitle -> Some ClientOperation.Rename
+        | ClientAction.PanelMessage(_, PanelMsg.Rename RenameMsg.Submit) -> Some ClientOperation.Rename
         | ClientAction.CopyLatest
         | ClientAction.CopyItem _
         | ClientAction.CopySelection _
-        | ClientAction.Copy _ -> Some ClientOperation.Copy
+        | ClientAction.Copy _
+        | ClientAction.PanelMessage(_, (PanelMsg.Rename(RenameMsg.Copy _) | PanelMsg.Status(StatusMsg.Copy _))) ->
+            Some ClientOperation.Copy
         | ClientAction.CyclePermissionMode
         | ClientAction.TogglePlanMode -> Some ClientOperation.Binding
         | ClientAction.StopAgent
         | ClientAction.CompactContext _
         | ClientAction.ForkConversation
         | ClientAction.ForkBeforePrompt _
-        | ClientAction.ConfirmCloseSession
+        | ClientAction.PanelMessage(_, PanelMsg.Close CloseMsg.Confirm)
         | ClientAction.RewindPrompt _ -> Some ClientOperation.Control
         | ClientAction.RetryPending _ -> Some ClientOperation.Retry
         | ClientAction.RestoreRecovered _
@@ -97,12 +99,6 @@ module internal ClientState =
 
     let noticeDetails (state: ClientSnapshot) = ClientFeedback.details state.feedback
 
-    let listSelections (state: ClientSnapshot) =
-        state.panel |> Option.map _.listSelections |> Option.defaultValue Map.empty
-
-    let panelText field fallback (state: ClientSnapshot) =
-        ClientEditors.panelText state.selected field fallback state
-
     let pageText field fallback (state: ClientSnapshot) =
         state.panel
         |> Option.map (fun panel -> ClientEditors.pageText panel field fallback)
@@ -123,17 +119,16 @@ module internal ClientState =
           deletedRooms = Set.empty
           subscribedChannel = None
           channelOpenVersion = 0L
-          channelQuestion = None
           roomAnswerOptions = Map.empty
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
           panelSequence = 0L
+          footerPathPicker = None
           workdir = workdir
           conversations = Map.ofList [ selector, fresh workdir ]
           presentationUpdates = Set.singleton selector
           sessionInstance = None
           host = None
-          hostStatus = None
           sessions = Map.empty
           records = Map.empty
           pending = Map.empty
@@ -219,7 +214,7 @@ module internal ClientState =
 
     let desiredChannelSubscription state =
         match state.panel with
-        | Some { state = PanelState.ChannelDetail(ChannelDetail.Loading room) } -> Some room
+        | Some { state = PanelPage.RoomEditor(ChannelDetail.Loading room) } -> Some room
         | _ ->
             match state.active with
             | ActiveSurface.Session _ -> state.channelReturn |> Option.map _.channelId
@@ -246,8 +241,34 @@ module internal ClientState =
         | ActiveSurface.Session _ -> (conversation state).shellMode
         | ActiveSurface.Channel _ -> false
 
-    let panelFree (state: ClientSnapshot) =
-        state.panel.IsNone && state.interaction.omniPalette.IsNone
+    let canSubmitInput (state: ClientSnapshot) =
+        state.panel.IsNone
+        && state.interaction.omniPalette.IsNone
+        && state.interaction.shortcuts.IsNone
+
+    let canNavigateWorkspace (state: ClientSnapshot) =
+        state.panel.IsNone
+        && state.interaction.omniPalette.IsNone
+        && state.interaction.shortcuts.IsNone
+        && state.interaction.reference.IsNone
+
+    let canReturnFocusToComposer (state: ClientSnapshot) =
+        state.panel.IsNone
+        && state.interaction.omniPalette.IsNone
+        && state.interaction.shortcuts.IsNone
+        && state.interaction.reference.IsNone
+
+    let canAutoOpenQuestion (state: ClientSnapshot) =
+        state.panel.IsNone
+        && state.interaction.omniPalette.IsNone
+        && state.interaction.shortcuts.IsNone
+        && state.interaction.reference.IsNone
+
+    let canChangeComposerSettings (state: ClientSnapshot) =
+        state.panel.IsNone
+        && state.interaction.omniPalette.IsNone
+        && state.interaction.shortcuts.IsNone
+        && state.interaction.reference.IsNone
 
     let gitBranch state =
         let view = conversation state
@@ -425,7 +446,7 @@ module internal ClientState =
                   | _ -> false)
 
     let filteredProfiles panel (names: string list) =
-        let query = (ClientEditors.pageText panel PanelField.ProfileFilter "").Trim()
+        let query = (ClientEditors.pageText panel FormField.ProfileFilter "").Trim()
 
         names
         |> List.filter (fun name -> name.Contains(query, StringComparison.OrdinalIgnoreCase))
@@ -439,31 +460,43 @@ module internal ClientState =
             && item.record.IsSome
             && (item.metadata |> Option.bind _.starts_turn) = Some true)
 
-    let rewindSelection panel state =
-        let items = rewindCandidates state
+    let rewindPrompts (state: ClientSnapshot) =
+        rewindCandidates state
+        |> List.choose (fun item -> item.record |> Option.map (fun record -> record.value, item))
 
-        let selected =
-            panel.listSelections.TryFind
-                { panel = PanelKind.Rewind
-                  slot = PanelListSlot.Main }
-
-        items
-        |> List.tryFind (fun item -> (item.record |> Option.map _.value) = selected)
-        |> Option.orElseWith (fun () -> List.tryLast items)
-        |> Option.bind (fun item -> item.record |> Option.map _.value)
+    let rewindSelection (local: RewindState) state =
+        match rewindPrompts state with
+        | [] -> local.selectedPrompt
+        | prompts -> RewindState.resolve prompts local |> Option.map fst
 
     let rewindTarget (state: ClientSnapshot) =
-        match state.panel with
-        | Some panel when panel.name = PanelKind.Rewind && panel.owner = state.selected ->
-            let input =
-                match pendingRewind state with
-                | Some(_, draft) -> Some draft.input
-                | None -> rewindSelection panel state
+        state.panel
+        |> Option.bind (fun panel ->
+            match panel.state.meta.transcriptOverlay with
+            | TranscriptOverlay.GhostAfter id -> Some id
+            | _ -> None)
 
-            ConversationItems.ordered (conversation state)
-            |> List.tryFind (fun item -> item.record.IsSome && (item.record |> Option.map _.value) = input)
-            |> Option.map _.id
-        | _ -> None
+    let syncRewindPreview (state: ClientSnapshot) =
+        PanelRouter.update
+            (fun panel ->
+                match panel.state with
+                | PanelPage.Rewind local when panel.owner = state.selected ->
+                    let input =
+                        match pendingRewind state with
+                        | Some(_, draft) -> Some draft.input
+                        | None -> rewindSelection local state
+
+                    let target =
+                        rewindPrompts state
+                        |> List.tryPick (fun (prompt, item) -> if Some prompt = input then Some item.id else None)
+
+                    if target = local.targetItemId then
+                        panel
+                    else
+                        { panel with
+                            state = PanelPage.Rewind { local with targetItemId = target } }
+                | _ -> panel)
+            state
 
     let canBacktrack (state: ClientSnapshot) =
         let view = conversation state
@@ -511,15 +544,10 @@ module internal ClientState =
         (conversation state).session
         |> Option.bind (fun session -> blockedCalls session state |> List.tryFind (fun call -> call.call = questionId))
 
-    let answerOwner session (state: ClientSnapshot) =
-        match state.active with
-        | ActiveSurface.Channel room -> PanelOwner.RoomMember(room, session)
-        | ActiveSurface.Session key -> PanelOwner.Conversation key
-
     let answerEditorKey session question (state: ClientSnapshot) =
         match state.active with
         | ActiveSurface.Channel room -> EditorKey.RoomAnswer(room, session, question)
-        | ActiveSurface.Session key -> EditorKey.Panel(key, PanelField.QuestionAnswer question)
+        | ActiveSurface.Session key -> EditorKey.PrivateAnswer(key, session, question)
 
     let pendingAnswers (state: ClientSnapshot) =
         state.pending
@@ -555,27 +583,6 @@ module internal ClientState =
                    state.conversations.TryFind pending.target
                    |> Option.exists (fun view -> view.session.IsNone && view.workdir = directory))
            | _ -> false
-
-    let sessionQueryText panel =
-        (ClientEditors.pageText panel PanelField.WorkspaceQuery "").Trim()
-
-    let sessionQuery (panel: ClientPanel) =
-        { SessionsQuery.empty with
-            include_ended = true
-            attention_only = panel.sessions |> Option.exists _.attentionOnly
-            query = Some(sessionQueryText panel) }
-
-    let sessionSearchMatches query (entry: SessionListEntry) (state: ClientSnapshot) =
-        let snapshot =
-            state.sessions.TryFind entry.snapshot.session
-            |> Option.defaultValue entry.snapshot
-
-        SessionSnapshot.matchesQuery query snapshot
-
-    let sessionSearchCursor (panel: ClientPanel) (browser: SessionBrowserState) =
-        match browser.page with
-        | Some(query, page) when panel.request.IsNone && query = sessionQueryText panel -> page.cursor
-        | _ -> None
 
     let controlRequest create state =
         let target = (conversation state).session |> Option.defaultValue state.selected
@@ -639,10 +646,17 @@ module internal ClientState =
             let next =
                 match request with
                 | Request.Settings(_, SettingsRequest.Update _) ->
-                    ClientPanels.mapConfiguration (fun panel -> { panel with notice = None }) next
+                    PanelRouter.mapConfiguration (fun panel -> { panel with notice = None }) next
                 | _ -> next
 
             next, effects
+
+    let initializePanel (panel: ClientPanel) (state: ClientSnapshot) =
+        match panel.state with
+        | PanelPage.Status _ when state.connected ->
+            let id, next = requestId state
+            sendRequest RequestContext.Default (Request.HostStatus id) next
+        | _ -> state, []
 
     let listProfiles (state: ClientSnapshot) =
         if state.connected then
@@ -653,7 +667,7 @@ module internal ClientState =
 
     let requestContext (state: ClientSnapshot) =
         match state.panel, (conversation state).session with
-        | Some { state = PanelState.Context _ }, Some session when state.connected && state.activeChannel.IsNone ->
+        | Some { state = PanelPage.Context _ }, Some session when state.connected && state.activeChannel.IsNone ->
             let id, next = requestId state
 
             sendRequest
@@ -669,27 +683,29 @@ module internal ClientState =
     let panelMultilineFields (panel: ClientPanel) =
         let fields =
             match panel.state with
-            | PanelState.SettingsDetail(detail, settings) ->
+            | PanelPage.SettingsDetail { detail = detail; settings = settings } ->
                 ConfigForms.fieldsFor settings (DetailForms.read panel) detail
                 |> List.filter (fun field -> ConfigForms.visible detail (DetailForms.read panel) field.id)
-            | PanelState.ChannelDetail(ChannelDetail.Edit { selection = Some(RoomEditorSelection.Inline index) }) ->
-                [ DetailForms.multiline
-                      (DetailFieldId.ChannelMember(index, ChannelMemberField.RolePrompt))
-                      "Role / Persona prompt" ]
-            | PanelState.ProfileDetail ProfileDetail.New -> DetailForms.profileFields true
-            | PanelState.ProfileDetail(ProfileDetail.Edit _) -> DetailForms.profileFields false
+            | PanelPage.ProfileDetail { mode = ProfileDetail.New } -> DetailForms.profileFields true
+            | PanelPage.ProfileDetail { mode = ProfileDetail.Edit _ } -> DetailForms.profileFields false
             | _ -> []
 
-        fields
-        |> List.choose (fun field ->
-            if field.input = DetailInput.Multiline then
-                Some(PanelField.Detail field.id)
-            else
-                None)
+        match panel.state with
+        | PanelPage.RoomEditor(ChannelDetail.Edit { selection = Some(RoomEditorSelection.Inline index) }) ->
+            [ FormField.Room(RoomField.Member(index, ChannelMemberField.RolePrompt)) ]
+        | _ ->
+            fields
+            |> List.choose (fun field ->
+                if field.input = DetailInput.Multiline then
+                    Some(FormField.Detail field.id)
+                else
+                    None)
 
     let externalEditorReason (state: ClientSnapshot) =
         if state.interaction.exiting then
             Some "Exiting; cannot open external editor."
+        elif state.interaction.reference.IsSome then
+            Some "Close the reference tray first."
         elif state.panel |> Option.exists (panelMultilineFields >> List.isEmpty) then
             Some "Close the current panel first."
         else
@@ -877,29 +893,6 @@ module internal ClientState =
         |> List.distinct
         |> List.toArray
 
-    let promptHistory state =
-        let query = (composerEditor state).Text.Trim()
-
-        inputHistory (shellMode state) state
-        |> Array.rev
-        |> Array.filter (fun prompt -> prompt.Contains(query, StringComparison.OrdinalIgnoreCase))
-
-    let selectedPrompt state (prompts: string array) =
-        state.interaction.historySearch
-        |> Option.bind _.selected
-        |> Option.bind (fun saved -> prompts |> Array.tryFindIndex ((=) saved))
-        |> Option.defaultValue (prompts.Length - 1)
-
-    let cancelPromptSearch (state: ClientSnapshot) =
-        match state.interaction.historySearch with
-        | None -> state
-        | Some search ->
-            { state with
-                interaction =
-                    { state.interaction with
-                        historySearch = None
-                        editors = state.interaction.editors.Add(search.key, search.original) } }
-
     let inputNavigation direction atTopRow atBottomRow state =
         let shell = shellMode state
         let key = composerKey state
@@ -1002,7 +995,7 @@ module internal ClientState =
         let showChannel =
             state.activeChannel.IsSome
             || state.channelReturn.IsSome
-            || ClientPanels.exists
+            || PanelRouter.exists
                 (fun panel -> panel.name = PanelKind.Workspace || panel.name = PanelKind.RoomEditor)
                 state
 
@@ -1032,52 +1025,18 @@ module internal ClientState =
 
         sendRequest context (Request.Settings(id, request)) next
 
-    let modelPickerList =
-        { panel = PanelKind.ModelPicker
-          slot = PanelListSlot.Main }
-
-    let modelPickerModelKey provider model =
-        defaultArg provider "" + ":model:" + model
-
-    let modelPickerCustomKey provider = defaultArg provider "" + ":custom"
-
-    let availableModelsTarget (panel: ClientPanel) state =
+    let private availableModelsTarget (panel: ClientPanel) state =
         match panel.state with
-        | PanelState.QuickSetup(Some settings, preset) when preset.kind = ProviderKind.ChatGpt ->
-            let auth =
-                ClientEditors.pageText panel (PanelField.Default SettingField.AuthFile) ""
-
-            if
-                String.IsNullOrWhiteSpace auth
-                && (settings.default_chatgpt |> Option.exists _.can_query)
-            then
-                Some None
-            else
-                None
-        | PanelState.ModelPicker _ ->
-            panel.listSelections.TryFind modelPickerList
-            |> Option.bind (fun key ->
-                let separator = key.IndexOf ':'
-
-                if separator > 0 then
-                    Some(key.Substring(0, separator))
-                else
-                    None)
-            |> Option.filter (fun provider ->
-                modelPickerSettings panel state
-                |> Option.bind _.config.providers
-                |> Option.bind (Map.tryFind provider)
-                |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt.key))
-            |> Option.map Some
+        | PanelPage.QuickSetup model -> QuickSetupModel.discoveryProvider model
+        | PanelPage.ModelPicker model -> ModelPickerModel.discoveryProvider (modelPickerSettings panel state) model
         | _ -> None
 
     let syncAvailableModels (prior: ClientSnapshot) (state: ClientSnapshot) =
         let remote snapshot =
             snapshot.panel
             |> Option.bind (fun panel ->
-                match panel.availableModels with
-                | Some(_, AvailableModelState.Loading id) -> Some(panel.scope, id)
-                | _ -> None)
+                AvailableModels.pending panel.availableModels
+                |> Option.map (fun id -> panel.scope, id))
 
         let next =
             match remote prior with
@@ -1094,12 +1053,7 @@ module internal ClientState =
                 else
                     None
 
-            let current =
-                match panel.availableModels with
-                | Some(_, AvailableModelState.Loading id) when not (next.pending.ContainsKey id) -> false
-                | _ -> true
-
-            if current && target = (panel.availableModels |> Option.map fst) then
+            if not (AvailableModels.needsLoad next.pending.ContainsKey target panel.availableModels) then
                 next, []
             else
                 let next =
@@ -1110,23 +1064,13 @@ module internal ClientState =
                     | None -> next
 
                 match target with
-                | None -> ClientPanels.update (fun panel -> { panel with availableModels = None }) next, []
+                | None -> PanelRouter.update (ClientPanel.setAvailableModels None) next, []
                 | Some provider ->
                     let id, next = requestId next
 
-                    let next =
-                        ClientPanels.update
-                            (fun panel ->
-                                { panel with
-                                    availableModels = Some(provider, AvailableModelState.Loading id) })
-                            next
-
-                    sendBackground
-                        next.selected
-                        None
-                        RequestContext.Default
-                        (Request.Settings(id, SettingsRequest.AvailableModels provider))
-                        next
+                    let loading, request = AvailableModels.beginLoad id provider
+                    let next = PanelRouter.update (ClientPanel.setAvailableModels loading) next
+                    sendBackground next.selected None RequestContext.Default request next
         | _ -> next, []
 
     let receiveAvailableModels id provider outcome (state: ClientSnapshot) =
@@ -1140,44 +1084,28 @@ module internal ClientState =
                 match state.panel with
                 | Some panel when
                     state.connected
-                    && panel.availableModels = Some(provider, AvailableModelState.Loading id)
+                    && AvailableModels.accepts id provider panel.availableModels
                     && availableModelsTarget panel state = Some provider
                     ->
-                    let selections =
-                        match provider, outcome with
-                        | Some _, AvailableModelState.Ready models ->
-                            let keys = models |> List.map (fun model -> modelPickerModelKey provider model.slug)
+                    match panel.state with
+                    | PanelPage.ModelPicker model ->
+                        let selectedModel, _ = modelPickerBinding panel state
+                        let selectedProvider = modelPickerProvider panel state
 
-                            let active =
-                                if modelPickerProvider panel state = provider then
-                                    modelPickerBinding panel state
-                                    |> fst
-                                    |> Option.map (modelPickerModelKey provider)
-                                else
-                                    None
-
-                            let custom = modelPickerCustomKey provider
-                            let selected = panel.listSelections.TryFind modelPickerList
-
-                            if
-                                selected
-                                |> Option.exists (fun key ->
-                                    key = custom || Some key = active || List.contains key keys)
-                            then
-                                panel.listSelections
-                            else
-                                panel.listSelections.Add(
-                                    modelPickerList,
-                                    keys |> List.tryHead |> Option.defaultValue custom
-                                )
-                        | _ -> panel.listSelections
-
-                    ClientPanels.update
-                        (fun panel ->
-                            { panel with
-                                listSelections = selections
-                                availableModels = Some(provider, outcome) })
-                        next
+                        PanelRouter.update
+                            (fun panel ->
+                                { panel with
+                                    state =
+                                        PanelPage.ModelPicker(
+                                            ModelPickerModel.accept
+                                                provider
+                                                outcome
+                                                selectedProvider
+                                                selectedModel
+                                                model
+                                        ) })
+                            next
+                    | _ -> PanelRouter.update (ClientPanel.setAvailableModels (Some(provider, outcome))) next
                 | _ -> next
 
             next, []
@@ -1275,7 +1203,7 @@ module internal ClientState =
     let capabilityRequestView (pending: PendingRequest) id (query: CapabilityQuery) (state: ClientSnapshot) =
         if
             pending.current
-            && ClientPanels.exists (ClientPanels.matchesRequest pending id) state
+            && PanelRouter.exists (PanelRouter.matchesRequest pending id) state
         then
             state.conversations.TryFind pending.target
             |> Option.bind (fun conversation ->
@@ -1304,9 +1232,8 @@ module internal ClientState =
         { state with
             pending = pending
             conversations = state.conversations |> Map.map (fun _ view -> { view with capabilities = None }) }
-        |> ClientPanels.map (fun panel ->
-            { panel with
-                request = panel.request |> Option.filter (fun id -> not (retired.ContainsKey id)) })
+        |> PanelRouter.map (fun panel ->
+            ClientPanel.withRequest (panel.requestId |> Option.filter (fun id -> not (retired.ContainsKey id))) panel)
 
     let chatDefaultWarning section target text (state: ClientSnapshot) =
         let text =
@@ -1389,7 +1316,8 @@ module internal ClientState =
 
         let profilePermissionMode =
             match state.panel with
-            | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit(name, mode)) } when name = profile -> mode
+            | Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, mode) } } when name = profile ->
+                mode
             | _ -> None
 
         { next with
@@ -1414,7 +1342,7 @@ module internal ClientState =
                      ))
                 )
             presentationUpdates = Set.add id next.presentationUpdates }
-        |> ClientPanels.showConversation
+        |> PanelRouter.showConversation
         |> queryConfiguration
 
     let sendControlRequest control (state: ClientSnapshot) =
@@ -1517,7 +1445,7 @@ module internal ClientState =
                     else
                         None
                 feedback = { next.feedback with progress = None } }
-            |> ClientPanels.showConversation
+            |> PanelRouter.showConversation
 
         let next, historyEffects = history userOwned key None None next
 
@@ -1546,11 +1474,11 @@ module internal ClientState =
     let closePanel (state: ClientSnapshot) =
         let restored =
             state.panel
-            |> Option.fold (fun current panel -> ClientPanels.restoreRewindScroll panel current) state
+            |> Option.fold (fun current panel -> PanelRouter.restoreRewindScroll panel current) state
 
         let next =
             if state.panel.IsSome then
-                ClientPanels.pop restored
+                PanelRouter.pop restored
             else
                 restored
 
@@ -1567,43 +1495,28 @@ module internal ClientState =
                             terminal = next.interaction.terminal
                             focusIntent = next.interaction.focusIntent
                             focusReturns = next.interaction.focusReturns } }
-                |> ClientPanels.restoreReaders next,
+                |> PanelRouter.restoreReaders next,
                 effects
             | _ -> next, []
 
         match next.panel with
-        | Some { state = PanelState.Context _ } ->
+        | Some { state = PanelPage.Context _ } ->
             let refreshed, read = requestContext next
             refreshed, effects @ read
-        | Some({ state = PanelState.Settings None
+        | Some({ state = PanelPage.Settings { settings = None }
                  request = None
                  notice = None } as panel) when next.connected ->
             let loaded, read =
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
 
             loaded, effects @ read
+        | Some { state = PanelPage.Tools local } when
+            (conversation next).capabilities
+            |> Option.forall (fun page -> page.sessionId <> (conversation next).session)
+            ->
+            let loaded, read = requestCapabilities (local.filter.Text.Trim()) None next
+            loaded, effects @ read
         | _ -> next, effects
-
-    let searchPaths delayMs query (state: ClientSnapshot) =
-        let id, state = requestId state
-
-        ClientPanels.update
-            (fun panel ->
-                { panel with
-                    state = PanelState.Reference(Some { id = id; query = query; paths = None }) })
-            state,
-        [ ClientEffect.SearchPaths(id, state.selected, (conversation state).workdir, query, delayMs) ]
-
-    let pathsFound id paths (state: ClientSnapshot) =
-        ClientPanels.map
-            (fun panel ->
-                match panel.referenceSearch with
-                | Some search when search.id = id && search.paths.IsNone ->
-                    { panel with
-                        state = PanelState.Reference(Some { search with paths = Some paths }) }
-                | _ -> panel)
-            state,
-        []
 
 /// Leaving a background host while work runs offers to keep that work or stop it first.
 module internal LeaveChoices =

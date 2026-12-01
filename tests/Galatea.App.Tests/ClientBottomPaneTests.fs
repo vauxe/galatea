@@ -28,8 +28,7 @@ let private focus region (state: ClientSnapshot) =
                                 region
                         FocusedRegion = region } } }
 
-let private footer columns state =
-    ClientBottomPane.supporting columns state
+let private footer columns state = BottomChrome.supporting columns state
 
 let private existingTests =
     [ testList
@@ -48,8 +47,8 @@ let private existingTests =
                         palette.Hairline
                         "entry borders have a dedicated brighter color"
 
-                    let horizon = ClientChrome.horizonSpans palette 80 0 initial
-                    let footer = ClientBottomPane.datumSpans palette 80 initial
+                    let horizon = BottomChrome.horizonSpans palette 80 0 initial
+                    let footer = BottomChrome.datumSpans palette 80 initial
 
                     for spans in [ horizon; footer ] do
                         Expect.exists
@@ -96,7 +95,7 @@ let private existingTests =
                                         label = "image.png" } ] })
                         initial
 
-                let layout = ClientComposer.layout 60 8 attached
+                let layout = Composer.layout 60 8 attached
                 Expect.equal layout.attachmentRows 1 "the image occupies one row"
                 Expect.equal layout.supportingRows 1 "the image-only draft still gets a footer"
                 Expect.stringContains (footer 60 attached).hints "send" "the footer offers Send"
@@ -136,7 +135,7 @@ let private existingTests =
             testCase "compact drafts retain the Send hint"
             <| fun _ ->
                 Expect.equal
-                    (ClientComposer.layout 40 8 (draft "text")).supportingRows
+                    (Composer.layout 40 8 (draft "text")).supportingRows
                     1
                     "compact drafts retain the Send hint"
             testCase "draft hints follow the send binding and focused surface"
@@ -149,10 +148,7 @@ let private existingTests =
             testCase "work-area panels leave composer hints attached to the input owner"
             <| fun _ ->
                 let opened, _ =
-                    ClientTransition.update
-                        0L
-                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Help))
-                        (draft "Question")
+                    ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenShortcuts)) (draft "Question")
 
                 let editing = focus "composer" opened
 
@@ -198,20 +194,17 @@ let private existingTests =
                 let state = draft (String.replicate 31 "x")
 
                 Expect.equal
-                    (ClientComposer.layout 40 24 state).composerRows
+                    (Composer.layout 40 24 state).composerRows
                     1
                     "31 cells and the cursor fit beside Send and the prompt"
 
                 let wider = draft (String.replicate 32 "x")
 
-                Expect.equal
-                    (ClientComposer.layout 40 24 wider).composerRows
-                    2
-                    "the cursor wraps after the last text cell"
+                Expect.equal (Composer.layout 40 24 wider).composerRows 2 "the cursor wraps after the last text cell"
 
                 Expect.equal
-                    (ClientComposer.layout 40 10 (focus "conversation" wider))
-                    (ClientComposer.layout 40 10 wider)
+                    (Composer.layout 40 10 (focus "conversation" wider))
+                    (Composer.layout 40 10 wider)
                     "focus-only changes keep the footer geometry"
             testCase "compact layouts preserve controls and reclaim decoration first"
             <| fun _ ->
@@ -255,7 +248,7 @@ module private Presentation =
             [ testCase "datum changes typing and running hints and embeds notices"
               <| fun () ->
                   let datum width state =
-                      ClientBottomPane.datumSpans palette width state |> spansText
+                      BottomChrome.datumSpans palette width state |> spansText
 
                   Expect.stringContains
                       (datum 100 (ready () |> typeText "hello"))
@@ -284,28 +277,29 @@ module private Presentation =
               testCase "shortcuts reserve responsive rows below the datum and preserve reading"
               <| fun () ->
                   for width, height, rows in [ 100, 24, 12; 79, 24, 12; 52, 24, 12; 51, 24, 12; 40, 12, 4; 160, 12, 4 ] do
-                      let state = ready () |> act (ClientAction.OpenPanel PanelKind.Help)
-                      let layout = ClientComposer.layout width height state
+                      let state = ready () |> act (ClientAction.OpenShortcuts)
+                      let layout = Composer.layout width height state
                       let _, tree = render width height false state
 
-                      let tray =
-                          bounds (PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)) tree
+                      let tray = bounds (ComposerTray.shortcutsKey) tree
 
                       let datum = bounds "footer.supporting" tree
                       Expect.equal tray.Height rows "responsive rows"
                       Expect.equal tray.Y (datum.Y + 1) "directly below the dock"
                       Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive"
 
-                      Expect.isFalse
-                          (TerminalLayout.hasDrawer (Some PanelKind.Help))
-                          "help does not replace the composer"
+                      Expect.isFalse (TerminalLayout.hasDrawer state.panel) "help does not replace the composer"
               testCase "editing or Escape dismisses the inline shortcut tray"
               <| fun () ->
-                  let opened = ready () |> act (ClientAction.OpenPanel PanelKind.Help)
+                  let opened = ready () |> act (ClientAction.OpenShortcuts)
                   let typed = opened |> act (ClientAction.TypeComposerText "x")
-                  Expect.isNone typed.panel "typing closes the tray"
+                  Expect.isNone typed.panel "typing leaves the panel stack empty"
+                  Expect.isNone typed.interaction.shortcuts "typing closes the tray"
                   Expect.equal (ClientState.composerEditor typed).Text "x" "first editing key is preserved"
-                  Expect.isNone (opened |> act ClientAction.Escape).panel "Escape dismisses without sending"
+
+                  Expect.isNone
+                      (opened |> act ClientAction.Escape).interaction.shortcuts
+                      "Escape dismisses without sending"
               testCase "dismissing shortcuts over Settings preserves the covered sheet and composer"
               <| fun () ->
                   let settings =
@@ -317,10 +311,11 @@ module private Presentation =
                       settings
                       |> act ClientAction.ToggleOmniPalette
                       |> act (ClientAction.SetOmniEditor(TextEditor "help"))
-                      |> act (ClientAction.AcceptOmni(Some(ClientAction.OpenPanel PanelKind.Help)))
+                      |> act (ClientAction.AcceptOmni(Some(ClientAction.OpenShortcuts)))
 
-                  Expect.equal (opened.panel |> Option.map _.name) (Some PanelKind.Help) "commands open shortcuts"
-                  Expect.isNonEmpty opened.coveredPanels "Settings remains covered"
+                  Expect.equal opened.interaction.shortcuts (Some 0) "commands open shortcuts"
+                  Expect.equal opened.panel settings.panel "Settings retains its original instance"
+                  Expect.equal opened.coveredPanels settings.coveredPanels "shortcuts do not alter the panel stack"
 
                   for action in
                       [ ClientAction.TypeComposerText "x"
@@ -346,13 +341,12 @@ module private Presentation =
                                         { id = string n
                                           path = sprintf "/project/%d.png" n
                                           label = sprintf "%d.png" n } ] })
-                      |> act (ClientAction.OpenPanel PanelKind.Help)
+                      |> act (ClientAction.OpenShortcuts)
 
-                  let layout = ClientComposer.layout 40 12 state
+                  let layout = Composer.layout 40 12 state
                   let _, tree = render 40 12 false state
 
-                  let tray =
-                      bounds (PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)) tree
+                  let tray = bounds (ComposerTray.shortcutsKey) tree
 
                   Expect.isGreaterThanOrEqual layout.workRows 4 "four reading rows survive attachments and shortcuts"
                   Expect.isGreaterThan layout.attachmentRows 0 "images stay accessible in the scrolling list"
@@ -396,7 +390,7 @@ module private Presentation =
                   let state =
                       ClientState.create "/project" "draft"
                       |> act (ClientAction.Notice ClientFeedback.unconfiguredModelHint)
-                      |> act (ClientAction.OpenPanel PanelKind.Help)
+                      |> act (ClientAction.OpenShortcuts)
 
                   for state in [ state; state |> act ClientAction.DismissNotice ] do
                       let buffer, tree = render 84 24 false state
@@ -419,12 +413,11 @@ module private Presentation =
                           Expect.isFalse (datum.Contains "↑↓ scroll") "the datum keeps the tray framing quiet"
               testCase "avatar scrims cover both composer and shortcuts"
               <| fun () ->
-                  let state = ready () |> act (ClientAction.OpenPanel PanelKind.Help)
+                  let state = ready () |> act (ClientAction.OpenShortcuts)
                   let buffer, tree = render 100 24 true state
                   let editor = bounds ComposerControl.Editor.key tree
 
-                  let tray =
-                      bounds (PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)) tree
+                  let tray = bounds (ComposerTray.shortcutsKey) tree
 
                   for row in [ editor.Y; tray.Y ] do
                       Expect.isTrue
@@ -463,14 +456,14 @@ let private todoTests =
                     [ item "Blocked" "failed" ], "✗ 0/1 · 1 failed" ]
 
               let empty = stateWith []
-              let emptyLayout = ClientComposer.layout 80 24 empty
+              let emptyLayout = Composer.layout 80 24 empty
               Expect.equal emptyLayout.todoRows 0 "that's zero rows for a clear"
               let _, tree = ClientViewTestFixture.render 80 24 false empty
               Expect.isNone (visible tree) "there is no empty control"
 
               for items, expected in cases do
                   let state = stateWith items
-                  let layout = ClientComposer.layout 80 24 state
+                  let layout = Composer.layout 80 24 state
                   let buffer, tree = ClientViewTestFixture.render 80 24 false state
                   let row = (visible tree).Value.Bounds
                   let horizon = ClientViewTestFixture.bounds "composer:horizon" tree
@@ -487,7 +480,7 @@ let private todoTests =
               let state =
                   stateWith items |> ClientViewTestFixture.act (ClientAction.ToggleTodo "s")
 
-              let layout = ClientComposer.layout 20 24 state
+              let layout = Composer.layout 20 24 state
               let buffer, tree = ClientViewTestFixture.render 20 24 false state
               let row = (visible tree).Value.Bounds
               let list = ClientViewTestFixture.bounds "composer:todo-items:s" tree
@@ -499,7 +492,7 @@ let private todoTests =
               Expect.isLessThanOrEqual (TextWidth.measure itemLine) 20 "wide characters fit in the viewport"
 
               for rows in 5..14 do
-                  let layout = ClientComposer.layout 40 rows state
+                  let layout = Composer.layout 40 rows state
 
                   Expect.equal
                       layout.todoRows
@@ -517,7 +510,7 @@ let private todoTests =
 
               for name, covered in
                   [ "inline slash tray", ClientViewTestFixture.typeText "/" focused
-                    "shortcut tray", active (ClientAction.OpenPanel PanelKind.Help) state
+                    "shortcut tray", active (ClientAction.OpenShortcuts) state
                     "docked gate", active (ClientAction.OpenPanel PanelKind.Rename) state
                     "bottom sheet", active (ClientAction.OpenPanel PanelKind.Status) state
                     "omni palette", active ClientAction.ToggleOmniPalette state
@@ -525,7 +518,7 @@ let private todoTests =
                     { state with
                         active = ActiveSurface.Channel "channel" }
                     "shell", active (ClientAction.SetShellMode true) state ] do
-                  Expect.equal (ClientComposer.layout 80 24 covered).todoRows 0 name
+                  Expect.equal (Composer.layout 80 24 covered).todoRows 0 name
                   let _, tree = ClientViewTestFixture.render 80 24 false covered
                   Expect.isNone (visible tree) name ]
 

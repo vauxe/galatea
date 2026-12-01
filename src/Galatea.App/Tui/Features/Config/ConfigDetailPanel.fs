@@ -1,0 +1,167 @@
+namespace Galatea.Tui
+
+open System
+open Galatea.Protocol
+open Galatea.Terminal
+
+open PanelWidgets
+
+open FormWidgets
+
+module internal ConfigDetailPanel =
+    let private action frame value =
+        send frame (PanelMsg.ConfigDetail value)
+
+    let private command frame key label value =
+        renderButton frame key label (fun () -> action frame value)
+
+    let private listKey frame = { panel = frame.panel.name; slot = "" }
+
+    let private collection (frame: PanelRenderFrame) collection (settings: SettingsSnapshot) =
+        let entry id label value detail =
+            id, (label, plain value), fun () -> action frame (DetailAction.Open detail)
+
+        let reloadPending = collection = SettingsCollection.Mcp && settings.restart_required
+
+        let groups =
+            match collection with
+            | SettingsCollection.Providers ->
+                [ "Configured providers",
+                  [ for KeyValue(name, provider) in ConfigForms.providers settings.config do
+                        let status =
+                            match settings.provider_readiness.TryFind name with
+                            | Some info -> (if info.credential_present then "✓ " else "! ") + info.status
+                            | None -> "! Readiness unknown"
+
+                        entry
+                            ("provider:" + name)
+                            name
+                            (provider.kind + " · " + status)
+                            (SettingsDetail.Provider(Some name)) ]
+                  "+ Add provider",
+                  [ for preset in Galatea.App.Common.ProviderPresets.all ->
+                        entry ("preset:" + preset.name) preset.label "" (SettingsDetail.AddProvider preset) ] ]
+            | SettingsCollection.Mcp ->
+                [ "",
+                  [ for index, mount in ConfigForms.mounts settings.config |> List.indexed do
+                        entry
+                            (string<int> index)
+                            mount.prefix
+                            (if mount.url.IsSome then "http" else "stdio")
+                            (SettingsDetail.Mount(Some index))
+                    entry "add" "+ Add MCP mount" "" (SettingsDetail.Mount None) ] ]
+            | SettingsCollection.Hooks ->
+                [ for group, label in ConfigForms.hookGroups ->
+                      label,
+                      [ for index, hook in ConfigForms.hookList group settings.config |> List.indexed do
+                            entry
+                                (group.key + ":" + string<int> index)
+                                hook.command
+                                label
+                                (SettingsDetail.Hook(group, Some index))
+                        entry
+                            (group.key + ":add")
+                            ("+ Add " + label.ToLowerInvariant() + " hook")
+                            ""
+                            (SettingsDetail.Hook(group, None)) ] ]
+
+        PanelContent.build {
+            if reloadPending then
+                yield renderBlastRadiusBanner frame "Saved MCP mounts are pending. Use /reload to apply them." ""
+
+            let listFrame =
+                { frame with
+                    height = if reloadPending then frame.height - 1 else frame.height }
+
+            yield
+                groups
+                |> flattenMenuGroups
+                |> renderGroupedMenuList listFrame "" (standardListHeight listFrame) id
+
+            yield renderMenuHint frame "↑↓ move · Enter open · Esc back"
+        }
+
+    let settings (frame: PanelRenderFrame) detail (settings: SettingsSnapshot option) =
+        let view = ClientState.conversation frame.state
+
+        match detail with
+        | SettingsDetail.Collection target ->
+            settings
+            |> Option.map (collection frame target)
+            |> Option.defaultValue PanelContent.empty
+        | SettingsDetail.SessionProfile names ->
+            PanelContent.build {
+                let select name =
+                    fun () -> action frame (DetailAction.SetSessionProfile name)
+
+                yield
+                    renderDefaultList
+                        frame
+                        [ "", "None", select None
+                          for name in names do
+                              name,
+                              (if view.setup.profile = Some name then
+                                   name + " · ✓"
+                               else
+                                   name),
+                              select (Some name) ]
+
+                yield renderMenuHint frame "↑↓ select · Enter open · Esc back"
+            }
+        | _ ->
+            let actions =
+                match detail with
+                | SettingsDetail.TokenBudget ->
+                    [ renderButton frame "detail:clear-budget" "Clear limit" (fun () ->
+                          renderChangePage
+                              frame
+                              (PanelAction.SetFieldText(FormField.Detail ConfigFieldId.TokenBudget, "0"))
+
+                          action frame DetailAction.Save) ]
+                | SettingsDetail.Model _ -> [ command frame "detail:clear" "Clear model" DetailAction.ClearModel ]
+                | SettingsDetail.Provider(Some name) ->
+                    [ command frame "detail:delete" "Delete provider" (DetailAction.RemoveProvider name) ]
+                | SettingsDetail.Mount(Some index) ->
+                    [ command frame "detail:delete" "Delete mount" (DetailAction.RemoveMount index) ]
+                | SettingsDetail.Hook(group, Some index) ->
+                    [ if index > 0 then
+                          command frame "detail:up" "Move up" (DetailAction.MoveHook(group, index, -1))
+                      if
+                          settings
+                          |> Option.exists (fun snapshot ->
+                              index + 1 < (ConfigForms.hookList group snapshot.config).Length)
+                      then
+                          command frame "detail:down" "Move down" (DetailAction.MoveHook(group, index, 1))
+                      command frame "detail:delete" "Delete hook" (DetailAction.RemoveHook(group, index)) ]
+                | _ -> []
+
+            ConfigFormView.form
+                frame
+                (ConfigForms.visible detail (DetailForms.read frame.panel))
+                (ConfigForms.fieldsFor settings (DetailForms.read frame.panel) detail)
+                actions
+
+    let presentation frame detail snapshot =
+        let title =
+            match detail with
+            | SettingsDetail.Collection collection -> collection.label
+            | SettingsDetail.Hook(group, _) -> group.key + " hooks"
+            | SettingsDetail.Provider name -> defaultArg name "New provider"
+            | SettingsDetail.AddProvider preset -> "Add " + preset.label
+            | SettingsDetail.Mount _ -> "MCP mount"
+            | SettingsDetail.Model false -> "Default model"
+            | SettingsDetail.Model true -> "Classifier model"
+            | SettingsDetail.TokenBudget -> "Token budget"
+            | SettingsDetail.Rules -> "Permission rules"
+            | SettingsDetail.Shell -> "Shell pass_env"
+            | SettingsDetail.SessionProfile _ -> "Choose a profile"
+            | SettingsDetail.Instructions -> "Draft instructions"
+
+        let shortcuts bindings =
+            match detail with
+            | SettingsDetail.SessionProfile _
+            | SettingsDetail.Collection _ -> ()
+            | _ -> TerminalKeys.bind bindings "Ctrl+S" (fun () -> action frame DetailAction.Save)
+
+        settings frame detail snapshot
+        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "↑↓ select · Enter open" shortcuts

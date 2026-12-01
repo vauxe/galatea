@@ -64,7 +64,10 @@ let private existingTests =
                       expanded = false }
 
                 let reader = TranscriptState().SetEntries([ entry ]).Layout(30, 4).MoveToStart()
-                let start = act (ClientAction.SetReader(key, reader)) initial
+
+                let start =
+                    ClientTransition.commitPreparedReaders (Map.ofList [ key, reader ]) initial
+
                 let read action = act (ClientAction.Reader(key, action))
 
                 for action in [ ReaderAction.Scroll 3; ReaderAction.Page 1; ReaderAction.JumpToLatest ] do
@@ -108,7 +111,9 @@ let private existingTests =
                 let shiftedUp =
                     bottom
                     |> act (ClientAction.FocusRegion FocusRegion.Conversation)
-                    |> act (ClientAction.SetReader(key, (bottom.interaction.reader key).Layout(30, 2)))
+                    |> ClientTransition.commitPreparedReaders (
+                        Map.ofList [ key, (bottom.interaction.reader key).Layout(30, 2) ]
+                    )
                     |> read (ReaderAction.MoveCursor(-1, true))
 
                 let selected = (shiftedUp.interaction.reader key).SelectedText
@@ -123,7 +128,7 @@ let private existingTests =
                 Expect.equal latest.focusOrigin.region FocusRegion.Conversation "End preserves reader focus"
                 Expect.equal (latest.interaction.reader key).SelectedText selected "End preserves the selection"
 
-                let covered = shiftedUp |> act (ClientAction.OpenPanel PanelKind.Help)
+                let covered = shiftedUp |> act (ClientAction.OpenPanel PanelKind.Close)
                 let latestBehindPanel = covered |> read ReaderAction.JumpToLatest
                 Expect.equal latestBehindPanel.panel covered.panel "the panel stays open"
                 Expect.equal latestBehindPanel.focusOrigin covered.focusOrigin "the panel retains focus"
@@ -147,7 +152,7 @@ let private existingTests =
                 let cursor = TranscriptPosition.Text { entryId = source.id; offset = 0 }
 
                 let navigated =
-                    update (ClientEvent.Act(ClientAction.SetReader(key, expanded.SetCursor cursor))) opened
+                    ClientTransition.commitPreparedReaders (Map.ofList [ key, expanded.SetCursor cursor ]) opened
 
                 let collapsed = update toggle navigated
                 let reader = collapsed.interaction.reader key
@@ -271,14 +276,23 @@ let private existingTests =
             testCase "popping and closing panels evicts their readers while preserving covered readers"
             <| fun () ->
                 let initial = ClientState.create "/project" "main"
-                let parent = ReaderKey.Panel("main", PanelKind.Help, Some ReaderSlot.Help)
-                let child = ReaderKey.Panel("main", PanelKind.Notice, Some ReaderSlot.Body)
                 let conversation = ReaderKey.Conversation "main"
 
                 let opened =
                     initial
-                    |> ClientPanels.openPanel PanelState.Help
-                    |> ClientPanels.openPanel PanelState.Notice
+                    |> PanelRouter.openPanel (PanelPage.Close)
+                    |> PanelRouter.openPanel PanelPage.Alerts
+
+                let parent =
+                    ReaderKey.Panel(
+                        (fst opened.coveredPanels.Head).scope,
+                        "main",
+                        PanelKind.Close,
+                        Some ReaderSlot.Body
+                    )
+
+                let child =
+                    ReaderKey.Panel(opened.panel.Value.scope, "main", PanelKind.Notice, Some ReaderSlot.Body)
 
                 let cached =
                     { opened with
@@ -290,10 +304,10 @@ let private existingTests =
                                           child, TranscriptState()
                                           conversation, TranscriptState() ] } }
 
-                let popped = ClientPanels.pop cached
+                let popped = PanelRouter.pop cached
                 Expect.isFalse (popped.interaction.readers.ContainsKey child) "closed overlay reader is released"
                 Expect.isTrue (popped.interaction.readers.ContainsKey parent) "covered panel still owns its reader"
-                let closed = ClientPanels.showConversation popped
+                let closed = PanelRouter.showConversation popped
 
                 Expect.sequenceEqual
                     (Map.keys closed.interaction.readers)
@@ -304,12 +318,20 @@ let private existingTests =
             <| fun () ->
                 let opened =
                     ClientState.create "/project" "main"
-                    |> ClientPanels.openPanel PanelState.Help
-                    |> ClientPanels.openPanel PanelState.Notice
+                    |> PanelRouter.openPanel (PanelPage.Close)
+                    |> PanelRouter.openPanel PanelPage.Alerts
 
-                let help = ReaderKey.Panel("main", PanelKind.Help, Some ReaderSlot.Help)
-                let notice = ReaderKey.Panel("main", PanelKind.Notice, Some ReaderSlot.Body)
-                let visited = ReaderKey.Panel("other", PanelKind.Help, Some ReaderSlot.Help)
+                let help =
+                    ReaderKey.Panel(
+                        (fst opened.coveredPanels.Head).scope,
+                        "main",
+                        PanelKind.Close,
+                        Some ReaderSlot.Body
+                    )
+
+                let notice =
+                    ReaderKey.Panel(opened.panel.Value.scope, "main", PanelKind.Notice, Some ReaderSlot.Body)
+
                 let conversation = ReaderKey.Conversation "other"
 
                 let entry =
@@ -339,13 +361,16 @@ let private existingTests =
                                         [ help, TranscriptState(); notice, reader; conversation, TranscriptState() ] } }
 
                 let away, _ =
-                    ClientActions.actVisitSession "other" (SessionDestination.Panel PanelKind.Help) cached
+                    ClientActions.actVisitSession "other" (SessionDestination.Panel PanelKind.Close) cached
 
                 Expect.equal (away.panel |> Option.map _.owner) (Some "other") "destination opened in the other Session"
 
                 Expect.equal away.interaction.readers[notice].Selection reader.Selection "covered selection survived"
 
                 Expect.isTrue (away.interaction.readers.ContainsKey conversation) "target conversation reader survived"
+
+                let visited =
+                    ReaderKey.Panel(away.panel.Value.scope, "other", PanelKind.Close, Some ReaderSlot.Body)
 
                 let away =
                     { away with
@@ -592,17 +617,14 @@ let private existingTests =
 
                 let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
                 Expect.isSome (conversation.Entry "message") "real conversation retains its message"
-                let panelKey = ReaderKey.Panel("welcome", PanelKind.Help, None)
+                let panelKey = ReaderKey.Panel(PanelId 0L, "welcome", PanelKind.Close, None)
                 let otherKey = ReaderKey.Conversation "welcome:reader"
 
-                let state, _ =
-                    ClientTransition.update 0L (ClientEvent.Act(ClientAction.SetReader(panelKey, conversation))) state
-
-                let state, _ =
-                    ClientTransition.update
-                        0L
-                        (ClientEvent.Act(ClientAction.SetReader(otherKey, TranscriptState())))
-                        state
+                let state =
+                    state
+                    |> ClientTransition.commitPreparedReaders (
+                        Map.ofList [ panelKey, conversation; otherKey, TranscriptState() ]
+                    )
 
                 Expect.isSome
                     (state.interaction.readers[panelKey].Entry "message")
@@ -986,7 +1008,7 @@ let private existingTests =
 
                 current <-
                     { current with
-                        panel = Some(ClientPanel.create (PanelId 0L) current.selected PanelState.Notice) }
+                        panel = Some(ClientPanel.create (PanelId 0L) current.selected PanelPage.Alerts) }
 
                 let panels =
                     { dispatch = ignore
@@ -1004,7 +1026,7 @@ let private existingTests =
                                     ClientFeedback.empty }
 
                     let prepared =
-                        TerminalPanels.prepare panels.dispatch panels.palette None current current.panel.Value 80 24
+                        PanelView.prepare panels.dispatch panels.palette None current current.panel.Value 80 24
 
                     current <- ClientTransition.commitPreparedReaders prepared.readers current
 
@@ -1025,17 +1047,29 @@ let private existingTests =
 
                 Expect.isTrue
                     (current.interaction.readers.ContainsKey(
-                        ReaderKey.Panel("main", PanelKind.Notice, Some(ReaderSlot.Recovered "one"))
+                        ReaderKey.Panel(
+                            current.panel.Value.scope,
+                            "main",
+                            PanelKind.Notice,
+                            Some(ReaderSlot.Recovered "one")
+                        )
                     ))
                     "first recovered message has its own reader"
 
                 Expect.isTrue
                     (current.interaction.readers.ContainsKey(
-                        ReaderKey.Panel("main", PanelKind.Notice, Some(ReaderSlot.Recovered "two"))
+                        ReaderKey.Panel(
+                            current.panel.Value.scope,
+                            "main",
+                            PanelKind.Notice,
+                            Some(ReaderSlot.Recovered "two")
+                        )
                     ))
                     "equal second message has an independent reader"
 
-                let key = ReaderKey.Panel("main", PanelKind.Notice, Some ReaderSlot.Summary)
+                let key =
+                    ReaderKey.Panel(current.panel.Value.scope, "main", PanelKind.Notice, Some ReaderSlot.Summary)
+
                 let reader = current.interaction.readers[key]
 
                 let selected =
@@ -1820,7 +1854,7 @@ module private Presentation =
                                   readers = state.interaction.readers.Add(state.readerKey, grown) } }
 
                   Expect.stringContains
-                      (ClientChrome.horizonSpans palette 100 0 state |> spansText)
+                      (BottomChrome.horizonSpans palette 100 0 state |> spansText)
                       "⠋ ↓ 3 new lines · End"
                       "background work uses the latest landmark while scrolled up"
               testCase "folded read groups expose combined readable content in Item inspection"
@@ -1839,7 +1873,12 @@ module private Presentation =
 
                   let group = (state.interaction.reader state.readerKey).Entries.Head
                   let inspected = state |> act (ClientAction.InspectConversationItem group.id)
-                  let inspection = inspected.panel.Value.inspection
+
+                  let inspection =
+                      match inspected.panel.Value.state with
+                      | PanelPage.Item local -> local.inspection
+                      | page -> failtestf "Expected Item, got %A" page
+
                   Expect.equal inspected.panel.Value.name PanelKind.Item "opens Item inspection"
                   Expect.isFalse inspection.fromSelection "inspects the full group"
 
@@ -1866,7 +1905,9 @@ module private Presentation =
 
                   Expect.isNonEmpty selected.SelectedText "the first read header owns an active selection"
 
-                  let state = state |> act (ClientAction.SetReader(state.readerKey, selected))
+                  let state =
+                      state
+                      |> ClientTransition.commitPreparedReaders (Map.ofList [ state.readerKey, selected ])
 
                   let updated =
                       state
@@ -1977,7 +2018,7 @@ module private Rewind =
             |> Option.map _.Bounds
 
         let layout (viewport: Rect) reader =
-            (ClientChrome.conversationLayout state viewport.Width viewport.Height reader).reader
+            (TranscriptPane.conversationLayout state viewport.Width viewport.Height reader).reader
 
         let prepared =
             ClientPresentation.prepareReaderLayouts layout (Set.singleton state.readerKey) bounds state
@@ -1985,23 +2026,14 @@ module private Rewind =
         let buffer, arranged = render width height false prepared
         prepared, buffer, ClientViewTestFixture.bounds "conversation" arranged
 
-    let private select input =
-        act (
-            ClientAction.UpdatePanel(
-                PanelOwner.Active,
-                PanelAction.SelectList(
-                    { panel = PanelKind.Rewind
-                      slot = PanelListSlot.Main },
-                    input
-                )
-            )
-        )
+    let private select input (state: ClientSnapshot) =
+        act (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Rewind(RewindMsg.Select input))) state
 
     let private visibleTarget input (state, buffer: CellBuffer, bounds: Rect) =
         let reader = state.interaction.reader state.readerKey
 
         let viewport =
-            ClientChrome.conversationLayout state bounds.Width bounds.Height reader
+            TranscriptPane.conversationLayout state bounds.Width bounds.Height reader
 
         let id = "input:" + input
 
@@ -2058,12 +2090,14 @@ module private Rewind =
                       let prepared, buffer, bounds = state |> select input |> frame 80 24
                       visibleTarget input (prepared, buffer, bounds)
                       let reader = prepared.interaction.reader prepared.readerKey
-                      let scrub = RewindPanel.rewindScrub prepared |> Option.get
-                      Expect.equal (fst scrub) ("input:" + input) "scrolling and painting share the same target"
-                      Expect.isTrue ((snd scrub).Contains("stream:" + input)) "the subsequent answer is dimmed"
+
+                      Expect.equal
+                          prepared.panel.Value.state.meta.transcriptOverlay
+                          (TranscriptOverlay.GhostAfter("input:" + input))
+                          "scrolling and painting share the same target"
 
                       let viewport =
-                          ClientChrome.conversationLayout prepared bounds.Width bounds.Height reader
+                          TranscriptPane.conversationLayout prepared bounds.Width bounds.Height reader
 
                       let answerRow =
                           viewport.reader.VisibleRows
@@ -2252,7 +2286,9 @@ module private Rewind =
                           let original = if manual then original.Scroll(-23) else original
 
                           let before, _, _ =
-                              prepared |> act (ClientAction.SetReader(key, original)) |> frame 80 24
+                              prepared
+                              |> ClientTransition.commitPreparedReaders (Map.ofList [ key, original ])
+                              |> frame 80 24
 
                           let original = before.interaction.reader key
 

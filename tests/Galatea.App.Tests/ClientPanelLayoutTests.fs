@@ -84,7 +84,7 @@ let private existingTests =
                     |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.member_id))
 
                 let actions =
-                    clickActions 110 (inPanel PanelKind.RoomEditor (PanelButton.OpenMemberSession "worker")) detail
+                    clickActions 110 (inPanel PanelKind.RoomEditor (("detail:open-member-session:" + "worker"))) detail
 
                 Expect.equal
                     actions
@@ -129,7 +129,7 @@ let private existingTests =
                 let active =
                     { state with
                         sessions = state.sessions.Add("root", session) }
-                    |> apply (ClientAction.SetReader(state.readerKey, reader))
+                    |> ClientTransition.commitPreparedReaders (Map.ofList [ state.readerKey, reader ])
                     |> apply (ClientAction.InsertComposerText "follow-up")
 
                 for key, action in
@@ -137,7 +137,7 @@ let private existingTests =
                       "horizon.context", ClientAction.OpenPanel PanelKind.Context
                       "horizon.latest", ClientAction.JumpToLatest
                       "footer.permission", ClientAction.CyclePermissionMode
-                      "footer.workdir", ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir)
+                      "footer.workdir", ClientAction.BrowseSetting(FormField.Session SettingField.Workdir)
                       "composer:send", ClientAction.ComposerEnter
                       "composer:stop", ClientAction.StopAgent ] do
                     Expect.equal (clickActions 140 key active) [ action ] "independent chrome hit"
@@ -151,10 +151,7 @@ let private existingTests =
 
                 let quiet = initial ()
 
-                Expect.equal
-                    (clickActions 120 "footer.keys" quiet)
-                    [ ClientAction.OpenPanel PanelKind.Help ]
-                    "Help target"
+                Expect.equal (clickActions 120 "footer.keys" quiet) [ ClientAction.OpenShortcuts ] "Help target"
 
                 let stage =
                     quiet
@@ -188,18 +185,25 @@ let private existingTests =
                 let browser = sessions ()
                 let screen, _ = frame 110 40 ignore browser
                 Expect.stringContains screen "[Esc Close]" "top-level close"
-                Expect.equal (clickActions 110 "workspace:escape" browser) [ ClientAction.Escape ] "close action"
+
+                Expect.equal
+                    (clickActions 110 (panelKey "escape" browser) browser)
+                    [ ClientAction.Escape ]
+                    "close action"
 
                 Expect.equal
                     (clickActions 110 "workspace:filter-hint" browser)
-                    [ ClientAction.FocusPanelFilter PanelField.WorkspaceQuery ]
+                    [ ClientAction.FocusPanelFilter FormField.WorkspaceQuery ]
                     "filter action"
 
-                let filtered = browser |> set PanelField.WorkspaceQuery "root"
+                let filtered = browser |> set FormField.WorkspaceQuery "root"
                 let screen, _ = frame 110 40 ignore filtered
                 Expect.stringContains screen "[Esc Clear filter]" "the first Escape clears the filter"
 
-                Expect.equal (clickActions 110 "workspace:escape" filtered) [ ClientAction.Escape ] "clear uses Escape"
+                Expect.equal
+                    (clickActions 110 (panelKey "escape" filtered) filtered)
+                    [ ClientAction.Escape ]
+                    "clear uses Escape"
 
                 let covered =
                     initial ()
@@ -209,43 +213,49 @@ let private existingTests =
                 let screen, _ = frame 110 40 ignore covered
                 Expect.stringContains screen "[Esc Back]" "covered panel indicates back"
 
-                Expect.equal (clickActions 110 "model-picker:escape" covered) [ ClientAction.Escape ] "back uses Escape"
+                Expect.equal
+                    (clickActions 110 (covered.panel.Value.keyScope.key "escape") covered)
+                    [ ClientAction.Escape ]
+                    "back uses Escape"
             testCase "panel mouse shortcuts dispatch the same scoped actions as their keys"
             <| fun () ->
                 let browser = sessions ()
+                let context = initial () |> openPanel PanelKind.Context
+                let rewind = rewind ()
+                let approval = question ()
+                let search = initial () |> openPanel PanelKind.Search
 
-                for kind, control, action, state in
-                    [ PanelKind.Context,
-                      PanelButton.Compact,
-                      ClientAction.CompactContext None,
-                      initial () |> openPanel PanelKind.Context
-                      PanelKind.Context,
-                      PanelButton.BrowseTools,
-                      ClientAction.BrowseTools,
-                      initial () |> openPanel PanelKind.Context
-                      PanelKind.Workspace,
-                      PanelButton.Delete,
+                for control, action, state in
+                    [ panelKey "compact" context, panelMessage (PanelMsg.Context ContextMsg.Compact) context, context
+                      panelKey "browse-tools" context,
+                      panelMessage (PanelMsg.Context ContextMsg.BrowseTools) context,
+                      context
+                      inPanel PanelKind.Workspace "detail:delete",
                       ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"),
                       browser
-                      PanelKind.Rewind, PanelButton.MoreResults, ClientAction.LoadHistory(Some "older", None), rewind ()
-                      PanelKind.Question,
-                      PanelButton.SubmitAnswer("root", "approval"),
+                      panelKey "older" rewind, panelMessage (PanelMsg.Rewind(RewindMsg.Older "older")) rewind, rewind
+                      inPanel PanelKind.Question (("submit-answer:" + "root" + ":" + "approval")),
                       ClientAction.SubmitQuestionAnswer("root", "approval"),
-                      question ()
-                      PanelKind.Rename,
-                      PanelButton.Rename,
-                      ClientAction.SubmitSessionTitle,
-                      initial () |> openPanel PanelKind.Rename
-                      PanelKind.Search,
-                      PanelButton.Submit,
-                      ClientAction.SearchHistory None,
-                      initial () |> openPanel PanelKind.Search ] do
-                    Expect.equal (clickActions 110 (inPanel kind control) state) [ action ] "panel mouse action"
+                      approval
+                      panelKey "submit" search, panelMessage (PanelMsg.Search(SearchMsg.Submit None)) search, search ] do
+                    Expect.equal (clickActions 110 control state) [ action ] "panel mouse action"
+
+                let fork = panelMessage (PanelMsg.Rewind(RewindMsg.Fork "prompt")) rewind
 
                 Expect.equal
-                    (clickActions 110 (inPanel PanelKind.Rewind PanelButton.Fork) (rewind ()))
-                    [ ClientAction.ForkBeforePrompt "prompt"; ClientAction.ClosePanel ]
-                    "mouse fork keeps the same close sequence"
+                    (clickActions 110 (panelKey "fork" rewind) rewind)
+                    [ fork ]
+                    "mouse fork targets the selected prompt"
+
+                let forked, effects = act fork rewind
+                Expect.isNone forked.panel "mouse fork closes the panel"
+
+                Expect.isTrue
+                    (effects
+                     |> List.exists (function
+                         | ClientEffect.Send(Request.Control(_, ControlRequest.Fork(_, _, Some "prompt"))) -> true
+                         | _ -> false))
+                    "mouse fork uses the selected prompt boundary"
 
                 let actions = ResizeArray<ClientAction>()
                 let _, tree = frame 110 40 actions.Add browser
@@ -260,7 +270,7 @@ let private existingTests =
 
                 Expect.contains
                     (actions |> List.ofSeq |> List.collect actionsOnly)
-                    (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.ToggleExpandedSession "root"))
+                    (ClientAction.UpdatePanel(PanelAction.ToggleExpandedSession "root"))
                     "the parent marker toggles its own tree"
 
                 Expect.isFalse
@@ -276,9 +286,9 @@ let private existingTests =
 
                 let history =
                     picker ()
-                    |> ClientPanels.update (fun panel ->
+                    |> PanelRouter.update (fun panel ->
                         match panel.state with
-                        | PanelState.PathPicker picker ->
+                        | PanelPage.PathPicker picker ->
                             let withHistory =
                                 { picker with
                                     back = [ { directory = "/"; highlighted = None } ]
@@ -287,85 +297,99 @@ let private existingTests =
                                             highlighted = None } ] }
 
                             { panel with
-                                state = PanelState.PathPicker withHistory }
+                                state = PanelPage.PathPicker withHistory }
                         | _ -> panel)
 
                 for kind, button, action, state in
                     [ PanelKind.RoomEditor,
-                      PanelButton.MuteMember,
+                      "member-mute",
                       ClientAction.Channel(ChannelAction.ToggleMuted memberTarget),
                       manage ()
                       PanelKind.RoomEditor,
-                      PanelButton.RemoveMember,
+                      "member-remove",
                       ClientAction.Channel(ChannelAction.RemoveMember memberTarget),
                       manage ()
-                      PanelKind.PathPicker, PanelButton.PathBack, ClientAction.PathPicker PathPickerAction.Back, history
                       PanelKind.PathPicker,
-                      PanelButton.PathForward,
-                      ClientAction.PathPicker PathPickerAction.Forward,
+                      "path-back",
+                      (panelMessage (PanelMsg.PathPicker PathPickerAction.Back) history),
+                      history
+                      PanelKind.PathPicker,
+                      "path-forward",
+                      (panelMessage (PanelMsg.PathPicker PathPickerAction.Forward) history),
                       history ] do
                     Expect.equal (clickActions 110 (inPanel kind button) state) [ action ] "panel shortcut action"
             for kind, create, slot, field in
-                [ PanelKind.Workspace, sessions, PanelListSlot.Main, PanelField.WorkspaceQuery
-                  PanelKind.Tools, tools, PanelListSlot.Capabilities, PanelField.CapabilityQuery
-                  PanelKind.PathPicker, picker, PanelListSlot.Main, PanelField.PathFilter
-                  PanelKind.Profiles, profiles, PanelListSlot.Main, PanelField.ProfileFilter ] do
+                [ PanelKind.Workspace, sessions, "", FormField.WorkspaceQuery
+                  PanelKind.Tools, tools, "capabilities", FormField.CapabilityQuery
+                  PanelKind.PathPicker, picker, "", FormField.PathFilter
+                  PanelKind.Profiles, profiles, "", FormField.ProfileFilter ] do
                 testCase (sprintf "%A opens on list and inline filter keeps rows stable through clear and close" kind)
                 <| fun () ->
                     let state = create ()
-                    let listKey = PanelControlKey.list kind slot
-                    Expect.equal state.focusOrigin.key (Some listKey) "opens on list"
+                    let listKey = PanelKeys.list kind slot
+                    Expect.equal state.focusOrigin.key (Some(state.panel.Value.keyScope.key (listKey))) "opens on list"
                     let _, tree = frame 110 40 ignore state
                     let top = (find listKey tree).Bounds.Y
                     let filtering, _ = routeFocused "/" state
-                    let key = PanelControlKey.entry kind field
-                    Expect.equal filtering.focusOrigin.key (Some key) "slash focuses top rule"
+                    let key = PanelKeys.entry kind field
+
+                    Expect.equal
+                        filtering.focusOrigin.key
+                        (Some(filtering.panel.Value.keyScope.key (key)))
+                        "slash focuses top rule"
+
                     let _, tree = frame 110 40 ignore filtering
                     Expect.equal (find key tree).Bounds.Height 1 "inline editor occupies one row"
                     Expect.equal (find listKey tree).Bounds.Y top "filter does not shift rows"
                     let filtered = filtering |> set field "r"
                     let cleared = routeFocused "Esc" filtered |> fst
                     Expect.equal (ClientState.pageText field "" cleared) "" "first Escape clears"
-                    Expect.equal cleared.focusOrigin.key (Some listKey) "returns to list"
+
+                    Expect.equal
+                        cleared.focusOrigin.key
+                        (Some(cleared.panel.Value.keyScope.key (listKey)))
+                        "returns to list"
+
                     Expect.isNone (routeFocused "Esc" cleared |> fst).panel "second Escape closes"
                     let empty = routeFocused "/" state |> fst |> routeFocused "Esc" |> fst
                     Expect.isSome empty.panel "empty active filter also unwinds before close"
-                    Expect.equal empty.focusOrigin.key (Some listKey) "empty filter returns to list"
+
+                    Expect.equal
+                        empty.focusOrigin.key
+                        (Some(empty.panel.Value.keyScope.key (listKey)))
+                        "empty filter returns to list"
             testCase "inline top-rule editors stay visible at 40x12"
             <| fun () ->
                 for create, field in
-                    [ sessions, PanelField.WorkspaceQuery
-                      tools, PanelField.CapabilityQuery
-                      picker, PanelField.PathFilter
-                      profiles, PanelField.ProfileFilter ] do
+                    [ sessions, FormField.WorkspaceQuery
+                      tools, FormField.CapabilityQuery
+                      picker, FormField.PathFilter
+                      profiles, FormField.ProfileFilter ] do
                     let state = create () |> apply (ClientAction.FocusPanelFilter field)
                     let _, tree = frame 40 12 ignore state
-                    let input = find (PanelControlKey.entry state.panel.Value.name field) tree
+                    let input = find (PanelKeys.entry state.panel.Value.name field) tree
                     Expect.isGreaterThan input.Clip.Width 0 "filter has visible input columns"
                     Expect.equal input.Bounds.Height 1 "filter remains a single row"
             for kind, create, field, expected in
-                [ PanelKind.Workspace, sessions, PanelField.WorkspaceQuery, ClientAction.SearchSessions None
-                  PanelKind.Tools, tools, PanelField.CapabilityQuery, ClientAction.SearchCapabilities ] do
+                [ PanelKind.Workspace, sessions, FormField.WorkspaceQuery, ClientAction.SearchSessions None
+                  PanelKind.Tools, tools, FormField.CapabilityQuery, ClientAction.SearchCapabilities ] do
                 testCase (sprintf "%A Enter submits inline search and returns to list" kind)
                 <| fun () ->
                     let state =
                         create () |> apply (ClientAction.FocusPanelFilter field) |> set field "read"
 
-                    let next, _ = invoke "Enter" (PanelControlKey.entry kind field) state
+                    let next, _ = invoke "Enter" (PanelKeys.entry kind field) state
 
                     Expect.equal
                         next.focusOrigin.key
                         (Some(
-                            PanelControlKey.list
-                                kind
-                                (if kind = PanelKind.Tools then
-                                     PanelListSlot.Capabilities
-                                 else
-                                     PanelListSlot.Main)
+                            next.panel.Value.keyScope.key (
+                                PanelKeys.list kind (if kind = PanelKind.Tools then "capabilities" else "")
+                            )
                         ))
                         "submit returns focus"
 
-                    expectAction "Enter" (PanelControlKey.entry kind field) expected state
+                    expectAction "Enter" (PanelKeys.entry kind field) expected state
             testCase "every panel heading omits Back and docks trap focus at compact sizes"
             <| fun () ->
                 let states =
@@ -373,14 +397,14 @@ let private existingTests =
                           let value =
                               FSharp.Reflection.FSharpValue.MakeUnion(kind, [||]) |> nonNull :?> PanelKind
 
-                          match PanelState.tryCreate value with
-                          | Some state -> yield ClientPanels.openPanel state (initial ())
+                          match PanelRouter.tryCreate value "" with
+                          | Some state -> yield PanelRouter.openPanel state (initial ())
                           | None -> ()
                       yield manage ()
                       yield picker ()
                       yield question ()
                       yield rewind ()
-                      yield ClientPanels.openPanel (PanelState.Btw("question", None)) (initial ()) ]
+                      yield PanelRouter.openPanel (PanelPage.Btw(Dialogs.Btw.init "question")) (initial ()) ]
 
                 for state in states do
                     for width, height in [ 80, 24; 40, 12 ] do
@@ -396,15 +420,13 @@ let private existingTests =
 
                         let scope = UiFocus.scopeOf tree
 
-                        if TerminalLayout.isDockedGate state.panel.Value.name then
-                            let kind = state.panel.Value.name
-                            Expect.equal (TerminalLayout.panelSurface kind) PanelSurface.DockedGate "compact taxonomy"
+                        if TerminalLayout.isDockedGate state.panel.Value.state then
                             Expect.isTrue scope.Element.FocusScope "dock traps focus"
 
                             let draft =
                                 { ClientState.create "/project" "draft" with
                                     conversationDefaults = Some SettingsFixtures.unconfigured }
-                                |> ClientPanels.openPanel state.panel.Value.state
+                                |> PanelRouter.openPanel state.panel.Value.state
 
                             for dock in [ state; draft ] do
                                 let dock =
@@ -418,9 +440,14 @@ let private existingTests =
                                 let _, tree = frame width height ignore dock
                                 Expect.isTrue (UiFocus.scopeOf tree).Element.FocusScope "dock owns focus scope"
 
-                                Expect.isTrue
-                                    (find (PanelControlKey.scroll kind PanelScroll.Content) tree).Element.Focusable
-                                    "scroll fallback is explicit" ] ]
+                                let panel = dock.panel.Value
+
+                                let scroll =
+                                    match panel.state with
+
+                                    | _ -> panel.keyScope.key "scroll"
+
+                                Expect.isTrue (find scroll tree).Element.Focusable "scroll fallback is explicit" ] ]
 
 
 module private SheetGeometry =
@@ -446,7 +473,7 @@ module private SheetGeometry =
                       let state =
                           initial ()
                           |> apply (ClientAction.OpenPanel PanelKind.Settings)
-                          |> ClientPanels.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
+                          |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.unconfigured)
 
                       let geometry state =
                           let _, tree = frame width height ignore state in (find "inspector.sheet" tree).Bounds
@@ -455,36 +482,45 @@ module private SheetGeometry =
                       let _, tree = frame width height ignore state
 
                       Expect.equal
-                          (find (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields) tree)
-                              .Bounds.Width
+                          (find (PanelKeys.list PanelKind.Settings "settings-fields") tree).Bounds.Width
                           (min 96 (width - 4))
                           "body measure is bounded in the actual layout"
 
-                      Expect.equal (find "settings:heading" tree).Bounds.Y baseline.Y "one top rule"
+                      Expect.equal
+                          (find (state.panel.Value.keyScope.key "heading") tree).Bounds.Y
+                          baseline.Y
+                          "one top rule"
 
-                      Expect.equal (find "settings:keybar" tree).Bounds.Y (baseline.Bottom - 1) "keybar is pinned"
+                      Expect.equal
+                          (find (state.panel.Value.keyScope.key "keybar") tree).Bounds.Y
+                          (baseline.Bottom - 1)
+                          "keybar is pinned"
 
                       Expect.equal baseline.Height (TerminalLayout.sheetHeight height) "viewport determines height"
 
                       let filtered =
                           apply
                               (ClientAction.UpdatePanel(
-                                  PanelOwner.Active,
-                                  PanelAction.SetField(PanelField.SettingsFilter, TextEditor "no matches")
+                                  PanelAction.SetField(FormField.SettingsFilter, TextEditor "no matches")
                               ))
                               state
 
                       Expect.equal (geometry filtered) baseline "empty filter stays anchored"
 
                       let covered =
-                          ClientPanels.openPanel
-                              (PanelState.SettingsDetail(SettingsDetail.Model false, Some SettingsFixtures.unconfigured))
+                          PanelRouter.openPanel
+                              (PanelPage.SettingsDetail(
+                                  ConfigDetailModel.Create(
+                                      SettingsDetail.Model false,
+                                      Some SettingsFixtures.unconfigured
+                                  )
+                              ))
                               state
 
                       Expect.equal (geometry covered) baseline "covered details share viewport height"
 
                       let loading =
-                          ClientPanels.update (fun panel -> { panel with request = Some "pending" }) state
+                          PanelRouter.update (fun panel -> { panel with request = Some "pending" }) state
 
                       Expect.equal (geometry loading) baseline "loading does not move chrome"
               testCase "embedded rules without right tokens reach the edge without a trailing gap"
@@ -501,7 +537,7 @@ module private SheetGeometry =
                           "the keybar ends at its close target"
 
                       Expect.isFalse
-                          ((ClientBottomPane.supporting 84 state).hints.Contains "Esc Back")
+                          ((BottomChrome.supporting 84 state).hints.Contains "Esc Back")
                           "sheet owns dismissal" ]
 
 

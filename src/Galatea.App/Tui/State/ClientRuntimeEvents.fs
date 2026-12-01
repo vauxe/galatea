@@ -19,7 +19,7 @@ module internal ClientRuntimeEvents =
             let focus =
                 if
                     key = state.readerKey
-                    && panelFree state
+                    && canReturnFocusToComposer state
                     && state.focusOrigin.region = FocusRegion.Conversation
                     && reader.Selection.IsSome
                     && cleared.Selection.IsNone
@@ -250,15 +250,15 @@ module internal ClientRuntimeEvents =
                 (next, List.rev pendingMessages)
                 ||> List.fold (fun current id -> recover id AdmissionState.Unknown current)
 
-            ClientPanels.map
+            PanelRouter.map
                 (fun panel ->
                     { panel with
                         notice =
                             if panel.name = PanelKind.Btw && panel.request.IsSome then
                                 Some "Connection dropped before the answer arrived."
                             else
-                                panel.notice
-                        request = panel.request |> Option.filter retained.ContainsKey })
+                                panel.notice }
+                    |> ClientPanel.withRequest (panel.requestId |> Option.filter retained.ContainsKey))
                 (ClientChannels.disconnected next),
             []
 
@@ -269,7 +269,6 @@ module internal ClientRuntimeEvents =
                 liveSessions = Set.empty
                 sessionInstance = None
                 host = None
-                hostStatus = None
                 metadataRefresh =
                     state.selected :: (state.conversations |> Map.keys |> Seq.toList)
                     |> List.distinct
@@ -278,23 +277,23 @@ module internal ClientRuntimeEvents =
                         ("Reconnected.")
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
-        let next, browser = ClientChannels.list next
+        let next, browser =
+            ClientChannels.list (PanelRouter.mapStatus (fun local -> { local with snapshot = None }) next)
 
         let refreshed, effects =
             match next.panel with
-            | Some({ state = PanelState.QuickSetup _ | PanelState.Settings _ | PanelState.ModelPicker _ } as panel)
-            | Some({ state = PanelState.SettingsDetail(SettingsDetail.Collection _, _) } as panel) ->
+            | Some({ state = PanelPage.QuickSetup _ | PanelPage.Settings _ | PanelPage.ModelPicker _ } as panel)
+            | Some({ state = PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } } as panel) ->
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
-            | Some { state = PanelState.Status } ->
-                let id, next = requestId next
-                sendRequest RequestContext.Default (Request.HostStatus id) next
-            | Some { state = PanelState.Context _ } -> requestContext next
-            | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) } ->
+            | Some { state = PanelPage.Context _ } -> requestContext next
+            | Some { state = PanelPage.Tools _ } -> Tools.initialize true next
+            | Some { state = PanelPage.Profiles _ | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } } ->
                 listProfiles next
-            | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading name) } ->
+            | Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.Loading name } } ->
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
-            | _ -> next, []
+            | Some panel -> initializePanel panel next
+            | None -> next, []
 
         refreshed, browser @ effects
 

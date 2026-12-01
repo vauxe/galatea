@@ -367,7 +367,7 @@ let private settingsTests =
                   let pending, effects =
                       ClientTransition.update
                           0L
-                          (ClientEvent.Act(ClientAction.StepSetting(PanelField.Companion field, 1)))
+                          (ClientEvent.Act(ClientAction.StepSetting(FormField.Companion field, 1)))
                           snapshot
 
                   let id, updated =

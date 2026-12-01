@@ -198,13 +198,14 @@ let private bridgeTests =
 
                   Expect.floatClose Accuracy.medium (float input.ContextPressure) (float expected) "bounded ratio"
           for panel in
-              [ PanelState.Close
-                PanelState.Leave
-                PanelState.Workspace
-                    { SessionBrowserState.Empty with
+              [ PanelPage.Close
+                PanelPage.Leave
+                PanelPage.Workspace
+                    { WorkspaceModel.Empty with
                         deletion = Some(SessionDeletion.Confirm("main", false)) }
-                PanelState.ProfileDetail(ProfileDetail.ConfirmDelete "p")
-                PanelState.ChannelDetail(ChannelDetail.ConfirmDelete("c", "Channel")) ] do
+
+                PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "p"))
+                PanelPage.RoomEditor(ChannelDetail.ConfirmDelete("c", "Channel")) ] do
               testCase (sprintf "destructive %A" panel.kind)
               <| fun () ->
                   let input, _ =
@@ -399,12 +400,12 @@ let private bridgeTests =
                       sessions = snapshot.sessions.Add("claude", claude) }
 
               Expect.equal
-                  (AvatarDirectorBridge.activeCharacterHint snapshot)
+                  (DirectorInput.activeCharacterHint snapshot)
                   (Some "claude-sonnet-4-6", Some "anthropic")
                   "active member"
 
               Expect.equal
-                  (AvatarDirectorBridge.activeCharacterHint { snapshot with sessions = Map.empty })
+                  (DirectorInput.activeCharacterHint { snapshot with sessions = Map.empty })
                   (Some "deepseek-reasoner", Some "test")
                   "conversation fallback"
 

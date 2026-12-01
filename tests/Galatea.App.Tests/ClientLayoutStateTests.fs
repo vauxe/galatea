@@ -121,7 +121,7 @@ let tests =
                         initial
                         |> act ClientAction.OpenModelSettings
                         |> fst
-                        |> ClientPanels.update (ClientPanel.acceptSettings catalog)
+                        |> PanelRouter.update (ClientPanel.acceptSettings catalog)
 
                     let frame width height (state: ClientSnapshot) =
                         let inputs: TerminalClientView.FrameInputs =
@@ -165,7 +165,7 @@ let tests =
                     for width, height in [ 80, 24; 126, 40 ] do
                         let compact = frame width height picker
                         let drawer = bounds "compact.dock" compact
-                        let rule = bounds "model-picker:heading" compact
+                        let rule = bounds (picker.panel.Value.keyScope.key "heading") compact
                         let transcript = bounds "conversation" compact
 
                         Expect.equal
@@ -185,7 +185,8 @@ let tests =
                             "the transcript still has reading rows above the divider"
 
                         Expect.equal
-                            (bounds (PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main) compact).X
+                            (bounds (picker.panel.Value.keyScope.key (PanelKeys.list PanelKind.ModelPicker "")) compact)
+                                .X
                             2
                             "the drawer has two horizontal padding cells"
 
@@ -201,7 +202,7 @@ let tests =
                         |> fst
                         |> act (ClientAction.OpenPanel PanelKind.Settings)
                         |> fst
-                        |> ClientPanels.update (ClientPanel.acceptSettings catalog)
+                        |> PanelRouter.update (ClientPanel.acceptSettings catalog)
 
                     let wide = frame 126 40 config
                     let stage = bounds "test.stage" wide
@@ -517,17 +518,17 @@ let tests =
                 testCase "omni-palette registry entries have unique names and match via CommandCompletion"
                 <| fun _ ->
                     let choices =
-                        ClientCommands.registry
+                        CommandRegistry.registry
                         |> List.map (fun entry ->
                             { name = entry.name
                               description = entry.purpose
                               disabledReason = None
                               action = entry.action })
 
-                    let names = ClientCommands.registry |> List.map _.name
+                    let names = CommandRegistry.registry |> List.map _.name
                     Expect.equal (List.distinct names).Length names.Length "command names are unique"
 
-                    for entry in ClientCommands.registry do
+                    for entry in CommandRegistry.registry do
                         let updated =
                             CommandCompletion.empty |> CommandCompletion.updateQuery entry.name choices
 
@@ -551,8 +552,7 @@ let tests =
                                 (ClientEvent.Act(ClientAction.TypeComposerText("/" + legacy)))
                                 initial
 
-                        let selected =
-                            CommandSuggestions.slash typed |> Option.bind CommandCompletion.selected
+                        let selected = CommandRegistry.slash typed |> Option.bind CommandCompletion.selected
 
                         Expect.equal (selected |> Option.map _.name) (Some canonical) legacy
 
@@ -573,5 +573,5 @@ let tests =
                             "blocked task count"
 
                         Expect.isNone
-                            (CommandAvailability.reason state ClientAction.StopAgent)
+                            (CommandRegistry.reason state ClientAction.StopAgent)
                             $"Stop remains available for %A{sessionState}" ] ]

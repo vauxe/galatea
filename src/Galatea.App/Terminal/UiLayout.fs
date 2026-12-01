@@ -39,6 +39,17 @@ type UiViewState =
           EditorColumns = Map.empty
           EditorSeen = Map.empty }
 
+    member this.Prune(keep: string -> bool) =
+        let filter values =
+            Map.filter (fun key _ -> keep key) values
+
+        { Lists = filter this.Lists
+          Scrolls = filter this.Scrolls
+          ManualScrolls = Set.filter keep this.ManualScrolls
+          Horizontal = filter this.Horizontal
+          EditorColumns = filter this.EditorColumns
+          EditorSeen = filter this.EditorSeen }
+
     member this.ListIndex(key: string, spec: ListSpec) =
         let key = spec.StateKey key
 
