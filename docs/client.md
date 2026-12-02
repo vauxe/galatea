@@ -96,7 +96,7 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 | `close` | `session` | Close the Session and descendants, stop their work, and refuse new input. |
 | `compact` | `session`, optional `focus` (up to 4 KiB UTF-8) | Request a full compaction summary, optionally steered by `focus`. The host refuses it while a step is running or a turn is suspended. |
 | `rewind` | `session`, `before_input` | Move `head` to the parent of the named user input on the active path. |
-| `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). |
+| `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). A tool call with no recorded result at the fork point gets an `Unknown` result in the copy. Its task stays in the source Session. |
 | `budget` | `session`, `tokens` | Set token budget (`0` clears it). |
 | `bind` | `session`, optional `provider`, `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. The host refuses `workdir` changes while a turn is suspended. |
 

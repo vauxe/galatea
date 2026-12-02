@@ -81,21 +81,18 @@ module internal SixelCodec =
         let bucketOffsets = Array.zeroCreate<int> 32
         let lut555 = Array.zeroCreate<byte> 32768
 
-        let boxStart = Array.zeroCreate<int> 256
-        let boxLen = Array.zeroCreate<int> 256
-        let boxPop = Array.zeroCreate<int> 256
-        let boxAxis = Array.zeroCreate<byte> 256
-        let boxSpread = Array.zeroCreate<int> 256
+        let boxStart = Array.zeroCreate<int> maxPalette
+        let boxLen = Array.zeroCreate<int> maxPalette
+        let boxPop = Array.zeroCreate<int> maxPalette
+        let boxAxis = Array.zeroCreate<byte> maxPalette
+        let boxSpread = Array.zeroCreate<int> maxPalette
 
-        let palPacked = Array.zeroCreate<int> 256
-        let palR = Array.zeroCreate<byte> 256
-        let palG = Array.zeroCreate<byte> 256
-        let palB = Array.zeroCreate<byte> 256
+        let palPacked = Array.zeroCreate<int> maxPalette
 
-        let seenStamp = Array.zeroCreate<int> 256
-        let activeColors = Array.zeroCreate<int> 256
-        let minX = Array.zeroCreate<int> 256
-        let maxX = Array.zeroCreate<int> 256
+        let seenStamp = Array.zeroCreate<int> maxPalette
+        let activeColors = Array.zeroCreate<int> maxPalette
+        let minX = Array.zeroCreate<int> maxPalette
+        let maxX = Array.zeroCreate<int> maxPalette
         let mutable stamp = 0
 
         let mutable pixelBins = Array.empty<uint16>
@@ -160,9 +157,6 @@ module internal SixelCodec =
             if pixelBins.Length < totalPixels then
                 pixelBins <- Array.zeroCreate<uint16> totalPixels
 
-            if planes.Length < 256 * dstW then
-                planes <- Array.zeroCreate<byte> (256 * dstW)
-
             let mutable numBins = 0
 
             // Pass 1: vertical dither + 5-5-5 histogram.
@@ -194,39 +188,26 @@ module internal SixelCodec =
             // Pass 2: Hybrid population/spread 64-box median cut + deduplicated Sixel percentage registers.
             let mutable paletteCount = 0
 
+            let register population red green blue =
+                let percent sum =
+                    let average = int ((sum + (population >>> 1)) / population)
+                    (average * 100 + 127) / 255
+
+                let packed = (percent red <<< 16) ||| (percent green <<< 8) ||| percent blue
+                let existing = Array.IndexOf(palPacked, packed, 0, paletteCount)
+
+                if existing >= 0 then
+                    byte existing
+                else
+                    let index = paletteCount
+                    palPacked[index] <- packed
+                    paletteCount <- index + 1
+                    byte index
+
             if numBins <= maxPalette then
                 for i = 0 to numBins - 1 do
                     let bin = nonEmpty[i]
-                    let c = int64 counts[bin]
-                    let r8 = int ((sumR[bin] + (c >>> 1)) / c)
-                    let g8 = int ((sumG[bin] + (c >>> 1)) / c)
-                    let b8 = int ((sumB[bin] + (c >>> 1)) / c)
-                    let rPct = (r8 * 100 + 127) / 255
-                    let gPct = (g8 * 100 + 127) / 255
-                    let bPct = (b8 * 100 + 127) / 255
-                    let packed = (rPct <<< 16) ||| (gPct <<< 8) ||| bPct
-                    let mutable existing = -1
-                    let mutable k = 0
-
-                    while k < paletteCount && existing < 0 do
-                        if palPacked[k] = packed then
-                            existing <- k
-
-                        k <- k + 1
-
-                    let regId =
-                        if existing >= 0 then
-                            existing
-                        else
-                            let idx = paletteCount
-                            palPacked[idx] <- packed
-                            palR[idx] <- byte rPct
-                            palG[idx] <- byte gPct
-                            palB[idx] <- byte bPct
-                            paletteCount <- idx + 1
-                            idx
-
-                    lut555[bin] <- byte regId
+                    lut555[bin] <- register (int64 counts[bin]) sumR[bin] sumG[bin] sumB[bin]
             else
                 let mutable boxCount = 1
                 analyzeBox 0 0 numBins
@@ -313,36 +294,10 @@ module internal SixelCodec =
                         totG <- totG + sumG[bin]
                         totB <- totB + sumB[bin]
 
-                    let r8 = int ((totR + (totPop >>> 1)) / totPop)
-                    let g8 = int ((totG + (totPop >>> 1)) / totPop)
-                    let b8 = int ((totB + (totPop >>> 1)) / totPop)
-                    let rPct = (r8 * 100 + 127) / 255
-                    let gPct = (g8 * 100 + 127) / 255
-                    let bPct = (b8 * 100 + 127) / 255
-                    let packed = (rPct <<< 16) ||| (gPct <<< 8) ||| bPct
-                    let mutable existing = -1
-                    let mutable k = 0
-
-                    while k < paletteCount && existing < 0 do
-                        if palPacked[k] = packed then
-                            existing <- k
-
-                        k <- k + 1
-
-                    let regId =
-                        if existing >= 0 then
-                            existing
-                        else
-                            let idx = paletteCount
-                            palPacked[idx] <- packed
-                            palR[idx] <- byte rPct
-                            palG[idx] <- byte gPct
-                            palB[idx] <- byte bPct
-                            paletteCount <- idx + 1
-                            idx
+                    let regId = register totPop totR totG totB
 
                     for i = s to s + l - 1 do
-                        lut555[nonEmpty[i]] <- byte regId
+                        lut555[nonEmpty[i]] <- regId
 
             // Reset only touched histogram bins.
             for i = 0 to numBins - 1 do
@@ -353,6 +308,9 @@ module internal SixelCodec =
                 sumB[bin] <- 0L
 
             // Pass 3: Sparse active-color band RLE into pooled UTF-8/ASCII buffer.
+            if planes.Length < paletteCount * dstW then
+                planes <- Array.zeroCreate<byte> (paletteCount * dstW)
+
             let initialCap = max 8192 (totalPixels / 3 + 8192)
             let mutable outBuf = ArrayPool<byte>.Shared.Rent initialCap
             let mutable outPos = 0
@@ -376,11 +334,11 @@ module internal SixelCodec =
                     putByte outBuf &outPos (byte ';')
                     putByte outBuf &outPos (byte '2')
                     putByte outBuf &outPos (byte ';')
-                    putInt outBuf &outPos (int palR[c])
+                    putInt outBuf &outPos (palPacked[c] >>> 16)
                     putByte outBuf &outPos (byte ';')
-                    putInt outBuf &outPos (int palG[c])
+                    putInt outBuf &outPos ((palPacked[c] >>> 8) &&& 255)
                     putByte outBuf &outPos (byte ';')
-                    putInt outBuf &outPos (int palB[c])
+                    putInt outBuf &outPos (palPacked[c] &&& 255)
 
                 let bandCount = (dstH + 5) / 6
 
@@ -389,7 +347,7 @@ module internal SixelCodec =
                     let rowsInBand = min 6 (dstH - yStart)
 
                     if stamp = Int32.MaxValue then
-                        Array.Clear(seenStamp, 0, 256)
+                        Array.Clear(seenStamp)
                         stamp <- 1
                     else
                         stamp <- stamp + 1

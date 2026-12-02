@@ -213,6 +213,40 @@ module internal StoreMessages =
               "@id", box id ]
         |> ignore
 
+    let forkBodies (messages: Message list) =
+        let copy (message: Message) (answered: Set<string>, bodies) =
+            let nextAnswered, tail =
+                match message.body with
+                | MessageBody.Result(id, _) -> answered.Add id, bodies
+                | MessageBody.Summary _ -> Set.empty, bodies
+                | MessageBody.Assistant turn ->
+                    let missing =
+                        turn.calls
+                        |> List.filter (fun call -> not (answered.Contains call.id))
+                        |> List.map (fun call ->
+                            let outcome =
+                                Outcome.Unknown "No result was recorded in the source Session at the fork point."
+
+                            MessageBody.Result(call.id, TaskReply.Finished outcome), None, message.at)
+
+                    if missing.IsEmpty then
+                        Set.empty, bodies
+                    else
+                        // Keep recorded replies together and finish this turn before any queued input.
+                        let replies =
+                            bodies
+                            |> Seq.takeWhile (function
+                                | MessageBody.Result _, _, _ -> true
+                                | _ -> false)
+                            |> Seq.length
+
+                        Set.empty, List.insertManyAt replies missing bodies
+                | _ -> answered, bodies
+
+            nextAnswered, (message.body, None, message.at) :: tail
+
+        List.foldBack copy messages (Set.empty, []) |> snd
+
     let appendAfter transaction session parent bodies =
         let mutable head = parent
         let mutable dirty = false

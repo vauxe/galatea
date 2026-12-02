@@ -1527,22 +1527,8 @@ let private refreshFailure config refresh : Task<ProviderError> =
         return failed result
     }
 
-let private withAuthDirectory (action: string -> Task<unit>) =
-    task {
-        let directory =
-            Path.Combine(Path.GetTempPath(), "galatea-adapter-auth-" + Guid.NewGuid().ToString "N")
-
-        Directory.CreateDirectory(
-            directory,
-            UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-        )
-        |> ignore
-
-        try
-            do! action directory
-        finally
-            Directory.Delete(directory, true)
-    }
+let private withAuthDirectory action =
+    Fixtures.withDirectory "galatea-adapter-auth-" action
 
 let private httpTests =
     testList
@@ -2894,7 +2880,7 @@ let private persistentScopeTests =
                   Fixtures.withDirectory "provider-scope" (fun directory ->
                       task {
                           let other = Path.Combine(directory, "other-home")
-                          Directory.CreateDirectory other |> ignore
+                          Fixtures.createPrivateDirectory other
 
                           ProviderScope.loadKey directory
                           |> Fixtures.requireOk "create provider scope key"

@@ -25,15 +25,16 @@ module internal ChannelRouting =
         |> Seq.toList
 
     let sequential (members: RoomMember list) eligible lastSpeaker text =
-        let rotated =
-            match
-                lastSpeaker
-                |> Option.bind (fun id -> members |> List.tryFindIndex (fun m -> m.member_id = id))
-            with
-            | Some index -> List.skip (index + 1) members @ List.take (index + 1) members
-            | None -> members
+        let start =
+            lastSpeaker
+            |> Option.bind (fun id -> members |> List.tryFindIndex (fun m -> m.member_id = id))
+            |> Option.map ((+) 1)
+            |> Option.defaultValue 0
 
-        mentioned (List.filter eligible members) text @ List.filter eligible rotated
+        let before, after = List.splitAt start members
+        let before, after = List.filter eligible before, List.filter eligible after
+
+        mentioned (before @ after) text @ after @ before
         |> List.distinctBy _.member_id
         |> List.truncate 2
 

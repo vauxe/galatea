@@ -62,9 +62,13 @@ let parseJson (raw: string) =
     use doc = JsonDocument.Parse raw
     doc.RootElement.Clone()
 
+let createPrivateDirectory path =
+    Directory.CreateDirectory(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
+    |> ignore
+
 let withDirectorySync prefix (action: string -> 'T) =
     let root = TestPaths.temporaryPath prefix
-    Directory.CreateDirectory root |> ignore
+    createPrivateDirectory root
 
     try
         action root
@@ -75,7 +79,7 @@ let withDirectorySync prefix (action: string -> 'T) =
 let withDirectory prefix (action: string -> Task<'T>) =
     task {
         let root = TestPaths.temporaryPath prefix
-        Directory.CreateDirectory root |> ignore
+        createPrivateDirectory root
 
         try
             return! action root

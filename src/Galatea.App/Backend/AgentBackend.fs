@@ -434,7 +434,7 @@ module internal AgentRequests =
                 BackendFiles.copyFolders
                     (service.Store.SessionDirectory source.id)
                     (service.Store.SessionDirectory created.id)
-                    [ "files"; "results"; "tasks" ]
+                    ToolPaths.sessionFolders
 
                 service.Store.AppendBatch(created.id, kept)
                 copied <- true

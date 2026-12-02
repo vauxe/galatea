@@ -119,7 +119,6 @@ module ClientPreferences =
             let! companion =
                 match file.companion with
                 | None -> Ok CompanionOptions.defaults
-                | Some element when element.ValueKind = JsonValueKind.Null -> Ok CompanionOptions.defaults
                 | Some element ->
                     CompanionOptions.tryParse element
                     |> Result.mapError (fun reason -> "$.companion: " + reason)
@@ -153,22 +152,21 @@ module ClientPreferences =
                     do! Error backdropDimError
                 | _ -> ()
 
-                use normalized = new MemoryStream()
-                use writer = new Utf8JsonWriter(normalized)
-                writer.WriteStartObject()
+                let normalized =
+                    match root.TryGetProperty "companion" with
+                    | true, value when value.ValueKind = JsonValueKind.Null ->
+                        // Older preferences used null for the default companion.
+                        root.EnumerateObject()
+                        |> Seq.choose (fun field ->
+                            if field.Name = "companion" then
+                                None
+                            else
+                                Some(field.Name, field.Value))
+                        |> dict
+                        |> JsonSerializer.SerializeToElement
+                    | _ -> root
 
-                for property in root.EnumerateObject() do
-                    writer.WritePropertyName property.Name
-
-                    if property.Name = "companion" && property.Value.ValueKind = JsonValueKind.Null then
-                        writer.WriteStartObject()
-                        writer.WriteEndObject()
-                    else
-                        property.Value.WriteTo writer
-
-                writer.WriteEndObject()
-                writer.Flush()
-                let! file = normalized.ToArray() |> Utf8.decode |> StrictJson.decode<File>
+                let! file = StrictJson.decodeElement<File> normalized
                 return! fromFile file
         }
 
@@ -181,7 +179,7 @@ module ClientPreferences =
                 | None -> Ok None
                 | Some options -> AvatarOptions.tryValidate options |> Result.map Some
 
-            let! companion = CompanionOptions.toJson preferences.companion |> CompanionOptions.tryParse
+            let! companion = CompanionOptions.tryValidate preferences.companion
 
             do! check (validBackdropDim preferences.backdropDim) backdropDimError
 

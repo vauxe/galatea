@@ -7249,6 +7249,63 @@ let private batchStorageTests =
                       Expect.stringContains (problemOf conflict) "already used" "true changes admission semantics"
                   })
 
+          testCaseTask "fork pairs outstanding calls before copying queued input"
+          <| fun () ->
+              withService "fork-outstanding" (fun directory store service send ->
+                  task {
+                      let source =
+                          service.Host.CreateSession({ settings with directory = directory })
+                          |> Result.defaultWith failtest
+
+                      let call =
+                          { id = "pending"
+                            name = "probe"
+                            arguments = "{}" }
+
+                      let issuing =
+                          MessageBody.Assistant
+                              { model = "fake"
+                                parts = []
+                                calls = [ { call with id = "finished" }; call ]
+                                reasoning = None
+                                native = None
+                                usage = Usage.zero
+                                stop = StopReason.ToolUse }
+
+                      let issued = store.Append(source.id, issuing, at)
+
+                      let recorded =
+                          MessageBody.Result("finished", TaskReply.Finished(Outcome.Returned [ Part.Text "done" ]))
+
+                      store.Append(source.id, recorded, at) |> ignore
+                      let task = store.CreateTask(source.id, call, TaskState.Running, issued.message.id)
+                      let queued = user "follow up"
+                      store.Queue(source.id, queued, at) |> Result.defaultWith failtest |> ignore
+
+                      let! reply =
+                          send (
+                              Request.Control(
+                                  "fork",
+                                  ControlRequest.Fork(BackendProjection.sessionText source.id, "copy", None)
+                              )
+                          )
+
+                      let target, _, _ = acceptedOf reply
+                      let path = store.Path(SessionId target)
+                      Expect.isTrue (Loop.completeToolHistory path) "the fork is ready for its next model request"
+
+                      match List.map _.body path with
+                      | [ first; known; MessageBody.Result("pending", TaskReply.Finished(Outcome.Unknown _)); last ] ->
+                          Expect.equal
+                              (first, known, last)
+                              (issuing, recorded, queued)
+                              "only the missing result is added"
+                      | other -> failtestf "Unexpected fork history %A" other
+
+                      Expect.isEmpty (store.Tasks(SessionId target)) "the fork never owns the original task"
+                      Expect.equal (store.Task task.id).Value.state TaskState.Running "source work continues"
+                  })
+
           testCaseTask "a malformed session listing cursor correlates an invalid request"
           <| fun () ->
               withService "invalid-session-cursor" (fun _ _ _ send ->

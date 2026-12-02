@@ -323,9 +323,6 @@ module internal ProviderErrors =
         |> nonBlank
         |> Option.orElseWith (fun () -> fields "details" |> Option.bind (text "error_code"))
 
-    let errorCode root =
-        errorFields (fun name -> ProviderJson.field name root) |> Option.bind readCode
-
     let private bodyRequestId field error =
         field "request_id"
         |> Option.bind StrictJson.text

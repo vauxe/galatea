@@ -442,8 +442,7 @@ type Store
                 sessionIn transaction session
                 |> Option.defaultWith (fun () -> invalidArg (nameof session) "The Session does not exist.")
 
-            let bodies = messages |> List.map (fun message -> message.body, None, message.at)
-            appendAfter transaction session current.head bodies |> ignore)
+            appendAfter transaction session current.head (forkBodies messages) |> ignore)
 
     member internal _.AppendSummary(session, parent, summary, trailing: Message list, now) =
         write (fun transaction ->

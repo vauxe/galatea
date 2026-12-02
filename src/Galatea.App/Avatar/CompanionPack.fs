@@ -162,16 +162,22 @@ module CompanionOptions =
           Color = StageColor.Color
           Emotes = true }
 
+    let private parseMode =
+        function
+        | "auto" -> Ok CompanionMode.Auto
+        | "off" -> Ok CompanionMode.Off
+        | id when CompanionValidation.validId id -> Ok(CompanionMode.Character id)
+        | _ -> Error "Invalid companion character ID."
+
+    let internal tryValidate options =
+        match options.Mode with
+        | CompanionMode.Character id -> parseMode id |> Result.map (fun mode -> { options with Mode = mode })
+        | _ -> Ok options
+
     let tryParse (element: JsonElement) =
         result {
             let! dto = StrictJson.decodeElement<OptionsJson> element
-
-            let! mode =
-                match defaultArg dto.mode "auto" with
-                | "auto" -> Ok CompanionMode.Auto
-                | "off" -> Ok CompanionMode.Off
-                | id when CompanionValidation.validId id -> Ok(CompanionMode.Character id)
-                | _ -> Error "Invalid companion character ID."
+            let! mode = parseMode (defaultArg dto.mode "auto")
 
             let! display =
                 match (defaultArg dto.display defaults.Display.Key).ToLowerInvariant() with

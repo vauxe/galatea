@@ -505,36 +505,9 @@ module StrictJson =
             else
                 Error(kind + " must be a JSON object"))
 
-    /// Dispatch an already parsed object on its string member `tag`.
-    /// Each case decoder receives the whole object, so its record includes the tag member.
-    let decodeTaggedElement
-        (tag: string)
-        (cases: (string * (JsonElement -> Result<'T, string>)) list)
-        (root: JsonElement)
-        : Result<'T, string> =
-        if root.ValueKind <> JsonValueKind.Object then
-            Error "$ must be an object"
-        else
-            match root.EnumerateObject() |> Seq.filter (fun p -> p.Name = tag) |> Seq.toList with
-            | _ :: _ :: _ -> Error($"$.%s{tag} is repeated")
-            | [] -> Error($"$.%s{tag} is required")
-            | [ prop ] when prop.Value.ValueKind = JsonValueKind.Null -> Error($"$.%s{tag} cannot be null")
-            | [ prop ] when prop.Value.ValueKind = JsonValueKind.String ->
-                // Unpaired surrogate escapes never name a case.
-                let name = text prop.Value |> Option.defaultValue ""
-
-                match cases |> List.tryFind (fun (case, _) -> case = name) with
-                | Some(_, decodeCase) -> decodeCase root
-                | None -> Error($"$.%s{tag} must be one of: " + (cases |> List.map fst |> String.concat ", "))
-            | [ _ ] -> Error($"$.%s{tag} has the wrong value type")
-
     /// Move an error from a nested decoder under the member that held its element.
     let under (path: string) (message: string) =
         if message.StartsWith("$", StringComparison.Ordinal) then
             path + message.Substring 1
         else
             path + " " + message
-
-    /// Decode a nested member, reporting errors under the member's path (for example `$.inputs.text`).
-    let decodeMember<'T> (path: string) (element: JsonElement) : Result<'T, string> =
-        decodeElement<'T> element |> Result.mapError (under path)

@@ -272,6 +272,3 @@ module HttpBody =
 
     let readSseEvents maxEventChars maxBytes content onData ct =
         readSseEventsWith None maxEventChars maxBytes content onData ct
-
-    let readSse (maxBytes: int) (content: HttpContent) (onData: string -> bool) (ct: CancellationToken) : Task<unit> =
-        readSseEvents maxBytes maxBytes content onData ct
