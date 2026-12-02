@@ -375,9 +375,7 @@ let private journeys =
 
                           do! waitForArtwork "claude" (TestColor.FromRgb(60uy, 179uy, 113uy))
 
-                          let! chip = terminal.WaitForBounds("stage.next", lifetime.Token)
-                          let x, y = chip.X + 1, chip.Y + 1
-                          terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                          do! terminal.ClickControl("stage.next", lifetime.Token)
                           do! waitForCharacter "deepseek"
                           do! waitForArtwork "deepseek" (TestColor.FromRgb(255uy, 127uy, 80uy))
                           Expect.isTrue owner.State.interaction.avatar.Value.uiHidden "switches preserve hidden UI"
@@ -638,9 +636,7 @@ let private journeys =
                           Expect.isFalse input.HasError "the healthy character sees no error"
 
                           do! terminal.WaitForNoBounds("stage.next", lifetime.Token)
-                          let! restore = terminal.WaitForBounds("stage.restore", lifetime.Token)
-                          let x, y = restore.X + 1, restore.Y + 1
-                          terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                          do! terminal.ClickControl("stage.restore", lifetime.Token)
                           do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
                       }
 
@@ -853,20 +849,36 @@ let private journeys =
                               cell.Text = " "
                               && cell.Background = Nullable(TestColor.FromRgb(255uy, 127uy, 80uy))
 
-                          do! waitFor "Chars flat art" (fun () -> presentation.Cell(40, 12) |> Option.exists isChars)
-                          let! datum = presentation.WaitForBounds("footer.supporting", cancellation.Token)
-                          let rows = presentation.Screen.Split('\n')
+                          let! frame, datum =
+                              presentation.WaitForFrame(
+                                  "Chars flat art and supporting status",
+                                  (fun frame ->
+                                      frame.Bounds "footer.supporting"
+                                      |> Option.filter (fun _ -> frame.Cell(40, 12) |> Option.exists isChars)
+                                      |> Option.map (fun datum -> frame, datum)),
+                                  cancellation.Token
+                              )
+
+                          let rows = frame.Screen.Split('\n')
                           Expect.stringContains rows[datum.Y] setupHint "the datum offers setup over the companion"
-                          Expect.isFalse (presentation.ScreenContains "◇ Galatea") "the companion has no landing title"
+                          Expect.isFalse (frame.ScreenContains "◇ Galatea") "the companion has no landing title"
 
                           Expect.isFalse
-                              (presentation.ScreenContains "No model configured. …standing by.")
+                              (frame.ScreenContains "No model configured. …standing by.")
                               "the setup callout leaves the character visible"
 
                           do! presentation.TabToMetric("footer.details", cancellation.Token)
-                          let! landing = presentation.WaitForBounds("conversation", cancellation.Token)
-                          let x, y = landing.X + 1, landing.Y + 1
-                          presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+                          do!
+                              presentation.ClickControl(
+                                  stage,
+                                  cancellation.Token,
+                                  whenFrame =
+                                      (fun frame ->
+                                          frame.FocusedNode
+                                          |> Option.exists (fun node -> node.MetricName = "footer.details"))
+                              )
+
                           do! presentation.WaitForFocusedMetric(ComposerControl.Editor.key, cancellation.Token)
                           presentation.Push "\r"
                           do! presentation.WaitFor("◇ Quick setup", cancellation.Token)

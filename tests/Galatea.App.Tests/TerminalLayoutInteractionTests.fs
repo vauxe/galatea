@@ -68,20 +68,6 @@ let private next
 
     loop ()
 
-let private clickText (presentation: TestPresentation) (label: string) =
-    let rows = presentation.Screen.Split('\n')
-
-    match
-        rows
-        |> Array.tryFindIndex (fun row -> row.Contains(label, StringComparison.Ordinal))
-    with
-    | None -> failtestf "Cannot click %A. Screen:\n%s" label presentation.Screen
-    | Some row ->
-        let column = rows[row].IndexOf(label, StringComparison.Ordinal)
-        let x = column + 2
-        let y = row + 1
-        presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
-
 let private waitFor (presentation: TestPresentation) text cancellation =
     task { return! await (presentation.WaitFor(text, cancellation)) }
 
@@ -138,26 +124,6 @@ let private waitUntil
             do! Task.Delay(20, cancellation)
 
         return ()
-    }
-
-let private clickControl (presentation: TestPresentation) key (cancellation: CancellationToken) =
-    task {
-        do!
-            waitUntil
-                presentation
-                (sprintf "control %s" key)
-                (fun () -> presentation.Bounds key |> Option.isSome)
-                cancellation
-
-
-        let bounds =
-            presentation.Bounds key
-            |> Option.defaultWith (fun () ->
-                failtestf "Control %s disappeared before click. Screen:\n%s" key presentation.Screen)
-
-        let x = bounds.X + 1
-        let y = bounds.Y + 1
-        return presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
     }
 
 let tests =
@@ -217,13 +183,28 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! waitFor presentation "▸ 0/12 · Checklist 01" token
-                                        do! clickControl presentation key token
-                                        let! list = presentation.WaitForBounds(listKey, token)
+
+                                        do!
+                                            presentation.ClickControl(
+                                                key,
+                                                token,
+                                                whenFrame = (fun frame -> frame.ScreenContains "▸ 0/12 · Checklist 01")
+                                            )
+
+                                        let! frame, list =
+                                            presentation.WaitForFrame(
+                                                "seven visible checklist rows",
+                                                (fun frame ->
+                                                    frame.ClippedBounds listKey
+                                                    |> Option.filter (fun _ -> frame.ScreenContains "Checklist 07")
+                                                    |> Option.map (fun bounds -> frame, bounds)),
+                                                token
+                                            )
+
                                         Expect.equal list.Height 7 "seven rows can scroll"
-                                        do! waitFor presentation "Checklist 07" token
 
                                         Expect.isFalse
-                                            (presentation.ScreenContains "Checklist 12")
+                                            (frame.ScreenContains "Checklist 12")
                                             "last item starts below the fold"
 
                                         presentation.Push(
@@ -317,19 +298,26 @@ let tests =
                             withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        let! bounds = presentation.WaitForBounds("horizon.context", token)
-                                        do! waitFor presentation "24% · 48k/200k" token
+                                        let! frame, bounds =
+                                            presentation.WaitForFrame(
+                                                "context metrics on the horizon",
+                                                (fun frame ->
+                                                    if frame.ScreenContains "24% · 48k/200k" then
+                                                        frame.ClippedBounds "horizon.context"
+                                                        |> Option.map (fun bounds -> frame, bounds)
+                                                    else
+                                                        None),
+                                                token
+                                            )
+
                                         let y = bounds.Y + 1
 
                                         let readColor () =
                                             presentation.Cell(bounds.X, bounds.Y) |> Option.map _.Foreground
 
-                                        let ordinary = readColor ()
+                                        let ordinary = frame.Cell(bounds.X, bounds.Y) |> Option.map _.Foreground
 
-                                        let click x =
-                                            sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y
-
-                                        presentation.Push(click 2)
+                                        presentation.ClickAt(1, bounds.Y)
                                         presentation.Push(sprintf "\u001b[<35;%d;%dM" (bounds.X + 1) y)
 
                                         do!
@@ -341,7 +329,7 @@ let tests =
 
                                         Expect.isEmpty actions "clicking the gauge does not open context"
 
-                                        presentation.Push(click (bounds.X + 1))
+                                        do! presentation.ClickControl("horizon.context", token)
 
                                         do!
                                             waitUntil
@@ -350,7 +338,7 @@ let tests =
                                                 (fun () -> actions.Count = 1)
                                                 token
 
-                                        do! presentation.TabToMetric("horizon.context", token)
+                                        do! presentation.WaitForFocusedMetric("horizon.context", token)
                                         presentation.Push("\r ")
 
                                         do!
@@ -525,22 +513,30 @@ let tests =
                                         for columns, rows in [ 40, 8; 80, 24; 40, 12 ] do
                                             presentation.Resize(columns, rows)
 
-                                            do!
-                                                waitUntil
-                                                    presentation
-                                                    "composer and context remain visible"
-                                                    (fun () ->
-                                                        presentation.Bounds "composer:editor"
-                                                        |> Option.exists (fun bounds ->
-                                                            bounds.Height >= 1 && bounds.Bottom <= rows)
-                                                        && presentation.Bounds "footer.supporting"
-                                                           |> Option.exists (fun bounds -> bounds.Bottom <= rows)
-                                                        && presentation.TerminalCursor.IsSome)
-                                                    cancellation.Token
+                                            let! resized =
+                                                presentation.WaitForFrame(
+                                                    "composer and context remain visible",
+                                                    (fun frame ->
+                                                        let visible key =
+                                                            frame.Bounds key
+                                                            |> Option.exists (fun bounds ->
+                                                                bounds.Height >= 1 && bounds.Bottom <= rows)
 
+                                                        if
+                                                            frame.Size = struct (columns, rows)
+                                                            && visible "composer:editor"
+                                                            && visible "footer.supporting"
+                                                            && frame.TerminalCursor.IsSome
+                                                        then
+                                                            Some frame
+                                                        else
+                                                            None),
+                                                    cancellation.Token,
+                                                    timeout = TimeSpan.FromSeconds 3.
+                                                )
 
                                             Expect.equal
-                                                (presentation.FocusedEditor |> Option.map fst)
+                                                (resized.FocusedEditor |> Option.map fst)
                                                 (Some(String.replicate 32 "x"))
                                                 "navigation and resizing preserve the unsent draft"
 

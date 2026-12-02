@@ -197,12 +197,26 @@ let private withConversation width height entries visible check =
 
     }
 
-let private findText (presentation: TestPresentation) (text: string) =
-    presentation.Screen.Split('\n')
-    |> Array.mapi (fun y row -> row.IndexOf(text, StringComparison.Ordinal), y)
-    |> Array.tryFind (fun (x, _) -> x >= 0)
-    |> Option.defaultWith (fun () -> failtestf "Expected %s on screen: %s" text presentation.Screen)
-    |> fun (x, y) -> x + 1, y + 1
+let private point (frame: TestFrame) text =
+    frame.FindText text |> Option.map (fun (x, y) -> x + 1, y + 1)
+
+let private findText (frame: TestFrame) text =
+    point frame text
+    |> Option.defaultWith (fun () -> failtestf "Expected %s on screen: %s" text frame.Screen)
+
+let private waitForPoint (presentation: TestPresentation) text cancellation =
+    presentation.WaitForFrame($"visible text {text}", (fun frame -> point frame text), cancellation)
+
+let private waitForTextFrame (presentation: TestPresentation) labels cancellation =
+    presentation.WaitForFrame(
+        "all pointer targets in the same frame",
+        (fun frame ->
+            if labels |> List.forall frame.ScreenContains then
+                Some frame
+            else
+                None),
+        cancellation
+    )
 
 let private holdAcrossRepaint (presentation: TestPresentation) x y repaint =
     let app = presentation.App.Value
@@ -410,12 +424,15 @@ let tests =
 
                     withConversation 42 12 [ alpha; bravo ] "▸ Alpha" (fun _ terminal _ expansions setEntries token ->
                         task {
-                            let x, y = findText terminal "▸ Alpha"
+                            let! x, y = waitForPoint terminal "▸ Alpha" token
                             holdAcrossRepaint terminal x y (fun () -> setEntries [ bravo; alpha ])
 
                             do!
-                                waitUntil terminal token "Bravo at the held disclosure" (fun () ->
-                                    findText terminal "▸ Bravo" = (x, y))
+                                terminal.WaitForFrame(
+                                    "Bravo at the held disclosure",
+                                    (fun frame -> if point frame "▸ Bravo" = Some(x, y) then Some() else None),
+                                    token
+                                )
 
                             releaseThenClick terminal x y
                             do! waitUntil terminal token "fresh disclosure click" (fun () -> expansions.Count > 0)
@@ -432,12 +449,19 @@ let tests =
 
                     withConversation width 12 [ alpha; bravo ] "[Copy]" (fun _ terminal copies _ setEntries token ->
                         task {
-                            let x, y = width - 5, snd (findText terminal "─ alpha")
+                            let! _, y = waitForPoint terminal "─ alpha" token
+                            let x = width - 5
                             holdAcrossRepaint terminal x y (fun () -> setEntries [ bravo; alpha ])
 
                             do!
-                                waitUntil terminal token "Bravo at the held code header" (fun () ->
-                                    snd (findText terminal "─ bravo") = y)
+                                terminal.WaitForFrame(
+                                    "Bravo at the held code header",
+                                    (fun frame ->
+                                        point frame "─ bravo"
+                                        |> Option.filter (fun (_, row) -> row = y)
+                                        |> Option.map ignore),
+                                    token
+                                )
 
                             releaseThenClick terminal x y
                             do! waitUntil terminal token "fresh code-copy click" (fun () -> copies.Count > 0)
@@ -453,7 +477,7 @@ let tests =
                         "hello world"
                         (fun view terminal copies _ _ token ->
                             task {
-                                let x, y = findText terminal "hello world"
+                                let! x, y = waitForPoint terminal "hello world" token
                                 terminal.Push(sgr 0 x y 'M' + sgr 32 (x + 2) y 'M' + sgr 0 (x + 7) y 'm')
                                 do! waitUntil terminal token "copy through offset eight" (fun () -> copies.Count = 1)
 
@@ -485,7 +509,7 @@ let tests =
                                 links.Enqueue
                                 (fun view presentation copies _ _ setEntries _ cancellation ->
                                     task {
-                                        let x, y = findText presentation "first"
+                                        let! x, y = waitForPoint presentation "first" cancellation
                                         presentation.Push(sgr 0 x y 'M')
 
                                         do!
@@ -507,7 +531,7 @@ let tests =
 
                                         do! drag presentation view copies (x + 1) y (x + 3) y cancellation
                                         Expect.equal links.Count 1 "dragging over the link does not open it"
-                                        let otherX, otherY = findText presentation "second"
+                                        let! otherX, otherY = waitForPoint presentation "second" cancellation
                                         presentation.Push(sgr 0 (x + 2) y 'M')
 
                                         do!
@@ -572,7 +596,7 @@ let tests =
                                 links.Enqueue
                                 (fun view presentation _ _ _ _ setEntriesWithoutRedraw cancellation ->
                                     task {
-                                        let x, y = findText presentation "first"
+                                        let! x, y = waitForPoint presentation "first" cancellation
 
                                         let app = presentation.App.Value
 
@@ -611,7 +635,7 @@ let tests =
                                         "Detail"
                                         (fun view presentation copies expansions _ cancellation ->
                                             task {
-                                                let x, y = findText presentation "Detail"
+                                                let! x, y = waitForPoint presentation "Detail" cancellation
                                                 presentation.Push(sgr 0 x y 'M')
 
                                                 do!
@@ -657,15 +681,13 @@ let tests =
                         links.Enqueue
                         (fun view presentation copies expansions _ _ _ cancellation ->
                             task {
-                                let click x y =
-                                    presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
-
-                                let x, y = findText presentation "Run"
+                                let! frame = waitForTextFrame presentation [ "Run" ] cancellation
+                                let x, y = findText frame "Run"
 
                                 let title () =
                                     presentation.Cell(x - 1, y - 1) |> Option.get
 
-                                let ordinary = title ()
+                                let ordinary = frame.Cell(x - 1, y - 1) |> Option.get
                                 presentation.Push(sgr 35 60 y 'M')
 
                                 do!
@@ -706,19 +728,16 @@ let tests =
                                 do! presentation.WaitFor("line01", cancellation)
                                 Expect.equal expansions.Count 1 "blank title space expands the block"
 
-                                let linkX, linkY = findText presentation "link"
-                                click linkX linkY
+                                do! presentation.ClickText("link", cancellation)
                                 do! waitUntil presentation cancellation "link opened" (fun () -> links.Count = 1)
                                 Expect.equal (links.ToArray()) [| "src/A.fs" |] "link retains its target"
 
-                                let copyX, copyY = findText presentation "[Copy]"
-                                click copyX copyY
+                                do! presentation.ClickText("[Copy]", cancellation)
                                 do! waitUntil presentation cancellation "code copied" (fun () -> copies.Count = 1)
                                 Expect.equal (copies.ToArray()) [| "copy source" |] "Copy wins over the fold"
                                 Expect.equal expansions.Count 1 "link and Copy leave the block expanded"
 
-                                let bodyX, bodyY = findText presentation "line02"
-                                click bodyX bodyY
+                                do! presentation.ClickText("line02", cancellation)
 
                                 do!
                                     waitUntil presentation cancellation "body collapsed" (fun () ->
@@ -727,8 +746,7 @@ let tests =
                                 Expect.equal (view ()).Rows.Length 4 "collapse restores three preview rows"
                                 do! presentation.WaitForAbsent("line01", cancellation)
 
-                                let previewX, previewY = findText presentation "copy source"
-                                click previewX previewY
+                                do! presentation.ClickText("copy source", cancellation)
                                 do! presentation.WaitFor("line01", cancellation)
                                 Expect.equal expansions.Count 3 "clicking preview source expands it again"
                             })
@@ -747,8 +765,9 @@ let tests =
                                 (fun view presentation copies _ clicks _ _ cancellation ->
                                     task {
                                         let before = view ()
-                                        let x, y = findText presentation "beta"
-                                        let buttonX, buttonY = findText presentation "Action"
+                                        let! frame = waitForTextFrame presentation [ "beta"; "Action" ] cancellation
+                                        let x, y = findText frame "beta"
+                                        let buttonX, buttonY = findText frame "Action"
 
                                         presentation.Push(
                                             sgr 2 x y 'M' + sgr 0 buttonX buttonY 'M' + sgr 0 buttonX buttonY 'm'
@@ -782,8 +801,9 @@ let tests =
                                 ignore
                                 (fun view presentation copies _ clicks _ _ cancellation ->
                                     task {
-                                        let firstX, firstY = findText presentation "alpha"
-                                        let secondX, secondY = findText presentation "beta"
+                                        let! frame = waitForTextFrame presentation [ "alpha"; "beta" ] cancellation
+                                        let firstX, firstY = findText frame "alpha"
+                                        let secondX, secondY = findText frame "beta"
                                         presentation.Push(sgr 0 firstX firstY 'M')
 
                                         do!
@@ -808,7 +828,7 @@ let tests =
                                         let top = before.Top
                                         let horizontal = before.HorizontalOffset
                                         let follow = before.Follow
-                                        let buttonX, buttonY = findText presentation "Action"
+                                        let! buttonX, buttonY = waitForPoint presentation "Action" cancellation
 
                                         presentation.Push(
                                             sgr 2 secondX secondY 'M'
@@ -888,8 +908,7 @@ let tests =
                                 (fun view presentation copies _ _ cancellation ->
                                     task {
                                         presentation.Push("\u001b[1;5F")
-                                        do! presentation.WaitFor("-tail", cancellation)
-                                        let x, y = findText presentation "-tail"
+                                        let! x, y = waitForPoint presentation "-tail" cancellation
                                         do! drag presentation view copies x y (x + 4) y cancellation
 
                                         Expect.equal
@@ -939,8 +958,9 @@ let tests =
                                 "alpha"
                                 (fun view presentation copies _ setEntries cancellation ->
                                     task {
-                                        let alphaX, alphaY = findText presentation "alpha"
-                                        let betaX, betaY = findText presentation "beta"
+                                        let! frame = waitForTextFrame presentation [ "alpha"; "beta" ] cancellation
+                                        let alphaX, alphaY = findText frame "alpha"
+                                        let betaX, betaY = findText frame "beta"
                                         do! drag presentation view copies alphaX alphaY (betaX + 3) betaY cancellation
 
                                         Expect.equal
@@ -980,8 +1000,11 @@ let tests =
                                 "tool body"
                                 (fun view presentation copies expansions _ cancellation ->
                                     task {
-                                        let bodyX, bodyY = findText presentation "tool body"
-                                        let replyX, replyY = findText presentation "reply"
+                                        let! frame =
+                                            waitForTextFrame presentation [ "tool body"; "reply" ] cancellation
+
+                                        let bodyX, bodyY = findText frame "tool body"
+                                        let replyX, replyY = findText frame "reply"
 
                                         do! drag presentation view copies bodyX bodyY (replyX + 2) replyY cancellation
 
@@ -1035,12 +1058,14 @@ let tests =
                                 (fun _ presentation _ _ _ _ _ _ ->
                                     task {
 
-                                        let cellAt value =
-                                            let x, y = findText presentation value
-                                            presentation.Cell(x - 1, y - 1) |> Option.get
+                                        let frame = presentation.Frame.Value
 
-                                        let requestX, requestY = findText presentation "request"
-                                        let divider = presentation.Cell(0, requestY) |> Option.get
+                                        let cellAt value =
+                                            let x, y = findText frame value
+                                            frame.Cell(x - 1, y - 1) |> Option.get
+
+                                        let requestX, requestY = findText frame "request"
+                                        let divider = frame.Cell(0, requestY) |> Option.get
                                         Expect.equal divider.Text "─" "a full-width rule follows the input"
                                         Expect.equal divider.Foreground.Value (rgb palette.Hairline) "rule is subtle"
                                         Expect.isFalse divider.Background.HasValue "the rule sits on the native canvas"
@@ -1145,9 +1170,11 @@ let tests =
 
                                         Expect.stringContains presentation.Screen "  Done" "assistant prose is visible"
 
+                                        let frame = presentation.Frame.Value
+
                                         let cellAt value =
-                                            let x, y = findText presentation value
-                                            presentation.Cell(x - 1, y - 1) |> Option.get
+                                            let x, y = findText frame value
+                                            frame.Cell(x - 1, y - 1) |> Option.get
 
                                         let hasBold (cell: TestCell) =
                                             cell.Attributes.HasFlag TextAttributes.Bold
@@ -1158,8 +1185,8 @@ let tests =
                                         let outcome = cellAt "1 result"
                                         let failure = cellAt "refused · Read"
                                         let blockedStatus = cellAt "blocked · Run"
-                                        let _, requestY = findText presentation "Request"
-                                        let divider = presentation.Cell(0, requestY) |> Option.get
+                                        let _, requestY = findText frame "Request"
+                                        let divider = frame.Cell(0, requestY) |> Option.get
                                         Expect.equal divider.Text "─" "unknown background retains the user divider"
                                         Expect.isTrue divider.Foreground.HasValue "the divider uses an ANSI color"
 
@@ -1189,7 +1216,7 @@ let tests =
                                             "failed tool target remains ordinary"
 
                                         Expect.isFalse (hasBold (cellAt "approval")) "blocked outcome remains ordinary"
-                                        let answerX, answerY = findText presentation "Done"
+                                        let! answerX, answerY = waitForPoint presentation "Done" cancellation
 
                                         do!
                                             drag
@@ -1224,7 +1251,7 @@ let tests =
                                 "0123456789"
                                 (fun view presentation copies _ _ cancellation ->
                                     task {
-                                        let _, codeY = findText presentation "0123456789"
+                                        let! _, codeY = waitForPoint presentation "0123456789" cancellation
                                         presentation.Push(sgr 0 1 codeY 'M')
 
                                         do!
@@ -1302,7 +1329,7 @@ let tests =
 
                     withConversation 32 6 [ message ] "line 18" (fun view terminal copies expansions _ cancellation ->
                         task {
-                            let x, y = findText terminal "line 17"
+                            let! x, y = waitForPoint terminal "line 17" cancellation
                             terminal.Push(sgr 0 x y 'M')
 
                             do!
@@ -1377,7 +1404,7 @@ let tests =
                                         setEntries [ { item with text = "alpha later" } ]
                                         do! presentation.WaitFor("alpha later", cancellation)
                                         Expect.equal copies.Count 0 "stream redraw does not invoke copy"
-                                        let buttonX, buttonY = findText presentation "Action"
+                                        let! buttonX, buttonY = waitForPoint presentation "Action" cancellation
                                         presentation.Push(sgr 0 1 1 'M')
 
                                         do!

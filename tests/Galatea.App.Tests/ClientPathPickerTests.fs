@@ -719,12 +719,34 @@ let private existingTests =
 
                                     do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
                                     do! shown "+ Add provider"
-                                    let! listBounds = presentation.WaitForBounds(providers, lifetime.Token)
-                                    let x, y = listBounds.X + 1, listBounds.Y + 1
-                                    presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+                                    let! bounds =
+                                        presentation.WaitForFrame(
+                                            "provider collection heading",
+                                            (fun frame ->
+                                                frame.ClippedBounds providers
+                                                |> Option.filter (fun _ -> frame.ScreenContains "+ Add provider")),
+                                            lifetime.Token
+                                        )
+
+                                    presentation.ClickAt(bounds.X, bounds.Y)
+
+                                    // Focus-out follows the mouse release through the input queue.
+                                    presentation.Push "\u001b[O"
+                                    let ui = presentation.App.Value
+
+                                    let! dispatched =
+                                        Galatea.TestSupport.TestWait.Until(
+                                            (fun () -> not ui.WindowFocused),
+                                            TimeSpan.FromSeconds 3.
+                                        )
+
+                                    Expect.isTrue dispatched "the UI dispatched input through focus-out"
+                                    let! afterClick = presentation.PostAndWaitForFrame(ignore, lifetime.Token)
+                                    presentation.Push "\u001b[I"
 
                                     Expect.stringStarts
-                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        (afterClick.FocusedListItem |> Option.defaultValue "")
                                         "openai"
                                         "clicking a heading keeps the configured provider selected"
 

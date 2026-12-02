@@ -9,10 +9,12 @@ type internal PointerScope =
       Modal: string option }
 
 type internal PresentedLayout =
-    { Root: Arranged
+    { CompositionSequence: int64
+      Root: Arranged
       PointerRoot: Arranged
       Scope: PointerScope
       Targets: FocusTarget list
+      FocusedKey: string
       View: UiViewState }
 
 type private ClickTarget =

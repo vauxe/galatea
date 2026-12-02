@@ -94,26 +94,22 @@ let tests =
                                 return ()
                             }
 
-                        let selectedCell x y =
-                            terminal.Cell(x, y)
+                        let selectedCell (frame: TestFrame) x y =
+                            frame.Cell(x, y)
                             |> Option.exists (fun cell ->
                                 cell.Attributes.HasFlag TextAttributes.Reverse
                                 || (cell.Background.HasValue
-                                    && (terminal.Cell(0, y)
+                                    && (frame.Cell(0, y)
                                         |> Option.forall (fun margin -> cell.Background <> margin.Background))))
 
-                        let findText () =
-                            terminal.Screen.Split('\n')
-                            |> Array.mapi (fun y row -> row.IndexOf("alpha", StringComparison.Ordinal), y)
-                            |> Array.tryFind (fun (x, _) -> x >= 0)
-                            |> Option.defaultWith (fun () -> failtestf "Expected message on screen: %s" terminal.Screen)
+                        let selectedText () =
+                            terminal.Frame
+                            |> Option.bind (fun frame ->
+                                frame.FindText "alpha"
+                                |> Option.map (fun (x, y) -> selectedCell frame (x + 2) y))
 
                         let copySelection () =
-                            task {
-                                let! bounds = terminal.WaitForBounds("conversation:copy-selection", lifetime.Token)
-                                let x, y = bounds.X + 1, bounds.Y + 1
-                                terminal.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
-                            }
+                            terminal.ClickControl("conversation:copy-selection", lifetime.Token)
 
                         do!
                             (Galatea.TestSupport.withAsyncCleanup
@@ -123,11 +119,16 @@ let tests =
 
                                         do! peer.Notify(Notification.Delta("main", Some "turn", false, "alpha beta"))
 
-                                        do! terminal.WaitFor("alpha beta", lifetime.Token)
-                                        let x, y = findText ()
+                                        let! x, y =
+                                            terminal.WaitForFrame(
+                                                "streaming text for selection",
+                                                _.FindText("alpha beta"),
+                                                lifetime.Token
+                                            )
+
                                         terminal.Push(sprintf "\u001b[<0;%d;%dM" (x + 1) (y + 1))
                                         terminal.Push(sprintf "\u001b[<32;%d;%dM" (x + 6) (y + 1))
-                                        do! waitUntil "selected message" (fun () -> selectedCell (x + 2) y)
+                                        do! waitUntil "selected message" (fun () -> selectedText () = Some true)
                                         terminal.Push(sprintf "\u001b[<0;%d;%dm" (x + 6) (y + 1))
                                         do! terminal.WaitFor("Copied.", lifetime.Token)
 
@@ -136,19 +137,19 @@ let tests =
                                             [| "alpha " |]
                                             "release automatically copies once"
 
-                                        let x, y = findText ()
 
-                                        Expect.isTrue
-                                            (selectedCell (x + 2) y)
+                                        Expect.equal
+                                            (selectedText ())
+                                            (Some true)
                                             "automatic copy success retains the selection"
 
                                         do! copySelection ()
                                         do! terminal.WaitFor("Test clipboard failure.", lifetime.Token)
                                         Expect.equal copies.Count 2 "the first explicit copy reaches the clipboard"
-                                        let x, y = findText ()
 
-                                        Expect.isTrue
-                                            (selectedCell (x + 2) y)
+                                        Expect.equal
+                                            (selectedText ())
+                                            (Some true)
                                             "failed explicit copy retains the selection"
 
                                         do! copySelection ()
@@ -158,8 +159,7 @@ let tests =
 
                                         do!
                                             waitUntil "confirmed selection clearing" (fun () ->
-                                                let x, y = findText ()
-                                                not (selectedCell (x + 2) y))
+                                                selectedText () = Some false)
 
 
                                         Expect.equal

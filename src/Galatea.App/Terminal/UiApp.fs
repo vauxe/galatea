@@ -48,6 +48,8 @@ type UiApp
     let mutable userActivity: unit -> unit = ignore
     let mutable frameDrawn: CellBuffer -> unit = ignore
     let mutable frameCompleted: UiFrameTiming -> unit = ignore
+    let mutable compositionSequence = 0L
+    let mutable frameCommitted: (UiFrameTiming * PresentedLayout -> unit) option = None
     let mutable beforeFrame: unit -> unit = ignore
     let mutable layoutPrepared: (string -> Rect option) -> unit = ignore
     let mutable localInteraction = UiInteractionState.Empty
@@ -63,7 +65,7 @@ type UiApp
         if next <> current then
             publishInteraction next
 
-    let updateFocus change =
+    let updateFocus (change: UiInteractionState -> UiInteractionState) =
         updateInteraction (fun state ->
             let next = change state
 
@@ -277,8 +279,11 @@ type UiApp
 
             let scope = UiFocus.scopeOf root
 
+            compositionSequence <- compositionSequence + 1L
+
             let layout =
-                { Root = root
+                { CompositionSequence = compositionSequence
+                  Root = root
                   PointerRoot =
                     if pointerScope.Modal.IsNone && scope.Element.FocusScope then
                         scope
@@ -286,6 +291,7 @@ type UiApp
                         root
                   Scope = pointerScope
                   Targets = UiLayout.focusables scope ""
+                  FocusedKey = state.FocusedKey
                   View = state.View }
 
             bindings.Clear()
@@ -509,7 +515,13 @@ type UiApp
               PrepareLayout = fun () -> prepare () |> ignore
               Dispatch = dispatch
               AfterUpdate = fun () -> afterUpdate ()
-              FrameCompleted = fun timing -> frameCompleted timing
+              FrameCompleted =
+                fun timing ->
+                    frameCompleted timing
+
+                    match frameCommitted, presentation.Displayed with
+                    | Some observe, Some layout -> observe (timing, layout)
+                    | _ -> ()
               CapabilitiesChanged = fun caps -> theme <- themeFor caps },
             acquireRun,
             activateRun,
@@ -517,7 +529,7 @@ type UiApp
             releaseRun
         )
 
-    member _.WindowFocused = windowFocused
+    member _.WindowFocused = lock gate (fun () -> windowFocused)
 
     member internal _.SelectionStyle
         with set callback = pointer.SelectionStyle <- callback
@@ -576,6 +588,11 @@ type UiApp
     member _.FrameCompleted
         with set (callback: UiFrameTiming -> unit) = frameCompleted <- callback
 
+    member internal _.CompositionSequence = lock gate (fun () -> compositionSequence)
+
+    member internal _.FrameCommitted
+        with set callback = frameCommitted <- Some callback
+
     /// Runs on the UI loop immediately before a scheduled frame, outside the state gate.
     member _.BeforeFrame
         with set (callback: unit -> unit) = beforeFrame <- callback
@@ -624,13 +641,14 @@ type UiApp
         modes.Capabilities |> Option.defaultValue TerminalCapabilities.Unknown
 
     member _.Size = device.Size
-    member _.FocusedKey = (interaction ()).FocusedKey
-    member _.Targets = targets
+    member _.FocusedKey = lock gate (fun () -> (interaction ()).FocusedKey)
+    member _.Targets = lock gate (fun () -> targets)
 
-    member _.FocusedTarget = UiFocus.target (interaction ()).FocusedKey targets
+    member _.FocusedTarget =
+        lock gate (fun () -> UiFocus.target (interaction ()).FocusedKey targets)
 
     member _.FocusedRegion =
-        arranged |> Option.bind (UiFocus.region (interaction ()).FocusedKey)
+        lock gate (fun () -> arranged |> Option.bind (UiFocus.region (interaction ()).FocusedKey))
 
     /// The editor that has focus, if any.
     member _.FocusedEditor =
@@ -653,34 +671,33 @@ type UiApp
 
     /// Focus an element by key now; missing keys fall back after the next frame.
     member _.Focus(key: string) =
-        updateFocus (fun state -> { state with FocusedKey = key })
-        focusRequest <- None
+        lock gate (fun () ->
+            updateFocus (fun state -> { state with FocusedKey = key })
+            focusRequest <- None)
 
     /// Choose the element to focus from the current targets, or from the
     /// next frame's targets when none is chosen now.
     member _.FocusBy(choose: FocusTarget list -> FocusTarget option) =
-        match choose targets with
-        | Some target ->
-            updateFocus (fun state -> { state with FocusedKey = target.Key })
-            focusRequest <- Some choose
-        | None -> focusRequest <- Some choose
+        lock gate (fun () ->
+            match choose targets with
+            | Some target ->
+                updateFocus (fun state -> { state with FocusedKey = target.Key })
+                focusRequest <- Some choose
+            | None -> focusRequest <- Some choose)
 
     /// Choose a replacement when the focused element disappears, from the
     /// region it was in and the frame's targets.
     member _.Fallback
         with set (value: string -> FocusTarget list -> FocusTarget option) = fallback <- value
 
-    member internal _.DisplayedElement(key: string) =
-        presentation.Displayed
-        |> Option.bind (fun displayed ->
-            UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root
-            |> Option.map (fun node -> node, displayed.View))
-
     /// The bounds of any element with a key in the last frame.
-    member this.Bounds(key: string) =
-        this.DisplayedElement key |> Option.map (fun (node, _) -> node.Bounds)
+    member _.Bounds(key: string) =
+        lock gate (fun () ->
+            presentation.Displayed
+            |> Option.bind (fun displayed -> UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root)
+            |> Option.map _.Bounds)
 
-    member _.FocusNext() = move 1
+    member _.FocusNext() = lock gate (fun () -> move 1)
 
     /// True while the event loop owns the live terminal.
     member _.Running =

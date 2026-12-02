@@ -471,6 +471,8 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
         for name, value in environment do
             device.Environment <- device.Environment.Add(name, value)
 
+        let terminal = TestPresentation(device)
+        attach terminal
         use renderer = new FakeRenderer(fail = fail)
         let mutable created = 0
 
@@ -485,7 +487,7 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
             TerminalClient.runWithAvatar
                 factory
                 device
-                attach
+                terminal.Attach
                 (fun _ -> Ok())
                 (Some path)
                 root
@@ -497,7 +499,7 @@ let private runClientTerminal root path environment kitty sixel cellPixels attac
             Galatea.TestSupport.withAsyncCleanup
                 (fun () ->
                     task {
-                        do! waitFor "client composer" (fun () -> device.Contains "❯ ")
+                        do! terminal.WaitFor("❯ ", cancellation.Token)
                         return! check device peer renderer (fun () -> created) cancellation.Token
                     })
                 (fun () ->
@@ -3770,27 +3772,30 @@ let tests =
                 testCaseTask "multiline and wrapped drafts retain editor space over the avatar"
                 <| fun () ->
                     task {
-                        let mutable app: UiApp option = None
+                        let mutable presentation: TestPresentation option = None
 
                         do!
                             withClientAttached
-                                (fun value -> app <- Some value)
+                                (fun value -> presentation <- Some value)
                                 ClientPreferences.defaults
                                 true
                                 false
                                 (fun device _ renderer _ _ ->
                                     task {
-                                        do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                        let terminal = presentation.Value
+                                        do! waitFor "avatar frame" (fun () -> terminal.ScreenContains "AAAAAAAA")
                                         device.Resize(100, 29)
 
                                         do!
                                             waitFor "full backdrop with footer" (fun () ->
                                                 renderer.Request.Rows = 29
-                                                && (app.Value.Bounds "footer.supporting"
+                                                && (terminal.Bounds "footer.supporting"
                                                     |> Option.exists (fun b -> b.Y = 28)))
 
-                                        let editorHeight () =
-                                            app.Value.Bounds ComposerControl.Editor.key |> Option.map _.Height
+                                        let editorHeight (frame: TestFrame) =
+                                            frame.Bounds ComposerControl.Editor.key |> Option.map _.Height
+
+                                        let shown check = terminal.Frame |> Option.exists check
 
                                         let lines = [ for i in 1..6 -> sprintf "draft-line-%d" i ]
 
@@ -3801,45 +3806,53 @@ let tests =
 
                                         do!
                                             waitFor "six visible input rows" (fun () ->
-                                                editorHeight () = Some 6
-                                                && renderer.Request.Rows = 29
-                                                && List.forall device.Contains lines)
+                                                shown (fun frame ->
+                                                    editorHeight frame = Some 6
+                                                    && frame.Size = struct (100, 29)
+                                                    && List.forall frame.ScreenContains lines)
+                                                && renderer.Request.Rows = 29)
 
                                         device.Resize(80, 27)
 
                                         do!
                                             waitFor "small window keeps six input rows" (fun () ->
-                                                device.Contains "AAAAAAAA"
-                                                && renderer.Request.Rows = 27
-                                                && editorHeight () = Some 6
-                                                && List.forall device.Contains lines)
+                                                shown (fun frame ->
+                                                    frame.ScreenContains "AAAAAAAA"
+                                                    && frame.Size = struct (80, 27)
+                                                    && editorHeight frame = Some 6
+                                                    && List.forall frame.ScreenContains lines)
+                                                && renderer.Request.Rows = 27)
 
-                                        device.Resize(100, 45)
                                         let tallRows = 45
+                                        device.Resize(100, tallRows)
 
                                         do!
                                             waitFor "avatar and draft restored" (fun () ->
-                                                device.Contains "AAAAAAAA" && List.forall device.Contains lines)
+                                                shown (fun frame ->
+                                                    frame.Size = struct (100, tallRows)
+                                                    && frame.ScreenContains "AAAAAAAA"
+                                                    && List.forall frame.ScreenContains lines))
 
                                         device.Push "\u0003"
 
                                         do!
                                             waitFor "draft cleared" (fun () ->
-                                                editorHeight () = Some 1
+                                                terminal.Frame |> Option.bind editorHeight = Some 1
                                                 && renderer.Request.Rows = tallRows
-                                                && not (device.Contains "draft-line-1"))
+                                                && not (terminal.ScreenContains "draft-line-1"))
 
                                         paste (String.replicate 500 "x")
 
                                         do!
                                             waitFor "automatic wrapping uses six rows" (fun () ->
-                                                editorHeight () = Some 6)
+                                                terminal.Frame |> Option.bind editorHeight = Some 6)
 
                                         device.Push "\u0003"
 
                                         return!
                                             waitFor "backdrop dimensions are independent of draft height" (fun () ->
-                                                editorHeight () = Some 1 && renderer.Request.Rows = tallRows)
+                                                terminal.Frame |> Option.bind editorHeight = Some 1
+                                                && renderer.Request.Rows = tallRows)
 
                                     })
 
@@ -3892,81 +3905,104 @@ let tests =
                     }
                 testCaseTask "pointer reaches the empty landing backdrop and hidden controls preserve the draft"
                 <| fun () ->
-                    withClient true false (fun device _ renderer _ _ ->
-                        task {
-                            do! waitFor "full-terminal avatar" (fun () -> device.Contains "AAAAAAAA")
+                    let mutable presentation: TestPresentation option = None
 
-                            Expect.equal
-                                (renderer.Request.Columns, renderer.Request.Rows)
-                                (100, 45)
-                                "the renderer fills the terminal"
+                    withClientAttached
+                        (fun terminal -> presentation <- Some terminal)
+                        ClientPreferences.defaults
+                        true
+                        false
+                        (fun device _ renderer _ token ->
+                            task {
+                                let terminal = presentation.Value
+                                do! terminal.WaitFor("AAAAAAAA", token)
 
-                            device.Push "\u001b[<0;21;12M\u001b[<32;26;15M\u001b[<0;26;15m"
+                                Expect.equal
+                                    (renderer.Request.Columns, renderer.Request.Rows)
+                                    (100, 45)
+                                    "the renderer fills the terminal"
 
-                            do!
-                                waitFor "landing pointer drag orbits and wakes" (fun () ->
-                                    renderer.Request.State.Yaw <> 0.f
-                                    && renderer.Request.State.Presence = AvatarPresence.Awake)
+                                device.Push "\u001b[<0;21;12M\u001b[<32;26;15M\u001b[<0;26;15m"
 
-                            device.Push "\u001b[<64;21;12M"
-                            do! waitFor "landing wheel zooms" (fun () -> renderer.Request.State.Zoom > 1.f)
+                                do!
+                                    waitFor "landing pointer drag orbits and wakes" (fun () ->
+                                        renderer.Request.State.Yaw <> 0.f
+                                        && renderer.Request.State.Presence = AvatarPresence.Awake)
 
-                            device.Push "retained draft\u001bv"
+                                device.Push "\u001b[<64;21;12M"
+                                do! waitFor "landing wheel zooms" (fun () -> renderer.Request.State.Zoom > 1.f)
 
-                            do!
-                                waitFor "hidden overlay" (fun () ->
-                                    device.Contains "Esc show UI" && not (device.Contains "retained draft"))
+                                device.Push "retained draft\u001bv"
 
-                            device.Push "\u001b[<0;21;4M\u001b[<0;21;4m"
+                                do!
+                                    terminal.WaitForFrame(
+                                        "hidden overlay without the draft",
+                                        (fun frame ->
+                                            if
+                                                frame.ScreenContains "Esc show UI"
+                                                && not (frame.ScreenContains "retained draft")
+                                            then
+                                                Some()
+                                            else
+                                                None),
+                                        token,
+                                        timeout = TimeSpan.FromSeconds 3.
+                                    )
 
-                            do!
-                                waitFor "face click nods" (fun () ->
-                                    renderer.Request.State.Action = Galatea.Avatar.Action.Nod)
+                                device.Push "\u001b[<0;21;4M\u001b[<0;21;4m"
 
-                            Expect.equal
-                                renderer.Request.State.Expression
-                                Expression.Neutral
-                                "the click preserves idle expression"
+                                do!
+                                    waitFor "face click nods" (fun () ->
+                                        renderer.Request.State.Action = Galatea.Avatar.Action.Nod)
 
-                            do!
-                                waitFor "face click settles without more terminal input" (fun () ->
-                                    let state = renderer.Request.State
-                                    state.Action = Action.Idle && state.Gaze = Vector2(0.f, -0.22f))
+                                Expect.equal
+                                    renderer.Request.State.Expression
+                                    Expression.Neutral
+                                    "the click preserves idle expression"
 
-                            device.Push "\u001b[<0;25;30M\u001b[<0;25;30m"
+                                do!
+                                    waitFor "face click settles without more terminal input" (fun () ->
+                                        let state = renderer.Request.State
+                                        state.Action = Action.Idle && state.Gaze = Vector2(0.f, -0.22f))
 
-                            do!
-                                waitFor "body click waves" (fun () ->
-                                    renderer.Request.State.Action = Galatea.Avatar.Action.Wave)
+                                device.Push "\u001b[<0;25;30M\u001b[<0;25;30m"
 
-                            device.Push "\t"
-                            do! waitFor "framing" (fun () -> renderer.Request.State.Composition = Composition.Close)
-                            device.Push "\u001b[1;2C"
-                            do! waitFor "key pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
+                                do!
+                                    waitFor "body click waves" (fun () ->
+                                        renderer.Request.State.Action = Galatea.Avatar.Action.Wave)
 
-                            device.Push "\u001b[<0;21;4M\u001b[<0;21;4m\u001b[<0;21;4M\u001b[<0;21;4m"
+                                device.Push "\t"
 
-                            do!
-                                waitFor "double click resets camera" (fun () ->
-                                    renderer.Request.State.Composition = Composition.UpperBody
-                                    && renderer.Request.State.Pan = Vector3.Zero)
+                                do!
+                                    waitFor "framing" (fun () ->
+                                        renderer.Request.State.Composition = Composition.Close)
 
-                            device.Push "\u001b"
+                                device.Push "\u001b[1;2C"
+                                do! waitFor "key pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
 
-                            do!
-                                waitFor "Escape restores the untouched draft" (fun () ->
-                                    device.Contains "retained draft")
+                                device.Push "\u001b[<0;21;4M\u001b[<0;21;4m\u001b[<0;21;4M\u001b[<0;21;4m"
 
-                            device.Push "\u0010Avatar: Diagnostics\r"
-                            do! waitFor "diagnostic renderer label" (fun () -> device.Contains "Synthetic GPU")
-                            device.Push "\u0010Avatar: Diagnostics\r"
-                            do! waitFor "diagnostics closed" (fun () -> not (device.Contains "Synthetic GPU"))
-                            device.Push " appended"
+                                do!
+                                    waitFor "double click resets camera" (fun () ->
+                                        renderer.Request.State.Composition = Composition.UpperBody
+                                        && renderer.Request.State.Pan = Vector3.Zero)
 
-                            do!
-                                waitFor "composer retains its content" (fun () ->
-                                    device.Contains "retained draft appended")
-                        })
+                                device.Push "\u001b"
+
+                                do!
+                                    waitFor "Escape restores the untouched draft" (fun () ->
+                                        device.Contains "retained draft")
+
+                                device.Push "\u0010Avatar: Diagnostics\r"
+                                do! waitFor "diagnostic renderer label" (fun () -> device.Contains "Synthetic GPU")
+                                device.Push "\u0010Avatar: Diagnostics\r"
+                                do! waitFor "diagnostics closed" (fun () -> not (device.Contains "Synthetic GPU"))
+                                device.Push " appended"
+
+                                do!
+                                    waitFor "composer retains its content" (fun () ->
+                                        device.Contains "retained draft appended")
+                            })
 
                 testCaseTask "Config overlays the full backdrop and Escape restores a hidden drawer"
                 <| fun () ->
@@ -4150,18 +4186,21 @@ let tests =
                                 })
 
                         // 2. When terminal answers Kitty a=q probe, Auto activates Kitty PNG and root modal scrim blocks/closes on stage click.
+                        let mutable presentation: TestPresentation option = None
+
                         do!
                             withClientTerminalFull
                                 []
                                 (Some true)
                                 None
                                 None
-                                ignore
+                                (fun terminal -> presentation <- Some terminal)
                                 autoPrefs
                                 true
                                 false
                                 (fun device _ renderer _ _ ->
                                     task {
+                                        let terminal = presentation.Value
                                         device.Resize(136, 38)
 
                                         do!
@@ -4180,7 +4219,7 @@ let tests =
 
                                         do!
                                             waitFor "omni-palette overlays the existing image" (fun () ->
-                                                device.Contains "Enter run · Esc close"
+                                                terminal.ScreenContains "Enter run · Esc close"
                                                 && renderer.Request.Scrims <> shaded)
 
                                         Expect.isFalse
@@ -4193,7 +4232,7 @@ let tests =
 
                                         do!
                                             waitFor "outside click closes omni-palette" (fun () ->
-                                                not (device.Contains "Enter run · Esc close"))
+                                                not (terminal.ScreenContains "Enter run · Esc close"))
                                     })
                     }
                 testCaseTask

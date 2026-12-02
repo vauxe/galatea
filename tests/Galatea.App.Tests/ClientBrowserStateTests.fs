@@ -446,7 +446,7 @@ let tests =
                 testCaseTask "returning to a covered panel retains its wheel position in the next frame"
                 <| fun () ->
                     task {
-                        let device = TestTerminalDevice(24, 6)
+                        let terminal = TestPresentation(24, 6)
 
                         let mutable state =
                             ClientState.create (absolutePath "/project") "draft"
@@ -478,39 +478,50 @@ let tests =
 
                         let app =
                             UiApp(
-                                device,
+                                terminal.Device,
                                 view,
                                 interaction = (fun () -> state.interaction.terminal),
                                 onInteractionChange =
                                     (fun terminal -> state <- ClientTransition.commitTerminal terminal state)
                             )
 
+                        terminal.Attach app
                         app.Focus backKey
                         use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                         let running = app.RunAsync lifetime.Token
 
                         let waitFor text =
-                            waitUntil
-                                (TimeSpan.FromSeconds 2.)
-                                (fun _ -> Task.FromResult(device.Contains text))
-                                ("expected to see " + text)
+                            terminal.WaitForFrame(
+                                $"visible text {text}",
+                                (fun frame -> if frame.ScreenContains text then Some frame else None),
+                                lifetime.Token,
+                                timeout = TimeSpan.FromSeconds 2.
+                            )
 
                         do!
                             withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! waitFor "[Back]"
-                                        device.Push "\u001b[<65;2;2M\u001b[<65;2;2M"
-                                        do! waitFor "[Bottom]"
-                                        Expect.isFalse (device.Contains "[Back]") "the wheel scrolls away from focus"
-                                        device.Push "x"
-                                        do! waitFor "[Cover]"
-                                        device.Push "\r"
-                                        do! waitFor "[Bottom]"
-                                        Expect.equal app.FocusedKey backKey "the covered focus also returns"
+                                        let! _ = waitFor "[Back]"
+                                        terminal.Push "\u001b[<65;2;2M\u001b[<65;2;2M"
+                                        let! scrolled = waitFor "[Bottom]"
 
                                         Expect.isFalse
-                                            (device.Contains "[Back]")
+                                            (scrolled.ScreenContains "[Back]")
+                                            "the wheel scrolls away from focus"
+
+                                        terminal.Push "x"
+                                        let! _ = waitFor "[Cover]"
+                                        terminal.Push "\r"
+                                        let! returned = waitFor "[Bottom]"
+
+                                        Expect.equal
+                                            (returned.FocusedNode |> Option.map _.MetricName)
+                                            (Some backKey)
+                                            "the covered focus also returns"
+
+                                        Expect.isFalse
+                                            (returned.ScreenContains "[Back]")
                                             "the return frame keeps manual scroll"
                                     })
                                 (fun () ->

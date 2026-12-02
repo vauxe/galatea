@@ -120,26 +120,6 @@ let private expectNoUserRequest reader writer (cancellation: CancellationToken) 
             return ()
     }
 
-let private clickText (presentation: TestPresentation) (label: string) =
-    let rows = presentation.Screen.Split('\n')
-
-    let row =
-        rows
-        |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
-        |> Option.defaultWith (fun () -> failtestf "Cannot click %A. Screen:\n%s" label presentation.Screen)
-
-    let column = rows[row].IndexOf(label, StringComparison.Ordinal) + 2
-    let line = row + 1
-    presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
-
-let private clickKey (presentation: TestPresentation) key =
-    let bounds =
-        presentation.Bounds key
-        |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
-
-    let column, line = bounds.X + 1, bounds.Y + 1
-    presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
-
 let private withClientAtWithSettings startupSettings workdir (preferences: ClientPreferences option) check =
     task {
         use peer = new ClientConnectionFixture()
@@ -225,9 +205,17 @@ let private landingClickTest name startingFocus draft =
             task {
                 do! view.WaitFor("Press Enter or /setup", token)
                 do! view.TabToMetric(startingFocus, token)
-                let! bounds = view.WaitForBounds("conversation", token)
-                let x, y = bounds.X + 1, bounds.Y + 1
-                view.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+                do!
+                    view.ClickControl(
+                        "conversation",
+                        token,
+                        whenFrame =
+                            (fun frame ->
+                                frame.FocusedNode
+                                |> Option.exists (fun node -> matchesMetric startingFocus node.MetricName))
+                    )
+
                 do! view.WaitForFocusedMetric(ComposerControl.Editor.key, token)
 
                 if draft <> "" then
@@ -432,23 +420,26 @@ let tests =
                                                         permission_mode = mode } })
                                         cancellation
 
-                                do!
-                                    eventually presentation cancellation "permission label" (fun () ->
-                                        let rows = presentation.Screen.Split('\n')
+                                let! frame, x, y =
+                                    presentation.WaitForFrame(
+                                        "permission label in the supporting row",
+                                        (fun frame ->
+                                            frame.ClippedBounds "footer.supporting"
+                                            |> Option.bind (fun bounds -> frame.FindText(label, within = bounds))
+                                            |> Option.map (fun (x, y) -> frame, x, y)),
+                                        cancellation
+                                    )
 
-                                        presentation.Bounds "footer.supporting"
-                                        |> Option.exists (fun bounds -> rows[bounds.Y].Contains label))
-
-                                let rows = presentation.Screen.Split('\n')
-                                let datum = presentation.Bounds "footer.supporting" |> Option.get
-                                let editor = presentation.Bounds "composer:editor" |> Option.get
-                                let horizon = presentation.Bounds "composer:horizon" |> Option.get
-                                let labelX = rows[datum.Y].IndexOf(label, StringComparison.Ordinal)
-                                let modeColor = (presentation.Cell(labelX, datum.Y) |> Option.get).Foreground
-                                let promptColor = (presentation.Cell(editor.X, editor.Y) |> Option.get).Foreground
+                                let editor = frame.Bounds "composer:editor" |> Option.get
+                                let horizon = frame.Bounds "composer:horizon" |> Option.get
+                                let modeColor = (frame.Cell(x, y) |> Option.get).Foreground
+                                let promptColor = (frame.Cell(editor.X, editor.Y) |> Option.get).Foreground
                                 Expect.equal modeColor promptColor "prompt and label share a semantic color"
                                 colors <- modeColor :: colors
-                                Expect.isFalse (rows[horizon.Y].Contains "Plan · read-only") "Plan badge stays absent"
+
+                                Expect.isNone
+                                    (frame.FindText("Plan · read-only", within = horizon))
+                                    "Plan badge stays absent"
 
                             Expect.equal
                                 (List.distinct colors |> List.length)
@@ -471,20 +462,30 @@ let tests =
                                     selector = "worker"
                                     parent = Some root.session
                                     title = None
-                                    preview = "Audit delegates now"
+                                    preview = "Audit delegates"
                                     state = SessionRunState.Running }
 
                             do! send writer (Notification.Session root) cancellation
 
-                            for runState in [ SessionRunState.Running; SessionRunState.Waiting ] do
-                                do! send writer (Notification.Session { child with state = runState }) cancellation
-                                let! bounds = presentation.WaitForBounds("strip.child:worker", cancellation)
-                                let rows = presentation.Screen.Split('\n')
+                            for worker in
+                                [ child
+                                  { child with
+                                      state = SessionRunState.Waiting
+                                      preview = "Needs approval" } ] do
+                                do! send writer (Notification.Session worker) cancellation
 
-                                Expect.stringContains
-                                    rows[bounds.Y]
-                                    "Audit delegates"
-                                    "delegated prompt preview is rendered"
+                                let! frame, bounds =
+                                    presentation.WaitForFrame(
+                                        "delegated preview row",
+                                        (fun frame ->
+                                            frame.Bounds "strip.child:worker"
+                                            |> Option.filter (fun bounds ->
+                                                frame.FindText(worker.preview, within = bounds).IsSome)
+                                            |> Option.map (fun bounds -> frame, bounds)),
+                                        cancellation
+                                    )
+
+                                let rows = frame.Screen.Split('\n')
 
                                 Expect.isFalse (rows[bounds.Y].Contains "New session") "no empty-title fallback"
 
@@ -578,10 +579,21 @@ let tests =
                             do! presentation.WaitFor("review newest", cancellation) |> waitUnit
                             presentation.Push("unfinished\u0012")
 
-                            do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
-                            do! presentation.WaitFor("Search history…", cancellation) |> waitUnit
-                            let! tray = presentation.WaitForBounds("history.tray", cancellation)
-                            let! horizon = presentation.WaitForBounds("composer:horizon", cancellation)
+                            let! tray, horizon =
+                                presentation.WaitForFrame(
+                                    "history search anchored to the focused composer",
+                                    (fun frame ->
+                                        match frame.Bounds "history.tray", frame.Bounds "composer:horizon" with
+                                        | Some tray, Some horizon when
+                                            frame.ScreenContains "Search history…"
+                                            && frame.FocusedNode
+                                               |> Option.exists (fun node -> node.MetricName = "composer:editor")
+                                            ->
+                                            Some(tray, horizon)
+                                        | _ -> None),
+                                    cancellation
+                                )
+
                             Expect.equal tray.Bottom horizon.Y "tray is anchored above the composer"
                             Expect.isLessThanOrEqual tray.Height 6 "history tray is capped"
 
@@ -626,14 +638,13 @@ let tests =
                                     "history.tray",
                                     (fun node _ ->
                                         if node.Element.PointerRowKeys = [ Some "review newest" ] then
-                                            Some node.Bounds
+                                            Some node.Clip
                                         else
                                             None),
                                     cancellation
                                 )
 
-                            let column, row = tray.X + 4, tray.Y + 1
-                            presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column row column row)
+                            presentation.ClickAt(tray.X + 3, tray.Y)
 
                             do!
                                 eventually presentation cancellation "click loads a history match" (fun () ->
@@ -654,17 +665,53 @@ let tests =
                             do!
                                 withClientAt workspace.FullName None (fun presentation _ _ _ _ cancellation ->
                                     task {
-                                        clickKey presentation "footer.workdir"
+                                        do! presentation.ClickControl("footer.workdir", cancellation)
                                         do! presentation.WaitFor("Select this folder", cancellation) |> waitUnit
                                         do! presentation.WaitFor("child", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
                                         do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
 
-                                        clickKey presentation "footer.workdir"
-                                        do! presentation.WaitForFocusedMetric("path-picker:list", cancellation)
+                                        do!
+                                            presentation.ClickControl(
+                                                "footer.workdir",
+                                                cancellation,
+                                                whenFrame =
+                                                    (fun frame ->
+                                                        frame.FocusedNode
+                                                        |> Option.exists (fun node ->
+                                                            node.MetricName = "composer:editor")
+                                                        && not (frame.ScreenContains "Select this folder"))
+                                            )
+
+                                        do!
+                                            presentation.WaitForFrame(
+                                                "reopened folder picker with the child selected",
+                                                (fun frame ->
+                                                    if
+                                                        (frame.FocusedNode
+                                                         |> Option.exists (fun node ->
+                                                             matchesMetric "path-picker:list" node.MetricName))
+                                                        && (frame.FocusedListItem
+                                                            |> Option.exists (fun row ->
+                                                                row.EndsWith("child/", StringComparison.Ordinal)))
+                                                        && not (frame.ScreenContains "Reading local filesystem")
+                                                    then
+                                                        Some()
+                                                    else
+                                                        None),
+                                                cancellation
+                                            )
+
                                         presentation.Push("\r")
                                         do! presentation.WaitFor(destination.FullName, cancellation) |> waitUnit
-                                        clickText presentation "Select this folder"
+
+                                        do!
+                                            presentation.ClickText(
+                                                "Select this folder",
+                                                cancellation,
+                                                whenFrame = (fun frame -> frame.ScreenContains destination.FullName)
+                                            )
+
                                         do! presentation.WaitForFocusedMetric("composer:editor", cancellation)
 
                                         do!
@@ -723,61 +770,77 @@ let tests =
                                             presentation.WaitFor("No model configured · Enter or /setup", cancellation)
                                             |> waitUnit
 
-                                        clickText presentation "Details"
+                                        do! presentation.ClickText("Details", cancellation)
                                         do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                        clickText presentation "Hide notice"
+                                        do! presentation.ClickText("Hide notice", cancellation)
                                         presentation.Push "\u001b"
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
                                         do! presentation.WaitFor("? keys", cancellation) |> waitUnit
 
-                                        let footerGeometry () =
-                                            (presentation.Bounds "composer:horizon" |> Option.get).Y,
-                                            (presentation.Bounds "composer:editor" |> Option.get).Y,
-                                            (presentation.Bounds "footer.supporting" |> Option.get).Y
+                                        let footerGeometry (frame: TestFrame) =
+                                            (frame.Bounds "composer:horizon" |> Option.get).Y,
+                                            (frame.Bounds "composer:editor" |> Option.get).Y,
+                                            (frame.Bounds "footer.supporting" |> Option.get).Y
 
-                                        let idleGeometry = footerGeometry ()
-                                        let idleRows = presentation.Screen.Split('\n')
+                                        let withText label =
+                                            presentation.WaitForFrame(
+                                                $"footer showing {label}",
+                                                (fun frame -> if frame.ScreenContains label then Some frame else None),
+                                                cancellation
+                                            )
+
+                                        let! idle = withText "? keys"
+                                        let idleGeometry = footerGeometry idle
+                                        let idleRows = idle.Screen.Split('\n')
 
                                         Expect.isTrue
                                             (idleRows[idleRows.Length - 1].Contains "─")
                                             "datum closes the composer on the final row"
 
                                         peer.Disconnect()
-                                        do! presentation.WaitFor("Offline", cancellation) |> waitUnit
+                                        let! offline = withText "Offline"
 
                                         Expect.equal
-                                            (footerGeometry ())
+                                            (footerGeometry offline)
                                             idleGeometry
                                             "offline notice reuses the idle footer geometry"
 
-                                        let noticeRows = presentation.Screen.Split('\n')
+                                        let rows = offline.Screen.Split('\n')
 
                                         Expect.isTrue
-                                            (noticeRows[noticeRows.Length - 1].Contains "─")
+                                            (rows[rows.Length - 1].Contains "─")
                                             "notice illuminates the same datum row"
 
-                                        let offlineRows = presentation.Screen.Split('\n')
-                                        let offlineY = (presentation.Bounds "composer:horizon" |> Option.get).Y
-
-                                        let offlineX =
-                                            offlineRows[offlineY].IndexOf("Offline", StringComparison.Ordinal)
-
-                                        Expect.isTrue (offlineX >= 0) "disconnected state remains above the composer"
+                                        let horizon = offline.Bounds "composer:horizon" |> Option.get
+                                        let point = offline.FindText("Offline", within = horizon)
+                                        Expect.isSome point "disconnected state remains above the composer"
+                                        let x, y = point.Value
 
                                         Expect.isTrue
-                                            ((presentation.Cell(offlineX, offlineY) |> Option.get).Foreground.HasValue)
+                                            ((offline.Cell(x, y) |> Option.get).Foreground.HasValue)
                                             "disconnected state has attention color when the background is unknown"
 
-                                        clickText presentation "Details"
+                                        do! presentation.ClickText("Details", cancellation)
                                         do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                        clickText presentation "Hide notice"
+                                        do! presentation.ClickText("Hide notice", cancellation)
                                         presentation.Push "\u001b"
 
-                                        do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
-                                        let! _ = presentation.WaitForBounds("composer:horizon", cancellation)
+                                        let! closed =
+                                            presentation.WaitForFrame(
+                                                "dismissed notice and visible composer",
+                                                (fun frame ->
+                                                    if
+                                                        not (frame.ScreenContains "Hide notice")
+                                                        && (frame.Bounds "composer:horizon").IsSome
+                                                    then
+                                                        Some frame
+                                                    else
+                                                        None),
+                                                cancellation
+                                            )
 
                                         Expect.equal
-                                            (footerGeometry ())
+                                            (footerGeometry closed)
                                             idleGeometry
                                             "dismissing notice preserves footer geometry"
 
@@ -806,9 +869,9 @@ let tests =
                                             presentation.WaitFor("No reconnect was scripted.", cancellation)
                                             |> waitUnit
 
-                                        clickText presentation "Details"
+                                        do! presentation.ClickText("Details", cancellation)
                                         do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                        clickText presentation "Hide notice"
+                                        do! presentation.ClickText("Hide notice", cancellation)
                                         presentation.Push "\u001b"
 
                                         do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
@@ -841,7 +904,7 @@ let tests =
                                 task {
                                     presentation.Push("\u0010warnings\r")
                                     do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                    clickText presentation "Hide notice"
+                                    do! presentation.ClickText("Hide notice", cancellation)
                                     presentation.Push("\u001b")
 
                                     do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -885,7 +948,7 @@ let tests =
                                 task {
                                     presentation.Push("\u0010warnings\r")
                                     do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                    clickText presentation "Hide notice"
+                                    do! presentation.ClickText("Hide notice", cancellation)
                                     presentation.Push("\u001b")
 
                                     do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
@@ -919,19 +982,41 @@ let tests =
                                     do! presentation.WaitFor("Enter queue", cancellation) |> waitUnit
 
                                     presentation.Resize(40, 16)
-                                    do! presentation.WaitFor("Enter queue", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("!1", cancellation) |> waitUnit
-                                    let! attention = presentation.WaitForBounds("status.attention", cancellation)
-                                    let! horizon = presentation.WaitForBounds("composer:horizon", cancellation)
+
+                                    let! narrow, attention, horizon =
+                                        presentation.WaitForFrame(
+                                            "narrow attention control in the composer horizon",
+                                            (fun frame ->
+                                                match
+                                                    frame.Bounds "status.attention", frame.Bounds "composer:horizon"
+                                                with
+                                                | Some attention, Some horizon when
+                                                    frame.Size = struct (40, 16)
+                                                    && frame.ScreenContains "Enter queue"
+                                                    && frame.ScreenContains "!1"
+                                                    ->
+                                                    Some(frame, attention, horizon)
+                                                | _ -> None),
+                                            cancellation
+                                        )
+
                                     Expect.equal attention.Y horizon.Y "attention is in the horizon row"
                                     Expect.equal attention.Right horizon.Right "attention is right aligned"
 
                                     Expect.stringContains
-                                        presentation.Screen
+                                        narrow.Screen
                                         "Esc interrupt"
                                         "narrow footer still names interruption"
 
-                                    clickText presentation "!1"
+                                    do!
+                                        presentation.ClickControl(
+                                            "status.attention",
+                                            cancellation,
+                                            whenFrame =
+                                                (fun frame ->
+                                                    frame.Size = struct (40, 16) && frame.ScreenContains "!1")
+                                        )
+
                                     let! awaited28 = nextUserRequest reader writer cancellation
 
                                     match awaited28 with
@@ -1296,36 +1381,32 @@ let tests =
                                 (Some ClientPreferences.defaults)
                                 (fun presentation _ _ _ _ cancellation ->
                                     task {
-                                        let footer () =
-                                            let rows = presentation.Screen.Split('\n')
-                                            let y = (presentation.Bounds "footer.supporting" |> Option.get).Y
-                                            rows[y], y
+                                        let! frame =
+                                            presentation.WaitForFrame(
+                                                "model appears in the horizon",
+                                                (fun frame ->
+                                                    frame.ClippedBounds "composer:horizon"
+                                                    |> Option.bind (fun bounds ->
+                                                        frame.FindText("echo", within = bounds))
+                                                    |> Option.map (fun _ -> frame)),
+                                                cancellation
+                                            )
 
-                                        let horizon () =
-                                            let rows = presentation.Screen.Split('\n')
-                                            let y = (presentation.Bounds "composer:horizon" |> Option.get).Y
+                                        let rows = frame.Screen.Split('\n')
+
+                                        let row key =
+                                            let y = (frame.Bounds key |> Option.get).Y
                                             rows[y], y
 
                                         let cellIn (line: string, y) (label: string) =
                                             let x = line.IndexOf(label, StringComparison.Ordinal)
                                             Expect.isTrue (x >= 0) (sprintf "row contains %s: %s" label line)
-                                            presentation.Cell(x, y) |> Option.get
+                                            frame.Cell(x, y) |> Option.get
 
-                                        do!
-                                            eventually
-                                                presentation
-                                                cancellation
-                                                "model appears in the horizon"
-                                                (fun () ->
-                                                    let line, _ = horizon ()
-                                                    line.Contains("echo", StringComparison.Ordinal))
+                                        let footerLine, footerY = row "footer.supporting"
+                                        let horizonLine, horizonY = row "composer:horizon"
 
-                                        let footerLine, footerY = footer ()
-                                        let horizonLine, horizonY = horizon ()
-
-                                        Expect.isNone
-                                            (presentation.Bounds "header.ribbon")
-                                            "the top edge has no header"
+                                        Expect.isNone (frame.Bounds "header.ribbon") "the top edge has no header"
 
                                         Expect.isFalse
                                             (horizonLine.Contains "New conversation")
@@ -1356,12 +1437,12 @@ let tests =
                                         for line, y in [ horizonLine, horizonY ] do
                                             for x = 0 to line.Length - 1 do
                                                 Expect.isFalse
-                                                    ((presentation.Cell(x, y) |> Option.get).Attributes.HasFlag
+                                                    ((frame.Cell(x, y) |> Option.get).Attributes.HasFlag
                                                         TextAttributes.Bold)
                                                     "status fields use color without bold"
 
                                                 Expect.isFalse
-                                                    ((presentation.Cell(x, y) |> Option.get).Background.HasValue)
+                                                    ((frame.Cell(x, y) |> Option.get).Background.HasValue)
                                                     "native terminal background stays untouched"
 
                                         return ()
@@ -1451,7 +1532,7 @@ let tests =
 
                             do! presentation.TabToMetric("conversation", cancellation)
                             do! scrollBack ()
-                            clickText presentation "new lines · End"
+                            do! presentation.ClickText("new lines · End", cancellation)
                             do! presentation.WaitForFocusedMetric(ComposerControl.Editor.key, cancellation)
                             do! presentation.WaitForAbsent("new lines · End", cancellation) |> waitUnit
 
@@ -1534,7 +1615,7 @@ let tests =
                                         presentation.WaitFor("First line explains the problem.", cancellation)
                                         |> waitUnit
 
-                                    clickText presentation "Details"
+                                    do! presentation.ClickText("Details", cancellation)
                                     do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
 
                                     do!
@@ -1547,19 +1628,22 @@ let tests =
 
                                     let! scope = presentation.WaitForPanelScope(cancellation)
                                     let key = scope.key "reader-summary"
-                                    let! bounds = presentation.WaitForBounds(key, cancellation)
                                     let excerpt = "First line"
-                                    let rows = presentation.Screen.Split('\n')
 
-                                    let row =
-                                        [ bounds.Y .. bounds.Y + bounds.Height - 1 ]
-                                        |> List.find (fun y -> rows[y].Contains excerpt)
+                                    let! column, row, ordinaryCell =
+                                        presentation.WaitForFrame(
+                                            "notice excerpt in the reader",
+                                            (fun frame ->
+                                                frame.ClippedBounds key
+                                                |> Option.bind (fun bounds ->
+                                                    frame.FindText(excerpt, within = bounds))
+                                                |> Option.map (fun (x, y) -> x, y, frame.Cell(x + 1, y))),
+                                            cancellation
+                                        )
 
-                                    let x = rows[row].IndexOf(excerpt, StringComparison.Ordinal) + 1
-                                    let y = row + 1
+                                    let x, y = column + 1, row + 1
                                     let finish = x + excerpt.Length - 1
                                     let selectionCell () = presentation.Cell(x, row)
-                                    let ordinaryCell = selectionCell ()
 
                                     presentation.Push(
                                         sprintf
@@ -2182,7 +2266,7 @@ let tests =
                                     if
                                         not (presentation.Screen.Contains("Pick target?", StringComparison.Ordinal))
                                     then
-                                        clickText presentation "Next question"
+                                        do! presentation.ClickText("Next question", cancellation)
 
                                     do! presentation.WaitFor("Pick target?", cancellation) |> waitUnit
                                     do! presentation.WaitForFocusedMetric("question:list", cancellation)
@@ -2251,12 +2335,21 @@ let tests =
                                     do! presentation.WaitFor("subagent", cancellation) |> waitUnit
 
                                     presentation.Push("/")
-                                    let! tray = presentation.WaitForBounds("slash.tray", cancellation)
-                                    do! presentation.WaitFor("/clear", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("/config", cancellation) |> waitUnit
+
+                                    let! frame, tray =
+                                        presentation.WaitForFrame(
+                                            "populated slash completion tray",
+                                            (fun frame ->
+                                                frame.Bounds "slash.tray"
+                                                |> Option.filter (fun _ ->
+                                                    frame.ScreenContains "/clear" && frame.ScreenContains "/config")
+                                                |> Option.map (fun tray -> frame, tray)),
+                                            cancellation
+                                        )
+
                                     Expect.equal tray.X 0 "slash completion is flush left"
                                     Expect.isLessThanOrEqual tray.Height 8 "slash browsing is bounded"
-                                    let rows = presentation.Screen.Split('\n')
+                                    let rows = frame.Screen.Split('\n')
                                     let clear = rows |> Array.find (fun line -> line.Contains "/clear")
                                     let config = rows |> Array.find (fun line -> line.Contains "/config")
                                     Expect.stringContains clear "Start a new chat" "description shares the command row"
@@ -2267,15 +2360,13 @@ let tests =
                                         (config.IndexOf("Edit settings", StringComparison.Ordinal))
                                         "the two description columns align"
 
-                                    Expect.isNone
-                                        (presentation.Bounds "omni:card")
-                                        "slash does not borrow the omni modal"
+                                    Expect.isNone (frame.Bounds "omni:card") "slash does not borrow the omni modal"
 
                                     Expect.isFalse
                                         (clear.Contains "Session" || config.Contains "Command")
                                         "category badges stay out of slash completion"
 
-                                    Expect.equal presentation.FocusedRegion (Some "composer") "composer retains focus"
+                                    Expect.equal frame.FocusedRegion (Some "composer") "composer retains focus"
                                     presentation.Push("\u001b")
 
                                     do!
@@ -2299,10 +2390,15 @@ let tests =
                                     presentation.Push("\u0010Session: Root\r")
 
                                     do!
-                                        eventually presentation cancellation "returned to root session" (fun () ->
-                                            let horizon = presentation.Bounds "composer:horizon" |> Option.get
-                                            let rows = presentation.Screen.Split('\n')
-                                            rows[horizon.Y].Contains "Root session")
+                                        presentation.WaitForFrame(
+                                            "returned to root session",
+                                            (fun frame ->
+                                                frame.ClippedBounds "composer:horizon"
+                                                |> Option.bind (fun bounds ->
+                                                    frame.FindText("Root session", within = bounds))
+                                                |> Option.map ignore),
+                                            cancellation
+                                        )
 
                                     presentation.Push("/settings")
                                     do! presentation.WaitFor("❯ /config", cancellation) |> waitUnit
@@ -2505,23 +2601,28 @@ let tests =
                                         cancellation
                             | other -> failtestf "Expected history, got %A" other
 
-                            do! presentation.WaitFor("Scrub answer 08", cancellation)
-                            let! full = presentation.WaitForBounds("conversation", cancellation)
+                            let! full =
+                                presentation.WaitForFrame(
+                                    "undocked conversation with the latest answer",
+                                    (fun frame ->
+                                        frame.Bounds "conversation"
+                                        |> Option.filter (fun _ -> frame.ScreenContains "Scrub answer 08")),
+                                    cancellation
+                                )
+
                             presentation.Push "/rewind\r"
                             let! scope = presentation.WaitForPanelScope(cancellation)
                             let prompts = scope.key "prompts"
                             do! presentation.WaitForFocusedMetric(prompts, cancellation)
 
-                            do!
-                                eventually
-                                    presentation
+                            let! docked =
+                                presentation.WaitForFrame(
+                                    "the committed docked conversation bounds",
+                                    (fun frame ->
+                                        frame.Bounds "conversation"
+                                        |> Option.filter (fun bounds -> bounds.Height < full.Height)),
                                     cancellation
-                                    "the committed docked conversation bounds"
-                                    (fun () ->
-                                        presentation.Bounds "conversation"
-                                        |> Option.exists (fun bounds -> bounds.Height < full.Height))
-
-                            let! docked = presentation.WaitForBounds("conversation", cancellation)
+                                )
 
                             Expect.isLessThan
                                 docked.Height
@@ -2529,21 +2630,14 @@ let tests =
                                 "opening the dock shrinks the real conversation canvas"
 
                             let promptVisible label =
-                                task {
-                                    let! bounds = presentation.WaitForBounds("conversation", cancellation)
-
-                                    do!
-                                        eventually
-                                            presentation
-                                            cancellation
-                                            (label + " visible above the dock")
-                                            (fun () ->
-                                                presentation.Screen.Split('\n')
-                                                |> Array.skip bounds.Y
-                                                |> Array.truncate bounds.Height
-                                                |> Array.exists (fun row ->
-                                                    row.Contains(label, StringComparison.Ordinal)))
-                                }
+                                presentation.WaitForFrame(
+                                    label + " visible above the dock",
+                                    (fun frame ->
+                                        frame.ClippedBounds "conversation"
+                                        |> Option.bind (fun bounds -> frame.FindText(label, within = bounds))
+                                        |> Option.map ignore),
+                                    cancellation
+                                )
 
                             do! promptVisible "Scrub prompt 08"
                             presentation.Push "\u001b[A"
@@ -2586,15 +2680,17 @@ let tests =
                             do! presentation.WaitForFocusedMetric(prompts, cancellation)
                             do! promptVisible "Scrub prompt 08"
 
-                            let! listBounds = presentation.WaitForBounds(prompts, cancellation)
-                            let rows = presentation.Screen.Split('\n')
+                            do!
+                                presentation.ClickFrame(
+                                    "visible rewind prompt 07",
+                                    (fun frame ->
+                                        frame.ClippedBounds prompts
+                                        |> Option.bind (fun bounds ->
+                                            frame.FindText("Scrub prompt 07", within = bounds)
+                                            |> Option.map (fun (_, row) -> bounds.X + 1, row))),
+                                    cancellation
+                                )
 
-                            let row =
-                                [ listBounds.Y .. listBounds.Y + listBounds.Height - 1 ]
-                                |> List.find (fun y -> rows[y].Contains("Scrub prompt 07", StringComparison.Ordinal))
-
-                            let x, y = listBounds.X + 2, row + 1
-                            presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
                             let! draftRead = read reader cancellation
 
                             match draftRead with

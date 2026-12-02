@@ -673,15 +673,31 @@ let private unitTests =
                       withAsyncCleanup
                           (fun () ->
                               task {
-                                  let! before = terminal.WaitForBounds(key alpha.session_id, token)
+                                  let! before =
+                                      terminal.WaitForFrame(
+                                          "Alpha’s visible control",
+                                          _.ClippedBounds(key alpha.session_id),
+                                          token
+                                      )
+
                                   let press = sprintf "\u001b[<0;%d;%dM" (before.X + 1) (before.Y + 1)
                                   let release = sprintf "\u001b[<0;%d;%dm" (before.X + 1) (before.Y + 1)
                                   terminal.Push press
                                   do! terminal.WaitForFocusedMetric(key alpha.session_id, token)
 
                                   app.Post(fun () -> state <- apply (ClientAction.ChannelQuestion 1) state)
-                                  do! terminal.WaitFor("@bravo", token)
-                                  let! after = terminal.WaitForBounds(key bravo.session_id, token)
+
+                                  let! after =
+                                      terminal.WaitForFrame(
+                                          "Bravo’s control after switching question",
+                                          (fun frame ->
+                                              if frame.ScreenContains "@bravo" then
+                                                  frame.ClippedBounds(key bravo.session_id)
+                                              else
+                                                  None),
+                                          token
+                                      )
+
                                   Expect.equal after before "the new Open private chat occupies the held coordinates"
 
                                   terminal.Push(release + press + release + "\u001b[24~")
@@ -754,15 +770,31 @@ let private unitTests =
                       withAsyncCleanup
                           (fun () ->
                               task {
-                                  let! before = terminal.WaitForBounds(key alpha.session_id, token)
+                                  let! before =
+                                      terminal.WaitForFrame(
+                                          "Alpha’s visible control",
+                                          _.ClippedBounds(key alpha.session_id),
+                                          token
+                                      )
+
                                   let press = sprintf "\u001b[<0;%d;%dM" (before.X + 1) (before.Y + 1)
                                   let release = sprintf "\u001b[<0;%d;%dm" (before.X + 1) (before.Y + 1)
                                   terminal.Push press
                                   do! terminal.WaitForFocusedMetric(key alpha.session_id, token)
 
                                   app.Post(fun () -> dispatch (ClientAction.ChannelQuestion 1))
-                                  do! terminal.WaitFor("Bravo draft", token)
-                                  let! after = terminal.WaitForBounds(key bravo.session_id, token)
+
+                                  let! after =
+                                      terminal.WaitForFrame(
+                                          "Bravo’s control after switching question",
+                                          (fun frame ->
+                                              if frame.ScreenContains "Bravo draft" then
+                                                  frame.ClippedBounds(key bravo.session_id)
+                                              else
+                                                  None),
+                                          token
+                                      )
+
                                   Expect.equal after before "the new Submit occupies the held coordinates"
 
                                   terminal.Push(release + "\u001b[24~")
@@ -1845,13 +1877,6 @@ let private unitTests =
               channelRequest (RoomRequest.Post("room", "a line", DeliveryIntent.Auto)) effects
               |> ignore ]
 
-let private click (presentation: TestPresentation) cancellation key =
-    task {
-        let! bounds = presentation.WaitForBounds(key, cancellation)
-        let x, y = bounds.X + 1, bounds.Y + 1
-        presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
-    }
-
 let private readUntil (peer: ClientConnectionFixture) (token: CancellationToken) pick =
     let rec next () =
         task {
@@ -2147,7 +2172,7 @@ let private interactions =
                                   do! view.WaitFor("@reviewer", token)
                                   view.Push "note from the composer"
                                   do! view.WaitFor("[Send note]", token)
-                                  do! click view token "composer:send note"
+                                  do! view.ClickControl("composer:send note", token)
 
                                   let! noteId =
                                       read first "one-shot note" (function
@@ -2206,7 +2231,7 @@ let private interactions =
                                       (view.ScreenContains "Authorize shell?")
                                       "room arrivals do not open the dock"
 
-                                  do! click view token "room:pending"
+                                  do! view.ClickControl("room:pending", token)
                                   do! view.WaitFor("Authorize shell?", token)
                                   do! view.WaitFor("echo review", token)
 
@@ -2321,7 +2346,7 @@ let private interactions =
 
                                   view.Push "\u001b[1;3D"
                                   do! view.WaitFor("retained during private view", token)
-                                  do! click view token "room:pending"
+                                  do! view.ClickControl("room:pending", token)
                                   do! view.WaitFor("Authorize shell?", token)
 
                                   do! openReviewer ()
@@ -2438,7 +2463,7 @@ let private managementJourney =
                                   do! terminal.WaitFor("◇ New room", token)
 
                                   let button = PanelKeys.button PanelKind.RoomEditor
-                                  do! click terminal token (button (("edit-room-member:" + string<int> 0)))
+                                  do! terminal.ClickControl((button (("edit-room-member:" + string<int> 0))), token)
                                   do! terminal.WaitFor("Role / Persona prompt", token)
                                   let folder = RoomField.Member(0, ChannelMemberField.Workdir)
                                   do! terminal.TabToMetric(button (("detail:browse:" + folder.key)), token)

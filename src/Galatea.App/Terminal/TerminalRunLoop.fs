@@ -22,7 +22,12 @@ type internal UiRun =
       mutable CancellationCompletion: Task }
 
 type internal TerminalModeState() =
-    member val Capabilities: TerminalCapabilities option = None with get, set
+    let mutable capabilities: TerminalCapabilities option = None
+
+    member _.Capabilities
+        with get () = Volatile.Read(&capabilities)
+        and set value = Volatile.Write(&capabilities, value)
+
     member val QueryColors = false with get, set
     member val QueryCellPixels = false with get, set
     member val EnableColorUpdates = false with get, set

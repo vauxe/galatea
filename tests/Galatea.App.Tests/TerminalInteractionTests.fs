@@ -56,19 +56,16 @@ let matchesMetric (expected: string) (actual: string) =
         && PanelKeyScope.tryOwner actual <> None
         && actual.Substring(actual.IndexOf(':') + 1) = expected)
 
-/// A terminal in memory for the real client: input is pushed as text and
-/// output is applied to a virtual screen, as a terminal would draw it.
-type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte, ?kitty: bool, ?sixel: bool) =
-    let device =
-        TestTerminalDevice(
-            defaultArg width 80,
-            defaultArg height 24,
-            ?background = background,
-            ?kitty = kitty,
-            ?sixel = sixel
-        )
+/// The composed layout and terminal cells from the same successful commit.
+type TestFrame internal (timing: UiFrameTiming, layout: PresentedLayout, screen: VirtualTerminal) =
+    let columns, lines = screen.Width, screen.Height
+    let cells = Array2D.init lines columns (fun y x -> screen[x, y])
+    let rows = Array.init lines screen.RowText
+    let text = String.Join("\n", rows)
 
-    let mutable app: UiApp option = None
+    let cursor =
+        let struct (x, y) = screen.Cursor
+        if screen.CursorVisible then Some(x, y) else None
 
     let color value =
         match value with
@@ -78,201 +75,289 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
             let r, g, b = ColorPalette.rgbOfIndex index
             Nullable(TestColor.FromRgb(r, g, b))
 
-    member _.Device = device :> ITerminalDevice
-    member _.Attach(ui: UiApp) = app <- Some ui
-    member _.App = app
+    let find key =
+        UiLayout.tryFind (fun node -> node.Element.Key = key) layout.Root
 
-    member _.Resize(columns: int, lines: int) = device.Resize(columns, lines)
+    let focusedNode () =
+        if layout.FocusedKey = "" then
+            None
+        else
+            find layout.FocusedKey
 
-    member _.Push(value: string) = device.Push value
+    let focusedEditor () =
+        focusedNode ()
+        |> Option.bind (fun node ->
+            match node.Element.Node with
+            | Edit spec -> Some spec.Editor
+            | _ -> None)
 
-    member _.Output = device.Output
+    member _.CompositionSequence = layout.CompositionSequence
+    member _.Timing = timing
+    member _.Size = struct (columns, lines)
+    member _.Screen = text
 
-    member this.Rendered = Regex.Replace(this.Output, "\u001b\\[[0-?]*[ -/]*[@-~]", "")
+    member _.ScreenContains(expected: string) =
+        rows
+        |> Array.exists (fun row -> row.Contains(expected, StringComparison.Ordinal))
 
-    member _.Screen = device.Text
+    member _.FindText(label: string, ?within: Rect) =
+        let screen = layout.Root.Bounds
+        let area = within |> Option.map screen.Intersect |> Option.defaultValue screen
 
-    member _.ScreenContains(expected: string) = device.Contains expected
+        seq { area.Y .. area.Bottom - 1 }
+        |> Seq.tryPick (fun y ->
+            let row =
+                if area.X = 0 && area.Width = columns then
+                    rows[y]
+                else
+                    seq {
+                        for x in area.X .. area.Right - 1 do
+                            let cell = cells[y, x].Text
+
+                            if x < area.Right - 1 || x + TextWidth.measure cell <= area.Right then
+                                yield cell
+                    }
+                    |> String.Concat
+
+            let index = row.IndexOf(label, StringComparison.Ordinal)
+
+            if index < 0 || label.Length = 0 then
+                None
+            else
+                let mutable x = area.X
+                let mutable offset = index
+
+                while offset >= cells[y, x].Text.Length do
+                    offset <- offset - cells[y, x].Text.Length
+                    x <- x + 1
+
+                Some(x, y))
 
     member _.Cell(x, y) =
-        device.Read(fun screen ->
-            if x >= 0 && y >= 0 && x < screen.Width && y < screen.Height then
-                let cell = screen[x, y]
+        if x >= 0 && y >= 0 && x < columns && y < lines then
+            let cell = cells[y, x]
 
-                Some
-                    { Text = cell.Text
-                      Foreground = color cell.Style.Foreground
-                      Background = color cell.Style.Background
-                      Attributes = cell.Style.Attributes }
-            else
-                None)
+            Some
+                { Text = cell.Text
+                  Foreground = color cell.Style.Foreground
+                  Background = color cell.Style.Background
+                  Attributes = cell.Style.Attributes }
+        else
+            None
+
+    member _.TerminalCursor = cursor
 
     member _.FocusedNode =
-        app
-        |> Option.bind _.FocusedTarget
+        UiFocus.target layout.FocusedKey layout.Targets
         |> Option.map (fun target ->
             { MetricName = target.Key
               Bounds = target.Bounds })
 
-    member _.FocusedRegion = app |> Option.bind _.FocusedRegion
+    member _.FocusedRegion = UiFocus.region layout.FocusedKey layout.Root
 
     member _.FocusedEditor =
-        app
-        |> Option.bind _.FocusedEditor
-        |> Option.map fst
-        |> Option.map (fun editor -> editor.Text, editor.Cursor)
+        focusedEditor () |> Option.map (fun editor -> editor.Text, editor.Cursor)
 
-    /// The focused editor's selected text and selection end.
     member _.FocusedSelection =
-        app
-        |> Option.bind _.FocusedEditor
-        |> Option.map fst
+        focusedEditor ()
         |> Option.filter _.HasSelection
         |> Option.map (fun editor ->
             let struct (_, finish) = editor.Selection
             editor.SelectedText, finish)
 
-    /// The visible terminal cursor, or None when it is hidden.
-    member _.TerminalCursor =
-        device.Read(fun screen ->
-            let struct (x, y) = screen.Cursor
-            if screen.CursorVisible then Some(x, y) else None)
+    member _.FocusedListItem =
+        focusedNode ()
+        |> Option.bind (fun node ->
+            match node.Element.Node with
+            | ListBox spec when not spec.Items.IsEmpty ->
+                Some spec.Items[layout.View.ListIndex(layout.FocusedKey, spec)]
+            | _ -> None)
 
-    /// The current row text of the focused list.
-    member _.FocusedListItem = app |> Option.bind _.FocusedListItem
+    member private _.Element(key: string) =
+        find key
+        |> Option.orElseWith (fun () ->
+            layout.Targets
+            |> List.choose (fun target -> PanelKeyScope.tryOwner target.Key)
+            |> List.distinct
+            |> List.tryPick (fun id ->
+                let scope: PanelKeyScope = { id = id }
+                find (scope.key key)))
 
-    /// The bounds of any keyed element in the last frame.
-    member _.Bounds(key: string) =
-        app
-        |> Option.bind (fun ui ->
-            ui.Bounds key
-            |> Option.orElseWith (fun () ->
-                ui.Targets
-                |> List.choose (fun target -> PanelKeyScope.tryOwner target.Key)
-                |> List.distinct
-                |> List.tryPick (fun id ->
-                    let scope: PanelKeyScope = { id = id }
-                    ui.Bounds(scope.key key))))
+    member this.Bounds(key: string) = this.Element key |> Option.map _.Bounds
 
-    /// Screen bytes can arrive before the UI commits the corresponding hit-test layout.
-    member this.WaitForBounds(key: string, cancellation: CancellationToken) =
-        task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 5.
-            let mutable bounds = this.Bounds key
+    member this.ClippedBounds(key: string) =
+        this.Element key
+        |> Option.map _.Clip
+        |> Option.filter (fun bounds -> bounds.Width > 0 && bounds.Height > 0)
 
-            while bounds.IsNone do
-                if elapsed.Elapsed >= limit then
-                    failtestf "Expected control %s. Screen:\n%s" key this.Screen
+    member this.ClickPoint(key: string) =
+        this.Element key
+        |> Option.bind (fun node ->
+            seq {
+                for y in node.Clip.Y .. node.Clip.Bottom - 1 do
+                    for x in node.Clip.X .. node.Clip.Right - 1 -> x, y
+            }
+            |> Seq.tryFind (fun (x, y) ->
+                UiLayout.pathAt x y layout.PointerRoot
+                |> Option.exists (List.exists (fun hit -> obj.ReferenceEquals(hit, node)))))
 
-                do! Task.Delay(20, cancellation)
-                bounds <- this.Bounds key
+    member internal _.ChooseDisplayed(key, choose) =
+        find key |> Option.bind (fun node -> choose node layout.View)
 
-            return bounds.Value
-        }
+/// A terminal in memory for the real client, with observations published on the UI loop.
+type TestPresentation(device: TestTerminalDevice) =
+    let mutable app: UiApp option = None
+    let published = Event<TestFrame>()
+    let mutable frame: TestFrame option = None
+    let read () = Volatile.Read(&frame)
 
-    member this.WaitForDisplayed
-        (key: string, choose: Arranged -> UiViewState -> 'T option, cancellation: CancellationToken)
-        =
-        task {
-            let elapsed = Stopwatch.StartNew()
-
-            let lookup () =
-                app
-                |> Option.bind (fun ui -> ui.DisplayedElement key)
-                |> Option.bind (fun (node, view) -> choose node view)
-
-            let mutable target = lookup ()
-
-            while target.IsNone do
-                if elapsed.Elapsed >= TimeSpan.FromSeconds 5. then
-                    failtestf "Expected a matching displayed element for %s. Screen:\n%s" key this.Screen
-
-                do! Task.Delay(20, cancellation)
-                target <- lookup ()
-
-            return target.Value
-        }
-
-    member this.WaitForDisplayedEditor(key: string, text: string, cancellation: CancellationToken) =
-        this.WaitForDisplayed(
-            key,
-            (fun node _ ->
-                match node.Element.Node with
-                | Edit spec when spec.Editor.Text = text -> Some node.Bounds
-                | _ -> None),
-            cancellation
+    new
+        (
+            ?width: int,
+            ?height: int,
+            ?background: byte * byte * byte,
+            ?kitty: bool,
+            ?sixel: bool,
+            ?beforeWrite: string -> CancellationToken -> unit,
+            ?afterWrite: string -> CancellationToken -> unit
+        ) =
+        TestPresentation(
+            TestTerminalDevice(
+                defaultArg width 80,
+                defaultArg height 24,
+                ?background = background,
+                ?kitty = kitty,
+                ?sixel = sixel,
+                ?beforeWrite = beforeWrite,
+                ?afterWrite = afterWrite
+            )
         )
 
-    member this.WaitForNoBounds(key: string, cancellation: CancellationToken) =
-        task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 5.
+    member _.Device = device :> ITerminalDevice
 
-            while (this.Bounds key).IsSome do
-                if elapsed.Elapsed >= limit then
-                    failtestf "Expected control %s to disappear. Screen:\n%s" key this.Screen
+    member _.Attach(ui: UiApp) =
+        ui.FrameCommitted <-
+            fun (timing, layout) ->
+                device.ReadFrame(timing, layout.Root.Bounds, fun screen -> TestFrame(timing, layout, screen))
+                |> Option.iter (fun next ->
+                    Volatile.Write(&frame, Some next)
+                    published.Trigger next)
 
-                do! Task.Delay(20, cancellation)
-        }
+        Volatile.Write(&app, Some ui)
+
+    member _.App = Volatile.Read(&app)
+    member _.Frame = read ()
+    member _.Resize(columns: int, lines: int) = device.Resize(columns, lines)
+    member _.Push(value: string) = device.Push value
+    member _.Output = device.Output
+    member this.Rendered = Regex.Replace(this.Output, "\u001b\\[[0-?]*[ -/]*[@-~]", "")
+    member _.Screen = read () |> Option.map _.Screen |> Option.defaultValue ""
+
+    member _.ScreenContains(expected: string) =
+        read () |> Option.exists _.ScreenContains(expected)
+
+    member _.Cell(x, y) = read () |> Option.bind _.Cell(x, y)
+    member _.FocusedNode = read () |> Option.bind _.FocusedNode
+    member _.FocusedRegion = read () |> Option.bind _.FocusedRegion
+    member _.FocusedEditor = read () |> Option.bind _.FocusedEditor
+    member _.FocusedSelection = read () |> Option.bind _.FocusedSelection
+    member _.TerminalCursor = read () |> Option.bind _.TerminalCursor
+    member _.FocusedListItem = read () |> Option.bind _.FocusedListItem
+    member _.Bounds(key: string) = read () |> Option.bind _.Bounds(key)
 
     member this.FocusBounds =
         this.FocusedNode
         |> Option.map (fun node -> sprintf "%s %A" node.MetricName node.Bounds)
         |> Option.toList
 
-    member this.WaitForFocusedMetric(expected: string, cancellation: CancellationToken) =
+    member _.WaitForFrame
+        (description: string, choose: TestFrame -> 'T option, cancellation: CancellationToken, ?timeout: TimeSpan)
+        =
         task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 5.
+            let result =
+                TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-            while not (
-                this.FocusedNode
-                |> Option.exists (fun node -> matchesMetric expected node.MetricName)
-            ) do
-                if elapsed.Elapsed >= limit then
-                    failtestf "Expected focused control %s, got %A. Screen:\n%s" expected this.FocusBounds this.Screen
+            let limit = defaultArg timeout (TimeSpan.FromSeconds 5.)
 
-                do! Task.Delay(20, cancellation)
+            let fail () =
+                let current = read ()
+
+                failtestf
+                    "Expected %s. Focus=%A region=%A editor=%A. Screen:\n%s"
+                    description
+                    (current |> Option.bind _.FocusedNode)
+                    (current |> Option.bind _.FocusedRegion)
+                    (current |> Option.bind _.FocusedEditor)
+                    (current |> Option.map _.Screen |> Option.defaultValue "")
+
+            let check next =
+                if not result.Task.IsCompleted then
+                    try
+                        choose next |> Option.iter (fun value -> result.TrySetResult value |> ignore)
+                    with error ->
+                        // A failing test predicate belongs to its waiter, outside the UI loop.
+                        result.TrySetException error |> ignore
+
+            use _subscription = published.Publish.Subscribe check
+            read () |> Option.iter check
+
+            try
+                return! result.Task.WaitAsync(limit, cancellation)
+            with
+            | :? TimeoutException
+            | :? OperationCanceledException when not result.Task.IsFaulted -> return fail ()
         }
+
+    member this.WaitForBounds(key: string, cancellation: CancellationToken) =
+        this.WaitForFrame($"control {key}", _.Bounds(key), cancellation)
+
+    member this.WaitForDisplayed(key: string, choose: Arranged -> UiViewState -> 'T option, cancellation) =
+        this.WaitForFrame($"matching displayed element {key}", _.ChooseDisplayed(key, choose), cancellation)
+
+    member this.WaitForDisplayedEditor(key: string, text: string, cancellation: CancellationToken) =
+        this.WaitForDisplayed(
+            key,
+            (fun node _ ->
+                match node.Element.Node with
+                | Edit spec when spec.Editor.Text = text && node.Clip.Width > 0 && node.Clip.Height > 0 ->
+                    Some node.Clip
+                | _ -> None),
+            cancellation
+        )
+
+    member this.WaitForNoBounds(key: string, cancellation: CancellationToken) =
+        this.WaitForFrame(
+            $"control {key} to disappear",
+            (fun frame -> if frame.Bounds(key).IsNone then Some() else None),
+            cancellation
+        )
+
+    member this.WaitForFocusedMetric(expected: string, cancellation: CancellationToken) =
+        this.WaitForFrame(
+            $"focused control {expected}",
+            (fun frame ->
+                frame.FocusedNode
+                |> Option.filter (fun node -> matchesMetric expected node.MetricName)
+                |> Option.map ignore),
+            cancellation
+        )
 
     member this.WaitForPanelScope(cancellation: CancellationToken) =
-        task {
-            let elapsed = Stopwatch.StartNew()
-
-            let focused () =
-                this.FocusedNode
+        this.WaitForFrame(
+            "instance-scoped focus",
+            (fun frame ->
+                frame.FocusedNode
                 |> Option.bind (fun node -> PanelKeyScope.tryOwner node.MetricName)
-
-            let mutable owner = focused ()
-
-            while owner.IsNone do
-                if elapsed.Elapsed >= TimeSpan.FromSeconds 5. then
-                    failtestf "Expected an instance-scoped focus, got %A. Screen:\n%s" this.FocusBounds this.Screen
-
-                do! Task.Delay(20, cancellation)
-                owner <- focused ()
-
-            return { id = owner.Value }
-        }
+                |> Option.map (fun owner -> { id = owner })),
+            cancellation
+        )
 
     member this.WaitForFocusedRegion(expected: string, cancellation: CancellationToken) =
-        task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 5.
-
-            while this.FocusedRegion <> Some expected do
-                if elapsed.Elapsed >= limit then
-                    failtestf
-                        "Expected focus %s, got %A bounds=%A. Screen:\n%s"
-                        expected
-                        this.FocusedRegion
-                        this.FocusBounds
-                        this.Screen
-
-                cancellation.ThrowIfCancellationRequested()
-                do! Task.Delay(20, cancellation)
-        }
+        this.WaitForFrame(
+            $"focused region {expected}",
+            (fun frame -> if frame.FocusedRegion = Some expected then Some() else None),
+            cancellation
+        )
 
     member private this.TabTo(expected: string, current: unit -> string option, cancellation: CancellationToken) =
         task {
@@ -329,64 +414,87 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
         }
 
     member this.WaitForEditorCursor(expected: int, cancellation: CancellationToken) =
-        task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 3.
-
-            while (this.FocusedEditor |> Option.map snd) <> Some expected do
-                if elapsed.Elapsed >= limit then
-                    failtestf "Expected editor cursor %d, got %A. Screen:\n%s" expected this.FocusedEditor this.Screen
-
-                cancellation.ThrowIfCancellationRequested()
-                do! Task.Delay(20, cancellation)
-
-            return ()
-        }
+        this.WaitForFrame(
+            $"editor cursor {expected}",
+            (fun frame ->
+                if (frame.FocusedEditor |> Option.map snd) = Some expected then
+                    Some()
+                else
+                    None),
+            cancellation,
+            timeout = TimeSpan.FromSeconds 3.
+        )
 
     member this.WaitFor(value: string, cancellation: CancellationToken) =
-        task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 5.
-
-            try
-                while not (this.ScreenContains value) do
-                    if elapsed.Elapsed >= limit then
-                        failtestf
-                            "Expected %A; focus=%A editor=%A bounds=%A. Screen:\n%s"
-                            value
-                            this.FocusedRegion
-                            this.FocusedEditor
-                            this.FocusBounds
-                            this.Screen
-
-                    cancellation.ThrowIfCancellationRequested()
-                    do! Task.Delay(20, cancellation)
-            with :? OperationCanceledException ->
-                failtestf
-                    "Expected %A; focus=%A editor=%A. Screen:\n%s"
-                    value
-                    this.FocusedRegion
-                    this.FocusedEditor
-                    this.Screen
-        }
+        this.WaitForFrame(
+            $"screen text {value}",
+            (fun frame -> if frame.ScreenContains value then Some() else None),
+            cancellation
+        )
 
     member this.WaitForAbsent(value: string, cancellation: CancellationToken) =
+        this.WaitForFrame(
+            $"screen text {value} to disappear",
+            (fun frame -> if frame.ScreenContains value then None else Some()),
+            cancellation
+        )
+
+    member this.PostAndWaitForFrame(update, cancellation: CancellationToken) =
         task {
-            let elapsed = System.Diagnostics.Stopwatch.StartNew()
-            let limit = TimeSpan.FromSeconds 5.
+            let posted =
+                TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-            while this.ScreenContains value do
-                if elapsed.Elapsed >= limit then
-                    failtestf
-                        "Expected %A to disappear; focus=%A editor=%A. Screen:\n%s"
-                        value
-                        this.FocusedRegion
-                        this.FocusedEditor
-                        this.Screen
+            let ui = this.App.Value
 
-                cancellation.ThrowIfCancellationRequested()
-                do! Task.Delay(20, cancellation)
+            ui.Post(fun () ->
+                update ()
+                posted.SetResult(ui.CompositionSequence))
+
+            let! previous = posted.Task.WaitAsync cancellation
+
+            return!
+                this.WaitForFrame(
+                    "frame composed after posted update",
+                    (fun frame ->
+                        if frame.CompositionSequence > previous then
+                            Some frame
+                        else
+                            None),
+                    cancellation
+                )
         }
+
+    member this.ClickAt(x, y) =
+        let x, y = x + 1, y + 1
+        this.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+    member this.ClickFrame(description, choose, cancellation: CancellationToken) =
+        task {
+            let! x, y = this.WaitForFrame(description, choose, cancellation)
+            this.ClickAt(x, y)
+        }
+
+    member this.ClickControl(key: string, cancellation: CancellationToken, ?whenFrame: TestFrame -> bool) =
+        this.ClickFrame(
+            $"visible control {key}",
+            (fun frame ->
+                if whenFrame |> Option.forall (fun matches -> matches frame) then
+                    frame.ClickPoint key
+                else
+                    None),
+            cancellation
+        )
+
+    member this.ClickText(label: string, cancellation: CancellationToken, ?whenFrame: TestFrame -> bool) =
+        this.ClickFrame(
+            $"visible text {label}",
+            (fun frame ->
+                if whenFrame |> Option.forall (fun matches -> matches frame) then
+                    frame.FindText label
+                else
+                    None),
+            cancellation
+        )
 
 /// Run a view on a test terminal until the token is cancelled.
 let startView (presentation: TestPresentation) (view: unit -> Element) (cancellation: CancellationToken) =
@@ -1545,10 +1653,274 @@ let private pendingImagesTest =
                 Expect.isFalse (File.Exists(path 4)) "client exit deletes unused staging files"
             })
 
+let private committedFrameTests =
+    testList
+        "committed frames/unit"
+        [ testCaseTask "focus, text and clicks wait for commit on both sides of the device write"
+          <| fun () ->
+              task {
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let token = deadline.Token
+
+                  let before =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let after = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                  use applyBytes = new ManualResetEventSlim()
+                  use finishWrite = new ManualResetEventSlim()
+
+                  let mutable writeGate = 0
+
+                  let pause
+                      fromPhase
+                      toPhase
+                      (reached: TaskCompletionSource)
+                      (release: ManualResetEventSlim)
+                      _
+                      (cancellation: CancellationToken)
+                      =
+                      if Interlocked.CompareExchange(&writeGate, toPhase, fromPhase) = fromPhase then
+                          reached.SetResult()
+                          release.Wait cancellation
+
+                  let terminal =
+                      TestPresentation(
+                          40,
+                          8,
+                          beforeWrite = pause 1 2 before applyBytes,
+                          afterWrite = pause 2 3 after finishWrite
+                      )
+
+                  let reach description (signal: Task) =
+                      task {
+                          let! reached = TestWait.ForTask(signal, TimeSpan.FromSeconds 3.)
+                          Expect.isTrue reached description
+                      }
+
+                  let raw = terminal.Device :?> TestTerminalDevice
+
+                  let clicked =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let mutable picker = true
+
+                  let view () =
+                      let content =
+                          Ui.vertical
+                              [ Ui.text (if picker then "Waiting" else "Composer ready")
+                                Ui.button "Compose" ignore |> Ui.key "composer" |> Ui.region "composer"
+                                if not picker then
+                                    Ui.text "Working directory"
+                                Ui.button "Choose folder" (fun () -> clicked.SetResult()) |> Ui.key "folder" ]
+
+                      Ui.layers
+                          [ Ui.layer content
+                            if picker then
+                                Ui.scrimModal
+                                    None
+                                    (Ui.button "Folder picker" ignore |> Ui.key "picker" |> Ui.fixedWidth 20) ]
+                      |> Ui.bind (fun bindings ->
+                          bindings.Bind(
+                              "Esc",
+                              fun () ->
+                                  picker <- false
+                                  Volatile.Write(&writeGate, 1)
+                          ))
+
+                  let app, running = startView terminal view token
+
+                  do!
+                      withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  do! terminal.WaitForFocusedMetric("picker", token)
+                                  terminal.Push "\u001b"
+                                  do! reach "writer reached the gate before applying bytes" before.Task
+                                  Expect.equal app.FocusedKey "composer" "live focus follows the dismissal"
+
+                                  Expect.isFalse
+                                      (raw.Contains "Composer ready")
+                                      "the device still shows the previous frame"
+
+                                  let focused = terminal.WaitForFocusedMetric("composer", token)
+                                  let shown = terminal.WaitFor("Composer ready", token)
+                                  let absent = terminal.WaitForAbsent("[Folder picker]", token)
+
+                                  let composerShown (frame: TestFrame) =
+                                      frame.ScreenContains "Composer ready" && frame.FocusedRegion = Some "composer"
+
+                                  let click = terminal.ClickControl("folder", token, whenFrame = composerShown)
+
+                                  let pending () =
+                                      Expect.isFalse focused.IsCompleted "focus wait is pending"
+                                      Expect.isFalse shown.IsCompleted "text wait is pending"
+                                      Expect.isFalse absent.IsCompleted "absence wait is pending"
+                                      Expect.isFalse click.IsCompleted "click is pending"
+                                      Expect.isFalse clicked.Task.IsCompleted "input has not reached either layout"
+
+                                  pending ()
+                                  applyBytes.Set()
+                                  do! reach "writer reached the gate after applying bytes" after.Task
+
+                                  Expect.isTrue
+                                      (raw.Contains "Composer ready")
+                                      "the writer has changed the virtual screen"
+
+                                  let changed =
+                                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                  app.Post(fun () ->
+                                      app.Focus "folder"
+                                      changed.SetResult())
+
+                                  do! changed.Task.WaitAsync token
+                                  Expect.equal app.FocusedKey "folder" "live focus advances while the write is blocked"
+
+                                  Expect.isTrue
+                                      (terminal.ScreenContains "[Folder picker]")
+                                      "the published screen stays on the picker"
+
+                                  pending ()
+
+                                  let composition sequence =
+                                      terminal.WaitForFrame(
+                                          $"composition {sequence}",
+                                          (fun frame ->
+                                              if frame.CompositionSequence = sequence then
+                                                  Some frame
+                                              else
+                                                  None),
+                                          token
+                                      )
+
+                                  let sequence = app.CompositionSequence
+                                  let afterBytes = composition sequence
+                                  let folder = composition (sequence + 1L)
+
+                                  Expect.isFalse
+                                      afterBytes.IsCompleted
+                                      "a new wait also sees the committed picker screen"
+
+                                  finishWrite.Set()
+                                  let! first = afterBytes
+
+                                  Expect.equal
+                                      (first.FocusedNode |> Option.map _.MetricName)
+                                      (Some "composer")
+                                      "focus at composition"
+
+                                  let! next = folder
+
+                                  Expect.equal
+                                      (next.FocusedNode |> Option.map _.MetricName)
+                                      (Some "folder")
+                                      "the next composition shows folder focus"
+
+                                  do! focused
+                                  do! shown
+                                  do! absent
+                                  do! click
+                                  do! reach "click reached the newly committed folder control" clicked.Task
+                              })
+                          (fun () -> stopView app running)
+              }
+
+          testCaseTask "ClickControl waits for an overlapping button to uncover its target"
+          <| fun () ->
+              task {
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  let token = deadline.Token
+                  let terminal = TestPresentation()
+                  let mutable covered = true
+
+                  let activated =
+                      TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let button key =
+                      Ui.button key (fun () -> activated.TrySetResult key |> ignore) |> Ui.key key
+
+                  let view () =
+                      Ui.layers
+                          [ Ui.layer (button "lower")
+                            if covered then
+                                Ui.layer (button "upper") ]
+
+                  let app, running = startView terminal view token
+
+                  do!
+                      withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  do! terminal.WaitFor("[upper]", token)
+                                  let click = terminal.ClickControl("lower", token)
+                                  Expect.isFalse click.IsCompleted "the covered button has no clickable cell"
+                                  app.Post(fun () -> covered <- false)
+                                  do! click
+                                  let! key = activated.Task.WaitAsync token
+                                  Expect.equal key "lower" "only the uncovered target receives the click"
+                              })
+                          (fun () -> stopView app running)
+              }
+
+          testCaseTask "a metadata-only commit publishes a new observation without terminal bytes"
+          <| fun () ->
+              task {
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let token = deadline.Token
+                  let terminal = TestPresentation()
+                  let absent = terminal.WaitForAbsent("never shown", token)
+                  Expect.isFalse absent.IsCompleted "absence requires a first committed frame"
+                  let mutable key = "first"
+                  let app = UiApp(terminal.Device, fun () -> Ui.text "中 same cells" |> Ui.key key)
+
+                  let completed =
+                      TaskCompletionSource<UiFrameTiming>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  app.FrameCompleted <-
+                      fun timing ->
+                          if timing.OutputCharacters = 0 then
+                              completed.TrySetResult timing |> ignore
+
+                  terminal.Attach app
+                  let running = app.RunAsync token
+
+                  do!
+                      withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  do! absent
+                                  let before = terminal.Frame.Value
+                                  let leading = { X = 0; Y = 0; Width = 1; Height = 1 }
+
+                                  Expect.isNone
+                                      (before.FindText("中", within = leading))
+                                      "a clipped wide glyph cannot match"
+
+                                  Expect.equal
+                                      (before.FindText("中", within = { leading with Width = 2 }))
+                                      (Some(0, 0))
+                                      "the complete glyph matches"
+
+                                  let output = terminal.Output
+                                  Expect.isSome (before.Bounds "first") "initial metadata is published"
+                                  let! after = terminal.PostAndWaitForFrame((fun () -> key <- "second"), token)
+                                  let! timing = completed.Task.WaitAsync token
+                                  Expect.equal after.Timing timing "both callbacks observe the same commit"
+                                  Expect.equal timing.OutputCharacters 0 "the commit has no output diff"
+                                  Expect.equal terminal.Output output "the device received no new bytes"
+                                  Expect.equal after.Screen before.Screen "the cells stay the same"
+                                  Expect.isSome (after.Bounds "second") "new layout metadata is published"
+                                  Expect.isNone (after.Bounds "first") "the old key has disappeared"
+                                  Expect.isSome (before.Bounds "first") "the earlier observation stays immutable"
+                              })
+                          (fun () -> stopView app running)
+              } ]
+
 let tests =
     testList
         "terminal interaction"
-        [ completionTests
+        [ committedFrameTests
+          completionTests
           testList "clipboard image/unit" ([ clipboardReadTest; editorDispatchTest ] @ clipboardFileTests)
           testList
               "editor and images/integration"
@@ -1742,32 +2114,22 @@ let tests =
                 testCaseTask "control bounds wait for layout after screen text becomes visible"
                 <| fun () ->
                     task {
-                        let presentation = TestPresentation()
-                        let inner = presentation.Device
                         use written = new ManualResetEventSlim(false)
                         use release = new ManualResetEventSlim(false)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-                        let device =
-                            { new ITerminalDevice with
-                                member _.Size = inner.Size
-                                member _.Start() = inner.Start()
-                                member _.Stop() = inner.Stop()
-                                member _.Read(token) = inner.Read token
+                        let holdVisible (text: string) (token: CancellationToken) =
+                            if text.Contains "VISIBLE" then
+                                written.Set()
+                                release.Wait token
 
-                                member _.Write(text, token) =
-                                    inner.Write(text, token)
+                        let presentation = TestPresentation(afterWrite = holdVisible)
 
-                                    if text.Contains "VISIBLE" then
-                                        written.Set()
-                                        release.Wait token
-
-                                [<CLIEvent>]
-                                member _.Resized = inner.Resized }
-
-                        let app = UiApp(device, fun () -> Ui.button "VISIBLE" ignore |> Ui.key "control")
-                        presentation.Attach app
-                        let running = app.RunAsync cancellation.Token
+                        let app, running =
+                            startView
+                                presentation
+                                (fun () -> Ui.button "VISIBLE" ignore |> Ui.key "control")
+                                cancellation.Token
 
                         do!
                             (Galatea.TestSupport.withAsyncCleanup
@@ -1780,7 +2142,15 @@ let tests =
                                             )
 
                                         Expect.isTrue (awaited1) "frame bytes reach the screen"
-                                        do! presentation.WaitFor("VISIBLE", cancellation.Token)
+                                        let raw = presentation.Device :?> TestTerminalDevice
+
+                                        Expect.isTrue
+                                            (raw.Contains "VISIBLE")
+                                            "the virtual screen already shows the bytes"
+
+                                        Expect.isFalse
+                                            (presentation.ScreenContains "VISIBLE")
+                                            "the test screen awaits commit"
 
                                         Expect.isNone
                                             (presentation.Bounds "control")
@@ -2495,29 +2865,35 @@ let tests =
                                     (Notification.Settings(Request.id settings, SettingsFixtures.unconfigured))
                                     cancellation.Token
 
-                            do! presentation.WaitFor("No model configured · Enter or /setup", cancellation.Token)
+                            let! initial, footerBounds, horizonBounds =
+                                presentation.WaitForFrame(
+                                    "unconfigured composer and footer",
+                                    (fun frame ->
+                                        match frame.Bounds "footer.supporting", frame.Bounds "composer:horizon" with
+                                        | Some footer, Some horizon when
+                                            frame.ScreenContains "No model configured · Enter or /setup"
+                                            && (frame.Bounds "footer.details").IsSome
+                                            && frame.FocusedRegion = Some "composer"
+                                            ->
+                                            Some(frame, footer, horizon)
+                                        | _ -> None),
+                                    cancellation.Token
+                                )
 
-                            let! awaited85 = presentation.WaitForBounds("footer.details", cancellation.Token)
-                            awaited85 |> ignore
-                            do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
-                            let! footerBounds = presentation.WaitForBounds("footer.supporting", cancellation.Token)
-                            Expect.isNone (presentation.Bounds "header.ribbon") "the top row has no chrome"
-                            let! horizonBounds = presentation.WaitForBounds("composer:horizon", cancellation.Token)
-                            let initialRows = presentation.Screen.Split('\n')
+                            Expect.isNone (initial.Bounds "header.ribbon") "the top row has no chrome"
+                            let initialRows = initial.Screen.Split('\n')
                             let footerY = footerBounds.Y
                             let horizonY = horizonBounds.Y
                             let footer = initialRows[footerY]
                             let horizon = initialRows[horizonY]
 
-                            Expect.isFalse
-                                (presentation.ScreenContains "New session")
-                                "the draft needs no placeholder title"
+                            Expect.isFalse (initial.ScreenContains "New session") "the draft needs no placeholder title"
 
                             Expect.isFalse (horizon.Contains "Idle") "ordinary draft omits routine execution state"
                             Expect.isFalse (horizon.Contains "echo") "the unconfigured horizon has no model label"
 
                             let titleCell =
-                                presentation.Cell(
+                                initial.Cell(
                                     footer.IndexOf("No model configured · Enter or /setup", StringComparison.Ordinal),
                                     footerY
                                 )
@@ -2544,8 +2920,7 @@ let tests =
                             let inputY = initialRows |> Array.findIndex (fun row -> row.StartsWith("❯ "))
 
                             Expect.isTrue
-                                (presentation.Bounds "composer:horizon"
-                                 |> Option.exists (fun b -> b.Y = inputY - 1))
+                                (initial.Bounds "composer:horizon" |> Option.exists (fun b -> b.Y = inputY - 1))
                                 "known terminal background keeps composer horizon above input"
 
                             Expect.equal footerY (inputY + 1) "supporting status begins directly below the composer"
@@ -2553,7 +2928,7 @@ let tests =
                             for y = 0 to initialRows.Length - 1 do
                                 if abs (y - inputY) > 1 then
                                     for x = 0 to initialRows[y].Length - 1 do
-                                        let cell = presentation.Cell(x, y) |> Option.get
+                                        let cell = initial.Cell(x, y) |> Option.get
 
                                         Expect.isFalse
                                             cell.Background.HasValue
@@ -2743,11 +3118,17 @@ let tests =
                                     cancellation.Token
 
                             presentation.Resize(120, 30)
-                            do! Task.Delay(80, cancellation.Token)
+
+                            let! backgroundFrame =
+                                presentation.WaitForFrame(
+                                    "120 by 30 frame before opening Rename",
+                                    (fun frame -> if frame.Size = struct (120, 30) then Some frame else None),
+                                    cancellation.Token
+                                )
 
                             let backgroundBeforeRename =
                                 Array.init 30 (fun y ->
-                                    Array.init 120 (fun x -> (presentation.Cell(x, y) |> Option.get).Background))
+                                    Array.init 120 (fun x -> (backgroundFrame.Cell(x, y) |> Option.get).Background))
 
                             presentation.Push("\u0010Rename")
                             do! presentation.WaitFor("❯ rename", cancellation.Token)
@@ -2757,17 +3138,19 @@ let tests =
                             do! presentation.WaitForFocusedMetric(scope.key "title", cancellation.Token)
 
                             let inlineBounds () =
+                                let frame = presentation.Frame.Value
+
                                 let backBounds =
-                                    presentation.Bounds(scope.key "heading")
+                                    frame.Bounds(scope.key "heading")
                                     |> Option.defaultWith (fun () ->
-                                        failtestf "Rename form lacks embedded heading: %s" presentation.Screen)
+                                        failtestf "Rename form lacks embedded heading: %s" frame.Screen)
 
                                 let submitBounds =
-                                    presentation.Bounds(scope.key "rename")
+                                    frame.Bounds(scope.key "rename")
                                     |> Option.defaultWith (fun () ->
-                                        failtestf "Rename form lacks Rename button: %s" presentation.Screen)
+                                        failtestf "Rename form lacks Rename button: %s" frame.Screen)
 
-                                let rows = presentation.Screen.Split('\n')
+                                let rows = frame.Screen.Split('\n')
                                 let first = backBounds.Y
                                 let last = submitBounds.Y
 
@@ -3390,7 +3773,7 @@ let tests =
                                         cancellation.Token
                                     )
 
-                                presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column row column row)
+                                presentation.ClickAt(column - 1, row - 1)
                                 do! presentation.WaitFor("Copy exact arguments", cancellation.Token)
                                 do! presentation.WaitFor("inspection argument marker", cancellation.Token)
 

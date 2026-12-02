@@ -109,8 +109,18 @@ let private firstLaunchJourney () =
                         let modelKey =
                             PanelKeys.entry PanelKind.QuickSetup (FormField.Default SettingField.Model)
 
-                        let! modelBounds = presentation.WaitForBounds(modelKey, lifetime.Token)
-                        let x, y = modelBounds.X + 5, modelBounds.Y + 1
+                        let! x, y =
+                            presentation.WaitForFrame(
+                                "model field with provider kind focused",
+                                (fun frame ->
+                                    frame.FocusedNode
+                                    |> Option.filter (fun node ->
+                                        TerminalInteractionTests.matchesMetric kindKey node.MetricName)
+                                    |> Option.bind (fun _ -> frame.ClippedBounds modelKey)
+                                    |> Option.map (fun bounds -> bounds.X + 5, bounds.Y + 1)),
+                                lifetime.Token
+                            )
+
                         presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm\u001b[H" x y x y)
                         do! presentation.WaitForFocusedMetric(modelKey, lifetime.Token)
                         do! presentation.TabToMetric(kindKey, lifetime.Token)

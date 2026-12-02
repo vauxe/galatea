@@ -19,7 +19,9 @@ type TestTerminalDevice
         ?modeReports: bool,
         ?sixel: bool,
         ?kitty: bool,
-        ?cellPixels: int * int
+        ?cellPixels: int * int,
+        ?beforeWrite: string -> CancellationToken -> unit,
+        ?afterWrite: string -> CancellationToken -> unit
     ) =
     let screen = VirtualTerminal(width, height)
     let gate = obj ()
@@ -28,6 +30,8 @@ type TestTerminalDevice
     let log = System.Text.StringBuilder()
     let mutable answered = 0
     let mutable size = struct (width, height)
+    let mutable needsRepaint = false
+    let mutable lastWriteRepainted = false
     let mutable started = 0
     let mutable unread = [||]
     let mutable unreadOffset = 0
@@ -101,6 +105,8 @@ type TestTerminalDevice
 
     member _.Resize(columns: int, rows: int) =
         lock gate (fun () ->
+            lastWriteRepainted <- false
+            needsRepaint <- true
             size <- struct (columns, rows)
             screen.Resize(columns, rows))
 
@@ -111,6 +117,19 @@ type TestTerminalDevice
 
     /// Read the screen under the device lock.
     member _.Read(reader: VirtualTerminal -> 'T) = lock gate (fun () -> reader screen)
+
+    member _.ReadFrame(timing: UiFrameTiming, bounds: Rect, read: VirtualTerminal -> 'T) =
+        lock gate (fun () ->
+            // A resize can discard cells while an earlier diff is in flight. Wait for a full repaint.
+            if
+                screen.Width = bounds.Width
+                && screen.Height = bounds.Height
+                && (not needsRepaint || (timing.OutputCharacters > 0 && lastWriteRepainted))
+            then
+                needsRepaint <- false
+                Some(read screen)
+            else
+                None)
 
     member this.Text = this.Read _.Text
 
@@ -160,11 +179,15 @@ type TestTerminalDevice
 
         member _.Write(text: string, cancellation) =
             cancellation.ThrowIfCancellationRequested()
+            beforeWrite |> Option.iter (fun callback -> callback text cancellation)
 
             lock gate (fun () ->
                 log.Append text |> ignore
+                lastWriteRepainted <- text.Contains("\u001b[0m\u001b[2J", StringComparison.Ordinal)
                 screen.Apply text
                 reply ())
+
+            afterWrite |> Option.iter (fun callback -> callback text cancellation)
 
         [<CLIEvent>]
         member _.Resized = resized.Publish

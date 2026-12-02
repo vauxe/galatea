@@ -58,24 +58,6 @@ let private initial panelName =
         panel =
             Some(ClientPanel.create (PanelId 0L) created.selected ((PanelRouter.tryCreate panelName "" |> Option.get))) }
 
-let private postAndWaitForFrame (app: UiApp) (token: CancellationToken) update =
-    let committed =
-        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-    app.Post(fun () ->
-        update ()
-        // A frame already in flight can complete before the updated view is drawn.
-        app.BeforeFrame <-
-            fun () ->
-                app.BeforeFrame <- ignore
-
-                app.FrameCompleted <-
-                    fun _ ->
-                        app.FrameCompleted <- ignore
-                        committed.SetResult())
-
-    committed.Task.WaitAsync token
-
 let private inspectSized columns lines state verify =
     task {
         let mutable published = state, []
@@ -99,7 +81,11 @@ let private inspectSized columns lines state verify =
                 (fun () -> ClientPresentationFixture.renderPanels panels (fst (snapshot ())) columns lines)
                 cancellation.Token
 
-        let update = postAndWaitForFrame app cancellation.Token
+        let update action =
+            task {
+                let! _ = presentation.PostAndWaitForFrame(action, cancellation.Token)
+                return ()
+            }
 
         let replace next =
             update (fun () -> Volatile.Write(&published, (next, snd (snapshot ()))))
@@ -122,10 +108,13 @@ let private absent (presentation: TestPresentation) (token: CancellationToken) v
 
 let private click (presentation: TestPresentation) token key =
     task {
-        do! postAndWaitForFrame presentation.App.Value token ignore
-        let! bounds = presentation.WaitForBounds(key, token)
-        let x, y = bounds.X + 1, bounds.Y + 1
-        return presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+        let! frame = presentation.PostAndWaitForFrame(ignore, token)
+
+        let bounds =
+            frame.ClippedBounds key
+            |> Option.defaultWith (fun () -> failtestf "Missing control %s. Screen:\n%s" key frame.Screen)
+
+        presentation.ClickAt(bounds.X, bounds.Y)
     }
 
 let private focusEditor (presentation: TestPresentation) token key =
@@ -484,23 +473,31 @@ let private existingTests =
                             task {
                                 return!
                                     task {
-                                        do! shown presentation token "Loading"
-
                                         let key = pending.panel.Value.keyScope.key "heading"
 
-                                        let headerRow () =
-                                            presentation.Bounds key |> Option.map _.Y
+                                        let! loadingBounds =
+                                            presentation.WaitForFrame(
+                                                "loading Settings heading",
+                                                (fun frame ->
+                                                    frame.Bounds key
+                                                    |> Option.filter (fun _ -> frame.ScreenContains "Loading")),
+                                                token
+                                            )
 
-                                        let! loadingBounds = presentation.WaitForBounds(key, token)
-
-                                        let loadingY = Some loadingBounds.Y
                                         do! replace settled
-                                        do! absent presentation token "Loading"
+
+                                        let! frame =
+                                            presentation.WaitForFrame(
+                                                "settled Settings",
+                                                (fun frame ->
+                                                    if frame.ScreenContains "Loading" then None else Some frame),
+                                                token
+                                            )
 
                                         return
                                             Expect.equal
-                                                (headerRow ())
-                                                loadingY
+                                                (frame.Bounds key |> Option.map _.Y)
+                                                (Some loadingBounds.Y)
                                                 "the response leaves each control in place"
                                     }
                             })

@@ -69,8 +69,8 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker, ?delivery) =
     member _.Push text = terminal.Push text
     member _.Notify event = peer.Notify(event, lifetime.Token)
 
-    member _.Focus(key) =
-        terminal.TabToMetric(key, lifetime.Token)
+    member _.WaitForFocus(key) =
+        terminal.WaitForFocusedMetric(key, lifetime.Token)
 
     member _.Stop() =
         task {
@@ -189,44 +189,52 @@ let private integrationTests =
 
                   let controls = [ "path-clear"; "path-home"; "path-hidden"; "path-all-files" ]
 
-                  let bounds () =
-                      task {
-                          let! positions =
-                              controls
-                              |> List.map (fun control -> terminal.WaitForBounds(button control, deadline.Token))
-                              |> Task.WhenAll
+                  let bounds text =
+                      terminal.WaitForFrame(
+                          $"path picker with {text} and all four navigation controls",
+                          (fun frame ->
+                              let positions =
+                                  controls |> List.choose (fun control -> frame.Bounds(button control))
 
-                          return positions
-                      }
+                              if frame.ScreenContains text && positions.Length = controls.Length then
+                                  Some(List.toArray positions)
+                              else
+                                  None),
+                          deadline.Token
+                      )
 
                   do! act (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
                   do! act (ClientAction.BrowseSetting field)
                   do! firstRead.Task.WaitAsync deadline.Token
-                  do! shown "Reading local filesystem"
-                  let! loading = bounds ()
+                  let! loading = bounds "Reading local filesystem"
 
                   Expect.equal (loading |> Array.map _.Y |> Set.ofArray |> Set.count) 1 "controls share one row"
 
                   do! browse PathPickerAction.Home
                   do! firstCanceled.Task.WaitAsync deadline.Token
-                  do! shown "fixture rejected metadata access"
-                  let! failed = bounds ()
+                  let! failed = bounds "fixture rejected metadata access"
                   Expect.equal failed loading "the error row leaves control bounds unchanged"
 
                   do! browse PathPickerAction.Home
-                  do! shown "No entries match."
-                  let! empty = bounds ()
+                  let! empty = bounds "No entries match."
                   Expect.equal empty loading "empty and loading states use the same control bounds"
 
                   let tree = PathPicker.listKey.terminalKey
                   do! terminal.WaitForFocusedMetric(tree, deadline.Token)
                   Expect.equal terminal.FocusedListItem (Some "../") "an empty directory selects its parent row"
-                  let! parentRow = terminal.WaitForBounds(tree, deadline.Token)
-                  let x, y = parentRow.X + 1, parentRow.Y + 1
-                  client.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+
+                  do!
+                      terminal.ClickControl(
+                          tree,
+                          deadline.Token,
+                          whenFrame =
+                              (fun frame ->
+                                  frame.ScreenContains "No entries match." && frame.FocusedListItem = Some "../")
+                      )
+
                   do! shown "avatar.pmx"
                   do! terminal.WaitForFocusedMetric(tree, deadline.Token)
-                  let! populated = bounds ()
+                  let! populated = bounds "avatar.pmx"
                   Expect.equal populated loading "clicking the parent opens its listing without moving the action bar"
 
                   do! browse PathPickerAction.Home
@@ -239,7 +247,7 @@ let private integrationTests =
                   do! browse PathPickerAction.ToggleAllFiles
                   do! shown "Hide dotfiles"
                   do! shown "Matching files"
-                  let! toggled = bounds ()
+                  let! toggled = bounds "Matching files"
                   Expect.equal toggled loading "toggle labels leave control bounds unchanged"
 
                   client.Push "\u001b[B"
@@ -253,7 +261,7 @@ let private integrationTests =
                       )
 
                   Expect.isTrue selectedFile "highlight has moved from the folder to the file"
-                  let! fileSelected = bounds ()
+                  let! fileSelected = bounds "avatar.pmx"
                   Expect.equal fileSelected loading "switching the selected entry leaves control bounds unchanged"
 
                   do! browse (PathPickerAction.Activate folder.path)
@@ -398,7 +406,7 @@ let private integrationTests =
                           match field with
                           | Some field ->
                               do! client.Invoke(fun run -> run.Act(ClientAction.FocusPanelFilter field))
-                              do! client.Focus(PanelKeys.entry kind field)
+                              do! client.WaitForFocus(PanelKeys.entry kind field)
                           | None ->
                               do!
                                   waitFor
@@ -447,27 +455,41 @@ let private integrationTests =
                       [ for i in 1..35 -> $"Streaming paragraph %d{i}" ] |> String.concat "\n\n"
 
                   do! client.Notify(Notification.Delta("s", Some third.id, false, stream))
-                  do! terminal.WaitFor("Streaming paragraph 35", deadline.Token)
-                  Expect.isFalse (terminal.Screen.Contains "↑ ▐") "the streaming tail adds no sticky row"
 
-                  let! bounds = terminal.WaitForBounds("conversation", deadline.Token)
-                  let x, y = bounds.X + 1, bounds.Y + 1
+                  let! initial, bounds =
+                      terminal.WaitForFrame(
+                          "streaming transcript tail",
+                          (fun frame ->
+                              frame.ClippedBounds "conversation"
+                              |> Option.filter (fun _ -> frame.ScreenContains "Streaming paragraph 35")
+                              |> Option.map (fun bounds -> frame, bounds)),
+                          deadline.Token
+                      )
 
-                  let mouse button row suffix =
-                      sprintf "\u001b[<%d;%d;%d%c" button x row suffix
+                  Expect.isFalse (initial.ScreenContains "↑ ▐") "the streaming tail adds no sticky row"
+                  terminal.Push(sprintf "\u001b[<64;%d;%dM" (bounds.X + 1) (bounds.Y + 4))
 
-                  terminal.Push(mouse 64 (y + 3) 'M')
-                  do! terminal.WaitFor("↑ ▐ Third prompt", deadline.Token)
-                  let rows = terminal.Screen.Split '\n'
+                  let sticky text =
+                      terminal.WaitForFrame(
+                          $"sticky prompt {text}",
+                          (fun frame ->
+                              frame.ClippedBounds "conversation"
+                              |> Option.filter (fun bounds ->
+                                  frame.FindText("↑ ▐ " + text, within = bounds) = Some(bounds.X, bounds.Y))
+                              |> Option.map (fun bounds -> frame, bounds)),
+                          deadline.Token
+                      )
+
+                  let! frame, bounds = sticky "Third prompt"
+                  let rows = frame.Screen.Split '\n'
                   let firstRow = rows[bounds.Y].Substring bounds.X
                   Expect.stringStarts firstRow "↑ ▐ Third prompt" "fixed first row"
-
-                  let click () =
-                      terminal.Push(mouse 0 y 'M' + mouse 0 y 'm')
+                  let mutable previous = bounds
 
                   for shown, target in [ "Second prompt", third; "First prompt", second ] do
-                      click ()
-                      do! terminal.WaitFor("↑ ▐ " + shown, deadline.Token)
+                      terminal.ClickAt(previous.X, previous.Y)
+                      let! _, bounds = sticky shown
+                      previous <- bounds
                       let! snapshot = client.Snapshot()
                       let reader = snapshot.interaction.reader snapshot.readerKey
 
@@ -481,7 +503,7 @@ let private integrationTests =
                           ("input:" + target.id)
                           "click lands at the user message start"
 
-                  click ()
+                  terminal.ClickAt(previous.X, previous.Y)
                   do! terminal.WaitForAbsent("↑ ▐", deadline.Token)
                   let! snapshot = client.Snapshot()
                   let reader = snapshot.interaction.reader snapshot.readerKey
@@ -686,18 +708,20 @@ let private copyTests =
     let input final button x y =
         sprintf "\u001b[<%d;%d;%d%c" button (x + 1) (y + 1) final
 
-    let click (terminal: TerminalInteractionTests.TestPresentation) (bounds: Rect) =
-        terminal.Push(input 'M' 0 bounds.X bounds.Y + input 'm' 0 bounds.X bounds.Y)
-
     let failFrameCopy (terminal: TerminalInteractionTests.TestPresentation) token =
         task {
             let source = "Galatea"
-            do! terminal.WaitFor("◇ Galatea", token)
 
-            let x, y =
-                terminal.Screen.Split('\n')
-                |> Array.mapi (fun y row -> row.IndexOf(source, StringComparison.Ordinal), y)
-                |> Array.find (fun (x, _) -> x >= 0)
+            let! x, y =
+                terminal.WaitForFrame(
+                    "Galatea landing title",
+                    (fun frame ->
+                        if frame.ScreenContains "◇ Galatea" then
+                            frame.FindText source
+                        else
+                            None),
+                    token
+                )
 
             terminal.Push(input 'M' 0 x y + input 'm' 0 (x + source.Length - 1) y)
             let! _ = terminal.WaitForBounds("copy.frame.retry", token)
@@ -738,9 +762,13 @@ let private copyTests =
                           run.Act(ClientAction.EnableCompanion CompanionOptions.defaults)
                           run.Act(ClientAction.Avatar(AvatarAction.SetUiHidden true)))
 
-                  do! terminal.WaitFor("[Esc show UI]", deadline.Token)
-                  let! retry = terminal.WaitForBounds("copy.frame.retry", deadline.Token)
-                  click terminal retry
+                  do!
+                      terminal.ClickControl(
+                          "copy.frame.retry",
+                          deadline.Token,
+                          whenFrame = (fun frame -> frame.ScreenContains "[Esc show UI]")
+                      )
+
                   do! terminal.WaitForNoBounds("copy.frame.retry", deadline.Token)
                   let! settled = client.Snapshot()
                   Expect.isTrue settled.interaction.avatar.Value.uiHidden "retry preserves the hidden stage"
@@ -773,18 +801,35 @@ let private copyTests =
                   let editor = scope.key "title"
                   do! terminal.WaitForFocusedMetric(editor, token)
                   terminal.Push("sample\u001b[1;2H")
-                  let! selection = terminal.WaitForBounds(scope.key "copy-selection", token)
-                  let! retry = terminal.WaitForBounds(scope.key "retry-copy", token)
-                  let! escape = terminal.WaitForBounds(scope.key "escape", token)
+
+                  let! frame, escape, selection, retry =
+                      terminal.WaitForFrame(
+                          "rename panel copy controls",
+                          (fun frame ->
+                              match
+                                  frame.Bounds(scope.key "escape"),
+                                  frame.Bounds(scope.key "copy-selection"),
+                                  frame.Bounds(scope.key "retry-copy")
+                              with
+                              | Some escape, Some selection, Some retry -> Some(frame, escape, selection, retry)
+                              | _ -> None),
+                          token
+                      )
 
                   for label, bounds in [ "[Esc Close]", escape; "[Copy selection]", selection; "[Retry copy]", retry ] do
-                      let row = terminal.Screen.Split('\n')[bounds.Y]
-                      Expect.equal (row.Substring(bounds.X, label.Length)) label "the whole control fits on screen"
+                      Expect.equal
+                          (frame.FindText(label, within = bounds))
+                          (Some(bounds.X, bounds.Y))
+                          "the whole control fits on screen"
 
-                  click terminal retry
-                  do! terminal.WaitForNoBounds(scope.key "retry-copy", token)
-                  let! selection = terminal.WaitForBounds(scope.key "copy-selection", token)
-                  click terminal selection
+                  terminal.ClickAt(retry.X, retry.Y)
+
+                  do!
+                      terminal.ClickControl(
+                          scope.key "copy-selection",
+                          token,
+                          whenFrame = (fun frame -> frame.Bounds(scope.key "retry-copy").IsNone)
+                      )
 
                   do!
                       waitUntil
@@ -792,8 +837,7 @@ let private copyTests =
                           (fun _ -> Task.FromResult(copies.Count = 3))
                           "selection copy reaches the clipboard"
 
-                  let! escape = terminal.WaitForBounds(scope.key "escape", token)
-                  click terminal escape
+                  do! terminal.ClickControl(scope.key "escape", token)
                   do! terminal.WaitForNoBounds(scope.key "escape", token)
 
                   Expect.sequenceEqual
@@ -829,8 +873,15 @@ let private copyTests =
                   let x, y = entry.X + 3, entry.Y
 
                   terminal.Push(input 'M' 0 x y + input 'm' 0 (x + 5) y)
-                  let! selected = terminal.WaitForBounds(copyKey, deadline.Token)
-                  Expect.equal terminal.FocusedSelection (Some("alpha", 5)) "mouse selection remains in the editor"
+
+                  let! selected =
+                      terminal.WaitForFrame(
+                          "editor selection and its copy button",
+                          (fun frame -> frame.ClippedBounds copyKey |> Option.map (fun _ -> frame.FocusedSelection)),
+                          deadline.Token
+                      )
+
+                  Expect.equal selected (Some("alpha", 5)) "mouse selection remains in the editor"
 
                   do!
                       waitUntil
@@ -846,7 +897,12 @@ let private copyTests =
                               })
                           "panel auto-copy failure reaches the client state"
 
-                  click terminal selected
+                  do!
+                      terminal.ClickControl(
+                          copyKey,
+                          deadline.Token,
+                          whenFrame = (fun frame -> frame.FocusedSelection = Some("alpha", 5))
+                      )
 
                   let waitForCopy count =
                       waitUntil
@@ -865,15 +921,30 @@ let private copyTests =
                       (Some("alpha", 5))
                       "retry leaves editor text and selection intact"
 
-                  let! keyboard = terminal.WaitForBounds(copyKey, deadline.Token)
+                  let! keyboard =
+                      terminal.WaitForFrame(
+                          "editor copy button",
+                          (fun frame ->
+                              if frame.FocusedSelection = Some("alpha", 5) then
+                                  frame.ClippedBounds copyKey
+                              else
+                                  None),
+                          deadline.Token
+                      )
+
                   let keySelection = "\u001b[F" + String.replicate 4 "\u001b[1;2D"
                   let button = input 'M' 0 keyboard.X keyboard.Y + input 'm' 0 keyboard.X keyboard.Y
                   terminal.Push(keySelection + button)
                   do! waitForCopy 3
 
-                  Expect.isTrue
-                      (terminal.FocusedSelection |> Option.exists (fst >> (=) "beta"))
-                      "the editor keeps the keyboard selection"
+                  let! keyboardSelection =
+                      terminal.WaitForFrame(
+                          "the editor keeps the keyboard selection",
+                          (fun frame -> frame.FocusedSelection |> Option.filter (fst >> (=) "beta")),
+                          deadline.Token
+                      )
+
+                  Expect.equal (fst keyboardSelection) "beta" "the committed editor shows the copied selection"
 
                   let! entry = terminal.WaitForDisplayedEditor(key, "alpha beta", deadline.Token)
                   let word = input 'M' 0 (entry.X + 4) entry.Y + input 'm' 0 (entry.X + 4) entry.Y
