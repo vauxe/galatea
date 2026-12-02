@@ -171,6 +171,39 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
             return bounds.Value
         }
 
+    member this.WaitForDisplayed
+        (key: string, choose: Arranged -> UiViewState -> 'T option, cancellation: CancellationToken)
+        =
+        task {
+            let elapsed = Stopwatch.StartNew()
+
+            let lookup () =
+                app
+                |> Option.bind (fun ui -> ui.DisplayedElement key)
+                |> Option.bind (fun (node, view) -> choose node view)
+
+            let mutable target = lookup ()
+
+            while target.IsNone do
+                if elapsed.Elapsed >= TimeSpan.FromSeconds 5. then
+                    failtestf "Expected a matching displayed element for %s. Screen:\n%s" key this.Screen
+
+                do! Task.Delay(20, cancellation)
+                target <- lookup ()
+
+            return target.Value
+        }
+
+    member this.WaitForDisplayedEditor(key: string, text: string, cancellation: CancellationToken) =
+        this.WaitForDisplayed(
+            key,
+            (fun node _ ->
+                match node.Element.Node with
+                | Edit spec when spec.Editor.Text = text -> Some node.Bounds
+                | _ -> None),
+            cancellation
+        )
+
     member this.WaitForNoBounds(key: string, cancellation: CancellationToken) =
         task {
             let elapsed = System.Diagnostics.Stopwatch.StartNew()
@@ -3331,33 +3364,33 @@ let tests =
                                     (presentation.ScreenContains "inspection argument marker")
                                     "ordinary tool expansion prioritizes the outcome"
 
-                                let clickTextButton button (label: string) =
-                                    let rows = presentation.Screen.Split('\n')
-
-                                    let row =
-                                        rows
-                                        |> Array.tryFindIndex (fun line ->
-                                            line.Contains(label, StringComparison.Ordinal))
-                                        |> Option.defaultWith (fun () ->
-                                            failtestf "Missing %s. Screen: %s" label presentation.Screen)
-
-                                    let column = rows[row].IndexOf(label, StringComparison.Ordinal)
-
-                                    presentation.Push(
-                                        sprintf
-                                            "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm"
-                                            button
-                                            (column + 1)
-                                            (row + 1)
-                                            button
-                                            (column + 1)
-                                            (row + 1)
-                                    )
-
                                 do! presentation.TabToRegion("composer", cancellation.Token)
                                 presentation.Push("\u0010message actions\r")
                                 do! presentation.WaitFor("Copy displayed output", cancellation.Token)
-                                clickTextButton 0 "Details"
+                                let! scope = presentation.WaitForPanelScope(cancellation.Token)
+                                let key = scope.key "actions"
+
+                                let! column, row =
+                                    presentation.WaitForDisplayed(
+                                        key,
+                                        (fun node view ->
+                                            match node.Element.Node with
+                                            | ListBox spec ->
+                                                node.Element.PointerRowKeys
+                                                |> List.tryFindIndex ((=) (Some "details"))
+                                                |> Option.bind (fun index ->
+                                                    let row = node.Bounds.Y + index - view.ListIndexAt(key, spec, 0)
+                                                    let column = node.Clip.X
+
+                                                    if node.Clip.Contains(column, row) then
+                                                        Some(column + 1, row + 1)
+                                                    else
+                                                        None)
+                                            | _ -> None),
+                                        cancellation.Token
+                                    )
+
+                                presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column row column row)
                                 do! presentation.WaitFor("Copy exact arguments", cancellation.Token)
                                 do! presentation.WaitFor("inspection argument marker", cancellation.Token)
 

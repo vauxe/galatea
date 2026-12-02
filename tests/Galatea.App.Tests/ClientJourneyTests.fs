@@ -620,7 +620,18 @@ let tests =
 
                             presentation.Push("\u0012newest")
                             do! presentation.WaitFor("❯ review newest", cancellation) |> waitUnit
-                            let! tray = presentation.WaitForBounds("history.tray", cancellation)
+
+                            let! tray =
+                                presentation.WaitForDisplayed(
+                                    "history.tray",
+                                    (fun node _ ->
+                                        if node.Element.PointerRowKeys = [ Some "review newest" ] then
+                                            Some node.Bounds
+                                        else
+                                            None),
+                                    cancellation
+                                )
+
                             let column, row = tray.X + 4, tray.Y + 1
                             presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column row column row)
 

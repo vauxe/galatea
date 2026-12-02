@@ -54,6 +54,46 @@ jobs:
             .config/dotnet-tools.json
       - name: Build and run unit suites
         run: dotnet run --project tools/Build -- --target unit
+      - name: Run terminal device integration tests on macOS
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          import os
+          import signal
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("artifacts/test-results/Galatea.Terminal.Tests-macos-device.xml")
+          report.parent.mkdir(parents=True, exist_ok=True)
+          report.unlink(missing_ok=True)
+
+          with subprocess.Popen([
+              "dotnet", "tests/Galatea.Terminal.Tests/bin/Debug/net10.0/Galatea.Terminal.Tests.dll",
+              "--filter", "Galatea.Terminal.terminal device",
+              "--junit-summary", str(report),
+          ], start_new_session=True) as child:
+              try:
+                  code = child.wait(timeout=60)
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(child.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  raise SystemExit("Terminal device tests timed out after 60 seconds")
+
+          if code != 0:
+              raise SystemExit(code)
+
+          cases = ET.parse(report).findall(".//testcase")
+          tests = sum(case.find("skipped") is None for case in cases)
+          failures = sum(case.find("failure") is not None for case in cases)
+          errors = sum(case.find("error") is not None for case in cases)
+          summary = f"Terminal device results: {tests} executed, {failures} failures, {errors} errors"
+          if tests == 0 or failures or errors:
+              raise SystemExit(summary)
+          print(summary)
+          PY
       - name: Upload unit test logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

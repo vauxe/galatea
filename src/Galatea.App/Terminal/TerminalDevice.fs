@@ -23,6 +23,10 @@ type internal PollDescriptor =
     val mutable Returned: int16
 
 module internal Libc =
+    let private appleArm64 =
+        OperatingSystem.IsMacOS()
+        && RuntimeInformation.ProcessArchitecture = Architecture.Arm64
+
     [<DllImport("libc", SetLastError = true)>]
     extern int tcgetattr(int descriptor, byte[] settings)
 
@@ -32,8 +36,29 @@ module internal Libc =
     [<DllImport("libc")>]
     extern void cfmakeraw(byte[] settings)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int ioctl(int descriptor, unativeint request, WindowSize& size)
+    [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+    extern int private ioctlFixed(int descriptor, unativeint request, WindowSize& size)
+
+    // Apple ARM64 puts variadic arguments in 8-byte stack slots. Fill x2–x7
+    // so a fixed-signature P/Invoke places the argument at [sp+0].
+    [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+    extern int private ioctlAppleArm64(
+        int descriptor,
+        unativeint request,
+        nativeint x2,
+        nativeint x3,
+        nativeint x4,
+        nativeint x5,
+        nativeint x6,
+        nativeint x7,
+        WindowSize& size
+    )
+
+    let ioctl (descriptor, request, size: byref<WindowSize>) =
+        if appleArm64 then
+            ioctlAppleArm64 (descriptor, request, 0n, 0n, 0n, 0n, 0n, 0n, &size)
+        else
+            ioctlFixed (descriptor, request, &size)
 
     [<DllImport("libc", SetLastError = true)>]
     extern nativeint read(int descriptor, byte[] buffer, unativeint count)
@@ -53,19 +78,47 @@ module internal Libc =
     [<DllImport("libc", SetLastError = true)>]
     extern int pipe([<Out>] int[] descriptors)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int fcntl(int descriptor, int command, int argument)
+    [<DllImport("libc", EntryPoint = "fcntl", SetLastError = true)>]
+    extern int private fcntlFixed(int descriptor, int command, int argument)
+
+    [<DllImport("libc", EntryPoint = "fcntl", SetLastError = true)>]
+    extern int private fcntlAppleArm64(
+        int descriptor,
+        int command,
+        nativeint x2,
+        nativeint x3,
+        nativeint x4,
+        nativeint x5,
+        nativeint x6,
+        nativeint x7,
+        nativeint argument
+    )
+
+    let fcntl (descriptor, command, argument) =
+        if appleArm64 then
+            fcntlAppleArm64 (descriptor, command, 0n, 0n, 0n, 0n, 0n, 0n, nativeint argument)
+        else
+            fcntlFixed (descriptor, command, argument)
 
     [<DllImport("libc", EntryPoint = "write", SetLastError = true)>]
     extern nativeint writeBytes(int descriptor, byte[] buffer, unativeint count)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int poll([<In; Out>] PollDescriptor[] descriptors, unativeint count, int timeout)
+    [<DllImport("libc", EntryPoint = "poll", SetLastError = true)>]
+    extern int private pollLinux([<In; Out>] PollDescriptor[] descriptors, unativeint count, int timeout)
+
+    [<DllImport("libc", EntryPoint = "poll", SetLastError = true)>]
+    extern int private pollDarwin([<In; Out>] PollDescriptor[] descriptors, uint32 count, int timeout)
+
+    let poll (descriptors: PollDescriptor array, timeout) =
+        if OperatingSystem.IsMacOS() then
+            pollDarwin (descriptors, uint32 descriptors.Length, timeout)
+        else
+            pollLinux (descriptors, unativeint descriptors.Length, timeout)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int isatty(int descriptor)
 
-type private WakePipe() =
+type internal WakePipe() =
     let descriptors = Array.zeroCreate<int> 2
     let gate = obj ()
     let mutable disposed = false
@@ -89,6 +142,7 @@ type private WakePipe() =
             reraise ()
 
     member _.Descriptor = descriptors[0]
+    member _.WriteDescriptor = descriptors[1]
 
     member _.Wake() =
         lock gate (fun () ->
@@ -153,7 +207,7 @@ type internal TerminalReader(input: int) =
             cancellation.ThrowIfCancellationRequested()
             descriptors[0].Returned <- 0s
             descriptors[1].Returned <- 0s
-            let ready = Libc.poll (descriptors, 2un, -1)
+            let ready = Libc.poll (descriptors, -1)
 
             if ready < 0 then
                 if Marshal.GetLastPInvokeError() <> 4 then
@@ -366,7 +420,7 @@ type UnixTerminalDevice() =
                                     ()
                                 elif written < 0n && (error = 11 || error = 35) then
                                     descriptors[0].Returned <- 0s
-                                    let ready = Libc.poll (descriptors, 1un, 25)
+                                    let ready = Libc.poll (descriptors, 25)
 
                                     if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
                                         raise (IOException "Cannot wait for terminal output.")

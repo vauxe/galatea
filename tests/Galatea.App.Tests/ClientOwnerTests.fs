@@ -825,8 +825,7 @@ let private copyTests =
                   let copyKey = opened.panel.Value.keyScope.key "copy-selection"
                   do! terminal.WaitForFocusedMetric(key, deadline.Token)
                   terminal.Push "alpha beta"
-                  do! terminal.WaitForEditorCursor(10, deadline.Token)
-                  let! entry = terminal.WaitForBounds(key, deadline.Token)
+                  let! entry = terminal.WaitForDisplayedEditor(key, "alpha beta", deadline.Token)
                   let x, y = entry.X + 3, entry.Y
 
                   terminal.Push(input 'M' 0 x y + input 'm' 0 (x + 5) y)
@@ -876,7 +875,8 @@ let private copyTests =
                       (terminal.FocusedSelection |> Option.exists (fst >> (=) "beta"))
                       "the editor keeps the keyboard selection"
 
-                  let word = input 'M' 0 (x + 1) y + input 'm' 0 (x + 1) y
+                  let! entry = terminal.WaitForDisplayedEditor(key, "alpha beta", deadline.Token)
+                  let word = input 'M' 0 (entry.X + 4) entry.Y + input 'm' 0 (entry.X + 4) entry.Y
                   terminal.Push(word + word)
                   do! waitForCopy 4
 

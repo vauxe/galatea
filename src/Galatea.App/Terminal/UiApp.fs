@@ -670,11 +670,15 @@ type UiApp
     member _.Fallback
         with set (value: string -> FocusTarget list -> FocusTarget option) = fallback <- value
 
-    /// The bounds of any element with a key in the last frame.
-    member _.Bounds(key: string) =
+    member internal _.DisplayedElement(key: string) =
         presentation.Displayed
-        |> Option.bind (fun displayed -> UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root)
-        |> Option.map _.Bounds
+        |> Option.bind (fun displayed ->
+            UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root
+            |> Option.map (fun node -> node, displayed.View))
+
+    /// The bounds of any element with a key in the last frame.
+    member this.Bounds(key: string) =
+        this.DisplayedElement key |> Option.map (fun (node, _) -> node.Bounds)
 
     member _.FocusNext() = move 1
 
