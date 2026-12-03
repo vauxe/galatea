@@ -130,6 +130,7 @@ let tests =
                                   { slug = string<int> i + String('>', 250)
                                     display_name = String('&', 512)
                                     reasoning_levels = Some levels
+                                    context_window = None
                                     default_reasoning_level = Some levels.Head } ]
 
                         let bounded = AvailableModel.bounded models

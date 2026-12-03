@@ -86,6 +86,7 @@ let private formTests =
                   { slug = "gpt-4o"
                     display_name = "Proxy"
                     reasoning_levels = Some [ "small"; "large" ]
+                    context_window = None
                     default_reasoning_level = Some "small" }
 
               let cached =
@@ -157,6 +158,7 @@ let private formTests =
                   { slug = "echo"
                     display_name = "Echo"
                     reasoning_levels = Some tiers
+                    context_window = None
                     default_reasoning_level = Some "low" }
 
               let configured =
@@ -271,6 +273,7 @@ let private formTests =
                   { slug = "echo"
                     display_name = "Echo"
                     reasoning_levels = Some [ "low"; "medium"; "high" ]
+                    context_window = None
                     default_reasoning_level = Some "low" }
 
               let picker =
@@ -338,6 +341,7 @@ let private formTests =
                   { slug = "echo"
                     display_name = "Echo"
                     reasoning_levels = Some [ "low"; "high" ]
+                    context_window = None
                     default_reasoning_level = Some "low" }
 
               let mutable current =
@@ -384,6 +388,7 @@ let private formTests =
                   { slug = "echo"
                     display_name = "Echo"
                     reasoning_levels = Some [ "low"; "high" ]
+                    context_window = None
                     default_reasoning_level = Some "high" }
 
               let snapshot = QueryResponseFixtures.snapshot "root"
@@ -393,6 +398,7 @@ let private formTests =
               let unsupported =
                   { model with
                       reasoning_levels = Some []
+                      context_window = None
                       default_reasoning_level = None }
 
               for discovered, effort, label, expected in
@@ -510,6 +516,7 @@ let private formTests =
                   { slug = "proxy-limited"
                     display_name = "Limited"
                     reasoning_levels = Some [ "tiny" ]
+                    context_window = None
                     default_reasoning_level = None }
 
               let state =

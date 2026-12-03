@@ -548,7 +548,9 @@ type RequestContext =
     | SetupBind
     | SettingsRead of panel: PanelKind
     | CapabilitySearch of followUp: string option
-    | DetailSettingsSave of selectRow: string option
+    | DetailSettingsSave of DetailSaveDestination
+    | CredentialSettingsRead
+    | VerifyChatGptProvider of name: string
     | SaveDefaultAfterBind of version: string * section: ConfigurationSection
     | ChatDefaultSave of DefaultSaveSection
     | Configuration

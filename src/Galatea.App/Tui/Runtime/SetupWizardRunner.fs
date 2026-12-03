@@ -359,6 +359,7 @@ module internal SetupWizardRunner =
 
                             finished <- true
                         | PreferencesSaved _ -> ()
+                        | CredentialClosed _
                         | Cancel -> finished <- true
 
                         if finished then

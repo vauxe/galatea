@@ -178,6 +178,81 @@ let private hiddenInputTests =
                           Expect.isNone (binding "Shift+Left") "pan needs the rendered backdrop"
                   } ]
 
+let private optionVInput =
+    testCaseTask "live Option-V toggles the backdrop, while paste and ordinary composer text stay literal"
+    <| fun () ->
+        task {
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
+            let token = timeout.Token
+            let terminal = TestPresentation(84, 24)
+            let idle = state false
+
+            let mutable snapshot =
+                { idle with
+                    interaction =
+                        { idle.interaction with
+                            avatar = Some interaction } }
+
+            let mutable backdrop = true
+
+            let view () =
+                TerminalClientView.render
+                    { columns = 84
+                      lines = 24
+                      palette = palette
+                      pulse = 0
+                      dispatch = fun action -> snapshot <- act action snapshot
+                      terminalLink = None
+                      nextCompanionDisplay = _.Next
+                      nextCompanionCharacter = None
+                      renderAvatar =
+                        Some(fun _ _ avatar ->
+                            if backdrop then
+                                let stage = Ui.empty |> Ui.focusable |> Ui.key AvatarControl.Stage.key |> Ui.fill
+
+                                Some(
+                                    stage
+                                    |> Ui.bind (fun bindings ->
+                                        if avatar.uiHidden then
+                                            TerminalKeys.configureStage bindings ignore ignore None),
+                                    None
+                                )
+                            else
+                                None) }
+                    snapshot
+
+            let app, running = startView terminal view token
+            let composer = ComposerControl.Editor.key
+
+            let exercise () =
+                task {
+                    let! _ = terminal.WaitForBounds(composer, token)
+                    app.Post(fun () -> app.Focus composer)
+                    do! terminal.WaitForFocusedMetric(composer, token)
+                    terminal.Push "\u001b[200~√\u001b[201~"
+                    let! _ = terminal.WaitForDisplayedEditor(composer, "√", token)
+                    terminal.Push "a√π"
+                    let! _ = terminal.WaitForDisplayedEditor(composer, "√a√π", token)
+                    terminal.Push "√"
+                    do! terminal.WaitForNoBounds(composer, token)
+                    app.Post(fun () -> app.Focus AvatarControl.Stage.key)
+                    do! terminal.WaitForFocusedMetric(AvatarControl.Stage.key, token)
+                    terminal.Push "√"
+                    let! _ = terminal.WaitForDisplayedEditor(composer, "√a√π", token)
+
+                    app.Post(fun () ->
+                        backdrop <- false
+                        app.Focus composer)
+
+                    do! terminal.WaitForFocusedMetric(composer, token)
+                    terminal.Push "√"
+                    let! _ = terminal.WaitForDisplayedEditor(composer, "√a√π√", token)
+                    return ()
+                }
+
+            do! Galatea.TestSupport.withAsyncCleanup exercise (fun () -> stopView app running)
+        }
+
 let private hintTests =
     testList
         "hidden UI hints"
@@ -552,4 +627,4 @@ let private settingsTests =
 
 
 let tests =
-    testList "client avatar controls/unit" [ hiddenInputTests; hintTests; settingsTests ]
+    testList "client avatar controls/unit" [ optionVInput; hiddenInputTests; hintTests; settingsTests ]

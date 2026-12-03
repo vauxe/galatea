@@ -14,7 +14,7 @@ module internal ClientSettings =
     let private fileJson =
         JsonSerializerOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
 
-    let private modelView (model: ProviderConfiguration) : ProviderSettings =
+    let private modelView lookup (model: ProviderConfiguration) : ProviderSettings =
         { provider = model.provider
           kind = model.kind
           model = model.model
@@ -22,7 +22,7 @@ module internal ClientSettings =
           key_env = model.keyEnvironment
           key_file = model.keyFile
           auth_file = model.authFile
-          context_window = model.contextWindow
+          context_window = Config.previewWindow lookup model
           max_tokens = model.maxOutputTokens
           reasoning_effort = model.reasoningEffort
           reasoning_summary = model.reasoningSummary |> Option.map _.key }
@@ -66,7 +66,7 @@ module internal ClientSettings =
         { credential_present = present
           status = status }
 
-    let private snapshot directory loadedMcp (saved: HostConfiguration) version project =
+    let private snapshot lookup directory loadedMcp (saved: HostConfiguration) version project =
         let configured =
             [ yield! Option.toList saved.model
               yield! Option.toList saved.classifierModel
@@ -95,12 +95,13 @@ module internal ClientSettings =
             | _ -> defaultChatGpt
 
         { version = version
-          saved = Option.map modelView saved.model
+          saved = Option.map (modelView lookup) saved.model
           config = saved.document
           project =
             project
             |> Option.map (fun (workdir, model: ProviderConfiguration) ->
                 { workdir = workdir
+                  context_window = Some(Config.previewWindow lookup model)
                   provider = model.provider
                   model = model.model
                   reasoning_effort = model.reasoningEffort })
@@ -197,8 +198,28 @@ module internal ClientSettings =
 
         Config.parse (Utf8.decode bytes)
         |> Result.bind (fun configuration ->
-            snapshot directory configuration.mcp configuration (Config.version bytes) None
+            snapshot Config.offlineWindow directory configuration.mcp configuration (Config.version bytes) None
             |> checkReply)
+
+    [<RequireQualifiedAccess>]
+    type DiscoveryIdentity =
+        | ApiKey of ContentDigest
+        | ChatGpt of clientId: string * subject: string
+
+    let apiKeyIdentity =
+        Utf8.encode >> ContentDigest.compute >> DiscoveryIdentity.ApiKey
+
+    let private currentIdentity =
+        function
+        | ProviderAuth.ApiKeyEnv name -> ApiKeyStore.environmentKey name |> Result.toOption |> Option.map apiKeyIdentity
+        | ProviderAuth.ApiKeyFile path -> ApiKeyStore.read path |> Result.toOption |> Option.map apiKeyIdentity
+        | ProviderAuth.ChatGptAuthFile path ->
+            ChatGptCredentials.tryRead path
+            |> Result.toOption
+            |> Option.flatten
+            |> Option.bind (fun registration ->
+                registration.tokens
+                |> Option.map (fun _ -> DiscoveryIdentity.ChatGpt(registration.clientId, registration.subject)))
 
     type State(directory: string, startup: HostConfiguration) =
         let gate = obj ()
@@ -206,10 +227,33 @@ module internal ClientSettings =
         let mutable current = startup
         let mutable loadedMcp = startup.mcp
 
+        let mutable generation = 0L
+
+        let mutable catalogs: (ProviderDefinition * DiscoveryIdentity * Map<string, int64>) list =
+            []
+
+        let lookup definition slug =
+            lock gate (fun () ->
+                catalogs
+                |> List.tryFind (fun (owner, _, _) -> owner = definition)
+                |> Option.bind (fun (_, identity, windows) ->
+                    if Some identity = currentIdentity definition.auth then
+                        windows.TryFind slug
+                    else
+                        catalogs <- catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
+                        None))
+
+        let publish next =
+            if next.document.providers <> current.document.providers then
+                catalogs <- []
+                generation <- generation + 1L
+
+            Volatile.Write(&current, next)
+
         let read () =
             Config.read directory
             |> Result.map (fun (configuration, version) ->
-                Volatile.Write(&current, configuration)
+                publish configuration
                 configuration, version)
 
         let replace previous edit =
@@ -217,7 +261,16 @@ module internal ClientSettings =
                 let! next = Config.validate edit
                 let bytes = JsonSerializer.SerializeToUtf8Bytes(edit, fileJson)
                 do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
-                let! view = snapshot directory loadedMcp next (Config.version bytes) None |> checkReply
+
+                let preview =
+                    if edit.providers = current.document.providers then
+                        lookup
+                    else
+                        Config.offlineWindow
+
+                let! view =
+                    snapshot preview directory loadedMcp next (Config.version bytes) None
+                    |> checkReply
 
                 let temporary =
                     Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
@@ -245,7 +298,7 @@ module internal ClientSettings =
                     do! check (Config.version latest = previous) conflict
 
                     File.Move(temporary, path, true)
-                    Volatile.Write(&current, next)
+                    publish next
                 finally
                     if File.Exists temporary then
                         File.Delete temporary
@@ -256,11 +309,30 @@ module internal ClientSettings =
         let write change =
             lock gate (fun () ->
                 try
-                    read () |> Result.bind change
+                    read ()
+                    |> Result.bind (fun (config, version) -> change (config.document, version))
                 with
                 | :? IOException
                 | :? InvalidDataException
                 | :? UnauthorizedAccessException as failure -> Error failure.Message)
+
+        member _.LookupWindow = lookup
+
+        member _.BeginModelDiscovery(definition) =
+            let revision = lock gate (fun () -> generation)
+
+            fun identity (models: AvailableModel list) ->
+                let windows =
+                    models
+                    |> List.choose (fun model -> model.context_window |> Option.map (fun total -> model.slug, total))
+                    |> Map.ofList
+
+                lock gate (fun () ->
+                    if revision = generation && currentIdentity definition.auth = Some identity then
+                        let others = catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
+                        catalogs <- (definition, identity, windows) :: List.truncate 31 others)
+
+                models
 
         member _.Current = Volatile.Read(&current)
 
@@ -285,7 +357,7 @@ module internal ClientSettings =
                             })
 
                     return!
-                        snapshot directory loadedMcp saved previous (Option.flatten project)
+                        snapshot lookup directory loadedMcp saved previous (Option.flatten project)
                         |> checkReply
                 })
 
@@ -299,14 +371,14 @@ module internal ClientSettings =
                     let keys = List.map ConfigurationSection.key sections
                     do! check (not keys.IsEmpty) "No settings sections were supplied."
                     do! check ((Set.ofList keys).Count = keys.Length) "Duplicate settings section."
-                    return! List.fold apply saved.document sections |> replace previous
+                    return! List.fold apply saved sections |> replace previous
                 })
 
         member _.AllowAlways(added: string list) =
             write (fun (saved, previous) ->
                 let existing =
                     defaultArg
-                        saved.document.permissions
+                        saved.permissions
                         { mode = None
                           allow_unsandboxed = None
                           allow = None
@@ -321,6 +393,6 @@ module internal ClientSettings =
 
                 replace
                     previous
-                    { saved.document with
+                    { saved with
                         permissions = Some permissions }
                 |> Result.map ignore)

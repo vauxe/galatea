@@ -106,7 +106,7 @@ module internal Composition =
 
             let scopeKey = cachedScopeKey (fun () -> ProviderScope.loadKey directory)
 
-            let chatGptModels path cancellation =
+            let chatGptModels remember path cancellation =
                 task {
                     use deadline =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
@@ -123,14 +123,23 @@ module internal Composition =
                             if deadline.IsCancellationRequested then
                                 return Error "ChatGPT model discovery timed out."
                             else
-                                return models |> Result.mapError (fun (error, _) -> error.message)
+                                return
+                                    models
+                                    |> Result.map (
+                                        remember (
+                                            ClientSettings.DiscoveryIdentity.ChatGpt(source.clientId, source.subject)
+                                        )
+                                    )
+                                    |> Result.mapError (fun (error, _) -> error.message)
                     with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                         return Error "ChatGPT model discovery timed out."
                 }
 
             let availableModels (provider: ProviderDefinition) cancellation =
+                let remember = settings.BeginModelDiscovery provider
+
                 match provider.kind, provider.auth with
-                | ProviderKind.ChatGpt, ProviderAuth.ChatGptAuthFile path -> chatGptModels path cancellation
+                | ProviderKind.ChatGpt, ProviderAuth.ChatGptAuthFile path -> chatGptModels remember path cancellation
                 | (ProviderKind.Anthropic | ProviderKind.OpenAi | ProviderKind.OpenAiCompat), auth ->
                     let key =
                         match auth with
@@ -146,7 +155,12 @@ module internal Composition =
                             else
                                 OpenAiModels.queryModels
 
-                        query (ProviderKinds.apiBase provider.kind (provider.baseUrl.Trim())) secret cancellation
+                        task {
+                            let! result =
+                                query (ProviderKinds.apiBase provider.kind provider.baseUrl) secret cancellation
+
+                            return result |> Result.map (remember (ClientSettings.apiKeyIdentity secret))
+                        }
                     | Error reason -> Task.FromResult(Error reason)
                 | _ -> Task.FromResult(Error "Expected a ChatGPT registration.")
 

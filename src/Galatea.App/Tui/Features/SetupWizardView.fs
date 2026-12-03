@@ -576,7 +576,8 @@ module internal SetupWizardView =
             Ui.styledButton (bold palette.Accent) title (fun () -> dispatch message)
             |> Ui.key (key id)
 
-        let back = button dispatch "back" "Back" Msg.Back
+        let back =
+            button dispatch "back" (if state.mode = ManageChatGpt then "Done" else "Back") Msg.Back
 
         let dialogue, keys, body, actions =
             match state.step with
@@ -628,11 +629,16 @@ module internal SetupWizardView =
                           | ChatGpt(_, Registered { state = ConsentRequired }) -> "Allow plan access"
                           | ChatGpt(_, Registered status) when status.state <> Ready && status.state <> Refreshable ->
                               "Sign in with ChatGPT"
+                          | ChatGpt _ when state.mode = ManageChatGpt -> "Done"
                           | ApiKey(_, (File(_, false) | ExistingEnv(_, false))) -> "Continue anyway"
                           | _ -> "Continue"
 
                       yield primary "advance" label Msg.Advance
-                      yield back ]
+
+                      match credential with
+                      | ChatGpt(_, Registered { state = Ready | Refreshable }) when state.mode = ManageChatGpt ->
+                          yield button dispatch "choose-model" "Choose model…" Msg.ChooseChatGptModel
+                      | _ -> yield back ]
             | Model form ->
                 (match form.save with
                  | Editing -> "Choose a default model."
@@ -745,7 +751,13 @@ module internal SetupWizardView =
             | _ -> scroll
 
         let element =
-            Ui.vertical [ progressRail innerWidth palette state; body; footer ]
+            Ui.vertical
+                [ if state.mode = ManageChatGpt then
+                      note palette.Accent ("ChatGPT sign-in · " + state.providers.name.Text)
+                  else
+                      progressRail innerWidth palette state
+                  body
+                  footer ]
             |> Ui.pad 1 1 0 0
             |> Ui.border
                 { Style = color palette.Hairline

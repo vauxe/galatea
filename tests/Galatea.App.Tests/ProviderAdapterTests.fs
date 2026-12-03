@@ -26,7 +26,7 @@ let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
           auth = ProviderAuth.ApiKeyEnv "GALATEA_ADAPTER_TEST_UNSET" }
       model = "fixture-model"
       maxOutputTokens = 1000L
-      contextWindow = 100_000L
+      window = ContextWindow.Explicit 100_000L
       reasoningEffort = None
       reasoningSummary = None
       maxResponseBytes = 4_194_304 }
@@ -1611,7 +1611,10 @@ let private httpTests =
                               JsonSerializer.Serialize(
                                   {| providers =
                                       {| responses = responses
-                                         router = router |} |}
+                                         router = router |}
+                                     model =
+                                      {| provider = "router"
+                                         model = "tts-private" |} |}
                               )
 
                           File.WriteAllText(Config.configurationPath directory, config)
@@ -1649,7 +1652,10 @@ let private httpTests =
                                               200
                                               "application/json"
                                               []
-                                              """{"models":[{"id":"tts-private"}]}"""
+                                              (if name = "router" then
+                                                   """{"models":[{"id":"tts-private","context_length":512000}]}"""
+                                               else
+                                                   """{"models":[{"id":"tts-private","context_window":999000}]}""")
 
                                       let! result = pending
 
@@ -1657,6 +1663,89 @@ let private httpTests =
                                           (result |> Result.map (List.map _.slug))
                                           (Ok [ "tts-private" ])
                                           "custom endpoint survives wire"
+
+                                  let window () =
+                                      task {
+                                          let! view = (SetupCommand.services directory true).settings deadline.Token
+                                          return (view |> Result.defaultWith failtest).saved.Value.context_window
+                                      }
+
+                                  let! found = window ()
+                                  Expect.equal found 512000L "host resolves exact gateway and credential"
+
+                                  let! attached =
+                                      Transport.SocketClientConnection.AttachRunning(directory, deadline.Token)
+
+                                  let connection = attached |> Result.defaultWith failtest
+
+                                  use _owned =
+                                      { new IAsyncDisposable with
+                                          member _.DisposeAsync() = ValueTask(connection.Close()) }
+
+                                  let create selector setup =
+                                      Galatea.Protocol.Request.Message
+                                          { id = selector
+                                            target = Galatea.Protocol.MessageTarget.Selector(selector, setup)
+                                            text = "save"
+                                            require_idle = None
+                                            idle_overrides = None
+                                            context_only = true
+                                            attachments = [] }
+
+                                  let send = CliRequest.send connection deadline.Token
+                                  let! accepted = send (create "discovery" Galatea.Protocol.SessionSetup.empty)
+                                  Expect.isOk accepted "new Session freezes the live gateway limit"
+                                  File.WriteAllText(keyPath, "rotated-key")
+                                  let! rotated = window ()
+                                  Expect.equal rotated 128000L "same path with a new credential invalidates discovery"
+
+                                  let bind id provider model effort =
+                                      send (
+                                          Galatea.Protocol.Request.Control(
+                                              id,
+                                              Galatea.Protocol.ControlRequest.Bind(
+                                                  (Backend.Selectors.session "discovery"
+                                                   |> Backend.BackendProjection.sessionText),
+                                                  { Galatea.Protocol.BindingRequest.empty with
+                                                      provider = provider
+                                                      model = Some model
+                                                      reasoning_effort = effort }
+                                              )
+                                          )
+                                      )
+
+                                  let! effort = bind "effort" (Some "router") "tts-private" (Some(Some "high"))
+                                  Expect.isOk effort "explicit same-provider and slug rebind after rotation"
+
+                                  let shrinking = discover "router"
+                                  let! context = listener.GetContextAsync().WaitAsync deadline.Token
+
+                                  do!
+                                      respond
+                                          context
+                                          200
+                                          "application/json"
+                                          []
+                                          """{"models":[{"id":"tts-private","context_length":4096}]}"""
+
+                                  let! small = shrinking
+                                  Expect.isOk small "small model discovered"
+                                  let! preview = window ()
+                                  Expect.equal preview 4096L "settings stay readable with the real total"
+                                  let! refused = send (create "too-small" Galatea.Protocol.SessionSetup.empty)
+                                  Expect.isError refused "default output cannot fit in this binding"
+
+                                  let! other =
+                                      send (
+                                          create
+                                              "other"
+                                              { Galatea.Protocol.SessionSetup.empty with
+                                                  provider = Some "responses"
+                                                  model = Some "tts-private"
+                                                  workdir = Some directory }
+                                      )
+
+                                  Expect.isOk other "discovery cannot block Session creation on another provider"
 
                                   let! missing = discover "missing"
 
@@ -1674,6 +1763,20 @@ let private httpTests =
                               }
 
                           do! Galatea.TestSupport.withAsyncCleanup exercise stop
+                          use store = Store.Open(Config.storeDirectory directory)
+
+                          let frozen =
+                              store.Session(Backend.Selectors.session "discovery") |> Option.get |> _.settings
+
+                          let persisted =
+                              Config.sessionModel frozen |> Result.defaultWith failtest |> Option.get
+
+                          Expect.equal frozen.effort (Some "high") "effort-only rebind applied"
+
+                          Expect.equal
+                              persisted.window
+                              (ContextWindow.Automatic 512000L)
+                              "discovered total survives account rotation and restart"
                       }))
           testCaseTask "Messages adapter streams through HTTP with its API headers"
           <| fun () ->
@@ -4297,6 +4400,7 @@ let private modelReasoningTests =
                     "claude-sonnet-4-6", standard, "high"
                     "claude-opus-4-5", standard, "high"
                     "google/gemini-2.5-flash", "none" :: "minimal" :: standard, "medium"
+                    "gemini-3.8-flash", standard, "medium"
                     "gemini-3-flash", "minimal" :: standard, "medium"
                     "gemini-3.1-pro", standard, "medium"
                     "gemini-2.5-pro", standard, "medium"
@@ -4371,6 +4475,30 @@ let private modelReasoningTests =
                   "bounded clean list and valid default"
 
               Expect.equal (ModelReasoning.sanitizeLevels [ for i in 1..22 -> string<int> i ]).Length 16 "tier count"
+
+          testCase "discovery accepts only positive integral total windows across provider dialects"
+          <| fun () ->
+              for metadata, expected in
+                  [ """"context_window":500000,"context_length":400000""", Some 500000L
+                    """"context_window":0,"context_length":123456""", Some 123456L
+                    """"context_window":2.5""", None
+                    """"max_input_tokens":999999,"input_token_limit":999999""", None ] do
+                  let item =
+                      """{"id":"sku","slug":"sku","display_name":"SKU","visibility":"list","""
+                      + metadata
+                      + "}"
+
+                  let read wrapper parser =
+                      use doc = JsonDocument.Parse("{\"" + wrapper + "\":[" + item + "]}")
+
+                      let models: AvailableModel list =
+                          parser doc.RootElement |> Result.defaultWith failtest
+
+                      Expect.equal models.Head.context_window expected metadata
+
+                  read "models" ChatGptLogin.visibleModels
+                  read "data" AnthropicModels.parseModels
+                  read "data" (OpenAiModels.parseModels false)
 
           testCase "ChatGPT accepts tier objects and strings and distinguishes empty from absent"
           <| fun () ->

@@ -427,6 +427,28 @@ let tests =
 
               Expect.isEmpty effects "no mutation or load is sent"
 
+          testCase "configured users can launch guided Setup from Config"
+          <| fun () ->
+              let loading = initial () |> openPanel PanelKind.Settings
+
+              let config =
+                  receive
+                      (Notification.Settings(loading.panel.Value.requestId.Value, SettingsFixtures.defaults))
+                      loading
+
+              let filtered = config |> set FormField.SettingsFilter "Configure provider"
+
+              Expect.stringContains
+                  (frame 110 40 ignore filtered |> fst)
+                  "Configure provider & model"
+                  "available with a default"
+
+              let opened, _ =
+                  invoke "Enter" (panelKey (PanelKeys.list PanelKind.Settings "settings-fields") filtered) filtered
+
+              Expect.equal opened.setup.Value.mode SetupWizard.Onboarding "full wizard"
+              Expect.equal opened.panel.Value.scope config.panel.Value.scope "Config stays underneath"
+
           testCase "Setup covers Config directly when opened from its model picker"
           <| fun () ->
               let config =

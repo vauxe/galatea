@@ -2756,6 +2756,95 @@ let private fakeHttp respond =
     { new HttpMessageHandler() with
         override _.SendAsync(request, _) = Task.FromResult(respond request) }
 
+let private proxySelector bypass (endpoint: Uri -> (Uri | null)) =
+    { new IWebProxy with
+        member _.IsBypassed uri = bypass uri
+        member _.GetProxy uri = endpoint uri
+
+        member _.Credentials
+            with get () = null
+            and set _ = () }
+
+let private proxyTests =
+    [ fileCase "web_fetch routes each approved redirect hop independently through the forward proxy"
+      <| fun h ->
+          task {
+              use listener = new TcpListener(IPAddress.Loopback, 0)
+              listener.Start()
+
+              let endpoint =
+                  Uri($"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}/")
+
+              let routed = ResizeArray<string>()
+              let lookups = ResizeArray<string>()
+              let direct = ResizeArray<string>()
+
+              let selector =
+                  proxySelector
+                      (fun uri ->
+                          routed.Add uri.Host
+                          uri.Host = "direct.test")
+                      (fun uri ->
+                          lookups.Add uri.Host
+                          endpoint)
+
+              let directHandler () =
+                  fakeHttp (fun request ->
+                      direct.Add (nonNull request.RequestUri).AbsoluteUri
+                      let response = new HttpResponseMessage(HttpStatusCode.Redirect)
+                      response.Headers.Location <- Uri "http://proxy.test/end"
+                      response)
+
+              let adapter =
+                  WebFetchTool.createWith directHandler selector (fun _ _ -> Decision.Allow)
+
+              for url in [ "http://localhost/"; "http://192.168.1.1/" ] do
+                  let! outcome = run adapter h {| url = url |}
+                  Expect.isNotEmpty (failedText outcome) url
+
+              Expect.isEmpty routed "invalid hosts never reach the selector"
+              Expect.isFalse (listener.Pending()) "invalid hosts never contact the proxy"
+
+              use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+              let requests = ResizeArray<string>()
+
+              let serve =
+                  task {
+                      for response in
+                          [ "302 Found\r\nLocation: http://direct.test/middle\r\nContent-Length: 0\r\n\r\n"
+                            "200 OK\r\nContent-Length: 2\r\n\r\nok" ] do
+                          use! socket = listener.AcceptTcpClientAsync(timeout.Token)
+                          use stream = socket.GetStream()
+                          use reader = new StreamReader(stream)
+                          let! line = reader.ReadLineAsync(timeout.Token)
+                          requests.Add(nonNull line)
+                          let mutable headers = true
+
+                          while headers do
+                              let! header = reader.ReadLineAsync(timeout.Token)
+                              headers <- not (String.IsNullOrEmpty header)
+
+                          do! stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 " + response), timeout.Token)
+                  }
+
+              let! outcome = run adapter h {| url = "http://proxy.test/start" |}
+              Expect.stringEnds (returnedText outcome) "ok" "both redirects completed"
+              do! serve
+
+              Expect.sequenceEqual
+                  requests
+                  [ "GET http://proxy.test/start HTTP/1.1"; "GET http://proxy.test/end HTTP/1.1" ]
+                  "absolute-form GETs"
+
+              Expect.sequenceEqual routed [ "proxy.test"; "direct.test"; "proxy.test" ] "one bypass check per hop"
+              Expect.sequenceEqual lookups [ "proxy.test"; "proxy.test" ] "only non-bypassed hops resolve an endpoint"
+              Expect.sequenceEqual direct [ "http://direct.test/middle" ] "only the bypassed redirect went direct"
+              listener.Stop()
+              let! unavailable = run adapter h {| url = "http://proxy.test/end" |}
+              Expect.isNotEmpty (failedText unavailable) "a proxy connection failure fails the fetch"
+              Expect.sequenceEqual direct [ "http://direct.test/middle" ] "failed proxy connection never falls back"
+          } ]
+
 let private webTests =
     [ testCaseTask "public DNS validation rejects any non-public answer and avoids local DNS names"
       <| fun () ->
@@ -2811,12 +2900,106 @@ let private webTests =
                   Expect.isError local host
           }
 
+      fileCase "cancelling a fetch releases the caller while its proxy selector is stalled"
+      <| fun h ->
+          task {
+              let signal () =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let entered, release, finished = signal (), signal (), signal ()
+              let wait = TimeSpan.FromSeconds 5.
+
+              let selector =
+                  proxySelector (fun _ -> false) (fun uri ->
+                      entered.TrySetResult() |> ignore
+                      release.Task.WaitAsync(wait).GetAwaiter().GetResult()
+                      finished.TrySetResult() |> ignore
+                      uri)
+
+              let mutable sends = 0
+
+              let handler () =
+                  fakeHttp (fun _ ->
+                      Interlocked.Increment(&sends) |> ignore
+                      new HttpResponseMessage(HttpStatusCode.OK))
+
+              let adapter = WebFetchTool.createWith handler selector (fun _ _ -> Decision.Allow)
+              use cancel = new CancellationTokenSource()
+
+              let fetch =
+                  adapter.run h.context (args {| url = "http://direct.test/" |}) cancel.Token
+
+              try
+                  do! entered.Task.WaitAsync(wait)
+                  cancel.Cancel()
+
+                  try
+                      let! _ = fetch.WaitAsync(wait)
+                      failtest "caller cancellation must propagate"
+                  with :? OperationCanceledException ->
+                      ()
+              finally
+                  release.TrySetResult() |> ignore
+
+              do! finished.Task.WaitAsync(wait)
+              Expect.equal sends 0 "late selector result never starts transport"
+          }
+
+      fileCase "bypassed fetch pins DNS, and proxy selector failures never go direct"
+      <| fun h ->
+          task {
+              let mutable resolved = 0
+
+              let resolver _ _ =
+                  resolved <- resolved + 1
+                  Task.FromResult [| IPAddress.Parse "8.8.8.8"; IPAddress.Loopback |]
+
+              let mutable lookedUp = 0
+
+              let fetch bypass (get: Uri -> (Uri | null)) =
+                  let selector =
+                      proxySelector bypass (fun uri ->
+                          lookedUp <- lookedUp + 1
+                          get uri)
+
+                  run
+                      (WebFetchTool.createWith (fun () -> WebFetchTool.directHandler resolver) selector (fun _ _ ->
+                          Decision.Allow))
+                      h
+                      {| url = "http://direct.test/" |}
+
+              let! blocked = fetch (fun _ -> true) (fun _ -> Uri "http://proxy.test/")
+
+              Expect.stringContains
+                  (failedText blocked)
+                  "exclusively to public"
+                  "mixed DNS refused on the bypassed route"
+
+              Expect.equal (resolved, lookedUp) (1, 0) "bypass does not ask for an endpoint"
+
+              for bypass, get in
+                  [ (fun _ -> invalidOp "selector failed"), id
+                    (fun _ -> false), (fun _ -> invalidOp "selector failed") ] do
+                  let! failed = fetch bypass get
+                  Expect.stringContains (failedText failed) "selector failed" "explicit lookup failure"
+
+              Expect.equal resolved 1 "no direct fallback"
+
+              for endpoint in [ None; Some(Uri "http://direct.test/") ] do
+                  let! direct = fetch (fun _ -> false) (fun _ -> Option.toObj endpoint)
+                  Expect.stringContains (failedText direct) "exclusively to public" "direct endpoint still pins DNS"
+
+              Expect.equal resolved 3 "null and destination URI both select the pinned handler"
+          }
+
       fileCase "web_fetch admits only well-formed public URL literals before HTTP"
       <| fun h ->
           task {
               let adapter =
-                  WebFetchTool.createWith (fun () -> failtest "invalid URL must never reach HTTP") (fun _ _ ->
-                      Decision.Allow)
+                  WebFetchTool.createWith
+                      (fun () -> failtest "invalid URL must never reach HTTP")
+                      (WebProxy())
+                      (fun _ _ -> Decision.Allow)
 
               for url in
                   [ "https://./"
@@ -2854,7 +3037,7 @@ let private webTests =
                               response
                           | None -> answer ())
 
-                  let adapter = WebFetchTool.createWith handler decide
+                  let adapter = WebFetchTool.createWith handler (WebProxy()) decide
 
                   task {
                       let! outcome = run adapter h {| url = "https://example.com/start" |}
@@ -2931,7 +3114,7 @@ let private webTests =
                                 kind = ToolKind.Read
                                 target = Target.Url uri.AbsoluteUri }
 
-                      let adapter = WebFetchTool.createWith handler decide
+                      let adapter = WebFetchTool.createWith handler (WebProxy()) decide
 
                       let context =
                           { h.context with
@@ -2980,7 +3163,7 @@ let private webTests =
                       fakeHttp (fun _ -> new HttpResponseMessage(HttpStatusCode.OK, Content = content))
 
                   run
-                      (WebFetchTool.createWith handler (fun _ _ -> Decision.Ask))
+                      (WebFetchTool.createWith handler (WebProxy()) (fun _ _ -> Decision.Ask))
                       h
                       {| url = "https://example.com/"
                          max_chars = 1_000 |}
@@ -3225,4 +3408,5 @@ let tests =
                @ optionalToolTests)
           testList "integration" (fifoTests @ [ shellBoundary ] @ shellTests @ mountPolicyTests)
           testList "diff/unit" diffTests
+          testList "fetch/integration" proxyTests
           testList "fetch/unit" webTests ]

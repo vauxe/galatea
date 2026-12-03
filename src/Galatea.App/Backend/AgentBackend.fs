@@ -62,7 +62,7 @@ module internal AgentRequests =
                 setup.reasoning_effort
                 |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
 
-            let! selected = Config.selectModel config defaults provider model effort
+            let! selected = Config.selectModel service.Configuration.LookupWindow config defaults provider model effort
             let whitelist = choose setup.tools _.tools |> Option.map Set.ofList
             let available = service.RootToolNames
 
@@ -247,17 +247,35 @@ module internal AgentRequests =
             let apply current =
                 let updated = applyBinding current
 
-                match provider with
-                | None -> Ok updated
-                | Some(config, name) ->
-                    Config.sessionModel current
-                    |> Result.bind (fun profile ->
-                        Config.selectProvider config profile name change.model change.reasoning_effort)
-                    |> Result.map (fun model ->
-                        { updated with
-                            providerProfile = Config.snapshotModel (Some model)
-                            model = model.model
-                            effort = model.reasoningEffort })
+                match provider, change.model with
+                | None, None -> Ok updated
+                | _ ->
+                    result {
+                        let! profile = Config.sessionModel current
+
+                        let config, selection =
+                            match provider with
+                            | Some(config, name) -> config, Some name
+                            | None -> service.Configuration.Current, None
+
+                        let! selected =
+                            Config.rebindModel
+                                service.Configuration.LookupWindow
+                                config
+                                profile
+                                selection
+                                change.model
+                                change.reasoning_effort
+
+                        match selected with
+                        | None -> return updated
+                        | Some model ->
+                            return
+                                { updated with
+                                    providerProfile = Config.snapshotModel selected
+                                    model = model.model
+                                    effort = model.reasoningEffort }
+                    }
 
             return directory, apply
         }

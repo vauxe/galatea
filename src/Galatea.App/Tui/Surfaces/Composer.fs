@@ -494,7 +494,7 @@ module Composer =
                 Some(state, [])
         | _ -> None
 
-    let widget canEmptyBack (palette: TerminalPalette) dispatch (snapshot: ClientSnapshot) =
+    let widget backdropActive canEmptyBack (palette: TerminalPalette) dispatch (snapshot: ClientSnapshot) =
         let shell = ClientState.shellMode snapshot
         let editor = ClientState.composerEditor snapshot
 
@@ -579,9 +579,14 @@ module Composer =
 
             let referenceOpen = snapshot.interaction.reference.IsSome
 
+            if backdropActive then
+                TerminalKeys.bindOptionV bindings (fun () ->
+                    dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay))
+
             bindings.TextBatchBoundary <-
                 Some(fun part ->
-                    part = "/"
+                    (backdropActive && part = "√")
+                    || part = "/"
                     || part = "!"
                     || part = "@"
                     || (referenceOpen && Seq.exists Char.IsWhiteSpace part))

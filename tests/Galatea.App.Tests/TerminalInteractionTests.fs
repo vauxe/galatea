@@ -588,6 +588,7 @@ let private replyToModelDiscovery reader (writer: ClientConnectionFixture) prese
                         { slug = slug
                           display_name = slug
                           reasoning_levels = None
+                          context_window = None
                           default_reasoning_level = None })
 
                 Notification.AvailableModels(

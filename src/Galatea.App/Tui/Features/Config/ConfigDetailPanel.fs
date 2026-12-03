@@ -128,8 +128,27 @@ module internal ConfigDetailPanel =
 
                           action frame DetailAction.Save) ]
                 | SettingsDetail.Model _ -> [ command frame "detail:clear" "Clear model" DetailAction.ClearModel ]
-                | SettingsDetail.Provider(Some name) ->
-                    [ command frame "detail:delete" "Delete provider" (DetailAction.RemoveProvider name) ]
+                | SettingsDetail.Provider _
+                | SettingsDetail.AddProvider _ ->
+                    let read = DetailForms.read frame.panel
+
+                    [ match settings with
+                      | Some settings when ConfigForms.providerKind read = Galatea.App.Common.ProviderKind.ChatGpt ->
+                          let label =
+                              match ConfigForms.savedChatGpt detail settings read with
+                              | Some name when
+                                  settings.provider_readiness.TryFind name |> Option.exists _.credential_present
+                                  ->
+                                  "Manage ChatGPT sign-in"
+                              | Some _ -> "Sign in with ChatGPT"
+                              | None -> "Save and sign in"
+
+                          command frame "detail:chatgpt" label DetailAction.ChatGptSignIn
+                      | _ -> ()
+                      match detail with
+                      | SettingsDetail.Provider(Some name) ->
+                          command frame "detail:delete" "Delete provider" (DetailAction.RemoveProvider name)
+                      | _ -> () ]
                 | SettingsDetail.Mount(Some index) ->
                     [ command frame "detail:delete" "Delete mount" (DetailAction.RemoveMount index) ]
                 | SettingsDetail.Hook(group, Some index) ->

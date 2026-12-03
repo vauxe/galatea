@@ -1161,6 +1161,60 @@ let private discoveryTests =
                       check ChatGptCredentials.LocalState.Invalid
                   })
 
+          testCaseTask "discovered ChatGPT windows follow the registration, exact slug and provider revision"
+          <| fun () ->
+              withFileAsync (fun path ->
+                  task {
+                      let directory = Path.GetDirectoryName path |> nonNull
+                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                      ChatGptCredentials.write path saved
+
+                      let config =
+                          """{"providers":{"sub":{"kind":"chatgpt","auth_file":PATH}},"model":{"provider":"sub","model":"gpt-6.1-terra"}}"""
+                              .Replace("PATH", HostJson.serialize path)
+
+                      let file = Config.configurationPath directory
+                      File.WriteAllText(file, config)
+                      let startup = Config.parse config |> valid
+                      let state = ClientSettings.State(directory, startup)
+                      let provider = startup.providers["sub"]
+                      let learn = state.BeginModelDiscovery provider
+
+                      let identity =
+                          ClientSettings.DiscoveryIdentity.ChatGpt(saved.clientId, saved.subject)
+
+                      let model =
+                          { slug = "gpt-6.1-terra"
+                            display_name = "Terra"
+                            reasoning_levels = None
+                            default_reasoning_level = None
+                            context_window = Some 780000L }
+
+                      let window () =
+                          (state.Get None |> valid).saved.Value.context_window
+
+                      Expect.equal (window ()) 500000L "offline product limit"
+                      learn identity [ model ] |> ignore
+                      Expect.equal (window ()) 780000L "advertised total wins"
+                      Expect.isNone (state.LookupWindow provider "GPT-6.1-TERRA") "exact slug required"
+
+                      ChatGptCredentials.write
+                          path
+                          { saved with
+                              subject = "second-account" }
+
+                      Expect.equal (window ()) 500000L "replacement account has no cached window"
+                      ChatGptCredentials.write path saved
+                      File.WriteAllText(file, config.Replace("sub", "renamed"))
+                      state.Reload() |> valid |> ignore
+                      learn identity [ model ] |> ignore
+
+                      Expect.equal
+                          (window ())
+                          500000L
+                          "an outstanding discovery cannot repopulate after a provider edit"
+                  })
+
           testCaseTask "default ChatGPT readiness exposes status without registration secrets"
           <| fun () ->
               withFileAsync (fun path ->

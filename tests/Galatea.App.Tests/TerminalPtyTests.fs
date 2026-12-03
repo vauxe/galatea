@@ -384,9 +384,14 @@ type private PtyBackend(directory: string) =
 
 let private run setupOnly () =
     task {
-        let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
-
         let data = TestPaths.temporaryPath "galatea-tui-pty-"
+
+        // Keep first-launch Status geometry independent of the checkout path and branch name.
+        let repository =
+            if setupOnly then
+                data
+            else
+                Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
         let agent = Path.Combine(data, "galatea")
         Directory.CreateDirectory agent |> ignore
@@ -1305,6 +1310,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                               { slug = slug
                                 display_name = "Gateway " + slug
                                 reasoning_levels = None
+                                context_window = None
                                 default_reasoning_level = None } ]
 
                     do!

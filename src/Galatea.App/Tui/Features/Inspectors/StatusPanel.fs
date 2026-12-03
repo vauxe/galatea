@@ -45,13 +45,58 @@ module internal StatusPanel =
         else
             ClientChrome.formatTokens tokens
 
+    let private draftContext (settings: SettingsSnapshot) workdir name slug (state: ClientSnapshot) =
+        settings.config.providers
+        |> Option.bind (Map.tryFind name)
+        |> Option.bind (fun dto ->
+            ProviderKind.tryParse dto.kind
+            |> Result.toOption
+            |> Option.map (fun kind ->
+                let defaults =
+                    settings.config.model |> Option.filter (fun model -> model.provider = name)
+
+                let window =
+                    settings.project
+                    |> Option.filter (fun model ->
+                        model.workdir = workdir && model.provider = name && model.model = slug)
+                    |> Option.bind _.context_window
+                    |> Option.orElseWith (fun () ->
+                        settings.saved
+                        |> Option.filter (fun model -> model.provider = name && model.model = slug)
+                        |> Option.map _.context_window)
+                    |> Option.orElseWith (fun () -> defaults |> Option.bind _.context_window)
+                    |> Option.orElseWith (fun () ->
+                        state.modelCapabilities.TryFind name
+                        |> Option.bind (fun (owner, models) -> if owner = dto then models.TryFind slug else None)
+                        |> Option.bind _.context_window)
+                    |> Option.defaultWith (fun () ->
+                        ModelWindows.officialDefault kind (defaultArg dto.base_url kind.defaultBaseUrl) slug)
+
+                let reserved =
+                    defaults
+                    |> Option.bind _.max_tokens
+                    |> Option.defaultValue ModelWindows.defaultOutput
+
+                { estimated_tokens = None
+                  window_tokens = max 0L (window - reserved) }))
+
     let sections palette (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let session = ClientState.selectedSession state
-        let defaults = state.conversationDefaults |> Option.bind _.saved
+        let settings = state.conversationDefaults
+        let defaults = settings |> Option.bind _.saved
+
+        let draftProvider, draftModel, _ =
+            ClientState.draftDefaults state conversation.workdir
+
+        let selectedProvider =
+            session |> Option.bind _.binding.provider |> Option.orElse conversation.provider
 
         let provider =
-            session |> Option.bind _.binding.provider |> Option.orElse conversation.provider
+            if session.IsNone then
+                selectedProvider |> Option.orElse draftProvider
+            else
+                selectedProvider
 
         let sessionRows =
             [ match session, conversation.session with
@@ -124,14 +169,15 @@ module internal StatusPanel =
             match session with
             | Some snapshot -> Some snapshot.binding.model, snapshot.binding.reasoning_effort, Some snapshot.context
             | None ->
-                let context =
-                    defaults
-                    |> Option.filter (fun settings -> provider.IsNone || provider = Some settings.provider)
-                    |> Option.map (fun settings ->
-                        { estimated_tokens = None
-                          window_tokens = settings.context_window })
+                let model = conversation.model |> Option.orElse draftModel
 
-                conversation.model, conversation.effort, context
+                let context =
+                    match settings, provider, model with
+                    | Some settings, Some name, Some slug when conversation.session.IsNone ->
+                        draftContext settings conversation.workdir name slug state
+                    | _ -> None
+
+                model, conversation.effort, context
 
         let effortValue tier label =
             panelValue (PanelTone.Styled(TerminalTheme.reasoningEffortStyle palette tier)) label
@@ -159,8 +205,13 @@ module internal StatusPanel =
               for name in Option.toList provider do
                   "Provider", plain name
 
-              for settings in (defaults |> Option.filter (fun _ -> provider.IsNone) |> Option.toList) do
-                  (if session.IsSome then "Default provider" else "Provider"), plain settings.provider
+              for settings in
+                  (defaults
+                   |> Option.filter (fun saved ->
+                       selectedProvider.IsNone && (provider.IsNone || provider = Some saved.provider))
+                   |> Option.toList) do
+                  if provider.IsNone then
+                      (if session.IsSome then "Default provider" else "Provider"), plain settings.provider
 
                   for key in Option.toList settings.key_env do
                       "API key env", plain key

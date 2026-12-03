@@ -62,16 +62,27 @@ type ProviderDefinition =
       baseUrl: string
       auth: ProviderAuth }
 
+[<RequireQualifiedAccess>]
+type ContextWindow =
+    | Explicit of int64
+    | Automatic of int64
+
+    member this.value =
+        match this with
+        | ContextWindow.Explicit n
+        | ContextWindow.Automatic n -> n
+
 type ProviderConfiguration =
     { provider: string
       definition: ProviderDefinition
       model: string
       maxOutputTokens: int64
-      contextWindow: int64
+      window: ContextWindow
       reasoningEffort: string option
       reasoningSummary: ReasoningSummary option
       maxResponseBytes: int }
 
+    member this.contextWindow = this.window.value
     member this.kind = this.definition.kind
     member this.baseUrl = this.definition.baseUrl
     member this.auth = this.definition.auth
@@ -104,6 +115,20 @@ module internal ProviderJson =
 
     let peekText name value =
         field name value |> Option.bind StrictJson.text
+
+    let totalWindow item =
+        let positive name =
+            field name item
+            |> Option.bind (fun value ->
+                if value.ValueKind = JsonValueKind.Number then
+                    match value.TryGetInt64() with
+                    | true, n when n > 0L -> Some n
+                    | _ -> None
+                else
+                    None)
+
+        positive "context_window"
+        |> Option.orElseWith (fun () -> positive "context_length")
 
     let private supported value =
         field "supported" value |> Option.map _.ValueKind

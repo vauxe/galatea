@@ -104,8 +104,16 @@ type InputDecoder() =
         | true, value -> Some value
         | _ -> None
 
-    static let key key modifiers =
-        KeyInput { Key = key; Modifiers = modifiers }
+    static let key key (modifiers: Modifiers) =
+        let resolved =
+            match key with
+            | Key.Character "√" when modifiers.HasFlag Modifiers.Alt -> Key.Character "V"
+            | Key.Character "π" when modifiers.HasFlag Modifiers.Alt -> Key.Character "P"
+            | other -> other
+
+        KeyInput
+            { Key = resolved
+              Modifiers = modifiers }
 
     /// The key for a C0 control byte, as legacy terminals report Ctrl chords.
     static let controlKey (value: byte) modifiers =
@@ -335,19 +343,29 @@ type InputDecoder() =
 
             let release = modifierField.Length > 1 && modifierField[1] = "3"
 
-            // With Shift, the reported shifted key is the character actually typed.
-            let code =
-                match codes with
-                | [| _; shifted |]
-                | [| _; shifted; _ |] when modifiers.HasFlag Modifiers.Shift && shifted <> "" ->
-                    parseNumber shifted |> Option.orElse unshifted
-                | _ -> unshifted
+            let chord =
+                modifiers &&& (Modifiers.Ctrl ||| Modifiers.Alt ||| Modifiers.Super)
+                <> Modifiers.None
 
-            let modifiers =
-                if code <> unshifted then
-                    modifiers &&& ~~~Modifiers.Shift
-                else
-                    modifiers
+            let code, modifiers =
+                match unshifted, Array.tryItem 2 codes |> Option.bind parseNumber with
+                | Some primary, Some physical when
+                    (primary < 32 || primary > 126)
+                    && Rune.IsValid physical
+                    && physical >= 32
+                    && chord
+                    ->
+                    Some physical, modifiers
+                | _ ->
+                    let shifted =
+                        if not chord && modifiers.HasFlag Modifiers.Shift then
+                            Array.tryItem 1 codes |> Option.bind parseNumber
+                        else
+                            None
+
+                    match shifted with
+                    | Some code when Some code <> unshifted -> Some code, modifiers &&& ~~~Modifiers.Shift
+                    | _ -> unshifted, modifiers
 
             match code with
             | Some code when not release ->

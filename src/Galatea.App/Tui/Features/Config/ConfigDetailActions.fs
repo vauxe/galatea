@@ -82,14 +82,17 @@ module internal ConfigDetailActions =
                 | _ -> openSettings detail (Some settings) state, []
             | None -> notice "Load configuration before editing defaults." state
 
-    let private saveSettings selection snapshot sections state =
+    let private saveTo destination snapshot sections state =
         if not state.connected then
             notice "Reconnect to save configuration." state
         else
             querySettings
-                (RequestContext.DetailSettingsSave selection)
+                (RequestContext.DetailSettingsSave destination)
                 (SettingsRequest.Update(snapshot.version, sections))
                 state
+
+    let private saveSettings selection =
+        saveTo (DetailSaveDestination.Collection selection)
 
     let private save (panel: ClientPanel) state =
         let read = DetailForms.read panel
@@ -217,6 +220,28 @@ module internal ConfigDetailActions =
                                 None })
                 state
         | _ when panel.request.IsSome -> state, []
+        | DetailAction.ChatGptSignIn,
+          PanelPage.SettingsDetail { detail = (SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail
+                                     settings = Some settings } ->
+            let read = DetailForms.read panel
+
+            if not state.connected then
+                notice "Reconnect to manage ChatGPT sign-in." state
+            elif ConfigForms.providerKind read <> Galatea.App.Common.ProviderKind.ChatGpt then
+                state, []
+            else
+                match ConfigForms.savedChatGpt detail settings read with
+                | Some name ->
+                    querySettings (RequestContext.VerifyChatGptProvider name) (credentialSettingsRequest state) state
+                | None ->
+                    match ConfigForms.sections detail settings.config read with
+                    | Error reason -> notice reason state
+                    | Ok sections ->
+                        saveTo
+                            (DetailSaveDestination.ChatGptSignIn(read ConfigForms.providerNameField))
+                            settings
+                            sections
+                            state
         | DetailAction.Save, _ -> save panel state
         | DetailAction.ClearModel,
           PanelPage.SettingsDetail { detail = SettingsDetail.Model classifier

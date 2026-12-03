@@ -60,6 +60,7 @@ module internal OpenAiModels =
                     |> Option.orElseWith (fun () -> text "name")
                     |> Option.defaultValue slug
                   reasoning_levels = reasoning item
+                  context_window = ProviderJson.totalWindow item
                   default_reasoning_level = ProviderJson.defaultLevel item })
 
         match

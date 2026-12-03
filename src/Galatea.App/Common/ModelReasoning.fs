@@ -124,6 +124,7 @@ module ModelReasoning =
             supported ("minimal" :: extended) "medium"
         | _ when starts "gemini-2.5-flash" && compatible "gemini" ->
             supported ("none" :: "minimal" :: standard) "medium"
+        | _ when starts "gemini-3.8-flash" && compatible "gemini" -> supported standard "medium"
         | _ when starts "gemini-3" && name.Contains "flash" && compatible "gemini" ->
             supported ("minimal" :: standard) "medium"
         | _ when
@@ -175,6 +176,7 @@ type AvailableModel =
     { slug: string
       display_name: string
       reasoning_levels: string list option
+      context_window: int64 option
       default_reasoning_level: string option }
 
 module AvailableModel =

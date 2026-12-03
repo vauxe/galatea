@@ -211,7 +211,13 @@ type ToolsModel =
           selected = None }
 
 [<RequireQualifiedAccess>]
+type DetailSaveDestination =
+    | Collection of selected: string option
+    | ChatGptSignIn of name: string
+
+[<RequireQualifiedAccess>]
 type DetailAction =
+    | ChatGptSignIn
     | Open of SettingsDetail
     | Save
     | ClearModel

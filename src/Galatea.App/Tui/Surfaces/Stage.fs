@@ -288,8 +288,11 @@ module internal Stage =
                   |> Ui.placed 0 (lines - 1)
                   |> Ui.layer ]
         |> Ui.bind (fun bindings ->
-            bindAction bindings KeyActionId.ToggleUiOverlay (fun () ->
-                dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay))
+            let toggle () =
+                dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay)
+
+            bindAction bindings KeyActionId.ToggleUiOverlay toggle
+            TerminalKeys.bindOptionV bindings toggle
 
             bindAction bindings KeyActionId.PanelDismiss (fun () -> dispatch ClientAction.Escape)
 

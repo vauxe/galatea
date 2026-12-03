@@ -21,7 +21,11 @@ module internal ConfigFormView =
             browse
             { key = key
               value = DetailForms.read frame.panel field.id
-              placeholder = ""
+              placeholder =
+                match field.id with
+                | ConfigFieldId.Provider ProviderField.AuthFile ->
+                    Galatea.App.Common.AgentDirectory.defaultChatGptAuthPath ()
+                | _ -> ""
               accept = accept
               choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next)) }
             field

@@ -4248,6 +4248,9 @@
         "workdir": {
           "type": "string"
         },
+        "context_window": {
+          "type": "integer"
+        },
         "provider": {
           "type": "string"
         },
@@ -4297,6 +4300,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "context_window": {
+          "type": "integer"
         },
         "default_reasoning_level": {
           "type": "string"

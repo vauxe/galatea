@@ -783,6 +783,36 @@ module internal ClientNotifications =
                 { state with
                     pending = state.pending.Remove id }
 
+            let configured state =
+                { state with
+                    conversationDefaults = Some settings }
+
+            let inheritDefaults state (view: ConversationState) =
+                if view.session.IsSome then
+                    view
+                else
+                    let provider, model, effort = draftDefaults state view.workdir
+
+                    view
+                    |> ConversationState.providerChoice (view.providerChoice.withDefault provider)
+                    |> ConversationState.modelChoice (view.modelChoice.withDefault model)
+                    |> ConversationState.effortChoice (view.effortChoice.withDefault effort)
+
+            let refreshCredentials next =
+                let next =
+                    next
+                    |> invalidateModelCapabilities settings
+                    |> PanelRouter.mapConfiguration (ClientPanel.acceptSettings settings)
+
+                if
+                    pending.target = next.selected
+                    && pending.request = Request.Settings(id, credentialSettingsRequest next)
+                then
+                    let next = configured next
+                    change pending.target (inheritDefaults next) next
+                else
+                    next
+
             if not pending.current then
                 next, []
             elif pending.context = RequestContext.Configuration then
@@ -797,26 +827,8 @@ module internal ClientNotifications =
                 else
                     let next = invalidateModelCapabilities settings next
 
-                    let configured =
-                        { next with
-                            conversationDefaults = Some settings }
-
-                    let next =
-                        change
-                            pending.target
-                            (fun view ->
-                                if view.session.IsSome then
-                                    view
-                                else
-                                    let defaults = draft configured view.workdir
-
-                                    (view
-                                     |> ConversationState.providerChoice (
-                                         view.providerChoice.withDefault defaults.provider
-                                     )
-                                     |> ConversationState.modelChoice (view.modelChoice.withDefault defaults.model)
-                                     |> ConversationState.effortChoice (view.effortChoice.withDefault defaults.effort)))
-                            configured
+                    let configured = configured next
+                    let next = change pending.target (inheritDefaults configured) configured
 
                     { next with
                         feedback =
@@ -846,7 +858,9 @@ module internal ClientNotifications =
                     next.pending
                     |> Map.partition (fun _ pending ->
                         match pending.context with
-                        | RequestContext.SettingsRead _ -> true
+                        | RequestContext.SettingsRead _
+                        | RequestContext.CredentialSettingsRead
+                        | RequestContext.VerifyChatGptProvider _ -> true
                         | _ -> false)
 
                 let feedback =
@@ -877,22 +891,10 @@ module internal ClientNotifications =
                                 notice = Some notice })
                         next
 
-                let configured =
-                    { next with
-                        conversationDefaults = Some settings }
+                let configured = configured next
 
                 let conversations =
-                    configured.conversations
-                    |> Map.map (fun _ view ->
-                        if view.session.IsSome then
-                            view
-                        else
-                            let defaults = draft configured view.workdir
-
-                            (view
-                             |> ConversationState.providerChoice (view.providerChoice.withDefault defaults.provider)
-                             |> ConversationState.modelChoice (view.modelChoice.withDefault defaults.model)
-                             |> ConversationState.effortChoice (view.effortChoice.withDefault defaults.effort)))
+                    configured.conversations |> Map.map (fun _ -> inheritDefaults configured)
 
                 let saved =
                     { configured with
@@ -911,7 +913,12 @@ module internal ClientNotifications =
                             | PanelNotice.Info message -> ClientFeedback.confirm message feedback }
 
                 match pending.context with
-                | RequestContext.DetailSettingsSave selection ->
+                | RequestContext.DetailSettingsSave(DetailSaveDestination.ChatGptSignIn name) when
+                    state.connected
+                    && state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
+                    ->
+                    openChatGptCredentials name settings saved
+                | RequestContext.DetailSettingsSave(DetailSaveDestination.Collection selection) ->
                     let matches = PanelRouter.matchesRequest pending id
 
                     let selectRow (panel: ClientPanel) =
@@ -934,20 +941,59 @@ module internal ClientNotifications =
                         | Some(panel, _) -> PanelRouter.dismissCovered panel.scope selectRow saved, []
                         | None -> saved, []
                 | _ -> saved, []
+            elif pending.context = RequestContext.CredentialSettingsRead then
+                refreshCredentials next |> PanelRouter.complete pending id, []
             elif not (PanelRouter.exists (PanelRouter.matchesRequest pending id) state) then
                 next, []
             else
-                let next = invalidateModelCapabilities settings next
+                match pending.context with
+                | RequestContext.VerifyChatGptProvider name ->
+                    let detail = SettingsDetail.Provider(Some name)
 
-                PanelRouter.reply
-                    pending
-                    id
-                    (fun panel ->
-                        { ClientPanel.acceptSettings settings panel with
-                            request = None
-                            notice = None })
-                    next,
-                []
+                    let registrationChanged (panel: ClientPanel) =
+                        providerDefinition panel.settings name
+                        <> providerDefinition (Some settings) name
+
+                    let refreshForm panel =
+                        if registrationChanged panel then
+                            let fields =
+                                ConfigForms.seedValues detail (Some settings) next.conversations[pending.target].setup
+
+                            { panel with
+                                state = PanelPage.SettingsDetail(ConfigDetailModel.Create(detail, Some settings))
+                                request = None
+                                notice =
+                                    Some(
+                                        PanelNotice.Attention
+                                            "Provider settings changed. Review the current registration before signing in."
+                                    ) }
+                            |> DetailForms.seedValues fields
+                        else
+                            ClientPanel.withRequest None panel
+
+                    let refreshed = PanelRouter.reply pending id refreshForm (refreshCredentials next)
+
+                    match state.panel with
+                    | Some panel when
+                        state.connected
+                        && PanelRouter.matchesRequest pending id panel
+                        && not (registrationChanged panel)
+                        && ConfigForms.savedChatGpt detail settings (DetailForms.read panel) = Some name
+                        ->
+                        openChatGptCredentials name settings refreshed
+                    | _ -> refreshed, []
+                | _ ->
+                    let next = invalidateModelCapabilities settings next
+
+                    PanelRouter.reply
+                        pending
+                        id
+                        (fun panel ->
+                            { ClientPanel.acceptSettings settings panel with
+                                request = None
+                                notice = None })
+                        next,
+                    []
 
     let private updateRecords session update (state: ClientSnapshot) =
         { state with

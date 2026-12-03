@@ -5701,6 +5701,7 @@ let private sideQuestionTransportTests =
                         [ { slug = "remote"
                             display_name = "Remote model"
                             reasoning_levels = None
+                            context_window = None
                             default_reasoning_level = None } ]
             }
 
@@ -5772,6 +5773,7 @@ let private sideQuestionTransportTests =
                     [ { slug = "remote"
                         display_name = "Remote model"
                         reasoning_levels = None
+                        context_window = None
                         default_reasoning_level = None } ]
                     "remote reply"
             | other -> failtestf "Expected correlated model discovery, got %A" other

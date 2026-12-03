@@ -739,6 +739,7 @@ let private unitTests =
                               [ { slug = "stale"
                                   display_name = "Stale"
                                   reasoning_levels = None
+                                  context_window = None
                                   default_reasoning_level = None } ]
                       ))
                       back
@@ -794,6 +795,258 @@ let private unitTests =
                           "saving keeps the custom auth_file"
                   | _ -> failtest "Expected model discovery"
               | _ -> failtest "Expected saved registration check"
+      testCase "provider detail saves before OAuth, returns to the selected account, and preserves Session defaults"
+      <| fun () ->
+          let path = "/private/second.json"
+
+          let project =
+              { workdir = "/project"
+                context_window = None
+                provider = "openai"
+                model = "project-model"
+                reasoning_effort = None }
+
+          let dto =
+              { kind = "chatgpt"
+                auth_file = Some path
+                key_file = None
+                key_env = None
+                base_url = None }
+
+          let providers =
+              SettingsFixtures.defaults.config.providers.Value
+              |> Map.add "shared" dto
+              |> Map.add "implicit" { dto with auth_file = None }
+
+          let baseline =
+              { SettingsFixtures.defaults with
+                  config =
+                      { SettingsFixtures.defaults.config with
+                          providers = Some providers } }
+
+          let session = ClientPanelTestFixture.initial ()
+
+          let opening =
+              { session with
+                  conversationDefaults = Some { baseline with project = Some project } }
+
+          let config = act (ClientAction.OpenPanel PanelKind.Settings) opening
+
+          let settings id value =
+              ClientEvent.Received(Notification.Settings(id, value))
+
+          let loaded =
+              apply (settings config.panel.Value.requestId.Value baseline) config |> fst
+
+          let detail target =
+              act (ClientAction.Detail(DetailAction.Open target))
+
+          let collection =
+              loaded |> detail (SettingsDetail.Collection SettingsCollection.Providers)
+
+          let edit field value =
+              ClientPanelTestFixture.set (FormField.Detail(ConfigFieldId.Provider field)) value
+
+          let form =
+              collection
+              |> detail (SettingsDetail.AddProvider ProviderPresets.chatGpt)
+              |> edit ProviderField.AuthFile path
+
+          let click state =
+              ClientPanelTestFixture.invoke
+                  "Enter"
+                  (ClientPanelTestFixture.panelKey (PanelKeys.button PanelKind.SettingsDetail "detail:chatgpt") state)
+                  state
+
+          let screen state =
+              ClientPanelTestFixture.frame 120 42 ignore state |> fst
+
+          Expect.stringContains (screen form) "Save and sign in" "new form"
+          Expect.stringContains (screen form) path "editable registration path"
+
+          let collision = form |> edit ProviderField.Name "openai"
+          let invalid, work = click collision
+          Expect.isEmpty work "duplicate name fails local validation"
+          Expect.isNone invalid.setup "OAuth never started"
+          Expect.equal invalid.panel.Value.scope form.panel.Value.scope "form retained"
+
+          let saving, work = click form
+          Expect.isNone saving.setup "await accepted snapshot"
+
+          let id, saved =
+              match work with
+              | [ ClientEffect.Send(Request.Settings(id,
+                                                     SettingsRequest.Update(version,
+                                                                            [ ConfigurationSection.Providers(Some updated) ]))) ] ->
+                  Expect.equal version baseline.version "optimistic save"
+                  Expect.equal updated["chatgpt"] dto "custom registration persisted"
+
+                  id,
+                  { baseline with
+                      version = "accepted"
+                      config =
+                          { baseline.config with
+                              providers = Some updated } }
+              | other -> failtestf "Expected only a provider update, got %A" other
+
+          let refused, _ =
+              apply
+                  (ClientEvent.Received(
+                      Notification.Problem
+                          { id = Some id
+                            session = None
+                            code = ProblemCode.Refused
+                            text = "Configuration changed; reopen to retry." }
+                  ))
+                  saving
+
+          Expect.isNone refused.setup "conflict cannot start OAuth"
+          Expect.equal refused.panel.Value.scope form.panel.Value.scope "preserve draft"
+          Expect.stringContains (screen refused) path "field survives the refusal"
+          let managing, _ = apply (settings id saved) saving
+
+          let checking =
+              match managing.setup.Value.step with
+              | Credential(ChatGpt(provider, Checking id)) ->
+                  Expect.equal
+                      (provider.name, provider.path, provider.existing)
+                      ("chatgpt", Some path, true)
+                      "accepted account"
+
+                  id
+              | other -> failtestf "Expected registration check, got %A" other
+
+          let managing =
+              { managing with
+                  modelCapabilities =
+                      [ for name in [ "chatgpt"; "shared"; "openai" ] ->
+                            name, (saved.config.providers.Value[name], Map.empty) ]
+                      |> Map.ofList }
+
+          let signedOut =
+              send (Msg.RegistrationChecked(checking, registration SignedOut)) managing
+
+          let pending, login = apply (ClientEvent.Setup Msg.Login) signedOut
+
+          let operation =
+              match login with
+              | [ ClientEffect.Setup(Effect.Login(id, actual, false, paths)) ] ->
+                  Expect.equal actual (Some path) "separate account"
+                  Expect.equal (List.sort paths) [ None; Some path; Some path ] "every saved ChatGPT registration"
+                  id
+              | other -> failtestf "Expected login, got %A" other
+
+          let verifyClosed ready (closed: ClientSnapshot, effects) =
+              Expect.isNone closed.setup "OAuth finished"
+
+              Expect.equal
+                  (closed.modelCapabilities |> Map.keys |> Seq.toList)
+                  [ "openai" ]
+                  "credentials invalidate shared discovery"
+
+              Expect.equal closed.focusOrigin.region FocusRegion.Panel "return focus to Config"
+              Expect.equal closed.panel.Value.scope collection.panel.Value.scope "Providers restored"
+
+              Expect.equal
+                  (closed.panel.Value.listSelections |> Map.values |> Seq.toList)
+                  [ "provider:chatgpt" ]
+                  "account selected"
+
+              let read =
+                  match effects with
+                  | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get(Some workdir))) ] when
+                      workdir = (ClientState.conversation closed).workdir
+                      ->
+                      id
+                  | other -> failtestf "Expected only a readiness refresh, got %A" other
+
+              let status =
+                  { credential_present = ready
+                    status = if ready then "Ready" else "Signed out" }
+
+              let fresh =
+                  { saved with
+                      project = Some project
+                      provider_readiness = saved.provider_readiness.Add("chatgpt", status) }
+
+              let finished = apply (settings read fresh) closed |> fst
+              Expect.equal finished.panel.Value.settings (Some fresh) "provider readiness refreshed"
+              Expect.equal (fst finished.coveredPanels.Head).settings (Some fresh) "parent Config refreshed"
+
+              Expect.equal finished.conversationDefaults (Some fresh) "retain project defaults"
+
+              Expect.equal
+                  (ClientState.selectedSession finished).Value.binding
+                  (ClientState.selectedSession opening).Value.binding
+                  "Session untouched"
+
+              finished
+
+          let cancelling, cancel = apply (ClientEvent.Setup Msg.Escape) pending
+          Expect.equal cancel [ ClientEffect.Setup(Effect.CancelLogin operation) ] "wait for worker cleanup"
+
+          apply
+              (ClientEvent.Setup(Msg.LoginFinished(operation, registration SignedOut, LoginOutcome.Cancelled)))
+              cancelling
+          |> verifyClosed false
+          |> ignore
+
+          let raced =
+              apply
+                  (ClientEvent.Setup(Msg.LoginFinished(operation, registration Ready, LoginOutcome.SignedIn true)))
+                  cancelling
+              |> verifyClosed true
+
+          Expect.stringContains
+              (screen raced)
+              "restart"
+              "successful exchange racing cancellation retains restart notice"
+
+          let connected =
+              send (Msg.LoginFinished(operation, registration Ready, LoginOutcome.SignedIn false)) pending
+
+          Expect.stringContains
+              (wizardScreen 100 30 connected.setup.Value)
+              "Choose model…"
+              "ready credentials can choose a model"
+
+          let finished = apply (ClientEvent.Setup Msg.Advance) connected |> verifyClosed true
+          let existing = finished |> detail (SettingsDetail.Provider(Some "chatgpt"))
+          Expect.stringContains (screen existing) "Manage ChatGPT sign-in" "saved ready provider"
+          let verifying, verify = click existing
+
+          let verifyId =
+              match verify with
+              | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get(Some workdir))) ] when
+                  workdir = (ClientState.conversation existing).workdir
+                  ->
+                  id
+              | other -> failtestf "Expected an active-workdir settings read, got %A" other
+
+          let again, _ =
+              apply (settings verifyId finished.conversationDefaults.Value) verifying
+
+          match again.setup.Value.step with
+          | Credential(ChatGpt(_, Checking id)) ->
+              let ready = send (Msg.RegistrationChecked(id, registration Refreshable)) again
+              let picker, effects = apply (ClientEvent.Setup Msg.ChooseChatGptModel) ready
+
+              match picker.panel.Value.state with
+              | PanelPage.ModelPicker model ->
+                  Expect.equal
+                      model.selected
+                      (Some(ModelPickerModel.customKey (Some "chatgpt")))
+                      "picker targets ChatGPT"
+              | _ -> failtest "Expected model picker"
+
+              Expect.isTrue
+                  (effects
+                   |> List.exists (function
+                       | ClientEffect.Send(Request.Settings(_, SettingsRequest.AvailableModels(Some "chatgpt"))) -> true
+                       | _ -> false))
+                  "fresh discovery"
+          | _ -> failtest "Expected direct credential management"
+
       testCase "A successful model save binds the draft or current Session and skips a configured PMX"
       <| fun () ->
           let initial = ClientState.create "/project" "draft" |> chatSettings
@@ -1761,9 +2014,9 @@ let private unitTests =
           for index, name, url, model in
               [ 0, "anthropic", "", "claude-opus-5-5"
                 1, "deepseek", "https://api.deepseek.com/v1", "deepseek-flash"
-                2, "gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro"
+                2, "gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash"
                 3, "glm", "https://open.bigmodel.cn/api/paas/v4", "glm-5.4"
-                6, "grok", "https://api.x.ai/v1", "grok-4"
+                6, "grok", "https://api.x.ai/v1", "grok-4.7"
                 7, "kimi", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"
                 8, "qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus" ] do
               let wizard = pick initial index
@@ -1971,6 +2224,7 @@ let private unitTests =
                         { slug = slug
                           display_name = name
                           reasoning_levels = Some [ "low"; "high" ]
+                          context_window = None
                           default_reasoning_level = Some "high" } ]
 
               let loaded = step (Msg.ModelsLoaded(id, Ok models)) waiting
@@ -2156,6 +2410,7 @@ let private unitTests =
               { slug = "private"
                 display_name = "Old"
                 reasoning_levels = Some [ "old" ]
+                context_window = None
                 default_reasoning_level = None }
 
           let credential =
@@ -2184,6 +2439,7 @@ let private unitTests =
               { slug = "private"
                 display_name = "Custom"
                 reasoning_levels = Some [ "tiny"; "large" ]
+                context_window = None
                 default_reasoning_level = Some "large" }
 
           let loaded = waiting |> send (Msg.ModelsLoaded(id, Ok [ live ]))
@@ -2300,6 +2556,7 @@ let private unitTests =
                       { slug = slug
                         display_name = slug
                         reasoning_levels = None
+                        context_window = None
                         default_reasoning_level = None })
 
               let loaded = step (Msg.ModelsLoaded(id, Ok models)) editing
@@ -2333,6 +2590,7 @@ let private unitTests =
                           [ { slug = "late"
                               display_name = "Late"
                               reasoning_levels = None
+                              context_window = None
                               default_reasoning_level = None } ]
                   ))
                   saving)
@@ -2347,7 +2605,7 @@ let private unitTests =
           let pack = fixture.Load()
 
           for index, providerName, endpoint, model in
-              [ 2, "gemini", "https://proxy.example/v1", "gemini-2.5-pro"
+              [ 2, "gemini", "https://proxy.example/v1", "gemini-3.8-flash"
                 3, "international", "  HTTPS://API.Z.AI:443/api/paas/v4///  ", "glm-5.4" ] do
               let dto =
                   { SettingsFixtures.defaults.config.providers.Value["openai"] with
@@ -3883,6 +4141,7 @@ let private unitTests =
                   project =
                       Some
                           { workdir = initialState.workdir
+                            context_window = None
                             provider = "project"
                             model = "configured"
                             reasoning_effort = None } }
@@ -5202,6 +5461,7 @@ let private terminalTests =
                                   [ { slug = "account-slug"
                                       display_name = label
                                       reasoning_levels = None
+                                      context_window = None
                                       default_reasoning_level = None } ]
                           ) }
 

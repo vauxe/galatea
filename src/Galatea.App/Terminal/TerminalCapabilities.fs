@@ -277,7 +277,7 @@ module TerminalCapabilities =
     let private colorQueries = "\u001b]11;?\u001b\\\u001b]10;?\u001b\\"
     let private cellPixelQuery = "\u001b[16t"
     let internal enableColorUpdates = "\u001b[?2031h"
-    let internal pushKeyboard = "\u001b[>1u"
+    let internal pushKeyboard = "\u001b[>5u"
 
     let internal refreshQueries colors cellPixels enableUpdates =
         (if enableUpdates then enableColorUpdates else "")

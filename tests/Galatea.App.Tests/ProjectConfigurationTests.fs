@@ -274,6 +274,96 @@ let tests =
 
                       Expect.isFalse (current.ContainsKey "new") "invalid configuration cannot create a Session"
                   })
+          projTask "model binds and idle overrides freeze the destination window across host restarts" (fun root ->
+              task {
+                  let home = Path.Combine(root, "home")
+                  AgentDirectory.initialize home
+                  let configPath = Config.configurationPath home
+
+                  let original =
+                      """{"providers":{"deep":{"kind":"openai-compat","base_url":"https://api.deepseek.com/v1","key_env":"KEY"},"anthropic":{"kind":"anthropic","key_env":"KEY"}},"model":{"provider":"deep","model":"deepseek-flash","max_tokens":131072}}"""
+
+                  File.WriteAllText(configPath, original)
+
+                  let create =
+                      json
+                          {| kind = "message"
+                             id = "create"
+                             session = "windows"
+                             workdir = root
+                             text = "hello" |}
+
+                  let! created = run home [ create ]
+
+                  let session =
+                      created
+                      |> List.find (fun item -> item.GetProperty("kind").GetString() = "accepted")
+                      |> _.GetProperty("session").GetString()
+                      |> nonNull
+
+                  let persisted provider slug total output =
+                      use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
+
+                      let frozen =
+                          store.Session(Galatea.Agent.SessionId session) |> Option.get |> _.settings
+
+                      let model = Config.sessionModel frozen |> ok |> Option.get
+
+                      Expect.equal
+                          (model.provider, model.model, model.window, model.maxOutputTokens)
+                          (provider, slug, Providers.ContextWindow.Automatic total, output)
+                          "persisted Session"
+
+                  let bind id provider slug =
+                      ClientProtocol.encode (
+                          Request.Control(
+                              id,
+                              ControlRequest.Bind(
+                                  session,
+                                  { BindingRequest.empty with
+                                      provider = provider
+                                      model = Some slug }
+                              )
+                          )
+                      )
+
+                  let reply id command kind =
+                      task {
+                          let! events = run home [ command ]
+
+                          let response =
+                              events |> List.find (fun e -> Galatea.Tui.ClientJson.notificationId e = Some id)
+
+                          Expect.equal (response.GetProperty("kind").GetString()) kind (response.GetRawText())
+                      }
+
+                  persisted "deep" "deepseek-flash" 1_048_576L 131_072L
+                  do! reply "small" (bind "small" None "deepseek-reasoner") "problem"
+                  do! reply "unknown" (bind "unknown" None "private-model") "problem"
+                  persisted "deep" "deepseek-flash" 1_048_576L 131_072L
+                  do! reply "haiku" (bind "haiku" (Some "anthropic") "claude-haiku-4-5") "accepted"
+                  persisted "anthropic" "claude-haiku-4-5" 200_000L 8192L
+
+                  // The model-only bind must still use the Session's frozen official endpoint.
+                  File.WriteAllText(configPath, original.Replace("\"anthropic\":{", "\"removed\":{"))
+                  do! reply "opus" (bind "opus" None "claude-opus-5-5") "accepted"
+                  persisted "anthropic" "claude-opus-5-5" 1_000_000L 8192L
+
+                  let idle =
+                      json
+                          {| kind = "message"
+                             id = "idle"
+                             session_id = session
+                             text = "context"
+                             context_only = true
+                             require_idle = true
+                             idle_overrides = {| binding = {| model = "claude-haiku-4-5" |} |} |}
+
+                  do! reply "idle" idle "accepted"
+                  persisted "anthropic" "claude-haiku-4-5" 200_000L 8192L
+                  do! reply "back" (bind "back" (Some "deep") "deepseek-flash") "accepted"
+                  persisted "deep" "deepseek-flash" 1_048_576L 131_072L
+              })
           projTask "accepted session-id messages retain their receipts after close" (fun root ->
               task {
                   let home = Path.Combine(root, "home")

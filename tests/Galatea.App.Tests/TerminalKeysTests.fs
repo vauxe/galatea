@@ -56,6 +56,23 @@ let tests =
               Expect.isTrue (has Key.Left none target) "ordinary arrow editing retained"
               TerminalKeys.configureEditorAccept ignore target
               Expect.isTrue (has Key.Enter none target) "panel accept rebound to editor"
+          testCase "Alt+B and Alt+F move by word in the focused editor"
+          <| fun () ->
+              let mutable editor = TextEditor "first second"
+              let target = bindings ()
+
+              let move key =
+                  TerminalKeys.configureLineEditing editor (fun next -> editor <- next) target
+                  press (Key.Character key) Modifiers.Alt target
+
+              move "B"
+              Expect.equal editor.Cursor 6 "moves to start of second word"
+              move "B"
+              Expect.equal editor.Cursor 0 "moves to start of first word"
+              move "F"
+              Expect.equal editor.Cursor 5 "moves to end of first word"
+              Expect.equal editor.Text "first second" "motion preserves text"
+
           testCase "spatial shortcuts register modified arrows without reserving bare Left in editors"
           <| fun () ->
               for id, key in

@@ -97,6 +97,63 @@ module ClientTransition =
                 (Request.Control(id, ControlRequest.Bind(session, binding)))
                 next
 
+    let private closeCredentials
+        (provider: SetupWizard.ChatGptProvider)
+        destination
+        (wizard: SetupWizard.Model)
+        (state: ClientSnapshot)
+        =
+        let state = closeSetup false state
+
+        let settings =
+            state.panel
+            |> Option.bind _.settings
+            |> Option.orElse state.conversationDefaults
+        // Registration paths can alias the same file. A host read reports readiness, not file identity.
+        let chatGpt =
+            settings
+            |> Option.bind _.config.providers
+            |> Option.defaultValue Map.empty
+            |> Map.filter (fun _ dto -> dto.kind = Galatea.App.Common.ProviderKind.ChatGpt.key)
+
+        let cleared =
+            { state with
+                modelCapabilities =
+                    state.modelCapabilities
+                    |> Map.filter (fun name _ -> not (chatGpt.ContainsKey name)) }
+            |> PanelRouter.map (fun panel ->
+                match panel.state with
+                | PanelPage.ModelPicker picker ->
+                    picker.availableModels
+                    |> Map.filter (fun provider _ ->
+                        provider |> Option.exists (fun name -> not (chatGpt.ContainsKey name)))
+                    |> fun entries -> ClientPanel.setAvailableModels entries panel
+                | _ -> panel)
+
+        let next =
+            match destination with
+            | SetupWizard.Providers -> cleared
+            | SetupWizard.ChooseModel ->
+                let picker =
+                    { ModelPickerModel.Create settings with
+                        selected = Some(ModelPickerModel.customKey (Some provider.name)) }
+
+                PanelRouter.openPanel (PanelPage.ModelPicker picker) cleared
+
+        let next, effects =
+            querySettings RequestContext.CredentialSettingsRead (credentialSettingsRequest next) next
+
+        let warnings =
+            [ if wizard.restart then
+                  "If the host used the previous ChatGPT account, restart it to use the new account."
+              yield! Option.toList wizard.error ]
+
+        match warnings with
+        | [] -> next, effects
+        | warnings ->
+            let notice = PanelNotice.Attention(String.concat " " warnings)
+            PanelRouter.mapConfiguration (fun panel -> { panel with notice = Some notice }) next, effects
+
     let private updateSetup message (state: ClientSnapshot) =
         let reload =
             match message with
@@ -124,6 +181,9 @@ module ClientTransition =
 
             match outcome with
             | SetupWizard.Continue -> next, effects
+            | SetupWizard.CredentialClosed(provider, destination) ->
+                let closed, read = closeCredentials provider destination wizard next
+                closed, effects @ read
             | SetupWizard.Outcome.Cancel -> closeSetup false next, effects
             | SetupWizard.PreferencesSaved preferences ->
                 let applied, refresh = onPreferencesLoaded (Ok preferences) next

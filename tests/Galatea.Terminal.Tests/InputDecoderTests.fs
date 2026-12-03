@@ -159,6 +159,29 @@ let tests =
 
                     Expect.equal (decode "\u001b[128512u") [ TextInput "😀" ] "non-BMP typed text"
 
+                testCase "shifted alternate codepoints preserve shortcut modifiers"
+                <| fun () ->
+                    Expect.equal
+                        (decode "\u001b[99:67;6u\u001b[115:83;6u")
+                        [ press (Key.Character "C") (Modifiers.Ctrl ||| Modifiers.Shift)
+                          press (Key.Character "S") (Modifiers.Ctrl ||| Modifiers.Shift) ]
+                        "neither interrupt nor save"
+
+                testCase "Option shortcuts use explicit modifiers and the reported base layout"
+                <| fun () ->
+                    for sequence, expected in
+                        [ "\u001b[8730::118;3u", [ press (Key.Character "V") Modifiers.Alt ]
+                          "\u001b[8730;3u", [ press (Key.Character "V") Modifiers.Alt ]
+                          "\u001b√", [ press (Key.Character "V") Modifiers.Alt ]
+                          "\u001b[960::112;3u", [ press (Key.Character "P") Modifiers.Alt ]
+                          "\u001bπ", [ press (Key.Character "P") Modifiers.Alt ]
+                          "\u001b[1092:1060:97;6u", [ press (Key.Character "A") (Modifiers.Ctrl ||| Modifiers.Shift) ]
+                          "\u001b[1092::97;1u", [ TextInput "ф" ]
+                          "\u001b[118;3:3u", []
+                          "\u001b[200~√\u001b[201~", [ Paste "√" ]
+                          "π", [ TextInput "π" ] ] do
+                        Expect.equal (decode sequence) expected sequence
+
                 testCase "mouse reports decode button, action, position, and modifiers"
                 <| fun () ->
                     Expect.equal

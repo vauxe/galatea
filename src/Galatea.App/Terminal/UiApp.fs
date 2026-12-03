@@ -317,6 +317,7 @@ type UiApp
 
     let textEvent (text: string) =
         let clusters = TextWidth.clusters text |> Seq.toArray
+        let withinTextRun = clusters.Length > 1
         let mutable index = 0
 
         while index < clusters.Length do
@@ -341,7 +342,8 @@ type UiApp
 
                     if
                         owner.TextBatch.IsSome
-                        && (prefix |> List.forall (fun target -> target.TryFind press |> Option.isNone))
+                        && (prefix
+                            |> List.forall (fun target -> target.TryFind(press, withinTextRun) |> Option.isNone))
                         && (owner.TextBatchBoundary |> Option.exists (fun boundary -> boundary part) |> not)
                     then
                         Some(owner, prefix)
@@ -365,7 +367,8 @@ type UiApp
                             KeyPress.Of(Key.Character(KeyChord.character nextPart))
 
                     if
-                        (prefix |> List.exists (fun target -> target.TryFind nextPress |> Option.isSome))
+                        (prefix
+                         |> List.exists (fun target -> target.TryFind(nextPress, withinTextRun) |> Option.isSome))
                         || (owner.TextBatchBoundary |> Option.exists (fun boundary -> boundary nextPart))
                     then
                         scanning <- false
@@ -379,7 +382,7 @@ type UiApp
             | None ->
                 receivers
                 |> List.tryPick (fun target ->
-                    match target.TryFind press, target.Text with
+                    match target.TryFind(press, withinTextRun), target.Text with
                     | Some action, _ ->
                         action ()
                         Some()

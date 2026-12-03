@@ -181,7 +181,7 @@ module internal ConfigForms =
             else
                 HttpAuthKind.None
 
-    let private providerKind read =
+    let providerKind read =
         read (pf ProviderField.Kind)
         |> ProviderKind.tryParse
         |> Result.defaultValue ProviderKind.OpenAi
@@ -409,6 +409,17 @@ module internal ConfigForms =
                authFile |> Option.defaultWith AgentDirectory.defaultChatGptAuthPath
            else
                raw authFile) ]
+
+    let savedChatGpt detail (settings: SettingsSnapshot) read =
+        match detail with
+        | SettingsDetail.Provider(Some name) ->
+            (providers settings.config).TryFind name
+            |> Option.filter (fun dto ->
+                dto.kind = ProviderKind.ChatGpt.key
+                && providerValues name dto.kind dto.key_env dto.key_file dto.base_url dto.auth_file
+                   |> List.forall (fun (field, value) -> read field = value))
+            |> Option.map (fun _ -> name)
+        | _ -> None
 
     let seedValues detail (settings: SettingsSnapshot option) (setup: DraftSetup) =
         match detail, settings |> Option.map _.config with

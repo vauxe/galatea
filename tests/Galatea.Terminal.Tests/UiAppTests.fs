@@ -1422,7 +1422,7 @@ let tests =
                         Expect.equal app.Capabilities.KeyboardFlags (Some 0) "keyboard flags answered"
                         Expect.isTrue app.Capabilities.SynchronizedOutput "DECRPM answered"
                         Expect.isTrue (device.Read _.AlternateScreen) "alternate screen"
-                        Expect.equal (device.Read _.KeyboardFlags) 1 "disambiguation pushed"
+                        Expect.equal (device.Read _.KeyboardFlags) 5 "disambiguation and alternate keys pushed"
                         Expect.equal app.FocusedKey "editor" "first focusable element"
                         Expect.equal app.FocusedRegion (Some "composer") "region of focus"
 

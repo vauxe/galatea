@@ -215,6 +215,81 @@ let tests =
                         ("second", Some "high")
                         "shared profile retains new overrides"
 
+                testCase "unmarked v1 profiles and explicit 128000 remain explicit on model switches"
+                <| fun () ->
+                    let raw =
+                        """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"gpt-5.4","context_window":128000}}"""
+
+                    let config = Config.parse raw |> ok
+                    let profile = Config.snapshotModel config.model |> Option.get
+                    Expect.isFalse (profile.Contains "context_window_auto") "explicit profile keeps the v1 shape"
+
+                    for stored in
+                        [ profile
+                          profile.Replace("\"context_window\"", "\"context_window_auto\":false,\"context_window\"") ] do
+                        let settings: Galatea.Agent.Settings =
+                            { providerProfile = Some stored
+                              instructions = None
+                              model = "gpt-5.4"
+                              effort = None
+                              workspace = Galatea.Agent.Workspace.None
+                              profile = None
+                              rawPrompt = false
+                              tools = Set.empty
+                              mode = Galatea.Agent.PermissionMode.Auto }
+
+                        let frozen = Config.sessionModel settings |> ok
+
+                        let changed =
+                            Config.selectModel (fun _ _ -> Some 777_777L) config frozen None (Some "gpt-6.2-sol") None
+                            |> ok
+                            |> Option.get
+
+                        Expect.equal
+                            changed.window
+                            (ContextWindow.Explicit 128_000L)
+                            "explicit survives advertised and official defaults"
+                testCase "offline windows require an official endpoint and match product-specific families"
+                <| fun () ->
+                    let check (preset: ProviderPreset) endpoint slug expected =
+                        Expect.equal
+                            (ModelWindows.officialDefault preset.kind endpoint slug)
+                            expected
+                            (endpoint + " " + slug)
+
+                    for preset, slug, total in
+                        [ ProviderPresets.chatGpt, "gpt-daybreak-red-latest", 372_000L
+                          ProviderPresets.chatGpt, "gpt-6.2-sol", 272_000L
+                          ProviderPresets.chatGpt, "gpt-6.1-terra", 500_000L
+                          ProviderPresets.openAi, "gpt-6.1-terra", 1_050_000L
+                          ProviderPresets.openAi, "gpt-5.4-2026-09-01", 1_050_000L
+                          ProviderPresets.openAi, "gpt-5.5-2026-04-23", 1_050_000L
+                          ProviderPresets.openAi, "gpt-5.4-prototype", 128_000L
+                          ProviderPresets.openAi, "gpt-5.5-2026-02-30", 128_000L
+                          ProviderPresets.anthropic, "claude-opus-4-5-20251101", 200_000L
+                          ProviderPresets.anthropic, "claude-opus-4-6-invented", 128_000L
+                          ProviderPresets.openAi, "gpt-5.4-mini", 400_000L
+                          ProviderPresets.openAi, "gpt-5.4-invented", 128_000L
+                          ProviderPresets.openAi, "gpt-4.1-mini", 1_047_576L
+                          ProviderPresets.openAi, "o3-pro", 200_000L
+                          ProviderPresets.anthropic, "claude-opus-4-6", 1_000_000L
+                          ProviderPresets.anthropic, "claude-opus-4-5", 200_000L
+                          ProviderPresets.deepSeek, "deepseek-flash", 1_048_576L
+                          ProviderPresets.gemini, "gemini-3.8-flash", 1_048_576L
+                          ProviderPresets.qwen, "qwen-plus", 131_072L
+                          ProviderPresets.qwen, "qwen3.8-pro", 1_048_576L
+                          ProviderPresets.kimi, "kimi-k2.5", 262_144L
+                          ProviderPresets.glm, "glm-5.4", 1_000_000L
+                          ProviderPresets.grok, "grok-4.7", 500_000L
+                          ProviderPresets.grok, "grok-4-0709", 256_000L ] do
+                        for endpoint in
+                            [ defaultArg preset.baseUrl preset.kind.defaultBaseUrl
+                              yield! ProviderPresets.internationalEndpoint preset |> Option.toList ] do
+                            check preset endpoint slug total
+                            check preset (endpoint + "/custom") slug 128_000L
+
+                        check preset "https://private.example/v1" slug 128_000L
+
                 testCase "fixed host limits use their constants"
                 <| fun () ->
                     let config = Config.parse """{}""" |> ok

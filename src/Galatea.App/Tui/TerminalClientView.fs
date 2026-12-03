@@ -173,7 +173,7 @@ module internal TerminalClientView =
                 reader
                 inputs.pulse
                 content
-                (Composer.widget (TranscriptPane.canEmptyBack snapshot) inputs.palette dispatch snapshot)
+                (Composer.widget backdropActive (TranscriptPane.canEmptyBack snapshot) inputs.palette dispatch snapshot)
                 (snapshot.interaction.shortcuts
                  |> Option.map (fun selected ->
                      ComposerTray.shortcutView inputs.palette layout.shortcutRows snapshot selected dispatch))
@@ -233,6 +233,7 @@ module internal TerminalClientView =
 
                     if backdrop.IsSome then
                         bindAction bindings KeyActionId.ToggleUiOverlay toggleUi
+                        TerminalKeys.bindOptionV bindings toggleUi
 
                     TranscriptPane.bindNavigation dispatch snapshot bindings
 

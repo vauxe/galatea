@@ -156,18 +156,20 @@ module internal ClientState =
           feedback = ClientFeedback.empty
           attention = Set.empty }
 
+    let draftDefaults state workdir =
+        match state.conversationDefaults with
+        | Some settings ->
+            match settings.project with
+            | Some project when project.workdir = workdir ->
+                Some project.provider, Some project.model, project.reasoning_effort
+            | _ ->
+                match settings.saved with
+                | Some provider -> Some provider.provider, Some provider.model, provider.reasoning_effort
+                | None -> None, None, None
+        | None -> None, None, None
+
     let draft state workdir =
-        let provider, model, effort =
-            match state.conversationDefaults with
-            | Some settings ->
-                match settings.project with
-                | Some project when project.workdir = workdir ->
-                    Some project.provider, Some project.model, project.reasoning_effort
-                | _ ->
-                    match settings.saved with
-                    | Some provider -> Some provider.provider, Some provider.model, provider.reasoning_effort
-                    | None -> None, None, None
-            | None -> None, None, None
+        let provider, model, effort = draftDefaults state workdir
 
         ((fresh workdir)
          |> ConversationState.providerChoice (BindingChoice.Inherited provider)
@@ -339,7 +341,7 @@ module internal ClientState =
         let model, effort = modelBinding (modelPickerSettings panel state) state
         model, Option.filter ModelReasoning.isEffort effort
 
-    let private providerDefinition settings name =
+    let providerDefinition settings name =
         settings
         |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
         |> Option.bind (Map.tryFind name)
@@ -1150,6 +1152,9 @@ module internal ClientState =
 
         sendRequest context (Request.Settings(id, request)) next
 
+    let credentialSettingsRequest state =
+        SettingsRequest.Get(Some((conversation state).workdir))
+
     let availableModelsTarget (panel: ClientPanel) state =
         match panel.state with
         | PanelPage.ModelPicker model ->
@@ -1781,6 +1786,33 @@ module internal ClientState =
             let loaded, read = requestCapabilities (local.filter.Text.Trim()) None next
             loaded, effects @ read
         | _ -> next, effects
+
+    let openChatGptCredentials name settings state =
+        match providerDefinition (Some settings) name with
+        | Some dto when dto.kind = ProviderKind.ChatGpt.key ->
+            let wizard, work =
+                SetupWizard.manageChatGpt
+                    state.preferences
+                    settings
+                    { name = name
+                      path = dto.auth_file
+                      existing = true }
+
+            let closed, cleanup = closePanel state
+
+            let list =
+                { panel = PanelKind.SettingsDetail
+                  slot = "" }
+
+            let selected =
+                closed
+                |> PanelRouter.update (PanelInteraction.update (PanelAction.SelectList(list, "provider:" + name)))
+
+            { selected with
+                setup = Some wizard
+                setupAutoOpen = false },
+            cleanup @ List.map ClientEffect.Setup work
+        | _ -> PanelRouter.notify (PanelNotice.Attention "The saved ChatGPT provider is unavailable.") state
 
 /// Leaving a background host while work runs offers to keep that work or stop it first.
 module internal LeaveChoices =

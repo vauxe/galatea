@@ -60,7 +60,7 @@ module ProviderPresets =
             "Gemini"
             "https://generativelanguage.googleapis.com/v1beta/openai"
             "GEMINI_API_KEY"
-            "gemini-2.5-pro"
+            "gemini-3.8-flash"
 
     let qwen =
         compatiblePreset
@@ -77,7 +77,7 @@ module ProviderPresets =
         compatiblePreset "glm" "GLM" "https://open.bigmodel.cn/api/paas/v4" "ZHIPU_API_KEY" "glm-5.4"
 
     let grok =
-        compatiblePreset "grok" "Grok" "https://api.x.ai/v1" "XAI_API_KEY" "grok-4"
+        compatiblePreset "grok" "Grok" "https://api.x.ai/v1" "XAI_API_KEY" "grok-4.7"
 
     let all =
         [ anthropic
@@ -108,7 +108,7 @@ module ProviderPresets =
         else
             None
 
-    let savedCompatible name (endpoint: string option) =
+    let officialCompatibleAt (endpoint: string option) =
         endpoint
         |> Option.bind (fun url ->
             let matches = ProviderKind.matchesOfficialEndpoint url
@@ -117,6 +117,9 @@ module ProviderPresets =
             |> List.tryFind (fun preset ->
                 Option.exists matches preset.baseUrl
                 || Option.exists matches (internationalEndpoint preset)))
+
+    let savedCompatible name endpoint =
+        officialCompatibleAt endpoint
         |> Option.orElseWith (fun () ->
             officialCompatible
             |> List.tryFind (fun preset -> String.Equals(name, preset.name, StringComparison.OrdinalIgnoreCase)))

@@ -647,6 +647,110 @@ let private existingTests =
                             (ClientChrome.identity 80 current)
                             "Active project"
                             "custom identity remains available"
+            testCase "draft status prefers the host window after rotation at the same key path"
+            <| fun () ->
+                let initial = ClientState.create "/project" "draft"
+
+                let config =
+                    Config.parse
+                        """{"providers":{"router":{"kind":"openai-compat","key_file":"/keys/router"}},"model":{"provider":"router","model":"custom"}}"""
+                    |> Result.defaultWith failtest
+
+                let defaults = SettingsFixtures.defaults
+
+                let saved =
+                    { defaults.saved.Value with
+                        provider = "router"
+                        model = "custom"
+                        context_window = 128_000L }
+
+                let project =
+                    { workdir = "/project"
+                      provider = "router"
+                      model = "custom"
+                      context_window = Some 128_000L
+                      reasoning_effort = None }
+
+                for overrideModel in [ None; Some project ] do
+                    let settings =
+                        { defaults with
+                            config = config.document
+                            saved = Some saved
+                            project = overrideModel }
+
+                    let stale: Galatea.App.Common.AvailableModel =
+                        { slug = "custom"
+                          display_name = "Custom"
+                          context_window = Some 512_000L
+                          reasoning_levels = None
+                          default_reasoning_level = None }
+
+                    let state =
+                        { initial with
+                            conversationDefaults = Some settings }
+                        |> ClientState.cacheModels (Some settings) "router" [ stale ]
+
+                    let draft = ClientState.draft state "/project"
+
+                    Expect.stringContains
+                        (statusText
+                            { state with
+                                conversations = state.conversations.Add("draft", draft) })
+                        "Context window: 119.8k tokens"
+                        "host-resolved 128000 minus 8192"
+
+            testCase "draft status subtracts output for project and picker models at million scale"
+            <| fun () ->
+                let initial = ClientState.create "/project" "draft"
+                let settings = SettingsFixtures.defaults
+
+                let config =
+                    Config.parse
+                        """{"providers":{"deep":{"kind":"openai-compat","base_url":"https://api.deepseek.com/v1","key_env":"KEY"},"openai":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"openai","model":"echo","context_window":32768,"max_tokens":4096}}"""
+                    |> Result.defaultWith failtest
+
+                let settings =
+                    { settings with
+                        config = config.document
+                        project =
+                            Some
+                                { workdir = "/project"
+                                  model = "deepseek-flash"
+                                  provider = "deep"
+                                  reasoning_effort = None
+                                  context_window = Some 1_048_576L } }
+
+                let current =
+                    { initial with
+                        conversationDefaults = Some settings }
+
+                let project = ClientState.draft current "/project"
+
+                let render draft =
+                    statusText
+                        { current with
+                            conversations = current.conversations.Add("draft", draft) }
+
+                Expect.stringContains (render project) "Context window: 1.0M tokens" "project uses usable window"
+
+                let changed =
+                    project
+                    |> ConversationState.modelChoice (BindingChoice.Explicit "deepseek-reasoner")
+
+                Expect.stringContains (render changed) "Context window: 122.9k tokens" "picker resolves a smaller model"
+
+                let saved =
+                    changed |> ConversationState.providerChoice (BindingChoice.Explicit "openai")
+
+                Expect.stringContains
+                    (render saved)
+                    "Context window: 28.7k tokens"
+                    "destination inherits explicit window and output"
+
+                for total in [ 1_048_576L; 1_040_384L ] do
+                    Expect.equal (ClientChrome.formatTokens total) "1.0M" "chrome"
+                    Expect.equal (ContextPanel.tokens total) "1.0M" "context inspector"
+
             testCase
                 "horizon renders model, reasoning effort, and context percentage while details expose full model ID"
             <| fun _ ->

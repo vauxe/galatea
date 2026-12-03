@@ -159,6 +159,9 @@ module TerminalKeys =
         bindings.Bind(KeyPress.Of key, action)
         bindings.Bind(KeyPress.Of(key, Modifiers.Shift), action)
 
+    let bindOptionV (bindings: Bindings) action =
+        bindings.Bind(KeyPress.Of(Key.Character "√"), action, BindingRole.StandaloneText)
+
     let configureStage (bindings: Bindings) display color reset =
         let actions =
             [ yield "m", display
@@ -176,7 +179,7 @@ module TerminalKeys =
                     System.String.Equals(letter, text, System.StringComparison.OrdinalIgnoreCase))
                 |> Option.iter (fun (_, action) -> action ())
 
-                true)
+                text <> "√")
 
         bindings.Paste <- Some(fun _ -> true)
 
@@ -210,7 +213,9 @@ module TerminalKeys =
 
         bindAction bindings KeyActionId.PanelAccept accept
 
-    let configureLineEditing (editor: TextEditor) onChange bindings =
+    let configureLineEditing (editor: TextEditor) onChange (bindings: Bindings) =
+        bindings.Bind(KeyPress.Of(Key.Character "B", Modifiers.Alt), fun () -> onChange (editor.MoveWordLeft()))
+        bindings.Bind(KeyPress.Of(Key.Character "F", Modifiers.Alt), fun () -> onChange (editor.MoveWordRight()))
         bindAction bindings KeyActionId.ComposerStartLine (fun () -> onChange (editor.MoveLineStart()))
         bindAction bindings KeyActionId.ComposerEndLine (fun () -> onChange (editor.MoveLineEnd()))
         bindAction bindings KeyActionId.ComposerDeleteBefore (fun () -> onChange (editor.DeleteToLineStart()))

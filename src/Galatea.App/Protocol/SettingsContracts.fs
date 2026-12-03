@@ -171,6 +171,7 @@ type ProviderSettings =
 
 type ProjectSettings =
     { workdir: string
+      context_window: int64 option
       provider: string
       model: string
       reasoning_effort: string option }

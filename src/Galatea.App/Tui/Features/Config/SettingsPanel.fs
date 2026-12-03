@@ -144,14 +144,7 @@ module internal SettingsPanel =
         let collection id (target: SettingsCollection) value =
             detail id target.label value (SettingsDetail.Collection target)
 
-        [ if ClientState.modelUnconfigured state then
-              "Setup",
-              [ row
-                    (sf SettingsRowId.Setup)
-                    "Configure provider & model"
-                    ""
-                    (RowMode.Subpage(fun () -> choose SettingsMsg.OpenSetup)) ]
-          "Session",
+        [ "Session",
           [ row
                 (session SettingField.Model)
                 "Model"
@@ -246,6 +239,13 @@ module internal SettingsPanel =
                 choiceRow (sf SettingsRowId.SessionRawPrompt) "Raw prompt"
             else
                 row (sf SettingsRowId.SessionRawPrompt) "Raw prompt" "Set at creation" RowMode.ReadOnly ]
+          if state.connected && settings.IsSome then
+              "Setup",
+              [ row
+                    (sf SettingsRowId.Setup)
+                    "Configure provider & model"
+                    ""
+                    (RowMode.Subpage(fun () -> choose SettingsMsg.OpenSetup)) ]
           "Providers & extensions",
           [ let providerStatus =
                 if providers.IsEmpty then

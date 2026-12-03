@@ -97,12 +97,12 @@ type internal AgentService
     let contextWindow settings =
         modelProfile settings
         |> Option.map _.contextWindow
-        |> Option.defaultValue 128_000L
+        |> Option.defaultValue ModelWindows.fallback
 
     let reservedOutput settings =
         modelProfile settings
         |> Option.map _.maxOutputTokens
-        |> Option.defaultValue 8_192L
+        |> Option.defaultValue ModelWindows.defaultOutput
 
     let classify =
         let review = AutoClassifier.ofModel model
@@ -111,19 +111,25 @@ type internal AgentService
             AutoClassifier.ofModel (services.model ModelThinking.Suppressed)
 
         fun (request: ClassifyRequest) cancellation ->
-            let binding, classify =
-                match configuration.Current.classifierModel with
-                | Some classifier ->
+            match
+                configuration.Current.classifierModel
+                |> traverseOption (Config.refreshWindow configuration.LookupWindow)
+            with
+            | Error reason -> Task.FromResult(Error reason)
+            | Ok(Some classifier) ->
+                let binding =
                     { request.settings with
                         providerProfile = Config.snapshotModel (Some classifier)
                         model = classifier.model
-                        effort = classifier.reasoningEffort },
-                    review
-                | None -> { request.settings with effort = None }, reviewWithoutThinking
+                        effort = classifier.reasoningEffort }
 
-            match binding.providerProfile with
-            | Some _ -> classify { request with settings = binding } cancellation
-            | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
+                review { request with settings = binding } cancellation
+            | Ok None when request.settings.providerProfile.IsSome ->
+                reviewWithoutThinking
+                    { request with
+                        settings = { request.settings with effort = None } }
+                    cancellation
+            | Ok None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
     let instructions (settings: Settings) tools =
         let prompt = AgentInstructions.build directory settings tools
@@ -149,6 +155,7 @@ type internal AgentService
 
             let! selected =
                 Config.selectModel
+                    configuration.LookupWindow
                     configuration.Current
                     fallback
                     (choose request.provider _.provider)
@@ -217,7 +224,8 @@ type internal AgentService
                         let! fallback = Config.sessionModel settings
 
                         let! selected =
-                            Config.selectModel
+                            Config.rebindModel
+                                configuration.LookupWindow
                                 configuration.Current
                                 fallback
                                 request.provider

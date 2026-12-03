@@ -1132,6 +1132,7 @@ let private existingTests =
                                             [ { slug = "remote-plan"
                                                 display_name = "Remote plan model"
                                                 reasoning_levels = Some [ "small"; "large" ]
+                                                context_window = None
                                                 default_reasoning_level = Some "large" } ] }
 
                                     let updated, _ =

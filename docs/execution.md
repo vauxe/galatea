@@ -50,7 +50,7 @@ Successful text writes include a unified diff preview for clients. Patches over 
 
 ## Web fetch
 
-`web_fetch` sends GET requests to public IP addresses. It accepts dotted-decimal IPv4 and bracketed IPv6 literals and rejects IPv4-mapped IPv6 and scoped literals. It validates every DNS answer, connects directly to a validated address, and disables proxies and cookies.
+`web_fetch` sends GET requests over HTTP or HTTPS with cookies disabled. It accepts dotted-decimal IPv4 and bracketed IPv6 literals and rejects IPv4-mapped IPv6, scoped, loopback, private, link-local, metadata, and local hostname targets (`.localhost`, `.local`, `.internal`) before connecting. For each approved hop (including redirects), it checks `HttpClient.DefaultProxy` (`IsBypassed` before `GetProxy`). Direct and bypassed hops validate every DNS answer and connect directly to a validated public IP address. Proxied hops route through the single resolved proxy endpoint (preserving proxy credentials, failing on lookup or proxy errors without falling back to direct) while retaining all URL, literal-address, redirect-permission, HTTPS-downgrade, content-type, size, and timeout checks; destination DNS resolution and reachability on proxied hops are enforced by the configured proxy.
 
 It follows up to five redirects and applies URL permission rules to each destination. A change of host or port requires an allow decision, with an exception for same-host upgrades from standard HTTP to standard HTTPS. HTTPS downgrades are blocked. A redirect that matches an ask rule or leaves an explicit allow rule requires approval. In Auto mode, an approved URL can also follow a same-path redirect that keeps its query and may add or remove a trailing slash.
 
@@ -136,7 +136,7 @@ The optional avatar runs in a helper process under the client account, owning PM
 |---|---|
 | `read`, `edit`, `write` | Backend account permissions, gated by permission mode and rules |
 | `shell` | OS workspace-write or read-only sandbox by default. Roots may request network access inside the sandbox, or `unsandboxed: true` under the backend account when `permissions.allow_unsandboxed` is `true`. |
-| `web_fetch` | GET to validated public IP addresses with URL permission rules (root and child Sessions) |
+| `web_fetch` | HTTP/HTTPS GET under URL permission rules (root and child Sessions): direct/bypassed hops validate public DNS answers and connect to public IP addresses; proxied hops delegate destination DNS/reachability to the configured proxy ([Web fetch](#web-fetch)) |
 | lifecycle hooks | User-configured commands under the backend account (unsandboxed) |
 | stdio MCP | Configured server command under the backend account (unsandboxed) |
 | HTTP MCP | Configured endpoint, TLS, and host egress policy |

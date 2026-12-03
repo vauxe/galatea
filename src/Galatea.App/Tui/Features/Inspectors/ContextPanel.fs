@@ -16,7 +16,9 @@ module internal ContextPanel =
             "—"
 
     let internal tokens count =
-        if count >= 1000L then
+        if count >= 1_000_000L then
+            ClientChrome.formatTokens count
+        elif count >= 1000L then
             (float count / 1000.).ToString("0.0", CultureInfo.InvariantCulture) + "k"
         else
             string<int64> count

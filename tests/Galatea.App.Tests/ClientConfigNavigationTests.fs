@@ -53,6 +53,9 @@ let tests =
                           "Instructions"
                           "Raw prompt"
                           ""
+                          "Setup"
+                          "Configure provider & model"
+                          ""
                           "Providers & extensions"
                           "Providers"
                           "Classifier model"
@@ -578,6 +581,7 @@ let tests =
                         { slug = slug
                           display_name = name
                           reasoning_levels = Some [ "low"; "high" ]
+                          context_window = None
                           default_reasoning_level = None }
 
                     let complete provider models effects state =

@@ -510,6 +510,7 @@ module internal ChatGptLogin =
                                     { slug = slug
                                       display_name = name
                                       reasoning_levels = ProviderJson.advertisedLevels model
+                                      context_window = ProviderJson.totalWindow model
                                       default_reasoning_level = ProviderJson.defaultLevel model }
                         else
                             return None

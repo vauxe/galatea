@@ -110,22 +110,23 @@ module internal WebFetchTool =
             | None -> return! connectAddress cancellation port addresses (index + 1)
         }
 
-    let private handler () =
-        let handler =
-            new SocketsHttpHandler(
-                UseProxy = false,
-                UseCookies = false,
-                AllowAutoRedirect = false,
-                AutomaticDecompression = DecompressionMethods.All,
-                ConnectTimeout = TimeSpan.FromSeconds 10.
-            )
+    let private transport () =
+        new SocketsHttpHandler(
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.All,
+            ConnectTimeout = TimeSpan.FromSeconds 10.
+        )
+
+    let directHandler resolve =
+        let handler = transport ()
+        handler.UseProxy <- false
 
         let connect (context: SocketsHttpConnectionContext) (cancellation: CancellationToken) =
             task {
                 let endpoint = context.DnsEndPoint
 
-                let! resolved =
-                    resolvePublic (fun host ct -> Dns.GetHostAddressesAsync(host, ct)) endpoint.Host cancellation
+                let! resolved = resolvePublic resolve endpoint.Host cancellation
 
                 match resolved with
                 | Error reason -> return raise (HttpRequestException reason)
@@ -134,6 +135,55 @@ module internal WebFetchTool =
 
         handler.ConnectCallback <- fun context cancellation -> ValueTask<Stream>(connect context cancellation)
         handler :> HttpMessageHandler
+
+    let private proxyLookups = new SemaphoreSlim(4, 4)
+
+    let private resolveProxyRoute (proxy: IWebProxy) url (cancellation: CancellationToken) =
+        // Resolve outside SocketsHttpHandler: it can recover from selector errors by connecting directly.
+        let lookup () =
+            try
+                cancellation.ThrowIfCancellationRequested()
+
+                try
+                    if proxy.IsBypassed url then
+                        None
+                    else
+                        proxy.GetProxy url
+                        |> Option.ofObj
+                        |> Option.filter ((<>) url)
+                        |> Option.map (fun uri -> uri, proxy.Credentials)
+                // boundary: The system proxy selector is external and any lookup failure must fail this hop.
+                with failure ->
+                    raise (HttpRequestException("Proxy selection failed: " + failure.Message, failure))
+            finally
+                proxyLookups.Release() |> ignore
+
+        task {
+            do! proxyLookups.WaitAsync cancellation
+            // The synchronous selector owns the slot until it returns, even after its caller cancels.
+            let! endpoint = Task.Run(lookup).WaitAsync(cancellation)
+            cancellation.ThrowIfCancellationRequested()
+            return endpoint
+        }
+
+    let private proxyClient endpoint =
+        endpoint
+        |> Option.map (fun (uri, selectedCredentials) ->
+            let mutable credentials = selectedCredentials
+
+            let fixedProxy =
+                { new IWebProxy with
+                    member _.GetProxy _ = uri
+                    member _.IsBypassed _ = false
+
+                    member _.Credentials
+                        with get () = credentials
+                        and set value = credentials <- value }
+
+            let handler = transport ()
+            handler.Proxy <- fixedProxy
+            handler.MaxResponseDrainSize <- 0
+            new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan))
 
     let private validate raw =
         match Permissions.tryHttpUri raw with
@@ -281,7 +331,8 @@ module internal WebFetchTool =
         }
 
     let rec private fetch
-        (client: HttpClient)
+        (direct: HttpClient)
+        proxy
         checkRedirect
         settings
         maximum
@@ -292,6 +343,14 @@ module internal WebFetchTool =
         task {
             let! step =
                 task {
+                    let! route = resolveProxyRoute proxy url cancellation
+                    use proxied = proxyClient route |> Option.toObj
+
+                    let client =
+                        match proxied with
+                        | null -> direct
+                        | client -> client
+
                     use request = new HttpRequestMessage(HttpMethod.Get, url)
 
                     request.Headers.Accept.ParseAdd(
@@ -323,13 +382,13 @@ module internal WebFetchTool =
             match step with
             | Error reason -> return Outcome.Failed reason
             | Ok(Choice1Of2 next) ->
-                return! fetch client checkRedirect settings maximum cancellation (redirects + 1) next
+                return! fetch direct proxy checkRedirect settings maximum cancellation (redirects + 1) next
             | Ok(Choice2Of2 text) ->
                 cancellation.ThrowIfCancellationRequested()
                 return Outcome.Returned [ Part.Text text ]
         }
 
-    let createWith makeHandler checkRedirect : ToolAdapter =
+    let createWith makeHandler proxy checkRedirect : ToolAdapter =
         let run (context: ToolContext) arguments (cancellation: CancellationToken) =
             task {
                 match parse arguments with
@@ -340,7 +399,7 @@ module internal WebFetchTool =
                     use client = new HttpClient(makeHandler (), Timeout = Timeout.InfiniteTimeSpan)
 
                     try
-                        return! fetch client checkRedirect context.settings maximum deadline.Token 0 url
+                        return! fetch client proxy checkRedirect context.settings maximum deadline.Token 0 url
                     with
                     | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                         return Outcome.Failed "The web request timed out."
@@ -362,4 +421,8 @@ module internal WebFetchTool =
           target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)
           run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask }
 
-    let create checkRedirect = createWith handler checkRedirect
+    let create checkRedirect =
+        createWith
+            (fun () -> directHandler (fun host ct -> Dns.GetHostAddressesAsync(host, ct)))
+            HttpClient.DefaultProxy
+            checkRedirect

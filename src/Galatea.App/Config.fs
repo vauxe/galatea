@@ -68,6 +68,7 @@ type ProviderProfile =
       definition: ProviderDto
       max_tokens: int64
       context_window: int64
+      context_window_auto: bool option
       reasoning_summary: string option }
 
 module Config =
@@ -97,12 +98,6 @@ module Config =
         match Uri.TryCreate(value, UriKind.Absolute) with
         | true, NonNull uri when uri.Scheme = "http" || uri.Scheme = "https" -> Some uri
         | _ -> None
-
-    let private positive path (value: int64 option) fallback =
-        match value with
-        | None -> Ok fallback
-        | Some amount when amount > 0L -> Ok amount
-        | Some _ -> fail path "must be a positive integer."
 
     let private validateSetting path =
         function
@@ -174,10 +169,47 @@ module Config =
           definition = definition
           model = model
           maxOutputTokens = maxTokens
-          contextWindow = contextWindow
+          window = contextWindow
           reasoningEffort = effort
           reasoningSummary = summary
           maxResponseBytes = HostLimits.providerResponseBytes }
+
+    let offlineWindow _ _ : int64 option = None
+
+    let private resolvedWindow lookup (definition: ProviderDefinition) slug explicit =
+        match explicit with
+        | Some n -> ContextWindow.Explicit n
+        | None ->
+            lookup definition slug
+            |> Option.defaultWith (fun () -> ModelWindows.officialDefault definition.kind definition.baseUrl slug)
+            |> ContextWindow.Automatic
+
+    let private validateLimits path (model: ProviderConfiguration) =
+        result {
+            do! require (path + ".context_window") "must be a positive integer." (model.contextWindow > 0L)
+            do! require (path + ".max_tokens") "must be a positive integer." (model.maxOutputTokens > 0L)
+
+            do!
+                require
+                    (path + ".max_tokens")
+                    "must leave room for input within context_window."
+                    (model.maxOutputTokens < model.contextWindow)
+
+            return model
+        }
+
+    let private explicitWindow (model: ProviderConfiguration) =
+        match model.window with
+        | ContextWindow.Explicit n -> Some n
+        | ContextWindow.Automatic _ -> None
+
+    let previewWindow lookup (model: ProviderConfiguration) =
+        (resolvedWindow lookup model.definition model.model (explicitWindow model)).value
+
+    let refreshWindow lookup model =
+        { model with
+            window = resolvedWindow lookup model.definition model.model (explicitWindow model) }
+        |> validateLimits "$.model"
 
     let private validateModel providers path (model: ModelDto) =
         result {
@@ -185,16 +217,14 @@ module Config =
             let! _ = validateSetting (path + ".model") (Some model.model)
             let! effort = validateSetting (path + ".reasoning_effort") model.reasoning_effort
             let! summary = validateSummary (path + ".reasoning_summary") definition.kind model.reasoning_summary
-            let! maxTokens = positive (path + ".max_tokens") model.max_tokens 8192L
-            let! contextWindow = positive (path + ".context_window") model.context_window 128_000L
+            let maxTokens = defaultArg model.max_tokens ModelWindows.defaultOutput
 
-            do!
-                require
-                    (path + ".max_tokens")
-                    "must leave room for input within context_window."
-                    (maxTokens < contextWindow)
+            let window =
+                resolvedWindow offlineWindow definition model.model model.context_window
 
-            return modelConfiguration model.provider definition model.model effort summary contextWindow maxTokens
+            return!
+                modelConfiguration model.provider definition model.model effort summary window maxTokens
+                |> validateLimits path
         }
 
     let snapshotModel =
@@ -208,6 +238,7 @@ module Config =
                       key_file = model.keyFile
                       auth_file = model.authFile }
                   max_tokens = model.maxOutputTokens
+                  context_window_auto = if (explicitWindow model).IsNone then Some true else None
                   context_window = model.contextWindow
                   reasoning_summary = model.reasoningSummary |> Option.map _.key }
 
@@ -248,7 +279,10 @@ module Config =
                     settings.model
                     settings.effort
                     summary
-                    profile.context_window
+                    (if profile.context_window_auto = Some true then
+                         ContextWindow.Automatic profile.context_window
+                     else
+                         ContextWindow.Explicit profile.context_window)
                     profile.max_tokens))
 
     let secretEnvironment (config: HostConfiguration) =
@@ -497,7 +531,22 @@ module Config =
 
     let load directory = read directory |> Result.map fst
 
-    let selectProvider (config: HostConfiguration) (fallback: ProviderConfiguration option) name model effort =
+    let private inheritedWindow fallback (config: HostConfiguration) name definition =
+        fallback
+        |> Option.bind explicitWindow
+        |> Option.orElseWith (fun () ->
+            config.model
+            |> Option.filter (fun saved -> saved.provider = name && saved.definition = definition)
+            |> Option.bind explicitWindow)
+
+    let private providerDefaults
+        lookup
+        (config: HostConfiguration)
+        (fallback: ProviderConfiguration option)
+        name
+        model
+        effort
+        =
         result {
             let! definition = provider "$.provider" name config.providers
 
@@ -513,8 +562,14 @@ module Config =
                 |> ofOption "Specify a model for the selected provider."
 
             let effort = defaultArg effort (defaults |> Option.bind _.reasoningEffort)
-            let window = defaults |> Option.map _.contextWindow |> Option.defaultValue 128_000L
-            let output = defaults |> Option.map _.maxOutputTokens |> Option.defaultValue 8192L
+
+            let output =
+                defaults
+                |> Option.map _.maxOutputTokens
+                |> Option.defaultValue ModelWindows.defaultOutput
+
+            let window =
+                resolvedWindow lookup definition model (inheritedWindow defaults config name definition)
 
             let summary =
                 [ fallback; config.model ]
@@ -525,16 +580,46 @@ module Config =
             return modelConfiguration name definition model effort summary window output
         }
 
-    let selectModel config (fallback: ProviderConfiguration option) selection model effort =
+    let private modelDefaults lookup config (fallback: ProviderConfiguration option) selection model effort =
         match selection with
         | None ->
             fallback
             |> Option.map (fun configured ->
+                let explicit =
+                    inheritedWindow fallback config configured.provider configured.definition
+
+                let slug = defaultArg model configured.model
+
                 { configured with
-                    model = defaultArg model configured.model
+                    window = resolvedWindow lookup configured.definition slug explicit
+                    model = slug
                     reasoningEffort = defaultArg effort configured.reasoningEffort })
             |> Ok
-        | Some name -> selectProvider config fallback name model effort |> Result.map Some
+        | Some name -> providerDefaults lookup config fallback name model effort |> Result.map Some
+
+    let selectProvider lookup config fallback name model effort =
+        providerDefaults lookup config fallback name model effort
+        |> Result.bind (validateLimits "$.model")
+
+    let selectModel lookup config fallback selection model effort =
+        modelDefaults lookup config fallback selection model effort
+        |> Result.bind (traverseOption (validateLimits "$.model"))
+
+    let rebindModel lookup (config: HostConfiguration) (frozen: ProviderConfiguration option) provider model effort =
+        match frozen, effort with
+        | Some current, Some requested when
+            model |> Option.forall ((=) current.model)
+            && provider
+               |> Option.forall (fun name ->
+                   name = current.provider
+                   && config.providers.TryFind name = Some current.definition)
+            ->
+            Ok(
+                Some
+                    { current with
+                        reasoningEffort = requested }
+            )
+        | _ -> selectModel lookup config frozen provider model effort
 
     let projectModel (applicationDirectory: string) (workingDirectory: string) (config: HostConfiguration) =
         let fallback = config.model
@@ -574,5 +659,5 @@ module Config =
                     let! dto = StrictJson.decode<ProjectConfigDto> raw
                     let! model = validateSetting "$.model" dto.model
                     let! effort = validateSetting "$.reasoning_effort" dto.reasoning_effort
-                    return! selectModel config fallback dto.provider model (Option.map Some effort)
+                    return! modelDefaults offlineWindow config fallback dto.provider model (Option.map Some effort)
         }

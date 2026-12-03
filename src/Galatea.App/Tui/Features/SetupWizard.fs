@@ -173,8 +173,17 @@ module SetupWizard =
         | Problem of string
         | CopyProblem of string
 
+    type EntryMode =
+        | Onboarding
+        | ManageChatGpt
+
+    type CredentialDestination =
+        | Providers
+        | ChooseModel
+
     type Model =
-        { baseline: SettingsSnapshot option
+        { mode: EntryMode
+          baseline: SettingsSnapshot option
           baselineError: string option
           loading: Guid option
           packScan: Guid option
@@ -243,6 +252,7 @@ module SetupWizard =
         | SelectModel of int
         | RefreshModels
         | Login
+        | ChooseChatGptModel
         | Back
         | Advance
         | Escape
@@ -276,6 +286,7 @@ module SetupWizard =
 
     type Outcome =
         | Continue
+        | CredentialClosed of ChatGptProvider * CredentialDestination
         | ModelSaved of SettingsSnapshot * string * string * effort: string option * restart: bool
         | PreferencesSaved of ClientPreferences
         | Cancel
@@ -327,12 +338,13 @@ module SetupWizard =
               failures = Map.empty
               activity = activity }
 
-    let start attached preferences baseline =
-        let form = providerForm baseline (providerChoices baseline |> List.head)
+    let private initial mode attached preferences baseline choice =
+        let form = providerForm baseline choice
         let loading = if baseline.IsNone then Some(Guid.NewGuid()) else None
         let packScan = Guid.NewGuid()
 
-        { baseline = baseline
+        { mode = mode
+          baseline = baseline
           baselineError = None
           loading = loading
           packScan = Some packScan
@@ -353,9 +365,16 @@ module SetupWizard =
           sandbox = None
           restart = false
           retryModel = None },
-        [ for id in Option.toList loading do
+        Effect.DiscoverPacks packScan
+
+    let start attached preferences baseline =
+        let model, scan =
+            initial Onboarding attached preferences baseline (providerChoices baseline |> List.head)
+
+        model,
+        [ for id in Option.toList model.loading do
               Effect.Load id
-          Effect.DiscoverPacks packScan
+          scan
           Effect.CheckSandbox ]
 
     let private validEndpoint (value: string) =
@@ -460,6 +479,13 @@ module SetupWizard =
             step = Credential(ChatGpt(provider, Checking id))
             feedback = None },
         [ Effect.CheckRegistration(id, provider.path) ]
+
+    let manageChatGpt preferences baseline provider =
+        let state, scan =
+            initial ManageChatGpt true preferences (Some baseline) (ProviderChoice.Existing provider.name)
+
+        let checking, work = checkRegistration provider state
+        checking, work @ [ scan ]
 
     let private registrationSource attached (provider: ChatGptProvider) =
         match attached, provider.existing, provider.path with
@@ -1039,6 +1065,14 @@ module SetupWizard =
                 { state with
                     packScan = None
                     feedback = Some(Problem reason) }
+        | Msg.RegistrationFailed(id, reason),
+          Credential(ChatGpt(provider, (Checking pending | SigningIn(pending, _, _, true)))) when
+            id = pending && state.mode = ManageChatGpt
+            ->
+            { state with
+                feedback = Some(Problem reason) },
+            [],
+            CredentialClosed(provider, Providers)
         | Msg.RegistrationFailed(id, reason), Credential(ChatGpt(_, Checking pending)) when id = pending ->
             stay
                 { state with
@@ -1177,6 +1211,18 @@ module SetupWizard =
             stay
                 { state with
                     step = Credential(ChatGpt(provider, Registered registration)) }
+        | Msg.ChooseChatGptModel, Credential(ChatGpt(provider, Registered registration)) when
+            state.mode = ManageChatGpt && ready registration
+            ->
+            state, [], CredentialClosed(provider, ChooseModel)
+        | (Msg.Back | Msg.Escape | Msg.Cancel), Credential(ChatGpt(provider, (Registered _ | Checking _))) when
+            state.mode = ManageChatGpt
+            ->
+            state, [], CredentialClosed(provider, Providers)
+        | Msg.Advance, Credential(ChatGpt(provider, Registered registration)) when
+            state.mode = ManageChatGpt && ready registration
+            ->
+            state, [], CredentialClosed(provider, Providers)
         | Msg.Advance, Credential(ChatGpt(provider, Registered registration)) when ready registration ->
             modelEntry state (ChatGpt(provider, registration)) |> effects
         | (Msg.Advance | Msg.Login), Credential(ChatGpt(provider, Registered registration)) ->
@@ -1207,9 +1253,8 @@ module SetupWizard =
                 [ Effect.CancelLogin id ]
             )
         | (Msg.Escape | Msg.Cancel | Msg.CancelLogin), Credential(ChatGpt(_, SigningIn _)) -> stay state
-        | Msg.LoginFinished(id, registration, outcome), Credential(ChatGpt(provider, SigningIn(pending, _, _, _))) when
-            id = pending
-            ->
+        | Msg.LoginFinished(id, registration, outcome),
+          Credential(ChatGpt(provider, SigningIn(pending, _, _, cancelling))) when id = pending ->
             let registered current feedback =
                 stay
                     { current with
@@ -1217,6 +1262,16 @@ module SetupWizard =
                         feedback = feedback }
 
             match outcome with
+            | _ when state.mode = ManageChatGpt && cancelling ->
+                { state with
+                    restart = state.restart || outcome = LoginOutcome.SignedIn true
+                    feedback =
+                        match outcome with
+                        | LoginOutcome.Failed reason -> Some(Problem reason)
+                        | _ -> None },
+                [],
+                CredentialClosed(provider, Providers)
+            | LoginOutcome.Cancelled when state.mode = ManageChatGpt -> state, [], CredentialClosed(provider, Providers)
             | LoginOutcome.Cancelled -> registered state (Some(Notice "Sign-in cancelled."))
             | LoginOutcome.Failed reason -> registered state (Some(Problem reason))
             | LoginOutcome.SignedIn restart ->
@@ -1224,7 +1279,9 @@ module SetupWizard =
                     { state with
                         restart = state.restart || restart }
 
-                if ready registration then
+                if ready registration && state.mode = ManageChatGpt then
+                    registered next None
+                elif ready registration then
                     modelEntry next (ChatGpt(provider, registration)) |> effects
                 else
                     registered

@@ -53,6 +53,32 @@ let private temporary action =
     finally
         Directory.Delete(root, true)
 
+let private chatGptProviderForm root =
+    AgentDirectory.initialize root
+
+    let raw =
+        """{"providers":{"account":{"kind":"chatgpt"}},"model":{"provider":"account","model":"main"},"classifier_model":{"provider":"account","model":"review"}}"""
+
+    File.WriteAllText(Config.configurationPath root, raw)
+    let host = ClientSettings.State(root, Config.load root |> ok)
+    let original = host.Get(Some root) |> ok
+    let draft = ClientState.create root "draft"
+
+    let client =
+        { draft with
+            conversationDefaults = Some original }
+        |> refresh original
+
+    let openDetail detail =
+        ClientPanelTestFixture.apply (ClientAction.Detail(DetailAction.Open detail))
+
+    let form =
+        client
+        |> openDetail (SettingsDetail.Collection SettingsCollection.Providers)
+        |> openDetail (SettingsDetail.Provider(Some "account"))
+
+    host, original, form
+
 let private integrationTests =
     testList
         "integration"
@@ -101,6 +127,167 @@ let private integrationTests =
                       (List.last included)
                       (sprintf "(+%d more notices)" (notices.Length - included.Length + 1))
                       "summary counts omitted notices")
+
+          testCase "live discovery cannot authorize a settings write that fails cold start"
+          <| fun () ->
+              temporary (fun root ->
+                  AgentDirectory.initialize root
+                  let key = ApiKeyStore.write root "gateway" "fixture" |> ok
+
+                  let raw =
+                      """{"providers":{"gateway":{"kind":"openai-compat","key_file":KEY}},"model":{"provider":"gateway","model":"custom"}}"""
+                          .Replace("KEY", HostJson.serialize key)
+
+                  File.WriteAllText(Config.configurationPath root, raw)
+                  let config = Config.load root |> ok
+                  let host = ClientSettings.State(root, config)
+
+                  host.BeginModelDiscovery
+                      config.providers["gateway"]
+                      (ClientSettings.apiKeyIdentity "fixture")
+                      [ { slug = "custom"
+                          display_name = "Custom"
+                          context_window = Some 512_000L
+                          reasoning_levels = None
+                          default_reasoning_level = None } ]
+                  |> ignore
+
+                  let view = host.Get None |> ok
+                  Expect.equal view.saved.Value.context_window 512_000L "host sees the large live limit"
+
+                  let model =
+                      { view.config.model.Value with
+                          max_tokens = Some 150_000L }
+
+                  Expect.isError
+                      (host.Update(view.version, [ ConfigurationSection.Model(Some model) ]))
+                      "refuse cold-start-invalid output"
+
+                  Expect.equal (File.ReadAllText(Config.configurationPath root)) raw "file remains intact"
+                  Expect.equal (Config.load root |> ok).model.Value.contextWindow 128_000L "cold start still succeeds")
+
+          testCase "Manage ChatGPT sign-in refreshes an externally changed registration before OAuth"
+          <| fun () ->
+              temporary (fun root ->
+                  let host, original, form = chatGptProviderForm root
+                  let path = Path.Combine(root, "second.json")
+                  let providers = original.config.providers.Value
+
+                  let changedProvider =
+                      { providers["account"] with
+                          auth_file = Some path }
+
+                  let section =
+                      ConfigurationSection.Providers(Some(providers.Add("account", changedProvider)))
+
+                  host.Update(original.version, [ section ]) |> ok |> ignore
+
+                  let checking, verify = act (ClientAction.Detail DetailAction.ChatGptSignIn) form
+                  let verifyId, request = sent verify
+                  Expect.equal request (SettingsRequest.Get(Some root)) "verify the active project before OAuth"
+                  Expect.isNone checking.setup "wait for the host"
+
+                  let changed, work =
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.Received(Notification.Settings(verifyId, host.Get(Some root) |> ok)))
+                          checking
+
+                  Expect.isEmpty work "stale registration cannot start credential work"
+                  Expect.isNone changed.setup "stay on the form"
+                  Expect.equal changed.panel.Value.scope form.panel.Value.scope "same form"
+
+                  Expect.equal
+                      (DetailForms.read changed.panel.Value (ConfigFieldId.Provider ProviderField.AuthFile))
+                      path
+                      "external edit is visible"
+
+                  match changed.panel.Value.notice with
+                  | Some(PanelNotice.Attention _) -> ()
+                  | other -> failtestf "Expected a registration change notice, got %A" other)
+
+          testCase "ChatGPT save and sign in uses the accepted host revision and repairs renamed provider references"
+          <| fun () ->
+              temporary (fun root ->
+                  let host, original, form = chatGptProviderForm root
+
+                  let set field =
+                      ClientPanelTestFixture.set (FormField.Detail(ConfigFieldId.Provider field))
+
+                  let save = act (ClientAction.Detail DetailAction.ChatGptSignIn)
+                  let checking, verify = save form
+                  let verifyId, get = sent verify
+                  Expect.equal get (SettingsRequest.Get(Some root)) "verify the active project before OAuth"
+                  Expect.isNone checking.setup "wait for the host"
+                  let unchanged = receive verifyId original checking
+
+                  match unchanged.setup.Value.step with
+                  | SetupWizard.Credential(SetupWizard.ChatGpt(provider, SetupWizard.Checking _)) ->
+                      Expect.isNone provider.path "unchanged implicit registration stays implicit"
+                  | _ -> failtest "Expected direct credential check"
+
+                  let path = Path.Combine(root, "second.json")
+
+                  let renamed =
+                      form |> set ProviderField.Name "renamed" |> set ProviderField.AuthFile path
+
+                  let saving, effects = save renamed
+                  let id, request = sent effects
+
+                  match request with
+                  | SettingsRequest.Update(version, sections) ->
+                      let saved = host.Update(version, sections) |> ok
+                      Expect.equal saved.config.model.Value.provider "renamed" "default name repaired"
+                      Expect.equal saved.config.classifier_model.Value.provider "renamed" "classifier name repaired"
+                      let managing = receive id saved saving
+
+                      match managing.setup.Value.step with
+                      | SetupWizard.Credential(SetupWizard.ChatGpt(provider, SetupWizard.Checking _)) ->
+                          Expect.equal
+                              (provider.name, provider.path)
+                              ("renamed", Some path)
+                              "host accepted registration"
+                      | _ -> failtest "Expected direct credential check"
+
+                      let closed, refresh =
+                          ClientTransition.update 0L (ClientEvent.Setup SetupWizard.Msg.Escape) managing
+
+                      let readId, request = sent refresh
+                      Expect.equal request (SettingsRequest.Get(Some root)) "refresh renamed project binding"
+                      let refreshed = receive readId (host.Get(Some root) |> ok) closed
+
+                      Expect.equal
+                          refreshed.conversationDefaults.Value.project.Value.provider
+                          "renamed"
+                          "fresh project provider"
+
+                      Expect.equal
+                          (ClientState.conversation refreshed).provider
+                          (Some "renamed")
+                          "draft inherits the rename"
+
+                      let retry, retryEffects = save renamed
+                      let retryId, _ = sent retryEffects
+
+                      match host.Update(version, sections) with
+                      | Ok _ -> failtest "Stale host revision must be refused"
+                      | Error reason ->
+                          let rejected, work =
+                              ClientTransition.update
+                                  0L
+                                  (ClientEvent.Received(
+                                      Notification.Problem
+                                          { id = Some retryId
+                                            session = None
+                                            code = ProblemCode.Refused
+                                            text = reason }
+                                  ))
+                                  retry
+
+                          Expect.isEmpty work "no OAuth after conflict"
+                          Expect.isNone rejected.setup "form remains editable"
+                          Expect.equal rejected.panel.Value.scope renamed.panel.Value.scope "keep provider draft"
+                  | _ -> failtest "Expected versioned settings update")
 
           testCase "full settings updates are atomic, versioned, and track loaded MCP configuration"
           <| fun () ->
@@ -434,7 +621,7 @@ let private unitTests =
 
               Expect.equal
                   headings
-                  [ "Setup"; "Session"; "Providers & extensions"; "Client" ]
+                  [ "Session"; "Setup"; "Providers & extensions"; "Client" ]
                   "one query spans all groups"
 
               let spec = renderedList (filter "HTTP or stdio" state) ignore
@@ -2197,10 +2384,15 @@ let private reasoningSummaryConfig =
               Expect.equal (Config.sessionModel settings |> ok) config.model "snapshot round trip"
 
               let switched =
-                  Config.selectProvider config config.model "a" (Some "other") None |> ok
+                  Config.selectProvider Config.offlineWindow config config.model "a" (Some "other") None
+                  |> ok
 
               Expect.isNone switched.reasoningSummary "cross-dialect switch"
-              let renamed = Config.selectModel config config.model None (Some "new") None |> ok
+
+              let renamed =
+                  Config.selectModel Config.offlineWindow config config.model None (Some "new") None
+                  |> ok
+
               Expect.equal renamed.Value.reasoningSummary (Some ReasoningSummary.Detailed) "model-only change"
 
               let incompatible =

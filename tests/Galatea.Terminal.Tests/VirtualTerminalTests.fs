@@ -65,11 +65,11 @@ let tests =
                 <| fun () ->
                     let terminal = VirtualTerminal(10, 2)
                     terminal.Apply "main"
-                    terminal.Apply "\u001b[?1049h\u001b[?2004h\u001b[?1006h\u001b[>1u\u001b[?25l\u001b[Halt"
+                    terminal.Apply "\u001b[?1049h\u001b[?2004h\u001b[?1006h\u001b[>5u\u001b[?25l\u001b[Halt"
                     Expect.isTrue terminal.AlternateScreen "alternate screen"
                     Expect.equal (terminal.RowText 0) "alt       " "alternate content"
                     Expect.isTrue (terminal.ModeEnabled 2004) "bracketed paste mode"
-                    Expect.equal terminal.KeyboardFlags 1 "pushed keyboard flags"
+                    Expect.equal terminal.KeyboardFlags 5 "pushed keyboard flags"
                     Expect.isFalse terminal.CursorVisible "hidden cursor"
                     let payload = Convert.ToBase64String(Encoding.UTF8.GetBytes "复制")
                     terminal.Apply("\u001b]52;c;" + payload + "\u001b\\\u001b]11;?\u001b\\")

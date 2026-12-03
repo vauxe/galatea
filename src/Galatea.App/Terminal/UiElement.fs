@@ -105,6 +105,7 @@ type BindingRole =
     | None
     | Activate
     | Newline
+    | StandaloneText
 
 [<RequireQualifiedAccess>]
 type PointerHit =
@@ -154,9 +155,11 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
         |> Seq.tryFind (fun struct (_, candidate, _) -> candidate = role)
         |> Option.map (fun struct (_, _, action) -> action)
 
-    member _.TryFind(press: KeyPress) =
+    member _.TryFind(press: KeyPress, ?withinTextRun: bool) =
         keys
-        |> Seq.tryFind (fun struct (candidate, _, _) -> candidate = press)
+        |> Seq.tryFind (fun struct (candidate, role, _) ->
+            candidate = press
+            && (role <> BindingRole.StandaloneText || not (defaultArg withinTextRun false)))
         |> Option.map (fun struct (_, _, action) -> action)
 
     member _.Keys = keys |> Seq.map (fun struct (press, _, _) -> press) |> List.ofSeq
