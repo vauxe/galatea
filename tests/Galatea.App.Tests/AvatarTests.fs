@@ -2100,6 +2100,11 @@ let tests =
                           testCaseTask (sprintf "a face click settles into open-eyed idle from %A" initialPresence)
                           <| fun () ->
                               task {
+                                  let mutable timestamp = 0L
+
+                                  let advance seconds =
+                                      Volatile.Write(&timestamp, int64 (seconds * float Stopwatch.Frequency))
+
                                   use renderer = new FakeRenderer()
 
                                   let frameReady =
@@ -2116,7 +2121,8 @@ let tests =
                                           options,
                                           renderer,
                                           (fun () -> frameReady.TrySetResult() |> ignore),
-                                          ?inactivitySleepSeconds = inactivity
+                                          ?inactivitySleepSeconds = inactivity,
+                                          getTimestamp = (fun () -> Volatile.Read(&timestamp))
                                       )
 
                                   let idle = ClientState.create (Path.GetTempPath()) "main"
@@ -2128,9 +2134,13 @@ let tests =
                                   do! frameReady.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
                                   if initialPresence = AvatarPresence.Sleeping then
+                                      advance 3.5
+
                                       do!
                                           waitFor "the idle deadline starts the sleep transition" (fun () ->
                                               renderer.Request.State.Presence = AvatarPresence.Sleeping)
+
+                                      advance 6.
 
                                       do!
                                           waitFor "settled asleep after the idle deadline" (fun () ->
@@ -2194,12 +2204,18 @@ let tests =
 
                                   actions.Clear()
                                   bindings.Click.Value face
+                                  let clickedAt = Volatile.Read(&timestamp)
+                                  advance (float clickedAt / float Stopwatch.Frequency + 0.2)
                                   Expect.isEmpty actions "face click stays on the stage"
 
                                   do!
                                       waitFor "nod with glance toward the face click" (fun () ->
                                           let state = renderer.Request.State
-                                          state.Action = Action.Nod && state.Gaze.X > 0.1f && state.Gaze.Y > 0.1f)
+
+                                          state.Action = Action.Nod
+                                          && state.Time > state.ActionStart
+                                          && state.Gaze.X > 0.1f
+                                          && state.Gaze.Y > 0.1f)
 
                                   let reacting = renderer.Request.State
                                   Expect.equal reacting.Presence AvatarPresence.Awake "clicking wakes the avatar"
@@ -2222,6 +2238,7 @@ let tests =
                                   Expect.isGreaterThan reaction[2] 0.f "the nod carries a smile"
                                   Expect.equal reaction[1] 0.f "the nod uses an open-eyed smile"
 
+                                  advance (float clickedAt / float Stopwatch.Frequency + 2.7)
                                   let mutable settled = reacting
 
                                   do!

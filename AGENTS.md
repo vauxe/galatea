@@ -76,6 +76,7 @@ dotnet run --project tools/Build -- --target check
 | `lint` | Tool restore, formatting check, source checks, doc link checks, locked restore, and dependency audit |
 | `quick` | Local lint checks (`source-check`, `doc-check`, `format-check`) and `unit` suites (skips online `audit` and `full`) |
 | `check` | `lint`, `unit`, and `full` (shared dependencies run once) |
+| `install` | Locked restore, Release publish of `Galatea.App`, and local install to `~/.local/bin/galatea` |
 | `format` | Tool restore and Fantomas formatting of `src`, `tests`, and `tools` |
 
 Run `dotnet run --project tools/Build -- --list` to see all targets. See [README](README.md#quick-start) for first launch and [commands](docs/configuration.md#commands) for host and client modes.

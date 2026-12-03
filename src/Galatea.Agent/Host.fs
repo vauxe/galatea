@@ -5,7 +5,7 @@ open System.Threading
 open System.Threading.Tasks
 
 /// Owns Session scheduling, live resources, and publication boundaries over the persistent store.
-type Host(store: Store, config: HostConfig) as this =
+type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpan) as this =
     let startedAt = config.clock ()
 
     do
@@ -887,6 +887,8 @@ type Host(store: Store, config: HostConfig) as this =
         loopEntry.SetResult(fun id token progressed input -> runLoop id token progressed input :> Task)
         runtime.Run wakeReady
 
+    new(store, config) = new Host(store, config, TimeSpan.FromSeconds 5.)
+
     member _.CreateGroup(id, title, members) =
         checkAttach members (fun () ->
             store.CreateGroup(id, title, members, now ())
@@ -1199,7 +1201,7 @@ type Host(store: Store, config: HostConfig) as this =
                 try
                     runtime.Close shutdown.Cancel
                 finally
-                    let idle = this.WhenIdle(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                    let idle = this.WhenIdle(shutdownDrainWait).GetAwaiter().GetResult()
 
                     let release () =
                         runtime.Run(fun () ->
@@ -1220,7 +1222,7 @@ type Host(store: Store, config: HostConfig) as this =
                                     let mutable idle = false
 
                                     while not idle do
-                                        let! stopped = this.WhenIdle(TimeSpan.FromSeconds 5.)
+                                        let! stopped = this.WhenIdle(shutdownDrainWait)
                                         idle <- stopped
 
                                     release ()

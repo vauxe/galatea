@@ -1076,7 +1076,14 @@ let private printCancelGatingTests =
                               budget = Some 70L }
 
                       let output = PrintClient.RunOutput(PrintFormat.Json, writer)
-                      let! result = PrintClient.run options "prompt" output connection interrupt.Token
+
+                      let run =
+                          if stage = "admission timeout" then
+                              PrintClient.runWithAdmissionTimeout (TimeSpan.FromMilliseconds 150.)
+                          else
+                              PrintClient.run
+
+                      let! result = run options "prompt" output connection interrupt.Token
 
                       if stage = "finished before acknowledgment" then
                           Expect.isOk result "the buffered matching receipt finishes the turn"

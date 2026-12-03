@@ -512,7 +512,16 @@ module internal PrintClient =
                 | None -> Ok()
         }
 
-    let private turn (connection: IClientConnection) (output: RunOutput) cancellation session target text overrides =
+    let private turn
+        admissionTimeout
+        (connection: IClientConnection)
+        (output: RunOutput)
+        cancellation
+        session
+        target
+        text
+        overrides
+        =
         task {
             let message =
                 Request.Message
@@ -538,7 +547,7 @@ module internal PrintClient =
             let! outcome =
                 task {
                     try
-                        use admission = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        use admission = new CancellationTokenSource(admissionTimeout: TimeSpan)
 
                         use receive =
                             CancellationTokenSource.CreateLinkedTokenSource(cancellation, admission.Token)
@@ -595,7 +604,14 @@ module internal PrintClient =
             | _ -> return outcome
         }
 
-    let run (options: PrintOptions) text (output: RunOutput) (connection: IClientConnection) cancellation =
+    let internal runWithAdmissionTimeout
+        admissionTimeout
+        (options: PrintOptions)
+        text
+        (output: RunOutput)
+        (connection: IClientConnection)
+        cancellation
+        =
         task {
             match! resolve connection cancellation options.selection with
             | Error reason -> return Error reason
@@ -655,5 +671,8 @@ module internal PrintClient =
                             ),
                             None
 
-                    return! turn connection output cancellation session target text overrides
+                    return! turn admissionTimeout connection output cancellation session target text overrides
         }
+
+    let run options text output connection cancellation =
+        runWithAdmissionTimeout (TimeSpan.FromSeconds 15.) options text output connection cancellation

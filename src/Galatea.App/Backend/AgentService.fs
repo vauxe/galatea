@@ -22,7 +22,8 @@ type internal AgentService
         configuration: ClientSettings.State,
         store: Store,
         transport: ClientTransport,
-        services: Services
+        services: Services,
+        shutdownDrainWait: TimeSpan option
     ) as this =
     let ready =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -300,7 +301,12 @@ type internal AgentService
                     ready.Task.GetAwaiter().GetResult()
                     this.OnEvent event }
 
-    let agent = new Host(store, hostConfig)
+    let agent =
+        match shutdownDrainWait with
+        | Some wait -> new Host(store, hostConfig, wait)
+        | None -> new Host(store, hostConfig)
+
+    let drainWait = defaultArg shutdownDrainWait ResourceCleanup.timeout
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
     let suggest (session, directory) name arguments =
@@ -323,7 +329,7 @@ type internal AgentService
         try
             (agent :> IDisposable).Dispose()
         finally
-            while not (agent.WhenIdle(ResourceCleanup.timeout).GetAwaiter().GetResult()) do
+            while not (agent.WhenIdle(drainWait).GetAwaiter().GetResult()) do
                 ()
 
     let rootNames (_, _, names) = names
@@ -1089,8 +1095,10 @@ type internal AgentService
 
     member private _.Start() = ready.SetResult()
 
-    static member Open(directory, configuration, store: Store, transport, services) =
-        let service = new AgentService(directory, configuration, store, transport, services)
+    static member Open(directory, configuration, store: Store, transport, services, ?shutdownDrainWait) =
+        let service =
+            new AgentService(directory, configuration, store, transport, services, shutdownDrainWait)
+
         service.Start()
         service
 

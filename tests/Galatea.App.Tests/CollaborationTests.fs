@@ -525,7 +525,14 @@ let private profileServiceTests =
                       let! services = factory [ tool ] responder root configuration CancellationToken.None
 
                       let service =
-                          AgentService.Open(root, configuration, store, transport, services |> ok)
+                          AgentService.Open(
+                              root,
+                              configuration,
+                              store,
+                              transport,
+                              services |> ok,
+                              shutdownDrainWait = TimeSpan.FromMilliseconds 100.
+                          )
 
                       owner <- Some service
 
@@ -547,7 +554,7 @@ let private profileServiceTests =
 
                       try
                           do! canceled.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-                          let! early = Task.WhenAny(closing, Task.Delay(TimeSpan.FromSeconds 5.2))
+                          let! early = Task.WhenAny(closing, Task.Delay(TimeSpan.FromMilliseconds 200.))
 
                           Expect.isFalse
                               (obj.ReferenceEquals(early, closing))
