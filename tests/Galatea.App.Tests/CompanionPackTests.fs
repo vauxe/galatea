@@ -542,43 +542,43 @@ let private downloadTests =
               let expected =
                   [ "claude",
                     "Claude",
-                    2812439L,
-                    "2c9a28696d5660c3f6beb86d3bffb4dfaf70b317ee65c2f7314dcfe9fbce4efc",
+                    3381333L,
+                    "45e8ae253f6b8c076d06277287cfda72c74e406121308e978886cfc7d85ec0eb",
                     [ "claude"; "anthropic" ]
                     "deepseek",
                     "DeepSeek Whale-girl",
-                    2748214L,
-                    "241eacad4ebe70b898bd8681c73ad31d734d1ba276f16db4865d2fa279fa1044",
+                    3291191L,
+                    "ddec674b4d57ad29eab39c4d7621b454009a47e754cb6c5a8a387f6c7595ad26",
                     [ "deepseek" ]
                     "gemini",
                     "Gemini Cat-girl",
-                    3212069L,
-                    "d5732ccd187ad2dfe2b43daaa936db86fa23c06a0a145596080d054d9409fb48",
+                    3666824L,
+                    "328415420ac341d594bf44dbe6c004baad7b6b07a73bfc84472e57c54925d46f",
                     [ "gemini"; "google" ]
                     "glm",
                     "GLM Wolf-girl",
-                    2732228L,
-                    "d66dda779a5a9a4d261d0328bc20e57078076a431b359d9d581c759532c30d4c",
+                    3143375L,
+                    "234d9507369ed8f0174342e3e391825870bde50c05bbcdfccf53fa35f73a44b6",
                     [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
                     "gpt",
                     "GPT Dragon-girl",
-                    2837214L,
-                    "799f41319e67f9f314f3ce651b32d90eadc007f6c46a095111d2cb7ad3e6bf62",
+                    3241445L,
+                    "05d22ff3e2408746aefc907e3919c5eb07d942d6b014dca17e72c8908925e5cc",
                     [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
                     "grok",
                     "Grok",
-                    3002909L,
-                    "07646f130266e0bd584c73534a934e405caf12d58e106696d39edb04b4a09421",
+                    3510993L,
+                    "2041f841a6c58b6c922fa6f13e89a5ba4ae8e95a97eb3db587a46d04aefe7273",
                     [ "grok"; "xai"; "x-ai" ]
                     "kimi",
                     "Kimi",
-                    3242916L,
-                    "e7373c12221ca180f95f46b6a7762558de515be8e1fb0a299f8431671aa89718",
+                    3798993L,
+                    "8c55ed201cb133dad6afc645febe9d29fc5131cdd6f8b3718b48de08b9cd166b",
                     [ "kimi"; "moonshot" ]
                     "qwen",
                     "Qwen",
-                    3128681L,
-                    "b6d5b36f0e3d468b7902ae993f9480cf7e36fce590dcb399ae465afa51730ff4",
+                    3694052L,
+                    "195ad3df1157d58cf03204c758cde1f8a1d69cad9b6ff24e1a46c0bc14737bc6",
                     [ "qwen"; "tongyi"; "dashscope" ] ]
 
               Expect.equal

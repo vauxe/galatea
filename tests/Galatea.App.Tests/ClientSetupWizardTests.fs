@@ -3390,7 +3390,7 @@ let private unitTests =
                   let rule = row (String.replicate 62 "─" + "  │")
                   Expect.equal (right - left + 1) 68 "card width"
                   Expect.isTrue (lines[heading].TrimEnd().EndsWith "1 / 4  │") "step indicator against right padding"
-                  Expect.equal (row "Download 8 animated") (heading + 2) "space after heading"
+                  Expect.equal (row "Download 8 animated 2D companions (26.4 MiB)") (heading + 2) "space after heading"
                   Expect.equal (row "only.") (roster - 2) "space after description"
                   Expect.equal credit (roster + 1) "credit directly below roster"
                   Expect.equal (rule, actions, keys) (credit + 2, credit + 4, credit + 6) "footer spacing"
@@ -3836,7 +3836,7 @@ let private unitTests =
           let buffer, _ = draw 50 18 "setup:cancel-download" frame
           let lines = Array.init 18 buffer.RowText
           let y = lines |> Array.findIndex (fun line -> line.Contains "24%")
-          Expect.stringContains lines[y] "━━━░░░░░░░░░░░░░ 5.5 / 22.6 MiB · 24%" "bar and totals share one row"
+          Expect.stringContains lines[y] "━━━░░░░░░░░░░░░░ 6.4 / 26.4 MiB · 24%" "bar and totals share one row"
           let x = lines[y].IndexOf '━'
           Expect.equal buffer[x, y].Style.Foreground palette.Accent "filled segment"
           Expect.equal buffer[x + 3, y].Style.Foreground palette.Hairline "remaining track"

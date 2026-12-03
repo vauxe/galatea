@@ -188,10 +188,11 @@ module internal SetupRosterView =
                     label "Download 8 companions" "Download 8"
 
             let download = primary "download" caption Msg.Download
+            let totalBytes = CompanionReleaseCatalog.all |> List.sumBy _.Bytes
 
             card
                 "Character companions"
-                "Download 8 animated 2D companions (22.6 MiB), or skip for text only."
+                $"Download 8 animated 2D companions (%.1f{mib totalBytes} MiB), or skip for text only."
                 [ yield! scanWarning
                   CompanionReleaseCatalog.all
                   |> List.map tileName
