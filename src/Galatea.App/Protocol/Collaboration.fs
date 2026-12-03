@@ -3,7 +3,6 @@ namespace Galatea.Protocol
 open System
 open System.IO
 open System.Text.Json.Serialization
-open System.Text.RegularExpressions
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
@@ -33,13 +32,9 @@ type ProfileReply =
     | Deleted of name: string
 
 module internal CollaborationChecks =
-    let private identifier =
-        Regex("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\\z", RegexOptions.CultureInvariant)
-
     let handle path (value: string) =
         check
-            (identifier.IsMatch value
-             && not (String.Equals(value, "all", StringComparison.OrdinalIgnoreCase)))
+            (Galatea.GroupHandle.isValid value)
             (path + " must be a 1–64 character ASCII identifier and cannot be all.")
         |> Result.map (fun () -> value)
 
@@ -89,21 +84,21 @@ module ProfileRequest =
         | _ -> false
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type RoomMode =
-    | Mention
-    | Banter
+type GroupOrder =
+    | Parallel
+    | Serial
 
     member this.key = WireValues.key this
 
     static member parse value =
-        WireValues.tryParse<RoomMode> value |> ofOption "Unknown room mode."
+        WireValues.tryParse<GroupOrder> value |> ofOption "Unknown group order."
 
-    interface IWireValue<RoomMode> with
+    interface IWireValue<GroupOrder> with
         member this.key = this.key
-        static member parse value = RoomMode.parse value
+        static member parse value = GroupOrder.parse value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type RoomActorKind =
+type GroupActorKind =
     | User
     | Agent
     | System
@@ -111,128 +106,178 @@ type RoomActorKind =
     member this.key = WireValues.key this
 
     static member parse value =
-        WireValues.tryParse<RoomActorKind> value |> ofOption "Unknown room actor kind."
+        WireValues.tryParse<GroupActorKind> value
+        |> ofOption "Unknown group actor kind."
 
-    interface IWireValue<RoomActorKind> with
+    interface IWireValue<GroupActorKind> with
         member this.key = this.key
-        static member parse value = RoomActorKind.parse value
+        static member parse value = GroupActorKind.parse value
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type GroupWorkspace =
+    | None
+    | DirRo
+    | DirRw
+    | Worktree
+
+    member this.key = WireValues.key this
+
+    interface IWireValue<GroupWorkspace> with
+        member this.key = this.key
+
+        static member parse value =
+            WireValues.tryParse<GroupWorkspace> value |> ofOption "Invalid GroupWorkspace."
+
+type GroupPresetMember =
+    { handle: string
+      role_prompt: string option
+      profile: string option
+      is_coordinator: bool
+      workspace: GroupWorkspace
+      provider: string option
+      model: string option
+      reasoning_effort: string option }
+
+type GroupPreset =
+    { name: string
+      title: string
+      members: GroupPresetMember list }
+
+[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+type GroupPresetRequest =
+    | List
+    | Get of name: string
+    | Save of preset: GroupPreset
+    | SaveGroup of name: string * group_id: string
+    | Delete of name: string
+
+[<RequireQualifiedAccess>]
+type GroupPresetReply =
+    | Listed of names: string list
+    | Found of preset: GroupPreset
+    | Saved of preset: GroupPreset
+    | Deleted of name: string
 
 type InlineAgentSpec =
     { handle: string
       role_prompt: string option
       profile: string option
-      chat_only: bool
+      is_coordinator: bool
+      workspace: GroupWorkspace
       workdir: string option
       provider: string option
       model: string option
       reasoning_effort: string option }
 
 [<RequireQualifiedAccess>]
-type RoomMemberSpec =
-    | ExistingSession of session_id: string * handle: string option
+type GroupMemberSpec =
+    | ExistingSession of session_id: string * handle: string option * is_coordinator: bool
     | InlineAgent of spec: InlineAgentSpec
 
-type RoomMember =
-    { member_id: string
-      session_id: string
+type GroupMember =
+    { session_id: string
       handle: string
-      chat_only: bool
+      is_coordinator: bool
+      worktree_id: string option
+      workspace: GroupWorkspace
       muted: bool
       state: SessionRunState option
       pending_wakes: int
       turn_active: bool option
       question: QuestionSnapshot option }
 
-type RoomSnapshot =
-    { room_id: string
+type GroupSnapshot =
+    { group_id: string
       title: string
-      mode: RoomMode
       archived: bool
       created_at: int64
       updated_at: int64
       latest_seq: int64
-      members: RoomMember list }
+      members: GroupMember list }
 
-type RoomSummary =
-    { room_id: string
+type GroupSummary =
+    { group_id: string
       title: string
-      mode: RoomMode
       archived: bool
+      coordinator: string option
       handles: string list
       updated_at: int64 }
 
-module internal RoomSummary =
-    let ofSnapshot (snapshot: RoomSnapshot) =
-        { room_id = snapshot.room_id
+module internal GroupSummary =
+    let ofSnapshot (snapshot: GroupSnapshot) =
+        { group_id = snapshot.group_id
           title = snapshot.title
-          mode = snapshot.mode
+          coordinator = snapshot.members |> List.tryFind _.is_coordinator |> Option.map _.handle
           archived = snapshot.archived
           handles = List.map _.handle snapshot.members
           updated_at = snapshot.updated_at }
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type DeliveryIntent =
-    | Auto
+[<RequireQualifiedAccess>]
+type GroupDispatch =
     | NoteOnly
+    | Coordinator
+    | All of order: GroupOrder
+    | Handles of handles: string list * order: GroupOrder
 
-type RoomMessage =
-    { room_id: string
+type GroupMessage =
+    { group_id: string
       seq: int64
       id: string
-      sender_kind: RoomActorKind
-      member_id: string option
+      sender_kind: GroupActorKind
       session_id: string option
       handle: string
       content: string
       created_at: int64 }
 
-type RoomHistory =
-    { room_id: string
-      messages: RoomMessage list
+type GroupHistory =
+    { group_id: string
+      messages: GroupMessage list
       next_after: int64 option }
 
 [<RequireQualifiedAccess>]
-type RoomMemberEdit =
-    | Remove of member_id: string
-    | SetMuted of member_id: string * muted: bool
+type GroupMemberEdit =
+    | Remove of session_id: string
+    | SetMuted of session_id: string * muted: bool
 
-    member this.memberId =
+    | SetCoordinator of session_id: string
+
+    member this.sessionId =
         match this with
-        | RoomMemberEdit.Remove id
-        | RoomMemberEdit.SetMuted(id, _) -> id
+        | GroupMemberEdit.Remove id
+        | GroupMemberEdit.SetCoordinator id
+        | GroupMemberEdit.SetMuted(id, _) -> id
 
-type RoomEdit =
+type GroupEdit =
     { title: string option
-      mode: RoomMode option
+      clear_coordinator: bool
       archived: bool option
-      additions: RoomMemberSpec list
-      members: RoomMemberEdit list }
+      additions: GroupMemberSpec list
+      members: GroupMemberEdit list }
 
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
-type RoomRequest =
-    | List
-    | Create of title: string * mode: RoomMode * members: RoomMemberSpec list
-    | Edit of room_id: string * changes: RoomEdit
-    | Delete of room_id: string
-    | Post of room_id: string * content: string * delivery: DeliveryIntent
-    | Continue of room_id: string
-    | [<WireCase("history", "room_id", "after?")>] History of room_id: string * after: int64 option
-    | [<WireCase("subscribe", "room_id?")>] Subscribe of room_id: string option
+type GroupRequest =
+    | [<WireCase("list", "cursor?")>] List of cursor: string option
+    | Create of title: string * members: GroupMemberSpec list
+    | CreateFromPreset of name: string * workdir: string
+    | Edit of group_id: string * changes: GroupEdit
+    | Delete of group_id: string
+    | Post of group_id: string * content: string * dispatch: GroupDispatch
+    | Continue of group_id: string
+    | [<WireCase("history", "group_id", "after?")>] History of group_id: string * after: int64 option
+    | [<WireCase("subscribe", "group_id?")>] Subscribe of group_id: string option
 
 [<RequireQualifiedAccess>]
-type RoomReply =
-    | Listed of rooms: RoomSummary list
-    | Saved of snapshot: RoomSnapshot
-    | Deleted of room_id: string
-    | Posted of message: RoomMessage
-    | Continued of room_id: string
-    | History of page: RoomHistory
-    | Subscribed of snapshot: RoomSnapshot option
+type GroupReply =
+    | Listed of groups: GroupSummary list * next_cursor: string option
+    | Saved of snapshot: GroupSnapshot
+    | Deleted of group_id: string
+    | Posted of message: GroupMessage
+    | Continued of group_id: string
+    | History of page: GroupHistory
+    | Subscribed of snapshot: GroupSnapshot option
 
-module internal RoomLimits =
-    let maximumMembers = 16
+module internal GroupLimits =
     let maximumContentBytes = 16_384L
-    let maximumRooms = 128
     let historyPageSize = 8
 
     let content text =
@@ -244,20 +289,20 @@ module internal RoomLimits =
 
     let title text = RequestChecks.identity "$.title" text
 
-module RoomRequest =
-    let private identify = RequestChecks.identity "$.room_id"
+module GroupRequest =
+    let private identify = RequestChecks.identity "$.group_id"
     let private handle = CollaborationChecks.handle "$.handle"
-    let private memberId = RequestChecks.identity "$.member_id"
+    let private sessionId = RequestChecks.identity "$.session_id"
 
     let private validateMember =
         function
-        | RoomMemberSpec.ExistingSession(session, name) ->
+        | GroupMemberSpec.ExistingSession(session, name, _) ->
             result {
                 let! _ = RequestChecks.identity "$.session_id" session
                 let! _ = traverseOption handle name
                 return ()
             }
-        | RoomMemberSpec.InlineAgent spec ->
+        | GroupMemberSpec.InlineAgent spec ->
             result {
                 let! _ = handle spec.handle
                 let! _ = traverseOption (RequestChecks.profileName "$.profile") spec.profile
@@ -271,7 +316,8 @@ module RoomRequest =
 
                 do!
                     check
-                        (spec.chat_only || (spec.workdir |> Option.exists Path.IsPathFullyQualified))
+                        (spec.workspace = GroupWorkspace.None
+                         || (spec.workdir |> Option.exists Path.IsPathFullyQualified))
                         "$.workdir must be an absolute path for coding members."
 
                 let! _ =
@@ -282,42 +328,80 @@ module RoomRequest =
                 do! RequestChecks.modelOptions spec.provider spec.model spec.reasoning_effort
             }
 
+    let private validateAdditions specs =
+        result {
+            let! _ = traverse validateMember specs
+
+            let roles, handles =
+                specs
+                |> List.map (function
+                    | GroupMemberSpec.ExistingSession(_, handle, role) -> role, handle
+                    | GroupMemberSpec.InlineAgent spec -> spec.is_coordinator, Some spec.handle)
+                |> List.unzip
+
+            let names =
+                handles |> List.choose id |> List.map (fun handle -> handle.ToLowerInvariant())
+
+            do! check (List.distinct names = names) "Member handles must be unique."
+
+            do! check (roles |> List.filter id |> List.length |> (>=) 1) "A group can have one coordinator."
+        }
+
     let validate request =
         result {
             match request with
-            | RoomRequest.List -> ()
-            | RoomRequest.Create(title, _, members) ->
-                let! _ = RoomLimits.title title
-                do! check (members.Length <= RoomLimits.maximumMembers) "$.members has too many entries."
-                let! _ = traverse validateMember members
+            | GroupRequest.List cursor ->
+                let! _ = traverseOption (RequestChecks.identity "$.cursor") cursor
                 ()
-            | RoomRequest.Edit(room, changes) ->
-                let! _ = identify room
-                let! _ = traverseOption RoomLimits.title changes.title
-                do! check (changes.additions.Length <= RoomLimits.maximumMembers) "$.additions has too many entries."
-                let ids = changes.members |> List.map _.memberId
+            | GroupRequest.CreateFromPreset(name, workdir) ->
+                let! _ = RequestChecks.profileName "$.name" name
+                do! check (Path.IsPathFullyQualified workdir) "$.workdir must be absolute."
+            | GroupRequest.Create(title, members) ->
+                let! _ = GroupLimits.title title
+                do! validateAdditions members
+            | GroupRequest.Edit(group, changes) ->
+                let! _ = identify group
+                let! _ = traverseOption GroupLimits.title changes.title
+                let ids = changes.members |> List.map _.sessionId
 
-                do!
-                    check
-                        (ids.Length <= RoomLimits.maximumMembers && List.distinct ids = ids)
-                        "$.members must contain unique member IDs."
+                let rosterEdits =
+                    changes.members
+                    |> List.choose (function
+                        | GroupMemberEdit.SetCoordinator _ -> None
+                        | edit -> Some edit.sessionId)
 
-                let! _ = traverse memberId ids
-                let! _ = traverse validateMember changes.additions
+                let promotions =
+                    changes.members
+                    |> List.choose (function
+                        | GroupMemberEdit.SetCoordinator sid -> Some sid
+                        | _ -> None)
+
+                do! check (promotions.Length <= 1) "Choose one coordinator."
+
+                do! check (List.distinct rosterEdits = rosterEdits) "$.members must contain unique roster edits."
+
+                let! _ = traverse sessionId ids
+                do! validateAdditions changes.additions
+            | GroupRequest.Delete group
+            | GroupRequest.Continue group ->
+                let! _ = identify group
                 ()
-            | RoomRequest.Delete room
-            | RoomRequest.Continue room ->
-                let! _ = identify room
-                ()
-            | RoomRequest.Post(room, content, _) ->
-                let! _ = identify room
-                do! RoomLimits.content content
-            | RoomRequest.History(room, after) ->
-                let! _ = identify room
+            | GroupRequest.Post(group, content, dispatch) ->
+                let! _ = identify group
+                do! GroupLimits.content content
+
+                match dispatch with
+                | GroupDispatch.Handles(names, _) ->
+                    do! check (not names.IsEmpty) "At least one handle is required."
+                    let! _ = traverse handle names
+                    ()
+                | _ -> ()
+            | GroupRequest.History(group, after) ->
+                let! _ = identify group
                 let! _ = RequestChecks.nonnegative "$.after" after
                 ()
-            | RoomRequest.Subscribe room ->
-                let! _ = traverseOption identify room
+            | GroupRequest.Subscribe group ->
+                let! _ = traverseOption identify group
                 ()
 
             return request
@@ -325,13 +409,152 @@ module RoomRequest =
 
     let matches request reply =
         match request, reply with
-        | RoomRequest.List, RoomReply.Listed _
-        | RoomRequest.Create _, RoomReply.Saved _ -> true
-        | RoomRequest.Edit(id, _), RoomReply.Saved snapshot -> id = snapshot.room_id
-        | RoomRequest.Delete id, RoomReply.Deleted deleted
-        | RoomRequest.Continue id, RoomReply.Continued deleted -> id = deleted
-        | RoomRequest.Post(id, _, _), RoomReply.Posted message -> id = message.room_id
-        | RoomRequest.History(id, _), RoomReply.History page -> id = page.room_id
-        | RoomRequest.Subscribe room, RoomReply.Subscribed snapshot ->
-            room = Option.map (fun (row: RoomSnapshot) -> row.room_id) snapshot
+        | GroupRequest.List cursor, GroupReply.Listed(_, next) -> next.IsNone || next <> cursor
+        | GroupRequest.CreateFromPreset _, GroupReply.Saved _
+        | GroupRequest.Create _, GroupReply.Saved _ -> true
+        | GroupRequest.Edit(id, _), GroupReply.Saved snapshot -> id = snapshot.group_id
+        | GroupRequest.Delete id, GroupReply.Deleted deleted
+        | GroupRequest.Continue id, GroupReply.Continued deleted -> id = deleted
+        | GroupRequest.Post(id, _, _), GroupReply.Posted message -> id = message.group_id
+        | GroupRequest.History(id, _), GroupReply.History page -> id = page.group_id
+        | GroupRequest.Subscribe group, GroupReply.Subscribed snapshot ->
+            group = Option.map (fun (row: GroupSnapshot) -> row.group_id) snapshot
+        | _ -> false
+
+module GroupPreset =
+    let internal withWorkdir (m: GroupPresetMember) workdir =
+        GroupMemberSpec.InlineAgent
+            { handle = m.handle
+              is_coordinator = m.is_coordinator
+              workspace = m.workspace
+              workdir = if m.workspace = GroupWorkspace.None then None else workdir
+              profile = m.profile
+              role_prompt = m.role_prompt
+              provider = m.provider
+              model = m.model
+              reasoning_effort = m.reasoning_effort }
+
+    let memberSpec workdir member_ = withWorkdir member_ (Some workdir)
+
+    let validate (preset: GroupPreset) =
+        result {
+            let! _ = RequestChecks.profileName "$.name" preset.name
+
+            let! _ = GroupRequest.validate (GroupRequest.Create(preset.title, List.map (memberSpec "/") preset.members))
+
+            return preset
+        }
+
+module GroupPresetRequest =
+    let validate request =
+        result {
+            match request with
+            | GroupPresetRequest.List -> ()
+            | GroupPresetRequest.Get name
+            | GroupPresetRequest.Delete name ->
+                let! _ = RequestChecks.profileName "$.name" name
+                ()
+            | GroupPresetRequest.SaveGroup(name, group) ->
+                let! _ = RequestChecks.profileName "$.name" name
+                let! _ = RequestChecks.identity "$.group_id" group
+                ()
+            | GroupPresetRequest.Save preset ->
+                let! _ = GroupPreset.validate preset
+                ()
+
+            return request
+        }
+
+    let matches request reply =
+        match request, reply with
+        | GroupPresetRequest.List, GroupPresetReply.Listed _ -> true
+        | GroupPresetRequest.Get name, GroupPresetReply.Found preset
+        | GroupPresetRequest.SaveGroup(name, _), GroupPresetReply.Saved preset
+        | GroupPresetRequest.Save { name = name }, GroupPresetReply.Saved preset -> name = preset.name
+        | GroupPresetRequest.Delete name, GroupPresetReply.Deleted deleted -> name = deleted
+        | _ -> false
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type WorktreeStatus =
+    | Creating
+    | Active
+    | Clean
+    | Merged
+    | Dirty
+    | Unmerged
+    | Missing
+    | Reclaimed
+    | Foreign
+
+    member this.key = WireValues.key this
+
+    interface IWireValue<WorktreeStatus> with
+        member this.key = this.key
+
+        static member parse value =
+            WireValues.tryParse<WorktreeStatus> value |> ofOption "Unknown WorktreeStatus."
+
+type WorktreeSnapshot =
+    { id: string
+      owner_session: string option
+      owner_title: string option
+      repo_root: string
+      path: string
+      base_commit: string
+      state: SnapshotWorktreeState
+      status: WorktreeStatus
+      ahead_commits: int option
+      borrowers: int
+      diff_summary: string option
+      created_at: int64
+      updated_at: int64 }
+
+[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+type WorktreeRequest =
+    | List of cursor: string option * page_size: int option
+    | Apply of worktree_id: string * target_dir: string * reclaim: bool
+    | Reclaim of worktree_id: string
+    | Prune of all_sealed: bool
+
+type WorktreePruneFailure = { worktree_id: string; reason: string }
+
+[<RequireQualifiedAccess>]
+type WorktreeReply =
+    | Listed of worktrees: WorktreeSnapshot list * cursor: string option
+    | Applied of worktree: WorktreeSnapshot * target_dir: string * stat: string
+    | Reclaimed of worktree: WorktreeSnapshot
+    | Pruned of reclaimed_ids: string list * skipped_ids: string list * failed: WorktreePruneFailure list
+
+module WorktreeRequest =
+    let validate =
+        function
+        | WorktreeRequest.List(cursor, size) as request ->
+            result {
+                let! _ = traverseOption (RequestChecks.identity "$.cursor") cursor
+                do! check (size |> Option.forall (fun n -> n >= 1 && n <= 100)) "$.page_size must be between 1 and 100."
+                return request
+            }
+        | WorktreeRequest.Apply(id, dir, _) as request ->
+            result {
+                let! _ = RequestChecks.worktreeId "$.worktree_id" id
+                let! _ = RequestChecks.boundedText "$.target_dir" 4096 dir
+
+                do!
+                    check
+                        (not (Seq.exists Char.IsControl dir) && Path.IsPathFullyQualified dir)
+                        "$.target_dir must be an absolute path without control characters."
+
+                return request
+            }
+        | WorktreeRequest.Reclaim id ->
+            RequestChecks.worktreeId "$.worktree_id" id
+            |> Result.map WorktreeRequest.Reclaim
+        | request -> Ok request
+
+    let matches request reply =
+        match request, reply with
+        | WorktreeRequest.List _, WorktreeReply.Listed _
+        | WorktreeRequest.Prune _, WorktreeReply.Pruned _ -> true
+        | WorktreeRequest.Apply(id, dir, _), WorktreeReply.Applied(tree, target, _) -> id = tree.id && dir = target
+        | WorktreeRequest.Reclaim id, WorktreeReply.Reclaimed tree -> id = tree.id
         | _ -> false

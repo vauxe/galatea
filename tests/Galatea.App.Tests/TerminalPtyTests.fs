@@ -748,10 +748,8 @@ let private run setupOnly () =
                                     state = SessionRunState.Running
                                     head = Some "i"
                                     stepping = true
-                                    binding =
-                                        { snapshot.binding with
-                                            model = "fake"
-                                            workdir = repository }
+                                    binding = { snapshot.binding with model = "fake" }
+                                    workspace = WorkspaceSnapshot.Dir(repository, SnapshotAccess.ReadWrite)
                                     context =
                                         { estimated_tokens = Some 10L
                                           window_tokens = 1000L } }
@@ -872,7 +870,7 @@ let private run setupOnly () =
                     "narrow horizon drops low-priority title before model and context"
 
                 Expect.isFalse (narrowStatus.Contains "Shared") "narrow horizon omits internal host launch mode"
-                Expect.stringContains narrowStatus "fake" "narrow status leaves room for the configured model"
+                Expect.stringContains narrowStatus "fake" "narrow status leaves group for the configured model"
 
                 Expect.isTrue
                     (narrowRows[narrowComposerY + 1].Contains "second line")
@@ -1280,8 +1278,8 @@ let private runKeyboardWorkflow remoteClipboard () =
                             | "sessions" when sessionsResponse <> "" ->
                                 do! respond "sessions" (text "id" request) sessionsResponse
                                 return! expectRequest description matches
-                            | "room" when text "operation" request = "list" ->
-                                do! send (Notification.Room(text "id" request, RoomReply.Listed []))
+                            | "group" when text "operation" request = "list" ->
+                                do! send (Notification.Group(text "id" request, GroupReply.Listed([], None)))
                                 return! expectRequest description matches
                             | _ ->
                                 return
@@ -1388,7 +1386,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! send (Notification.Accepted(text "id" first, "workflow-session", "first-input", 1L))
 
             let snapshot =
-                { session = "workflow-session"
+                { group_id = None
+                  session = "workflow-session"
                   selector = selector
                   title = None
                   preview = ""
@@ -1399,14 +1398,13 @@ let private runKeyboardWorkflow remoteClipboard () =
                     { provider = None
                       model = "custom-model"
                       reasoning_effort = None
-                      workdir = workspace
                       tools = []
                       permission_mode = SessionPermissionMode.Ask }
                   todos = None
                   question = None
                   root = "workflow-session"
                   profile = None
-                  workspace_write = None
+                  workspace = WorkspaceSnapshot.Dir(workspace, SnapshotAccess.ReadWrite)
                   head = None
                   budget_limit = None
                   instance = "00112233445566778899aabbccddeeff"
@@ -2469,12 +2467,13 @@ let private spatialSessions =
 
     root, child "child-a" "Spatial alpha", child "child-b" "Spatial bravo"
 
-let private spatialRoom =
-    let member_ (handle: string) prompt : RoomMember =
-        { member_id = handle + "-member"
-          session_id = "room-" + handle
+let private spatialGroup =
+    let member_ (handle: string) prompt : GroupMember =
+        { session_id = "group-" + handle
           handle = handle
-          chat_only = false
+          workspace = GroupWorkspace.DirRw
+          is_coordinator = if handle = "alpha" then true else false
+          worktree_id = None
           muted = false
           pending_wakes = 0
           state = Some SessionRunState.Waiting
@@ -2486,9 +2485,9 @@ let private spatialRoom =
                   text = prompt
                   options = [ "Approve once"; "Deny" ] } }
 
-    { room_id = "spatial-room"
+    { group_id = "spatial-group"
       title = "Spatial review"
-      mode = RoomMode.Mention
+
       archived = false
       created_at = 0L
       updated_at = 0L
@@ -2497,22 +2496,22 @@ let private spatialRoom =
         [ member_ "alpha" "Approve the alpha plan?"
           member_ "bravo" "Approve the bravo plan?" ] }
 
-let private spatialRoomPost =
-    { room_id = spatialRoom.room_id
+let private spatialGroupPost =
+    { group_id = spatialGroup.group_id
       id = "spatial-post"
       seq = 1L
-      sender_kind = RoomActorKind.User
-      member_id = None
+      sender_kind = GroupActorKind.User
+
       session_id = None
       handle = "You"
-      content = "Spatial room transcript"
+      content = "Spatial group transcript"
       created_at = 0L }
 
 let tryRunSpatialChild (argv: string array) =
     task {
-        let roomJourney = argv = [| "--room-pty-child" |]
+        let groupJourney = argv = [| "--group-pty-child" |]
 
-        if not roomJourney && argv <> [| "--workspace-pty-child" |] then
+        if not groupJourney && argv <> [| "--hub-pty-child" |] then
             return None
         else
             let device = TerminalDevice.console () |> Result.defaultWith failwith
@@ -2523,7 +2522,7 @@ let tryRunSpatialChild (argv: string array) =
             let token = stop.Token
 
             let members =
-                spatialRoom.members
+                spatialGroup.members
                 |> List.map (fun member_ ->
                     let snapshot = QueryResponseFixtures.snapshot member_.session_id
 
@@ -2534,7 +2533,7 @@ let tryRunSpatialChild (argv: string array) =
                                 model = "private-" + member_.handle } })
 
             let sessions =
-                if roomJourney then
+                if groupJourney then
                     root :: members
                 else
                     [ root; alpha; bravo ]
@@ -2562,24 +2561,25 @@ let tryRunSpatialChild (argv: string array) =
                             | Request.Settings(id, SettingsRequest.Get _) ->
                                 Notification.Settings(id, SettingsFixtures.defaults)
                             | Request.Sessions(id, _) -> Notification.Sessions(id, page)
-                            | Request.Room(id, RoomRequest.List) ->
-                                Notification.Room(
+                            | Request.Group(id, GroupRequest.List None) ->
+                                let groups =
+                                    if groupJourney then
+                                        [ GroupSummary.ofSnapshot spatialGroup ]
+                                    else
+                                        []
+
+                                Notification.Group(id, GroupReply.Listed(groups, None))
+                            | Request.Group(id, GroupRequest.Subscribe target) when groupJourney ->
+                                Notification.Group(
                                     id,
-                                    RoomReply.Listed(
-                                        if roomJourney then
-                                            [ RoomSummary.ofSnapshot spatialRoom ]
-                                        else
-                                            []
-                                    )
+                                    GroupReply.Subscribed(target |> Option.map (fun _ -> spatialGroup))
                                 )
-                            | Request.Room(id, RoomRequest.Subscribe target) when roomJourney ->
-                                Notification.Room(id, RoomReply.Subscribed(target |> Option.map (fun _ -> spatialRoom)))
-                            | Request.Room(id, RoomRequest.History _) when roomJourney ->
-                                Notification.Room(
+                            | Request.Group(id, GroupRequest.History _) when groupJourney ->
+                                Notification.Group(
                                     id,
-                                    RoomReply.History
-                                        { room_id = spatialRoom.room_id
-                                          messages = [ spatialRoomPost ]
+                                    GroupReply.History
+                                        { group_id = spatialGroup.group_id
+                                          messages = [ spatialGroupPost ]
                                           next_after = None }
                                 )
                             | Request.ReadHistory(id, _) ->
@@ -2606,18 +2606,18 @@ let tryRunSpatialChild (argv: string array) =
             return Some 0
     }
 
-let private runSpatialNavigation roomJourney () =
+let private runSpatialNavigation groupJourney () =
     task {
-        let directory = TestPaths.temporaryPath "workspace-pty-"
+        let directory = TestPaths.temporaryPath "hub-pty-"
         Directory.CreateDirectory directory |> ignore
 
         let pid, master =
             startPty
                 typeof<WindowSize>.Assembly.Location
-                [ if roomJourney then
-                      "--room-pty-child"
+                [ if groupJourney then
+                      "--group-pty-child"
                   else
-                      "--workspace-pty-child" ]
+                      "--hub-pty-child" ]
                 directory
                 directory
                 Map.empty
@@ -2696,27 +2696,28 @@ let private runSpatialNavigation roomJourney () =
             clickStableText screen pump write 0 text
 
         try
-            if roomJourney then
+            if groupJourney then
                 horizon "Spatial root"
-                write "/rooms\r"
-                visible "Spatial review · Roundtable"
+                write "/groups\r"
+                visible "Spatial review ·"
                 write "\u001b[1;3C"
                 horizon "#Spatial review"
-                visible "Spatial room transcript"
+                visible "Spatial group transcript"
+                visible "@alpha · Coordinator · dir rw"
 
                 write "xy\u001b[DX"
                 visible "❯ xXy"
                 write "\u001b[F\u0015"
-                await "a cleared room draft" (fun () -> not (screen.Contains "xXy") && not (screen.Contains "❯ y"))
+                await "a cleared group draft" (fun () -> not (screen.Contains "xXy") && not (screen.Contains "❯ y"))
 
-                let x, y = textPosition "Spatial room transcript"
+                let x, y = textPosition "Spatial group transcript"
                 mouse 0 x y 'M'
                 mouse 32 (x + 7) y 'M'
                 mouse 0 (x + 7) y 'm'
                 visible "Copy selection"
                 write "\u001b[D"
                 visible "Copy selection"
-                Expect.isFalse (screen.Contains "◇ Workspace") "selection cannot navigate the workspace"
+                Expect.isFalse (screen.Contains "◇ Hub") "selection cannot navigate to the Hub"
                 click "Copy selection"
 
                 await "a copied and cleared selection" (fun () ->
@@ -2724,7 +2725,7 @@ let private runSpatialNavigation roomJourney () =
 
                 write "\u001b[1;3C"
                 horizon "private-alpha"
-                visible "Return to room #Spatial review"
+                visible "Return to group #Spatial review"
                 write "\u001b[1;3B"
                 horizon "private-bravo"
                 write "\u001b[1;3B"
@@ -2739,7 +2740,7 @@ let private runSpatialNavigation roomJourney () =
                 write "\u001b[1;3D"
                 horizon "#Spatial review"
                 write "\u001b[1;3D"
-                visible "◇ Workspace"
+                visible "◇ Hub"
                 write "\u001b[1;3D"
                 horizon "#Spatial review"
 
@@ -2754,11 +2755,11 @@ let private runSpatialNavigation roomJourney () =
                 write "xy\u001b[DX"
                 visible "❯ xXy"
                 write "\u001b[1;3D"
-                visible "◇ Workspace"
+                visible "◇ Hub"
                 write "\u001b[1;3D"
                 visible "❯ xXy"
                 write "\u001b[F\u0015\u001b[D"
-                visible "◇ Workspace"
+                visible "◇ Hub"
                 visible "Spatial root"
                 write "\u001b[1;3C"
                 horizon "Spatial root"
@@ -2860,7 +2861,7 @@ let tests =
                             let! result = saving
                             Expect.equal result (Ok saved) "updated host readiness is preserved"
                         })
-                testCaseTask "workspace spatial shortcuts route real PTY escape bytes"
+                testCaseTask "Hub spatial shortcuts route real PTY escape bytes"
                 <| fun () ->
                     task {
                         if not (OperatingSystem.IsLinux()) then
@@ -2868,7 +2869,7 @@ let tests =
 
                         do! runPty (runSpatialNavigation false)
                     }
-                testCaseTask "room member navigation, selection, history and approval focus work in a real PTY"
+                testCaseTask "group member navigation, selection, history and approval focus work in a real PTY"
                 <| fun () ->
                     task {
                         if not (OperatingSystem.IsLinux()) then

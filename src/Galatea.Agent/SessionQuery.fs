@@ -8,7 +8,7 @@ module internal SessionQuery =
     let spec =
         { name = BuiltInTool.SessionQuery
           description =
-            "Query sessions, messages, messages_fts and tasks with one read-only SQLite statement. Use $session_id and $workdir for the current Session. The allowlist includes json_each, json_tree, json_valid, octet_length, format, and window functions such as row_number, lag, and lead. Example: SELECT j.key FROM messages m CROSS JOIN json_each(m.body) j WHERE m.session_id = $session_id AND json_valid(m.body). Results have row and character limits, a two-second timeout, and cannot contain BLOBs."
+            "Run one read-only SQLite query over Session history. Load the galatea-query Skill for table columns, allowed functions, and examples."
           schema =
             """{"type":"object","properties":{"sql":{"type":"string","description":"Nonblank SQL without NUL, up to 16384 UTF-8 bytes.","minLength":1,"maxLength":16384}},"required":["sql"],"additionalProperties":false}""" }
 

@@ -10,6 +10,7 @@ open System.Text.RegularExpressions
 [<RequireQualifiedAccess>]
 type ToolKind =
     | Read
+    | ReadWithoutWorkspace
     | Edit
     | Shell
     | Agent
@@ -51,8 +52,9 @@ type Rules =
 /// Where relative paths and `~/` patterns resolve. Reads inside the working directory or the
 /// Session's own storage directory (task outputs, saved results) need no prompt.
 type Scope =
-    { directory: string
+    { directory: string option
       sessionDirectory: string
+      worktreeRoot: string option
       readablePaths: string list
       protectedPaths: string list
       home: string }
@@ -92,6 +94,15 @@ module Permissions =
 
     /// Glob matching. With `pathSegments`, `*` stops at `/` and `**` crosses it.
     let glob pathSegments (pattern: string) (text: string) =
+        let pattern, text =
+            if
+                pathSegments
+                && Galatea.HostPaths.comparison = StringComparison.OrdinalIgnoreCase
+            then
+                pattern.ToUpperInvariant(), text.ToUpperInvariant()
+            else
+                pattern, text
+
         if not (pattern.Contains '*') then
             String.Equals(pattern, text, StringComparison.Ordinal)
         else
@@ -249,9 +260,9 @@ module Permissions =
 
     let private resolvePattern (scope: Scope) (pattern: string) =
         if pattern.StartsWith("//", StringComparison.Ordinal) then
-            pattern.Substring 1
+            Some(pattern.Substring 1)
         elif pattern.StartsWith("~/", StringComparison.Ordinal) then
-            normalize scope.home + pattern.Substring 1
+            Some(normalize scope.home + pattern.Substring 1)
         else
             let relative =
                 if pattern.StartsWith("./", StringComparison.Ordinal) then
@@ -259,7 +270,8 @@ module Permissions =
                 else
                     pattern
 
-            normalize scope.directory + "/" + relative
+            scope.directory
+            |> Option.map (fun directory -> normalize directory + "/" + relative)
 
     type private CommandQuote =
         | Unquoted
@@ -488,17 +500,16 @@ module Permissions =
         String.Equals(rule.tool, subject.tool, StringComparison.Ordinal)
 
     /// Whether a path lies within a directory, after normalization.
-    let within (directory: string) (path: string) =
-        let directory = normalize (Path.GetFullPath directory)
-        let path = normalize (Path.GetFullPath path)
-        path = directory || path.StartsWith(directory + "/", StringComparison.Ordinal)
+    let within directory path =
+        Galatea.HostPaths.within Galatea.HostPaths.comparison directory path
 
     let private matches (scope: Scope) opaque parts (subject: Subject) (rule: Rule) =
         toolMatches rule subject
         && match rule.pattern, subject.target with
            | None, _ -> true
            | Some pattern, Target.Path path ->
-               glob true (resolvePattern scope pattern) (normalize (Path.GetFullPath path))
+               resolvePattern scope pattern
+               |> Option.exists (fun pattern -> glob true pattern (normalize (Path.GetFullPath path)))
            // An unresolved command could contain a match, even in Bypass or Auto.
            | Some pattern, Target.Command _ -> opaque || List.exists (glob false pattern) parts
            | Some pattern, Target.Url url -> urlMatches pattern url
@@ -513,11 +524,13 @@ module Permissions =
             | Target.Nothing -> false
 
         let readable =
-            under scope.directory
+            (Option.exists under scope.directory)
             || under scope.sessionDirectory
             || List.exists under scope.readablePaths
 
-        let editable = under scope.directory && not (List.exists under scope.protectedPaths)
+        let editable =
+            (Option.exists under scope.directory)
+            && not (List.exists under scope.protectedPaths)
 
         match mode, subject.kind with
         | _, ToolKind.Harness
@@ -600,7 +613,8 @@ module Permissions =
         | PermissionMode.Plan, _, Target.Command((CommandScope.NetworkSandbox | CommandScope.Unsandboxed), _) ->
             Decision.Deny "Plan mode keeps shell commands offline and read-only."
         | PermissionMode.Plan, ToolKind.External, _ -> Decision.Ask
-        | PermissionMode.Bypass, _, _ when subject.tool <> BuiltInTool.Todo -> Decision.Allow
+        | PermissionMode.Bypass, _, _ when subject.tool <> BuiltInTool.Todo && subject.tool <> BuiltInTool.ToolSearch ->
+            Decision.Allow
         | _ when subject.tool <> BuiltInTool.AskUser && any rules.ask -> Decision.Ask
         | _ when allowed rules.allow -> Decision.Allow
         | _ -> modeDefault mode scope subject

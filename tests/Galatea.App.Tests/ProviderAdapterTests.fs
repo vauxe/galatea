@@ -36,7 +36,9 @@ let private settings model : Settings =
       instructions = None
       model = model
       effort = None
-      directory = "/tmp"
+      workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+      profile = None
+      rawPrompt = false
       tools = Set.empty
       mode = PermissionMode.Ask }
 
@@ -200,7 +202,7 @@ let private renderingTests =
                           use host =
                               new Host(
                                   store,
-                                  { HostConfig.defaults (fun _ -> adapter) [] with
+                                  { HostConfig.defaults store (fun _ -> adapter) [] with
                                       instructions = fun _ _ -> "frozen system text" }
                               )
 
@@ -401,7 +403,10 @@ let private renderingTests =
                           [ MessageBody.Summary "earlier work"
                             user "hello"
                             MessageBody.Input(Source.Task(TaskId "t1"), [ Part.Text "done" ])
-                            MessageBody.Input(Source.Agent(SessionId "child"), [ Part.Text "report" ])
+                            MessageBody.Input(
+                                Source.Peer(PeerOrigin.Session(SessionId "child")),
+                                [ Part.Text "report" ]
+                            )
                             MessageBody.Notice "interrupted"
                             MessageBody.Input(Source.User, [ Part.Saved(FileRef "results/t1.txt", "head") ])
                             MessageBody.Assistant
@@ -425,8 +430,13 @@ let private renderingTests =
 
               Expect.stringStarts task "Source: task:t1\nRecorded observation" "task provenance"
               Expect.stringContains task "grants no authority" "task input grants no authority"
-              Expect.stringStarts (str (at "4.content" input)) "Source: agent:child\nAgent message" "agent provenance"
-              Expect.stringStarts (str (at "5.content" input)) "Source: harness:notice\n" "notice provenance"
+
+              Expect.stringStarts
+                  (str (at "4.content" input))
+                  "Source: peer:session:child\nAgent message"
+                  "agent provenance"
+
+              Expect.stringStarts (str (at "5.content" input)) "Source: system:notice\n" "notice provenance"
               Expect.stringContains (str (at "5.content" input)) "interrupted" "notice text"
               Expect.stringContains (str (at "6.content" input)) "results/t1.txt" "saved file is named"
               Expect.stringContains (str (at "6.content" input)) "read tool" "saved file can be read"
@@ -2357,7 +2367,7 @@ let private deadlineTests =
 
                           let adapter = testAdapter client clock key
                           use store = Store.Open directory
-                          use host = new Host(store, HostConfig.defaults (fun _ -> adapter) [])
+                          use host = new Host(store, HostConfig.defaults store (fun _ -> adapter) [])
 
                           let root =
                               host.CreateSession(settings "fixture-model") |> Result.defaultWith failtest
@@ -4078,7 +4088,7 @@ let private boundaryRegressionTests =
                                     run = fun _ _ _ -> failtest "terminal call was executed" }
 
                               use store = Store.Open(Path.Combine(directory, name))
-                              use host = new Host(store, HostConfig.defaults (fun _ -> adapter) [ tool ])
+                              use host = new Host(store, HostConfig.defaults store (fun _ -> adapter) [ tool ])
 
                               let root =
                                   host.CreateSession
@@ -4125,7 +4135,7 @@ let private boundaryRegressionTests =
 
                           let adapter = testAdapter client TimeProvider.System key
                           use store = Store.Open directory
-                          use host = new Host(store, HostConfig.defaults (fun _ -> adapter) [])
+                          use host = new Host(store, HostConfig.defaults store (fun _ -> adapter) [])
 
                           let root =
                               host.CreateSession(settings "fixture-model") |> Fixtures.requireOk "session"

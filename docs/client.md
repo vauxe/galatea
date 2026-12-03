@@ -41,8 +41,10 @@ Every request JSON object requires `kind` and a nonempty `id`. Unknown, duplicat
 | `rename` | Change a Session's display title | `renamed` |
 | `history` | Read conversation pages, retained text, a user input draft, a context breakdown, or a redacted request preview | `history` |
 | `settings` | Read or update backend configuration, reload tools, or inspect available tools | `settings` or `capabilities` |
-| `profile` | List, read, save, or delete root Session templates | `profile` |
-| `channel` | Manage members, post, trigger, read, or subscribe to a channel | `channel` |
+| `profile` | List, read, save, or delete single-Session templates | `profile` |
+| `group_preset` | List, read, save, snapshot a Group into, or delete reusable team templates | `group_preset` |
+| `group` | List (paginated), create, create from preset, edit, delete, post, continue, read, or subscribe to a Group | `group` |
+| `worktree` | List (paginated), apply a sealed checkout to a clean repository, reclaim one sealed/pending/ownerless checkout, or prune eligible sealed managed worktrees without deleting Session history | `worktree` |
 | `quit_agent` | Shut down the host and all its Sessions | `quitting` |
 
 ### Subscriptions
@@ -96,7 +98,7 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 | `close` | `session` | Close the Session and descendants, stop their work, and refuse new input. |
 | `compact` | `session`, optional `focus` (up to 4 KiB UTF-8) | Request a full compaction summary, optionally steered by `focus`. The host refuses it while a step is running or a turn is suspended. |
 | `rewind` | `session`, `before_input` | Move `head` to the parent of the named user input on the active path. |
-| `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). A tool call with no recorded result at the fork point gets an `Unknown` result in the copy. Its task stays in the source Session. |
+| `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). A tool call with no recorded result at the fork point gets an `Unknown` result in the copy; its task stays in the source Session. Forking a Session backed by an active or sealed worktree mounts that worktree read-only; if the worktree has already been reclaimed, the fork retains the conversation with `Workspace.None`. |
 | `budget` | `session`, `tokens` | Set token budget (`0` clears it). |
 | `bind` | `session`, optional `provider`, `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. The host refuses `workdir` changes while a turn is suspended. |
 
@@ -113,7 +115,7 @@ Use the `input_draft` history view to fetch a rewound user input's text for rest
 
 ### Side questions
 
-`btw` takes a canonical `session_id` (nonblank up to 256 UTF-8 bytes) and `question` (nonblank up to 32 KiB UTF-8). The host admits it only for an open, idle Session with no suspended turn, unfinished tasks, or queued work, and dispatches the model call without blocking subsequent requests (such as `control` `cancel`) on the same connection. The correlated `btw` reply carries `id`, `session`, and `answer` to the requesting client only, leaving the message tree and `ContextView` unchanged while recording reported token spend. See [Ephemeral side questions](agent.md#ephemeral-side-questions).
+`btw` takes a canonical `session_id` (nonblank up to 256 UTF-8 bytes) and `question` (nonblank up to 32 KiB UTF-8). The host admits it only for an open, idle standalone Session (refusing Sessions that belong to a Group) with no suspended turn, unfinished tasks, or queued work, and dispatches the model call without blocking subsequent requests (such as `control` `cancel`) on the same connection. The correlated `btw` reply carries `id`, `session`, and `answer` to the requesting client only, leaving the message tree and `ContextView` unchanged while recording reported token spend. See [Ephemeral side questions](agent.md#ephemeral-side-questions).
 
 ### Permission prompts and questions
 
@@ -145,45 +147,58 @@ A profile object requires `name` and `system_prompt`. Optional fields are boolea
 {"kind":"profile","id":"p1","operation":"save","profile":{"name":"reviewer","system_prompt":"Review the evidence.","raw_prompt":false,"tools":["read"]}}
 ```
 
-## Rooms
+## Groups
 
-Send `kind: "room"` with an `operation` and `id`. The reply carries the same `id` and an `items` object with its own `kind`. Operations on one room use the canonical `room_id` returned at creation.
+Send `kind: "group"` with an `operation` and `id`, or `kind: "group_preset"` for reusable team templates (`list`, `get`, `save`, `save_group`, `delete` under `<GALATEA_HOME>/groups/<name>.json`). Replies carry the same `id` and a typed `items` object. Operations on one Group use the canonical `group_id` returned at creation.
 
 | `operation` | additional fields | reply `items.kind` and fields |
 |---|---|---|
-| `list` | | `listed` with compact `rooms` (`RoomSummary` entries, capped at 128 retained rooms) |
-| `create` | `title`, `mode` (`mention` or `banter`), and `members` | `saved` with `snapshot` |
-| `edit` | `room_id` and `changes` (`title`, `mode`, `archived`, `additions`, `members` remove/mute edits) | `saved` with `snapshot` |
-| `delete` | `room_id` | `deleted` with `room_id` |
-| `post` | `room_id`, `content`, `delivery` (`auto` or `note_only`) | `posted` with `message` |
-| `continue` | `room_id` (valid in `banter` mode when idle) | `continued` with `room_id` |
-| `history` | `room_id` and optional exclusive `after` sequence | `history` with `page` (`room_id`, up to 8 `messages`, optional `next_after`) |
-| `subscribe` | `room_id`, omitted or `null` to cancel | `subscribed` with `snapshot` when subscribed |
+| `list` | optional `cursor` | `listed` with byte-budgeted `groups` (`GroupSummary` entries) and optional `next_cursor` |
+| `create` | `title` and `members` | `saved` with `snapshot` |
+| `create_from_preset` | `name` (saved preset name) and `workdir` (absolute target directory) | `saved` with `snapshot` |
+| `edit` | `group_id` and `changes` (`title`, `archived`, `clear_coordinator`, `additions`, `members` remove/mute/coordinator edits keyed by `session_id`) | `saved` with `snapshot` |
+| `delete` | `group_id` | `deleted` with `group_id` |
+| `post` | `group_id`, `content`, and explicit `dispatch` (`note_only`, `coordinator`, `all` with `order`, or `handles` with `handles` and `order`) | `posted` with `message` |
+| `continue` | `group_id` (valid in any non-archived Group with at least one eligible open unmuted member) | `continued` with `group_id` |
+| `history` | `group_id` and optional exclusive `after` sequence | `history` with `page` (`group_id`, up to 8 `messages`, optional `next_after`) |
+| `subscribe` | `group_id`, omitted or `null` to cancel | `subscribed` with `snapshot` when subscribed |
 
 Member specs (`member_spec`) declare their own `kind`:
 
-- **`existing_session`**: Supplies an open root's canonical `session_id` and optionally overrides its display `handle`.
-- **`inline_agent`**: Supplies `handle`, optional `profile` (resolved once at creation as a prefill baseline), `role_prompt` (required without `profile`), `chat_only` (when `true`, creates a `tools: []`, `raw_prompt: true` root without requiring `workdir` and rejects tool re-enablement on later bindings; when `false`, requires an absolute existing `workdir`), and optional `provider`, `model`, and `reasoning_effort` overrides.
+- **`existing_session`**: Supplies an open, idle, unqueued, ungrouped root's canonical `session_id`, optional display `handle`, and `is_coordinator` boolean.
+- **`inline_agent`**: Supplies `handle`, optional `profile` (resolved once at creation as a prefill baseline), `role_prompt` (required without `profile`), `is_coordinator` boolean, `workspace` (`none`, `dir_ro`, `dir_rw`, or `worktree`), `workdir` (required absolute path when `workspace` is not `none`), and optional `provider`, `model`, and `reasoning_effort` overrides.
 
-Each membership receives a stable `member_id` (removing and re-adding allocates a fresh `member_id`, invalidating stale drafts and queues). Handles are unique case-insensitively within a room, and `all` is reserved. `edit` applies field patches atomically in one transaction (last write wins per field, rejecting edits referencing removed `member_id`s or pacing/membership changes while a Banter exchange is active). Inline member creation runs under the exclusive service gate with per-Session staging markers cleared on room commit and discarded on failure or startup recovery while preserving existing Sessions.
+Group members are always `Root` Sessions (`parent_id IS NULL`), each Session belongs to at most one Group (`UNIQUE(session_id)`), and direct human `message` and `btw` requests against a grouped Session are refused until the Session is removed from its Group. Handles are unique case-insensitively within a Group (`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`, `all` is reserved), and at most one member may hold `is_coordinator: true` (acting as the optional default recipient for unmentioned human posts). `edit` validates preconditions before acquiring worktrees, commits atomically in `galatea.sqlite` (reclaiming freshly created clean worktrees on failure), and cancels affected wakes and their remaining serial suffix before removing or muting members.
 
 ```json
-{"kind":"room","id":"r1","operation":"create","title":"FE/BE Sync","mode":"mention","members":[{"kind":"inline_agent","handle":"backend","role_prompt":"Own backend API changes.","chat_only":false,"workdir":"/work/backend"}]}
-{"kind":"room","id":"r2","operation":"post","room_id":"<room-id>","content":"@backend Check /api/login schema.","delivery":"auto"}
+{"kind":"group","id":"g1","operation":"create","title":"FE/BE Sync","members":[{"kind":"inline_agent","handle":"backend","is_coordinator":false,"workspace":"worktree","role_prompt":"Own backend API changes.","workdir":"/work/backend"}]}
+{"kind":"group","id":"g2","operation":"post","group_id":"<group-id>","content":"@backend Check /api/login schema.","dispatch":{"kind":"handles","handles":["backend"],"order":"parallel"}}
 ```
 
-- **Snapshots, summaries, and members**: `list` returns compact `RoomSummary` objects (`room_id`, `title`, `mode`, `archived`, `handles`, `updated_at`) bounded by a 128-room ceiling so replies fit comfortably within the 1 MiB wire limit. A `RoomSnapshot` contains `room_id`, `title`, `mode` (`mention` or `banter`), `archived`, `created_at`, `updated_at`, `latest_seq`, and `members`. Each `RoomMember` carries `member_id`, `session_id`, `handle`, `chat_only`, `muted`, optional live `state`, `pending_wakes`, optional `turn_active`, and optional `question`. A pending `question` is exposed only when it belongs to this room's attached turn and isolated receipt (capped at a 4 KiB UTF-8 preview so multi-member snapshots stay within the wire limit, with full details in the Session view), and answers submit through the existing Session `answer` request (matching the exact `question_id`). Member turn cancellation uses Session `control` `cancel`.
-- **Messages, delivery, and limits**: Messages carry `room_id`, strictly increasing `seq`, `id`, `sender_kind` (`user`, `agent`, or `system`), optional `member_id` and `session_id`, `handle`, `content`, and `created_at`. Content is capped at 16 KiB, rooms at 16 members and 128 retained rooms total, and `history` returns fixed 8-message pages within the wire limit. Human `post` deduplicates retries durably by client request ID and payload digest directly on the message row without double-enqueueing wakes.
-- **Subscriptions**: Each connection can follow one room independently of its Session subscription. Subscribed connections receive `room_message`, `room_delta`, `room_updated`, and `room_deleted`.
+- **Snapshots, summaries, and members**: `list` paginates `GroupSummary` entries (`group_id`, `title`, `archived`, optional `coordinator`, `handles`, `updated_at`) with a byte-budgeted cursor (`next_cursor`) so responses stay under the 1 MiB wire frame without imposing an artificial Group count cap. A `GroupSnapshot` contains `group_id`, `title`, `archived`, `created_at`, `updated_at`, `latest_seq`, and `members`. Each `GroupMember` carries `session_id`, `handle`, `is_coordinator`, `workspace` (`none`, `dir_ro`, `dir_rw`, or `worktree`), optional `worktree_id`, `muted`, optional live `state`, `pending_wakes`, optional `turn_active`, and optional `question` (scoped to this Group's active wake turn and capped at a 4 KiB UTF-8 preview; answers submit through Session `answer` and cancellations through Session `control` `cancel`).
+- **Messages and delivery**: Messages carry `group_id`, strictly increasing `seq`, `id`, `sender_kind` (`user`, `agent`, or `system`), optional `session_id`, `handle`, `content`, and `created_at`. Content is capped at 16 KiB and `history` returns fixed 8-message pages within the wire limit, with no artificial member count or retained Group count cap (consecutive automatic agent-to-agent wakes pause by default at `HostConfig.maxGroupAutoHops` = 24 until a human post or `continue` resets `agent_hops`). Human `post` deduplicates retries durably by client request ID and normalized payload digest in `StoreGroups` without double-enqueueing wakes.
+- **Subscriptions**: Each connection can follow one Group independently of its Session subscription. Subscribed connections receive `group_message`, `group_delta`, `group_updated`, and `group_deleted`.
 
-### Routing modes and deliveries
+### Dispatch and ordering
 
-Rooms support two explicit pacing modes and never trigger wakes implicitly from `@mentions` in agent prose:
+Groups have no separate pacing modes (`Mention` or `Turn`) and never trigger wakes implicitly from `@mentions` in agent prose. Parallel and serial wakes coexist in the same Group via explicit per-post `dispatch` and `order` (`parallel` or `serial`):
 
-- **`mention` (technical roundtable)**: `post` accepts `auto` (waking eligible unmuted `@handle` or `@all` targets named in the user post, or recording without waking when none are named) or `note_only` (recording without waking). The host validates every target atomically (enrolled, open, unmuted, room active, queue capacity available), refusing the post if any target is invalid. Agents trigger cross-member handoffs explicitly through [`room_send`](execution.md#room-messages) bound to their originating turn under an internal bounded relay budget. Unposted final assistant turns publish automatically to the room as notes (truncating past 16 KiB with a plain-text Session locator).
-- **`banter` (sequential roleplay/chitchat)**: `post` accepts `auto` or `note_only`, and `continue` starts the next sequential beat when the room has no active or pending deliveries. `auto` and `continue` select up to 2 eligible unmuted members (explicit `@handle` matches first, filled round-robin after the last speaking agent) and execute strictly one in-flight wake per room so speaker 2 wakes only after speaker 1 commits its reply to `room_messages`. Cancelling, interrupting, or failing speaker 1 aborts the remaining batch. `banter` and `chat_only` members receive clean script-formatted shared dialogue (`You: ...`, `<handle>: ...`) without engineering harness headers.
+- **Explicit user dispatch**: Clients resolve and display the intended recipient set before sending (`note_only` records without waking; `coordinator` targets the active unmuted Coordinator and refuses if missing or muted rather than expanding to `@all`; `all` wakes all eligible open unmuted members in `order`; `handles` wakes named eligible members in caller-supplied `order`).
+- **Parallel vs serial wakes**: Parallel wakes (`order: "parallel"`) coalesce by `trigger_seq` so duplicate wakes never trigger empty turns while preserving newly arrived wakes with higher `trigger_seq`. Serial chains (`order: "serial"`) persist explicit `(chain_id, step_no)` steps so each speaker runs after its predecessor commits and sees the updated timeline; failing, cancelling, muting, or removing a step cancels its remaining suffix with a system notice without blocking independent parallel wakes or other chains. `continue` wakes the next eligible member after the last speaking agent (wrapping around in deterministic `position` order) in any Group.
+- **Peer wakes and neutral timelines**: Any open, unmuted member can post and trigger explicit parallel or serial peer wakes via [`group_post`](execution.md#group-tools) up to `HostConfig.maxGroupAutoHops` (default 24 consecutive automatic relays before pausing for a human post or `continue`). Every member receives one neutral timeline format (`Source.Peer(PeerOrigin.Group _)`), advancing `delivered_seq` only through delivered messages while ensuring `trigger_seq` is included. Unposted final natural replies from Group-wake turns auto-publish to `group_messages` with an idempotent turn-derived `post_id` (truncating past 16 KiB with a plain-text Session locator), whereas private background `Task` and child turns stay private unless the agent explicitly calls `group_post`.
 
-Rooms persist in `channels.sqlite` (schema v3; opening a legacy v1 or v2 store resets old channel tables while preserving `session_profiles`, and unknown future schema versions are rejected). The room router aligns scheduling with the Host's actual isolated-admission state (`Ready`, `Busy`, `OrdinaryQueued`, or `Unavailable`), prioritizing ordinary queued input and persisting pending/dispatched wakes with stable input `MessageId`s (deleted on settlement) so startup recovery checks `agent.sqlite` attachment without replaying external side effects.
+## Worktrees
+
+Send `kind: "worktree"` with an `operation` and `id`. Replies carry `kind: "worktree"`, the same `id`, and a typed `items` object:
+
+| `operation` | additional fields | reply `items.kind` and fields |
+|---|---|---|
+| `list` | optional `cursor`, optional `page_size` (`1`–`100`, default `50`) | `listed` with `worktrees` (`WorktreeSnapshot` entries with 512-byte preview `diff_summary`) and optional `cursor` |
+| `apply` | `worktree_id`, `target_dir` (absolute clean repository root outside managed worktrees), `reclaim` boolean | `applied` with updated `worktree` snapshot, `target_dir`, and applied `stat` summary |
+| `reclaim` | `worktree_id` (validated non-whitespace ID up to 128 UTF-8 bytes, no control characters or path separators) | `reclaimed` with updated `worktree` snapshot (`state: "reclaimed"`, Session history preserved) |
+| `prune` | `all_sealed` boolean (`false` prunes only clean/merged/missing unborrowed sealed worktrees; `true` also reclaims dirty or unmerged unborrowed sealed checkouts) | `pruned` with `reclaimed_ids`, `skipped_ids`, and `failed` (`worktree_id` and `reason` entries) |
+
+Each `WorktreeSnapshot` carries `id`, optional `owner_session` and `owner_title`, `repo_root`, `path`, `base_commit`, `state` (`creating`, `active`, `sealed`, `reclaim_pending`, or `reclaimed`), live `status` (`creating`, `active`, `clean`, `merged`, `dirty`, `unmerged`, `missing`, `reclaimed`, or `foreign`), optional `ahead_commits`, open `borrowers` count, optional `diff_summary`, `created_at`, and `updated_at`.
 
 ## Notifications
 
@@ -204,11 +219,11 @@ Rooms persist in `channels.sqlite` (schema v3; opening a legacy v1 or v2 store r
 | `host_status` | Reply to `host_status`: `id` and `status`. |
 | `deleted` | Reply to `delete_session`: `id`, canonical `session_id`, and `deleted_count`. |
 | `sessions`, `history`, `settings`, `available_models`, `capabilities` | Query replies with `id` and typed `items`. |
-| `profile`, `room` | Correlated replies with `id` and typed `items`. |
-| `room_updated` | Updated room `snapshot`. |
-| `room_deleted` | Removed `room_id`. The host sends it to connections subscribed to that room. |
-| `room_message` | Committed room `message` with top-level `room_id`, optional `session_id`, and `handle`. |
-| `room_delta` | Provisional assistant `text` with `room_id`, `session_id`, and `handle`. |
+| `profile`, `group_preset`, `group`, `worktree` | Correlated replies with `id` and typed `items`. |
+| `group_updated` | Updated Group `snapshot`. |
+| `group_deleted` | Removed `group_id`. The host sends it to connections subscribed to that Group. |
+| `group_message` | Committed Group `message` with top-level `group_id`, optional `session_id`, and `handle`. |
+| `group_delta` | Provisional assistant `text` with `group_id`, `session_id`, and `handle`. |
 | `renamed` | Reply to `rename`: `id` and `session`. |
 
 Problem codes (`problem.code`):
@@ -236,8 +251,8 @@ Problem codes (`problem.code`):
 | `question` | Oldest open permission prompt or `ask_user` question, if any. |
 | `todos` | Active branch checklist entries (`title` and `status`: `pending`, `in_progress`, `done`, `blocked`, or `skipped`). Omitted when empty or cleared. |
 | `root`, `budget_limit`, `tokens_charged` | Root Session ID (budget owner), optional limit, and recorded spend (root spend includes descendants). |
-| `profile` | Name of the bound root Session profile, when present. |
-| `workspace_write` | `true` for a child with a writable workspace. Omitted otherwise. |
+| `profile`, `group_id` | Name of the bound Session profile and canonical Group ID, when present. |
+| `workspace` | Tagged `WorkspaceSnapshot`: `none`, `dir` (`path` and strict `access`: `read_only` or `read_write`), or `worktree` (`path`, `worktree_id`, `repo_root`, `base_commit`, strict `access`: `read_only` or `read_write`, strict `state`: `creating`, `active`, `sealed`, `reclaim_pending`, or `reclaimed`, and optional `diff_summary`). |
 | `head` | Newest message ID on the active path (omitted before the first message). |
 | `context` | `window_tokens` (`contextWindow - reservedOutput`) and optional `estimated_tokens` (included on live snapshots and single-Session queries, omitted on handshake and list pages). |
 | `instance` | Publishing host instance ID. |
@@ -252,14 +267,14 @@ Stored messages have `id`, `session`, `parent`, `sequence`, and a tagged `body`:
 
 | `body` kind | fields |
 |---|---|
-| `input` | `source` (`user`, `agent` with `session`, `task` with `task`, or `harness` with `name`), `content`, and `queued`. |
+| `input` | `source` (`user`, `peer` with `origin_kind` `session` or `group` and `id`, `task` with `task`, or `system` with `name`), `content`, and `queued`. |
 | `assistant` | `content`, optional `reasoning`, and `tool_calls` (`id`, `name`, `arguments`, `arguments_complete`, optional `subject`). |
 | `result` | `call_id` and tagged `reply` (`finished` with `outcome`, or `started` with `task` ID). |
 | `summary`, `notice` | `content` with `text` and `complete`. |
 
 Input and assistant `content` carry up to 32 `parts`, `part_count`, and `complete` (when `false`, read full text via `record_text`). Parts are tagged objects: `text` (`text`), `image` (`reference`, `media_type`), or `saved` (`reference`, `preview`), with `byte_length` on file references when available.
 
-A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pending`, `waiting`, `running`, or `done` with `outcome` containing `kind`, `text`, `complete`), optional `started_at_ms`, and `summary`. `summary` has `action` (the raw tool name) plus optional `subject` and `outcome` derived by the host for generic display. Prompt `question.id` is `<assistantMessageId>/<callId>`.
+A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pending`, `waiting`, `running`, or `done` with `outcome` containing `kind`, `text`, `complete`), optional `facts` (`shell` with `exit_code` and `timed_out`), optional `started_at_ms`, and `summary`. `summary` has `action` (the raw tool name) plus optional `subject` and `outcome` derived by the host for generic display. Prompt `question.id` is `<assistantMessageId>/<callId>`.
 
 ## History
 

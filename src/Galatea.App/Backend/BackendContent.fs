@@ -116,7 +116,13 @@ module internal BackendFiles =
             let readOne (remaining: int64) supplied =
                 result {
                     do! check (not (String.IsNullOrWhiteSpace supplied)) "Attachment path is empty."
-                    let! path = HostFilePath.fullPathFrom workdir supplied
+
+                    let! path =
+                        match workdir with
+                        | Some directory -> HostFilePath.fullPathFrom directory supplied
+                        | None when Path.IsPathFullyQualified supplied -> HostFilePath.fullPath supplied
+                        | None -> Error "A relative attachment path requires a workspace."
+
                     let maximum = int (min (int64 Int32.MaxValue) remaining)
                     do! check (maximum >= 1) "Attachments exceed the content byte limit."
 

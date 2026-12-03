@@ -564,8 +564,8 @@ let private expectRequest
                 | HistoryRequest(id, _) ->
                     do! sendQuery writer "history" id """{"entries":[]}""" cancellation
                     return! loop ()
-                | Request.Room(id, RoomRequest.List) ->
-                    do! writer.Notify(Notification.Room(id, RoomReply.Listed []), cancellation)
+                | Request.Group(id, GroupRequest.List None) ->
+                    do! writer.Notify(Notification.Group(id, GroupReply.Listed([], None)), cancellation)
                     return! loop ()
                 | other -> return failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
         }
@@ -618,7 +618,7 @@ let private completionTests =
                     { name = "Sessions"
                       description = "Sessions"
                       disabledReason = None
-                      action = ClientAction.OpenPanel PanelKind.Workspace } ]
+                      action = ClientAction.OpenPanel PanelKind.Hub } ]
 
               let original = CommandCompletion.empty |> CommandCompletion.updateQuery "" choices
               let moved = original |> CommandCompletion.move 1
@@ -804,7 +804,7 @@ let private editorSuspendTest =
 
                                 let initial =
                                     { initial with
-                                        binding = { initial.binding with workdir = root } }
+                                        workspace = WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite) }
 
                                 do!
                                     notify (
@@ -942,7 +942,7 @@ let private editorSocketBurstTest =
                 let session =
                     { initial with
                         state = SessionRunState.Running
-                        binding = { initial.binding with workdir = root } }
+                        workspace = WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite) }
 
                 notify (
                     Notification.Host
@@ -2246,7 +2246,8 @@ let tests =
                                     (fun () ->
                                         task {
                                             let session =
-                                                { session = "session-id"
+                                                { group_id = None
+                                                  session = "session-id"
                                                   selector = "main"
                                                   title = None
                                                   preview = ""
@@ -2257,14 +2258,14 @@ let tests =
                                                     { provider = None
                                                       model = "echo"
                                                       reasoning_effort = None
-                                                      workdir = Path.GetTempPath()
                                                       tools = []
                                                       permission_mode = SessionPermissionMode.Ask }
                                                   todos = None
                                                   question = None
                                                   root = "session-id"
                                                   profile = None
-                                                  workspace_write = None
+                                                  workspace =
+                                                    WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                                   head = Some "2"
                                                   budget_limit = None
                                                   instance = "fixture"
@@ -3077,14 +3078,14 @@ let tests =
                                     | Request.Sessions _ -> true
                                     | _ -> false)
 
-                            let! rooms =
-                                expectRequest reader writer presentation cancellation.Token "rooms" (function
-                                    | Request.Room(_, RoomRequest.List) -> true
+                            let! groups =
+                                expectRequest reader writer presentation cancellation.Token "groups" (function
+                                    | Request.Group(_, GroupRequest.List None) -> true
                                     | _ -> false)
 
                             do!
                                 writer.Notify(
-                                    Notification.Room(Request.id rooms, RoomReply.Listed []),
+                                    Notification.Group(Request.id groups, GroupReply.Listed([], None)),
                                     cancellation.Token
                                 )
 
@@ -3281,10 +3282,10 @@ let tests =
 
                             do! sendQuery writer "sessions" (Request.id sessions) "{\"entries\":[]}" cancellation.Token
 
-                            do! presentation.WaitFor("◇ Workspace", cancellation.Token)
-                            do! waitName "workspace:list"
+                            do! presentation.WaitFor("◇ Hub", cancellation.Token)
+                            do! waitName "hub:list"
                             presentation.Push "/"
-                            do! waitName "workspace:entry:workspace-query"
+                            do! waitName "hub:entry:hub-query"
 
                             for hidden in [ "Directory (exact)"; "Alerts only"; "State: all"; "New session" ] do
                                 Expect.isFalse (presentation.ScreenContains hidden) ("Resume omits " + hidden)
@@ -3299,11 +3300,11 @@ let tests =
 
                             do! sendQuery writer "sessions" (Request.id filtered) "{\"entries\":[]}" cancellation.Token
 
-                            do! waitName "workspace:list"
+                            do! waitName "hub:list"
                             do! presentation.WaitFor("⌕ src/project", cancellation.Token)
                             presentation.Push("\u001b")
                             do! presentation.WaitForAbsent("⌕ src/project", cancellation.Token)
-                            do! waitName "workspace:list"
+                            do! waitName "hub:list"
                             presentation.Push("\u001b")
                             do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
@@ -3504,7 +3505,8 @@ let tests =
 
 
                                 let session =
-                                    { session = "session-id"
+                                    { group_id = None
+                                      session = "session-id"
                                       selector = (Message.selector message).Value
                                       title = None
                                       preview = ""
@@ -3515,14 +3517,13 @@ let tests =
                                         { provider = None
                                           model = "review-model"
                                           reasoning_effort = None
-                                          workdir = directory
                                           tools = []
                                           permission_mode = SessionPermissionMode.Ask }
                                       todos = None
                                       question = None
                                       root = "session-id"
                                       profile = None
-                                      workspace_write = None
+                                      workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
                                       head = None
                                       budget_limit = None
                                       instance = "fixture"
@@ -3701,7 +3702,7 @@ let tests =
                                                   activity = "Idle"
                                                   priority = 2
                                                   last_activity = 2
-                                                  binding = {| workdir = directory |} |}
+                                                  workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite) |}
                                                {| session = "child-id"
                                                   selector = "child"
                                                   title = "Child analysis"
@@ -3711,12 +3712,12 @@ let tests =
                                                   activity = "Idle"
                                                   priority = 2
                                                   last_activity = 3
-                                                  binding = {| workdir = directory |} |} |]
+                                                  workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite) |} |]
                                            cursor = "" |}
 
                                 do! sendQuery writer "sessions" (Request.id sessionList) sessionsBody cancellation.Token
 
-                                do! presentation.WaitFor("◇ Workspace", cancellation.Token)
+                                do! presentation.WaitFor("◇ Hub", cancellation.Token)
 
                                 Expect.isFalse
                                     (presentation.ScreenContains "⌕ review"
@@ -3724,10 +3725,10 @@ let tests =
                                     "conversation search does not filter the Sessions list"
 
                                 do! presentation.WaitFor("▸ New session · Idle", cancellation.Token)
-                                do! focusByKeyboard "workspace:list" "\t"
+                                do! focusByKeyboard "hub:list" "\t"
                                 presentation.Push("\u001b[C")
                                 do! presentation.WaitFor("Child analysis · Idle", cancellation.Token)
-                                do! focusByKeyboard "workspace:list" "\t"
+                                do! focusByKeyboard "hub:list" "\t"
                                 presentation.Push("\u001b[B")
                                 do! Task.Delay(20, cancellation.Token)
                                 presentation.Push("\r")

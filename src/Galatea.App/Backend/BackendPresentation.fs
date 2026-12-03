@@ -58,10 +58,18 @@ module internal Presentation =
         | Event.MessageAppended stored -> stored.message.session
         | Event.TaskChanged task
         | Event.PermissionRequested task -> task.session
+        | Event.GroupUpdated _
+        | Event.GroupMessage _
+        | Event.GroupDelta _
+        | Event.GroupDeleted _ -> invalidArg "event" "Expected a Session event."
 
     /// Whether presenting an event needs current Session facts.
     let observes event =
         match event with
+        | Event.GroupUpdated _
+        | Event.GroupMessage _
+        | Event.GroupDelta _
+        | Event.GroupDeleted _
         | Event.Delta _
         | Event.Retry _
         | Event.TurnFinished _ -> false
@@ -158,6 +166,10 @@ module internal Presentation =
         | Event.SessionChanged id ->
             let snapshot, presentation = snapshotOf context observed (close id presentation)
             snapshot, presentation
+        | Event.GroupUpdated _
+        | Event.GroupMessage _
+        | Event.GroupDelta _
+        | Event.GroupDeleted _ -> [], presentation
 
 /// How a selector names a root Session.
 module internal Selectors =
@@ -238,7 +250,11 @@ module internal Controls =
                     { settings with
                         model = change.model |> Option.defaultValue settings.model
                         effort = change.reasoning_effort |> Option.defaultValue settings.effort
-                        directory = directory |> Option.defaultValue settings.directory
+                        workspace =
+                            match directory, settings.workspace with
+                            | None, current -> current
+                            | Some path, Workspace.Dir(_, access) -> Workspace.Dir(path, access)
+                            | Some path, _ -> Workspace.Dir(path, WorkspaceAccess.ReadWrite)
                         tools = tools |> Option.defaultValue settings.tools
                         mode =
                             change.permission_mode
@@ -310,7 +326,9 @@ module internal Listing =
         query.session_id |> Option.forall ((=) snapshot.session)
         && (query.include_ended || not row.closed)
         && (query.directory
-            |> Option.forall (fun directory -> HostFilePath.samePath directory snapshot.binding.workdir))
+            |> Option.forall (fun directory ->
+                WorkspaceSnapshot.directory snapshot.workspace
+                |> Option.exists (HostFilePath.samePath directory)))
         && (query.state |> Option.forall ((=) snapshot.state))
         && (not query.attention_only || row.priority = 0L)
         && (query.query
@@ -418,11 +436,14 @@ module internal Capabilities =
                 SettingsRequest.validate (SettingsRequest.Capabilities query)
                 |> Result.map ignore
 
+            let selected = Set.difference selected Host.AutomaticToolNames
+
             let matches =
                 tools
                 |> Map.toList
                 |> List.filter (fun (name, (spec, source)) ->
-                    CapabilityEntry.matches query.query name spec.description source)
+                    not (Host.AutomaticToolNames.Contains name)
+                    && CapabilityEntry.matches query.query name spec.description source)
 
             let! offset =
                 match query.cursor with

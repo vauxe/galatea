@@ -56,7 +56,7 @@ let tests =
                         Expect.equal (value "workdir") "/work" "directory"
                         action root
 
-                    inspect (HookEvent.PreToolUse(session, "/work", call)) "pre_tool_use" (fun root ->
+                    inspect (HookEvent.PreToolUse(session, Some "/work", call)) "pre_tool_use" (fun root ->
                         Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
 
                         Expect.equal
@@ -65,14 +65,14 @@ let tests =
                             "JSON input carries its type")
 
                     inspect
-                        (HookEvent.PostToolUse(session, "/work", call, Outcome.Failed "error"))
+                        (HookEvent.PostToolUse(session, Some "/work", call, Outcome.Failed "error"))
                         "post_tool_use"
                         (fun root ->
                             let outcome = root.GetProperty("outcome")
                             Expect.equal (outcome.GetProperty("kind").GetString()) "failed" "outcome kind"
                             Expect.equal (outcome.GetProperty("text").GetString()) "error" "failure text")
 
-                    inspect (HookEvent.Stop(session, "/work", "done")) "stop" (fun root ->
+                    inspect (HookEvent.Stop(session, Some "/work", "done")) "stop" (fun root ->
                         Expect.equal (root.GetProperty("assistant_text").GetString()) "done" "assistant text")
 
                 testCase "hook exit status determines whether feedback blocks"
@@ -98,7 +98,7 @@ let tests =
                                 stop = [ write "exit 0" 5_000 ] }
 
                     let running =
-                        runner (HookEvent.Stop(session, "/unused", "answer")) cancellation.Token
+                        runner (HookEvent.Stop(session, Some "/unused", "answer")) cancellation.Token
 
                     Expect.isTrue running.IsCanceled "caller cancellation is preserved" ]
           testList
@@ -118,7 +118,7 @@ let tests =
                                     { HooksConfiguration.empty with
                                         preToolUse = scripts }
 
-                            let event = HookEvent.PreToolUse(session, directory, call)
+                            let event = HookEvent.PreToolUse(session, Some directory, call)
                             let! result = runner event CancellationToken.None
 
                             Expect.equal
@@ -145,7 +145,7 @@ let tests =
                                             stop = [ write "cat output" 5_000 ] }
 
                                 let! result =
-                                    runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
+                                    runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
 
                                 Expect.equal
                                     result
@@ -157,18 +157,23 @@ let tests =
                         let mutable executions = 0
 
                         let context: ToolContext =
-                            { session = session
+                            { isChild = false
+                              session = session
                               turn = MessageId "turn"
                               settings =
                                 { providerProfile = None
                                   instructions = None
                                   model = ""
                                   effort = None
-                                  directory = directory
+                                  workspace =
+                                    Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                  profile = None
+                                  rawPrompt = false
                                   tools = Set.empty
                                   mode = PermissionMode.Auto }
-                              directory = directory
+                              directory = Some directory
                               sessionDirectory = directory
+                              worktreeReads = fun () -> Ok(None, [])
                               reviewedPath = None
                               commitObservation = fun commit -> commit ()
                               yieldTurn = ignore
@@ -187,7 +192,7 @@ let tests =
                               run =
                                 fun _ _ _ ->
                                     executions <- executions + 1
-                                    Task.FromResult(Outcome.Returned [ Part.Text "edited" ]) }
+                                    Task.FromResult(ToolResult.ofOutcome (Outcome.Returned [ Part.Text "edited" ])) }
 
                         let config =
                             { HooksConfiguration.empty with
@@ -197,14 +202,14 @@ let tests =
                         let! blocked =
                             (HookRunner.decorate config adapter).run context call.arguments CancellationToken.None
 
-                        Expect.equal blocked (Outcome.Denied "blocked") "pre-tool denial"
+                        Expect.equal blocked.outcome (Outcome.Denied "blocked") "pre-tool denial"
                         Expect.equal executions 0 "the underlying tool did not run"
 
                         let allowed = HookRunner.decorate { config with preToolUse = [] } adapter
                         let! finished = allowed.run context call.arguments CancellationToken.None
 
                         Expect.equal
-                            finished
+                            finished.outcome
                             (Outcome.Returned [ Part.Text "edited"; Part.Text "\n[Hook feedback]\nverified" ])
                             "post-tool feedback"
 
@@ -222,7 +227,7 @@ let tests =
                                 { HooksConfiguration.empty with
                                     stop = scripts }
 
-                        let! result = runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
+                        let! result = runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
                         Expect.equal result (HookOutcome.Block "blocked") "exit 2 blocks"
 
                         Expect.isFalse
@@ -255,7 +260,7 @@ let tests =
                                 armTimeout
                                 { HooksConfiguration.empty with
                                     stop = scripts }
-                                (HookEvent.Stop(session, directory, "answer"))
+                                (HookEvent.Stop(session, Some directory, "answer"))
                                 watchdog.Token
 
                         do!
@@ -306,7 +311,7 @@ let tests =
                                     stop = [ write "touch started; sleep 30" 10_000; write "touch ran-later" 5_000 ] }
 
                         let running =
-                            runner (HookEvent.Stop(session, directory, "answer")) cancellation.Token
+                            runner (HookEvent.Stop(session, Some directory, "answer")) cancellation.Token
 
                         while not (File.Exists(Path.Combine(directory, "started"))) do
                             do! Task.Delay(10, cancellation.Token)
@@ -327,7 +332,7 @@ let tests =
                                     stop =
                                         [ write "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\000' x" 5_000 ] }
 
-                        let! result = runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
+                        let! result = runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
 
                         Expect.equal
                             result

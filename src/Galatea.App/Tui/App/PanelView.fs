@@ -108,8 +108,8 @@ module internal PanelView =
               palette = palette }
 
         match panel.state with
-        | PanelPage.Workspace local -> Workspace.presentation frame width local |> render
-        | PanelPage.RoomEditor local -> RoomEditor.presentation frame local |> render
+        | PanelPage.Hub local -> Hub.presentation frame width local |> render
+        | PanelPage.GroupEditor local -> GroupEditor.presentation frame local |> render
         | PanelPage.Question local -> Question.presentation frame width local |> render
         | PanelPage.Settings local -> SettingsPanel.presentation frame width local.settings |> render
         | PanelPage.SettingsDetail local -> ConfigDetailPanel.presentation frame local.detail local.settings |> render

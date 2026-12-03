@@ -7,7 +7,7 @@ type EditorKey =
     | ChannelMessage of channelId: string
     | Shell of conversation: string
     | PrivateAnswer of conversation: string * session: string * question: string
-    | RoomAnswer of room: string * session: string * question: string
+    | GroupAnswer of group: string * session: string * question: string
 
     static member prompt =
         function

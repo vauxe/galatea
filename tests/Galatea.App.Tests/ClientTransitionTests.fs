@@ -24,7 +24,8 @@ let private message effects =
         | _ -> None)
 
 let private session =
-    { session = "s"
+    { group_id = None
+      session = "s"
       selector = "main"
       title = None
       preview = ""
@@ -35,14 +36,13 @@ let private session =
         { provider = None
           model = "echo"
           reasoning_effort = None
-          workdir = (absolutePath "/project")
           tools = []
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = "s"
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
       head = None
       budget_limit = None
       instance = "fixture"
@@ -87,12 +87,12 @@ let private existingTests =
 
                     let channel =
                         { initial with
-                            active = ActiveSurface.Channel "room"
+                            active = ActiveSurface.Channel "group"
                             interaction =
                                 { initial.interaction with
                                     terminal =
                                         { initial.interaction.terminal with
-                                            FocusedKey = "channel:room:message"
+                                            FocusedKey = "channel:group:message"
                                             FocusedRegion = FocusRegion.Composer.key } } }
 
                     let opened, _ = apply openAction channel
@@ -1357,7 +1357,7 @@ let private existingTests =
                 let opened =
                     initial
                     |> step (ClientAction.SetEditor((EditorKey.Message "main"), TextEditor("unsent")))
-                    |> step (ClientAction.OpenPanel PanelKind.Workspace)
+                    |> step (ClientAction.OpenPanel PanelKind.Hub)
 
                 let revealed =
                     opened
@@ -1373,7 +1373,7 @@ let private existingTests =
 
                 Expect.equal
                     (returned.panel |> Option.map _.name)
-                    (Some PanelKind.Workspace)
+                    (Some PanelKind.Hub)
                     "return restores the source panel"
 
                 Expect.isNone (FocusReturns.search returned.interaction.focusReturns) "return state is consumed"
@@ -2173,11 +2173,11 @@ let private existingTests =
             <| fun _ ->
                 let initial = ClientState.create (absolutePath "/project") "main"
 
-                let initial, _ = apply (ClientAction.OpenPanel PanelKind.Workspace) initial
+                let initial, _ = apply (ClientAction.OpenPanel PanelKind.Hub) initial
 
                 let initial =
                     initial
-                    |> ClientPanelUpdate.update (PanelAction.SetFieldText(FormField.WorkspaceQuery, "keep"))
+                    |> ClientPanelUpdate.update (PanelAction.SetFieldText(FormField.HubQuery, "keep"))
 
                 let opened, effects = apply ClientAction.OpenAttention initial
 
@@ -2192,14 +2192,11 @@ let private existingTests =
                 let reopened, _ = apply ClientAction.ClosePanel opened
                 let restored = reopened.panel.Value.sessions.Value
 
-                Expect.equal
-                    (ClientState.pageText FormField.WorkspaceQuery "" reopened)
-                    "keep"
-                    "prior search is restored"
+                Expect.equal (ClientState.pageText FormField.HubQuery "" reopened) "keep" "prior search is restored"
 
                 Expect.isFalse restored.attentionOnly "closing alert results restores the normal browser"
 
-                let normal, effects = apply (ClientAction.OpenPanel PanelKind.Workspace) opened
+                let normal, effects = apply (ClientAction.OpenPanel PanelKind.Hub) opened
                 Expect.isFalse normal.panel.Value.sessions.Value.attentionOnly "/resume opens ordinary results"
 
                 Expect.isTrue
@@ -2248,9 +2245,7 @@ let private existingTests =
                         session = "archived"
                         selector = "archived"
                         state = SessionRunState.Closed
-                        binding =
-                            { session.binding with
-                                workdir = (absolutePath "/archived-work") } }
+                        workspace = WorkspaceSnapshot.Dir((absolutePath "/archived-work"), SnapshotAccess.ReadWrite) }
 
                 let response = HostJson.serializeToElement {| entries = [| archived |] |}
 
@@ -2260,7 +2255,8 @@ let private existingTests =
                         refused
 
                 Expect.equal
-                    (ClientState.selectedSession hydrated).Value.binding.workdir
+                    (WorkspaceSnapshot.directory (ClientState.selectedSession hydrated).Value.workspace
+                     |> Option.get)
                     (absolutePath "/archived-work")
                     "snapshot is exact"
 
@@ -2401,61 +2397,78 @@ let private existingTests =
 
             testCase "deleting the active Session from transcript-opened Sessions focuses the fresh composer"
             <| fun () ->
-                let initial, _ =
-                    ClientTransition.update
-                        0L
-                        (ClientEvent.Received(Notification.Session session))
-                        (ClientState.create (absolutePath "/project") "main")
+                for workspace in
+                    [ WorkspaceSnapshot.None
+                      WorkspaceSnapshot.Worktree(
+                          "/removed",
+                          "tree",
+                          "/repo",
+                          "base",
+                          SnapshotWorktreeState.Sealed,
+                          None,
+                          SnapshotAccess.ReadWrite
+                      ) ] do
+                    let initial, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Session { session with workspace = workspace }))
+                            (ClientState.create (absolutePath "/project") "main")
 
-                let initial =
-                    { initial with
-                        connected = true
-                        interaction =
-                            { initial.interaction with
-                                terminal =
-                                    { initial.interaction.terminal with
-                                        FocusedKey = "conversation-item"
-                                        FocusedRegion = "conversation" } } }
+                    let initial =
+                        { initial with
+                            connected = true
+                            interaction =
+                                { initial.interaction with
+                                    terminal =
+                                        { initial.interaction.terminal with
+                                            FocusedKey = "conversation-item"
+                                            FocusedRegion = "conversation" } } }
 
-                let loading, effects = apply (ClientAction.OpenPanel PanelKind.Workspace) initial
+                    let loading, effects = apply (ClientAction.OpenPanel PanelKind.Hub) initial
 
-                let query =
-                    effects
-                    |> List.pick (function
-                        | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
-                        | _ -> None)
+                    let query =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
 
-                let opened, _ =
-                    ClientTransition.update
-                        0L
-                        (ClientEvent.Received(Notification.Sessions(query, { entries = []; cursor = None })))
-                        loading
+                    let opened, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Sessions(query, { entries = []; cursor = None })))
+                            loading
 
-                let confirming, _ =
-                    apply (ClientAction.Detail(DetailAction.ConfirmSessionDelete session.session)) opened
+                    let confirming, _ =
+                        apply (ClientAction.Detail(DetailAction.ConfirmSessionDelete session.session)) opened
 
-                let deleting, effects =
-                    apply (ClientAction.Detail DetailAction.DeleteSession) confirming
+                    let deleting, effects =
+                        apply (ClientAction.Detail DetailAction.AcceptHubConfirmation) confirming
 
-                let id =
-                    effects
-                    |> List.pick (function
-                        | ClientEffect.Send(Request.DeleteSession(id, _, _)) -> Some id
-                        | _ -> None)
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.DeleteSession(id, _, _)) -> Some id
+                            | _ -> None)
 
-                let deleted, _ =
-                    ClientTransition.update
-                        0L
-                        (ClientEvent.Received(Notification.Deleted(id, session.session, 1)))
-                        deleting
+                    let deleted, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(Notification.Deleted(id, session.session, 1)))
+                            deleting
 
-                Expect.notEqual deleted.selected "main" "deletion opens a fresh draft"
-                Expect.isNone deleted.panel "Sessions closes"
-                Expect.isEmpty deleted.coveredPanels "deletion consumes the panel stack"
-                Expect.isTrue (ClientState.composerFocused deleted) "the fresh composer receives focus"
-                Expect.isNone (FocusReturns.surface deleted.interaction.focusReturns) "no transcript return leaks"
-                let typed, _ = apply (ClientAction.TypeComposerText "fresh draft") deleted
-                Expect.equal (ClientState.composerEditor typed).Text "fresh draft" "typing reaches the new draft"
+                    Expect.notEqual deleted.selected "main" "deletion opens a fresh draft"
+                    Expect.isNone deleted.panel "Sessions closes"
+                    Expect.isEmpty deleted.coveredPanels "deletion consumes the panel stack"
+                    Expect.isTrue (ClientState.composerFocused deleted) "the fresh composer receives focus"
+                    Expect.isNone (FocusReturns.surface deleted.interaction.focusReturns) "no transcript return leaks"
+                    let typed, _ = apply (ClientAction.TypeComposerText "fresh draft") deleted
+                    Expect.equal (ClientState.composerEditor typed).Text "fresh draft" "typing reaches the new draft"
+                    let _, effects = apply ClientAction.ComposerEnter typed
+
+                    match (message effects).target with
+                    | MessageTarget.Selector(_, setup) ->
+                        Expect.equal setup.workdir (Some initial.workdir) "new Session uses the startup directory"
+                    | _ -> failtest "expected a new Session selector"
 
             testCase "panel focus intent and origin are restored by pure navigation"
             <| fun _ ->
@@ -2506,7 +2519,7 @@ let private existingTests =
                                             FocusedKey = "conversation"
                                             FocusedRegion = "conversation" } } }
 
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Workspace) initial
+                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Hub) initial
                     let selected, _ = apply action opened
 
                     Expect.equal selected.selected target "the destination is selected"
@@ -2524,7 +2537,7 @@ let private existingTests =
                     next
 
                 let initial = ClientState.create (absolutePath "/project") "main"
-                let browser = step (ClientAction.OpenPanel PanelKind.Workspace) initial
+                let browser = step (ClientAction.OpenPanel PanelKind.Hub) initial
 
                 let browser =
                     { browser with
@@ -2532,7 +2545,7 @@ let private existingTests =
                             { browser.interaction with
                                 terminal =
                                     { browser.interaction.terminal with
-                                        FocusedKey = browser.panel.Value.keyScope.key "workspace:list"
+                                        FocusedKey = browser.panel.Value.keyScope.key "hub:list"
                                         FocusedRegion = "panel" } } }
 
                 let status = step (ClientAction.OpenPanel PanelKind.Status) browser
@@ -2560,14 +2573,11 @@ let private existingTests =
                     (restored.panel.Value.sessionRows.ContainsKey "retained-session")
                     "return reconciles the accepted background page"
 
-                Expect.equal
-                    (restored.panel |> Option.map _.name)
-                    (Some PanelKind.Workspace)
-                    "Back restores the browser"
+                Expect.equal (restored.panel |> Option.map _.name) (Some PanelKind.Hub) "Back restores the browser"
 
                 Expect.equal
                     restored.interaction.terminal.FocusedKey
-                    (browser.panel.Value.keyScope.key "workspace:list")
+                    (browser.panel.Value.keyScope.key "hub:list")
                     "identity focus survives inspection"
 
                 let settings = step (ClientAction.OpenPanel PanelKind.Settings) browser
@@ -2575,12 +2585,12 @@ let private existingTests =
 
                 Expect.equal
                     (restored.panel |> Option.map _.name)
-                    (Some PanelKind.Workspace)
+                    (Some PanelKind.Hub)
                     "Settings Back restores actual origin"
 
                 Expect.equal
                     restored.interaction.terminal.FocusedKey
-                    (restored.panel.Value.keyScope.key "workspace:list")
+                    (restored.panel.Value.keyScope.key "hub:list")
                     "Settings restores focus"
 
                 let conversation = step ClientAction.JumpToLatest settings
@@ -2610,7 +2620,7 @@ let private existingTests =
 
                 Expect.equal
                     (browserAgain.panel |> Option.map _.name)
-                    (Some PanelKind.Workspace)
+                    (Some PanelKind.Hub)
                     "the prior browser return path is preserved"
 
                 let covered =
@@ -2644,7 +2654,7 @@ let private existingTests =
 
                 Expect.equal
                     (restored.panel |> Option.map _.name)
-                    (Some PanelKind.Workspace)
+                    (Some PanelKind.Hub)
                     "the earlier return stack survives"
 
                 Expect.isTrue

@@ -185,6 +185,7 @@ module internal Composition =
                                 let scope =
                                     { directory = binding.directory
                                       sessionDirectory = ""
+                                      worktreeRoot = None
                                       readablePaths = []
                                       protectedPaths = []
                                       home = "" }
@@ -194,7 +195,7 @@ module internal Composition =
                                 fun uri ->
                                     let subject =
                                         { tool = "web_fetch"
-                                          kind = ToolKind.Read
+                                          kind = ToolKind.ReadWithoutWorkspace
                                           target = Target.Url uri.AbsoluteUri }
 
                                     Permissions.decide binding.mode rules scope subject

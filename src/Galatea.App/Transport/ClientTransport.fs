@@ -98,16 +98,16 @@ module internal NotificationRouting =
 
     let detailChannel =
         function
-        | Notification.RoomDelta(channel, _, _, _)
-        | Notification.RoomMessage(channel, _, _, _)
-        | Notification.RoomDeleted channel -> Some channel
-        | Notification.RoomUpdated snapshot -> Some snapshot.room_id
+        | Notification.GroupDelta(channel, _, _, _)
+        | Notification.GroupMessage(channel, _, _, _)
+        | Notification.GroupDeleted channel -> Some channel
+        | Notification.GroupUpdated snapshot -> Some snapshot.group_id
         | _ -> None
 
 
-    let isRoomDeletion =
+    let isGroupDeletion =
         function
-        | Notification.RoomDeleted _ -> true
+        | Notification.GroupDeleted _ -> true
         | _ -> false
 
 module internal NotificationLine =
@@ -262,7 +262,8 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
     member _.Complete response =
         target <-
             match response with
-            | Notification.Room(_, RoomReply.Subscribed snapshot) -> snapshot |> Option.map (fun value -> value.room_id)
+            | Notification.Group(_, GroupReply.Subscribed snapshot) ->
+                snapshot |> Option.map (fun value -> value.group_id)
             | _ -> None
 
         capturing <- false

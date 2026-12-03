@@ -255,14 +255,14 @@ type FormField =
     | CapabilityQuery
     | CustomModel
     | Detail of ConfigFieldId
-    | Room of RoomField
+    | Group of GroupField
     | SettingsRow of SettingsRowId
     | ProfileDirectory of name: string
     | TokenBudget
 
     | ModelFilter
     | SettingsFilter
-    | WorkspaceQuery
+    | HubQuery
     | PathFilter
     | ProfileFilter
 
@@ -277,13 +277,13 @@ type FormField =
         | FormField.CapabilityQuery -> "capability-query"
         | FormField.CustomModel -> "custom-model"
         | FormField.Detail field -> "detail:" + field.key
-        | FormField.Room field -> "detail:" + field.key
+        | FormField.Group field -> "detail:" + field.key
         | FormField.SettingsRow row -> "settings-row:" + row.key
         | FormField.ProfileDirectory name -> "profile-directory:" + name
         | FormField.TokenBudget -> "budget"
         | FormField.ModelFilter -> "model-filter"
         | FormField.SettingsFilter -> "settings-filter"
-        | FormField.WorkspaceQuery -> "workspace-query"
+        | FormField.HubQuery -> "hub-query"
         | FormField.PathFilter -> "path-filter"
         | FormField.ProfileFilter -> "profile-filter"
 
@@ -292,7 +292,7 @@ type FormField =
         | FormField.CapabilityQuery
         | FormField.ModelFilter
         | FormField.SettingsFilter
-        | FormField.WorkspaceQuery
+        | FormField.HubQuery
         | FormField.ProfileFilter
         | FormField.PathFilter -> true
         | _ -> false

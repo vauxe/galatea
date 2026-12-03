@@ -9,13 +9,20 @@ type TaskId = TaskId of string
 /// A file stored under a Session directory, named relative to that directory.
 type FileRef = FileRef of string
 
+type GroupId = GroupId of string
+
+[<RequireQualifiedAccess>]
+type PeerOrigin =
+    | Session of SessionId
+    | Group of GroupId
+
 /// Who produced an input. The model sees this provenance with the content.
 [<RequireQualifiedAccess>]
 type Source =
     | User
-    | Agent of SessionId
+    | Peer of PeerOrigin
     | Task of TaskId
-    | Harness of string
+    | System of string
 
 [<RequireQualifiedAccess>]
 type TodoStatus =
@@ -61,6 +68,14 @@ type Part =
     | Diff of preview: string * saved: FileRef option
     | TodoList of TodoItem list
 
+module internal Part =
+    let text parts =
+        parts
+        |> List.choose (function
+            | Part.Text text -> Some text
+            | _ -> None)
+        |> String.concat ""
+
 /// One tool call as the provider issued it.
 type ToolCall =
     { id: string
@@ -81,7 +96,7 @@ type Outcome =
 type TaskState =
     | Pending
     | Approved
-    | WaitingForPermission of directory: string
+    | WaitingForPermission of directory: string option
     | WaitingForAnswer
     | Running
     | Done of Outcome
@@ -190,6 +205,44 @@ type MessageBody =
     | Summary of string
     | Notice of string
 
+module internal ChildReport =
+    let private terminal =
+        function
+        | MessageBody.Notice reason -> Some(Error reason)
+        | MessageBody.Assistant turn ->
+            match AssistantTurn.completion turn with
+            | TurnCompletion.ToolBatch -> None
+            | TurnCompletion.Natural -> Some(Ok [ Part.Text(Part.text turn.parts) ])
+            | TurnCompletion.Incomplete reason ->
+                let partial = Part.text turn.parts
+                let notice = AssistantTurn.incompleteNotice reason
+
+                Some(
+                    Error(
+                        if String.IsNullOrWhiteSpace partial then
+                            notice
+                        else
+                            notice + "\n\n" + partial
+                    )
+                )
+        | _ -> None
+
+    let outcome last =
+        match last |> Option.bind terminal with
+        | Some(Ok parts) -> Outcome.Returned parts
+        | Some(Error reason) -> Outcome.Failed reason
+        | None ->
+            match last with
+            | Some(MessageBody.Assistant _) ->
+                Outcome.Failed "The child agent stopped before completing its tool calls."
+            | _ -> Outcome.Failed "The child agent stopped without an answer."
+
+    let parts body =
+        terminal body
+        |> Option.map (function
+            | Ok parts -> parts
+            | Error reason -> [ Part.Text reason ])
+
 type Message =
     { id: MessageId
       session: SessionId
@@ -204,19 +257,227 @@ type PermissionMode =
     | Ask
     | Bypass
 
+module PermissionMode =
+    let restrict parent requested =
+        match parent, requested with
+        | PermissionMode.Plan, _
+        | _, PermissionMode.Plan -> PermissionMode.Plan
+        | PermissionMode.Ask, _
+        | _, PermissionMode.Ask -> PermissionMode.Ask
+        | PermissionMode.Auto, _
+        | _, PermissionMode.Auto -> PermissionMode.Auto
+        | _ -> PermissionMode.Bypass
+
+[<RequireQualifiedAccess>]
+type WorkspaceAccess =
+    | ReadOnly
+    | ReadWrite
+
+type WorktreeRef =
+    { id: string
+      repoRoot: string
+      path: string
+      baseCommit: string }
+
+[<RequireQualifiedAccess>]
+type WorktreeState =
+    | Creating
+    | Active
+    | Sealed
+    | ReclaimPending
+    | Reclaimed
+
+type WorktreeSeal =
+    { diffSummary: string option
+      clean: bool }
+
+type WorktreeRecord =
+    { id: string
+      ownerSession: SessionId option
+      repoRoot: string
+      path: string
+      baseCommit: string
+      state: WorktreeState
+      diffSummary: string option
+      createdAt: DateTimeOffset
+      updatedAt: DateTimeOffset }
+
+    member this.reference: WorktreeRef =
+        { id = this.id
+          repoRoot = this.repoRoot
+          path = this.path
+          baseCommit = this.baseCommit }
+
+[<RequireQualifiedAccess>]
+type Workspace =
+    | None
+    | Dir of path: string * access: WorkspaceAccess
+    | Worktree of worktree: WorktreeRef * access: WorkspaceAccess
+
+module Workspace =
+    let directory =
+        function
+        | Workspace.None -> None
+        | Workspace.Dir(path, _) -> Some path
+        | Workspace.Worktree(wt, _) -> Some wt.path
+
+    let readOnlyDirectory =
+        function
+        | Some path -> Workspace.Dir(path, WorkspaceAccess.ReadOnly)
+        | None -> Workspace.None
+
+    let reviewMount unavailable =
+        function
+        | Some wt when wt.state = WorktreeState.Active || wt.state = WorktreeState.Sealed ->
+            Ok(Workspace.Worktree(wt.reference, WorkspaceAccess.ReadOnly))
+        | _ -> Error unavailable
+
+    let isWritable =
+        function
+        | Workspace.Dir(_, WorkspaceAccess.ReadWrite)
+        | Workspace.Worktree(_, WorkspaceAccess.ReadWrite) -> true
+        | _ -> false
+
+    let ownedWorktree =
+        function
+        | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) -> Some wt
+        | _ -> None
+
+    let isBlindReview =
+        function
+        | Workspace.Worktree(_, WorkspaceAccess.ReadOnly) -> true
+        | _ -> false
+
+    let worktreeRef =
+        function
+        | Workspace.Worktree(wt, _) -> Some wt
+        | _ -> None
+
+[<RequireQualifiedAccess>]
+type TaskFacts = Shell of exitCode: int option * timedOut: bool
+
+[<RequireQualifiedAccess>]
+type SpawnContext =
+    | Fresh
+    | Fork
+
+module SpawnContext =
+    let tryParse =
+        function
+        | None
+        | Some "fresh" -> Some SpawnContext.Fresh
+        | Some "fork" -> Some SpawnContext.Fork
+        | _ -> None
+
 type Settings =
     { providerProfile: string option
       instructions: string option
       model: string
       effort: string option
-      directory: string
+      workspace: Workspace
+      profile: string option
+      rawPrompt: bool
       tools: Set<string>
       mode: PermissionMode }
+
+    member this.directory = Workspace.directory this.workspace
+
+[<RequireQualifiedAccess>]
+type GroupOrder =
+    | Parallel
+    | Serial
+
+[<RequireQualifiedAccess>]
+type GroupDispatch =
+    | NoteOnly
+    | Coordinator
+    | All of GroupOrder
+    | Handles of handles: string list * order: GroupOrder
+
+[<RequireQualifiedAccess>]
+type GroupActorKind =
+    | User
+    | Agent
+    | System
+
+[<RequireQualifiedAccess>]
+type GroupMemberRecord =
+    { groupId: GroupId
+      sessionId: SessionId
+      handle: string
+      position: int64
+      isCoordinator: bool
+      muted: bool
+      deliveredSeq: int64
+      joinedAt: DateTimeOffset }
+
+[<RequireQualifiedAccess>]
+type GroupRecord =
+    { id: GroupId
+      title: string
+      archived: bool
+      createdAt: DateTimeOffset
+      updatedAt: DateTimeOffset
+      latestSeq: int64
+      members: GroupMemberRecord list }
+
+[<RequireQualifiedAccess>]
+type GroupSummaryRecord =
+    { id: GroupId
+      title: string
+      archived: bool
+      updatedAt: DateTimeOffset
+      coordinator: string option
+      handles: string list }
+
+[<RequireQualifiedAccess>]
+type GroupMessageRecord =
+    { id: string
+      seq: int64
+      groupId: GroupId
+      senderKind: GroupActorKind
+      sessionId: SessionId option
+      handle: string
+      content: string
+      createdAt: DateTimeOffset }
+
+[<RequireQualifiedAccess>]
+type GroupWakeKind =
+    | Parallel
+    | Serial of chain: string * step: int64
+    | Continue
+
+[<RequireQualifiedAccess>]
+type GroupWake =
+    { inputId: MessageId
+      groupId: GroupId
+      sessionId: SessionId
+      kind: GroupWakeKind
+      triggerSeq: int64
+      attachedSeq: int64 option }
+
+[<RequireQualifiedAccess>]
+type GroupMemberSession =
+    | Existing of SessionId
+    | Create of SessionId * Settings
+
+[<RequireQualifiedAccess>]
+type GroupMemberEdit =
+    | Add of session: GroupMemberSession * handle: string * isCoordinator: bool
+    | Remove of SessionId
+    | SetMuted of SessionId * bool
+    | SetCoordinator of SessionId
+
+type GroupEdit =
+    { title: string option
+      clearCoordinator: bool
+      archived: bool option
+      members: GroupMemberEdit list }
 
 [<RequireQualifiedAccess>]
 type SessionLineage =
     | Root of selector: string option
-    | Child of parent: SessionId * root: SessionId * workspaceWrite: bool
+    | Child of parent: SessionId * origin: MessageId
 
 type Session =
     { id: SessionId
@@ -227,31 +488,39 @@ type Session =
       spent: Usage
       budget: int64 option
       closed: bool
+      autoClose: bool
+      activatedTools: Set<string>
       createdAt: DateTimeOffset }
 
     member this.parent =
         match this.lineage with
         | SessionLineage.Root _ -> None
-        | SessionLineage.Child(parent, _, _) -> Some parent
+        | SessionLineage.Child(parent, _) -> Some parent
 
     member this.root =
         match this.lineage with
         | SessionLineage.Root _ -> this.id
-        | SessionLineage.Child(_, root, _) -> root
+        | SessionLineage.Child(parent, _) -> parent
 
     member this.selector =
         match this.lineage with
         | SessionLineage.Root selector -> selector
         | SessionLineage.Child _ -> None
 
-    member this.workspaceWrite =
-        match this.lineage with
-        | SessionLineage.Root _ -> false
-        | SessionLineage.Child(_, _, writable) -> writable
-
 module internal BuiltInTool =
     [<Literal>]
-    let Agent = "agent"
+    let AgentSpawn = "agent_spawn"
+
+    [<Literal>]
+    let GroupPost = "group_post"
+
+    [<Literal>]
+    let GroupRead = "group_read"
+
+    let isGroup name = name = GroupPost || name = GroupRead
+
+    [<Literal>]
+    let AgentManage = "agent_manage"
 
     [<Literal>]
     let AgentSend = "agent_send"
@@ -266,7 +535,16 @@ module internal BuiltInTool =
     let SessionQuery = "session_query"
 
     [<Literal>]
+    let ToolSearch = "tool_search"
+
+    [<Literal>]
     let Todo = "todo"
+
+    let delegation = set [ AgentSpawn; AgentSend; AgentManage ]
+
+    let automatic = set [ GroupPost; GroupRead; ToolSearch ]
+
+    let rootOnly = Set.union delegation automatic
 
 module internal TextBoundary =
     let beforeSurrogatePair (text: string) index =

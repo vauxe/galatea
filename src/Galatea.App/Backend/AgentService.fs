@@ -21,32 +21,18 @@ type internal AgentService
         directory: string,
         configuration: ClientSettings.State,
         store: Store,
-        channels: ChannelStore,
         transport: ClientTransport,
-        services: Services,
-        failed: exn -> unit
+        services: Services
     ) as this =
-    let roomSendTool =
-        ChannelTool.create (fun session turn target contents wake ->
-            this.SendChannel(session, turn, target, contents, wake))
-
-    let roomReadTool =
-        ChannelReadTool.create (fun session target after seqs limit ->
-            this.ReadChannel(session, target, after, seqs, limit))
+    let ready =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let model = services.model ModelThinking.Configured
     let instance = transport.Instance
     let gate = obj ()
     let profileGate = obj ()
 
-    let routingFailure =
-        TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
-
     let mutable presentation = Presentation.empty
-
-    let failRouting failure =
-        if routingFailure.TrySetResult failure then
-            failed failure
 
     let catalog adapters =
         [ for tool in adapters do
@@ -64,43 +50,25 @@ type internal AgentService
     let excludeNames unavailable names =
         (names, unavailable) ||> List.fold (fun names name -> Set.remove name names)
 
-    let catalogWithChannels (snapshot: ToolSnapshot) =
-        let snapshot =
-            { snapshot with
-                tools = roomSendTool :: roomReadTool :: snapshot.tools
-                planTools = roomReadTool :: snapshot.planTools }
+    let draftAdapters (snapshot: ToolSnapshot) =
+        let caps =
+            { isChild = false
+              mode = PermissionMode.Ask
+              workspace = Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
+              allowUnsandboxed = configuration.Current.permissions.allowUnsandboxed }
 
-        let root = catalog snapshot.tools
+        (snapshot.shell |> Option.map (fun shell -> shell caps) |> Option.toList)
+        @ snapshot.adapters
 
-        snapshot,
-        (root, catalog snapshot.planTools, catalog snapshot.childTools, catalog snapshot.writableChildTools),
-        toolNames root
+    let buildCatalog snapshot =
+        let root = catalog (draftAdapters snapshot)
+        snapshot, root, toolNames root |> Set.remove "tool_search"
 
-    let mutable available = catalogWithChannels services.toolSnapshot
+    let mutable available = buildCatalog services.toolSnapshot
 
     let currentTools () =
         let snapshot, _, _ = Volatile.Read(&available)
         snapshot
-
-    let findTool name =
-        (currentTools ()).tools
-        |> List.tryFind (fun adapter -> adapter.spec.name = name)
-
-    /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
-    let suggest (session, directory) name arguments =
-        findTool name
-        |> Option.bind (fun adapter ->
-            adapter.target
-                { directory = directory
-                  sessionDirectory = store.SessionDirectory session }
-                arguments
-            |> Result.toOption
-            |> Option.bind (fun target ->
-                Permissions.suggest
-                    { tool = name
-                      kind = adapter.kind
-                      target = target }))
-        |> Option.map (List.map Permissions.format)
 
     let stateOf (agent: Host) id =
         agent.State id |> Option.defaultValue SessionState.Idle
@@ -157,55 +125,156 @@ type internal AgentService
             | Some _ -> classify { request with settings = binding } cancellation
             | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
-    let toolCatalog unavailable mode parent writable =
-        let _, (rootCatalog, planCatalog, childCatalog, writableChildCatalog), _ =
-            Volatile.Read(&available)
+    let instructions (settings: Settings) tools =
+        let prompt = AgentInstructions.build directory settings tools
 
-        (match mode, parent, writable with
-         | PermissionMode.Plan, None, _ -> planCatalog
-         | PermissionMode.Plan, Some _, _
-         | _, Some _, false -> childCatalog
-         | _, None, _ -> rootCatalog
-         | _, Some _, true -> writableChildCatalog)
-        |> excludeTools unavailable
+        if settings.rawPrompt then
+            prompt
+        else
+            AgentInstructions.forMode settings.mode prompt
 
-    let instructions (settings: Settings) tools profile =
-        match profile with
-        | Some { rawPrompt = true } -> defaultArg settings.instructions ""
-        | _ ->
-            AgentInstructions.build directory settings.directory tools profile settings.instructions
-            |> AgentInstructions.forMode settings.mode
+    let resolveSpawn (request: SpawnRequest) =
+        result {
+            let parent = request.parent
+            let! profile = traverseOption (Profiles.get directory) request.profile
+
+            let choose value field =
+                value |> Option.orElseWith (fun () -> profile |> Option.bind field)
+
+            let! fallback = Config.sessionModel parent
+
+            let! selected =
+                Config.selectModel
+                    configuration.Current
+                    fallback
+                    (choose request.provider _.provider)
+                    (choose request.model _.model)
+                    (choose request.effort _.reasoning_effort |> Option.map Some)
+
+            return
+                { parent with
+                    providerProfile = Config.snapshotModel selected
+                    model =
+                        selected
+                        |> Option.map _.model
+                        |> Option.orElse (choose request.model _.model)
+                        |> Option.defaultValue parent.model
+                    effort =
+                        selected
+                        |> Option.bind _.reasoningEffort
+                        |> Option.orElseWith (fun () -> if selected.IsNone then parent.effort else None)
+                    profile = request.profile |> Option.orElse parent.profile
+                    rawPrompt =
+                        profile
+                        |> Option.map (fun p -> defaultArg p.raw_prompt false)
+                        |> Option.defaultValue parent.rawPrompt
+                    instructions =
+                        request.instructions
+                        |> Option.orElseWith (fun () -> profile |> Option.map _.system_prompt)
+                        |> Option.orElseWith (fun () -> parent.instructions)
+                    tools =
+                        request.tools
+                        |> Option.orElseWith (fun () -> profile |> Option.bind _.tools |> Option.map Set.ofList)
+                        |> Option.defaultValue parent.tools
+                    mode =
+                        profile
+                        |> Option.bind _.permission_mode
+                        |> Option.map PermissionModes.toCore
+                        |> Option.defaultValue parent.mode }
+        }
+
+    let worktreeNotices = WorktreeHost.reconcileStartup directory store
+
+    let canReadWorktree reader =
+        let authorized =
+            HostConfig.worktreeReader
+                store
+                (fun reader ->
+                    let common = reader.settings.directory |> Option.bind WorktreeHost.tryGitCommonDir
+                    fun tree -> common |> Option.exists (HostFilePath.samePath tree.repoRoot))
+                reader
+
+        fun tree -> authorized tree && Result.isOk (WorktreeHost.ownedPath directory tree.reference)
 
     let hostConfig =
         let snapshot = currentTools ()
 
-        { HostConfig.defaults model snapshot.tools with
+        let defaults = HostConfig.defaults store model snapshot.adapters
+
+        { defaults with
             retainedResult = SkillTool.loadedName
             retentionHeading = "Latest loaded Skills:"
-            instructions =
-                fun session offered ->
-                    instructions session.settings offered (channels.Profile(BackendProjection.sessionText session.root))
+            instructions = fun session offered -> instructions session.settings offered
             toolSnapshot = currentTools
-            childDirectory = HostFilePath.childDirectory directory
+            resolveSpawn = resolveSpawn
+            resolveBindModel =
+                fun settings request ->
+                    result {
+                        let! fallback = Config.sessionModel settings
+
+                        let! selected =
+                            Config.selectModel
+                                configuration.Current
+                                fallback
+                                request.provider
+                                request.model
+                                (Option.map Some request.effort)
+
+                        let! selected = selected |> ofOption "A configured provider is required."
+
+                        return
+                            { settings with
+                                providerProfile = Config.snapshotModel (Some selected)
+                                model = selected.model
+                                effort = selected.reasoningEffort }
+                    }
+            canReadWorktree = canReadWorktree
+            discardWorktree = WorktreeHost.discardUnclaimed directory store
+            acquireWorktree = WorktreeHost.acquireWorktree directory store defaults.maxActiveWorktrees
+            applyWorktree = WorktreeHost.applyWorktree directory
+            sealWorktree = WorktreeHost.sealWorktree directory
+            reclaimWorktree = WorktreeHost.reclaimWorktree directory
             stop = services.stop
             onSessionCleared = services.fileTracker.ClearSession
             permissionScope =
-                fun scope ->
+                fun session scope ->
                     result {
-                        let! workdir = HostFilePath.resolveRealPath scope.directory
+                        let! workdir = traverseOption HostFilePath.resolveRealPath scope.directory
                         let! sessionDirectory = HostFilePath.resolveRealPath scope.sessionDirectory
                         let! home = HostFilePath.resolveRealPath scope.home
-                        let! protectedPaths = Sandbox.protectedPaths directory workdir
+
+                        let! protectedPaths =
+                            match workdir with
+                            | Some path -> Sandbox.protectedPaths directory path
+                            | None -> Ok [ directory ]
 
                         let readablePaths =
-                            AgentInstructions.resolveMemoryDirectory directory workdir
-                            |> Result.toOption
+                            workdir
+                            |> Option.bind (fun path ->
+                                AgentInstructions.resolveMemoryDirectory directory path |> Result.toOption)
                             |> Option.toList
 
+                        let! root = WorktreeHost.root directory
+
+                        let canRead = canReadWorktree session
+
+                        let! trees =
+                            store.ListWorktrees()
+                            |> List.filter (fun tree ->
+                                (tree.state = WorktreeState.Active || tree.state = WorktreeState.Sealed)
+                                && (canRead tree
+                                    || session.settings.workspace = Workspace.Worktree(
+                                        tree.reference,
+                                        WorkspaceAccess.ReadOnly
+                                    ))
+                                && HostFilePath.within root tree.path)
+                            |> traverse (fun tree -> WorktreeHost.ownedPath directory tree.reference)
+
                         return
-                            { directory = workdir
+                            { worktreeRoot = Some root
+                              directory = workdir
                               sessionDirectory = sessionDirectory
-                              readablePaths = readablePaths
+                              readablePaths = readablePaths @ trees
                               home = home
                               protectedPaths = protectedPaths }
                     }
@@ -214,9 +283,29 @@ type internal AgentService
             classifier = Some classify
             contextWindow = contextWindow
             reservedOutput = reservedOutput
-            publish = fun event -> this.OnEvent event }
+            publish =
+                fun event ->
+                    ready.Task.GetAwaiter().GetResult()
+                    this.OnEvent event }
 
     let agent = new Host(store, hostConfig)
+
+    /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
+    let suggest (session, directory) name arguments =
+        store.Session session
+        |> Option.bind (fun current -> agent.SessionAdapters current |> List.tryFind (fun t -> t.spec.name = name))
+        |> Option.bind (fun adapter ->
+            adapter.target
+                { directory = directory
+                  sessionDirectory = store.SessionDirectory session }
+                arguments
+            |> Result.toOption
+            |> Option.bind (fun target ->
+                Permissions.suggest
+                    { tool = name
+                      kind = adapter.kind
+                      target = target }))
+        |> Option.map (List.map Permissions.format)
 
     let disposeAgent () =
         try
@@ -225,102 +314,52 @@ type internal AgentService
             while not (agent.WhenIdle(ResourceCleanup.timeout).GetAwaiter().GetResult()) do
                 ()
 
-    let rootNames (_, _, names) =
-        excludeNames (agent.UnavailableBuiltInTools()) names
+    let rootNames (_, _, names) = names
 
     let context: ProjectionContext =
         { instance = instance
-          profile = BackendProjection.sessionText >> channels.Profile >> Option.bind _.name
+          groupOf = agent.GroupOf
+          worktree = store.GetWorktree
           // A display subject: the command or path exactly as the call wrote it.
           subject = fun _ arguments -> CallArguments.displaySubject arguments
-          toolKind = fun name -> findTool name |> Option.map _.kind
+          toolKind =
+            fun name ->
+                if name = "shell" then
+                    Some ToolKind.Shell
+                else
+                    (currentTools ()).adapters
+                    |> List.tryFind (fun t -> t.spec.name = name)
+                    |> Option.map _.kind
           suggest = suggest
           // Compaction runs when the request plus the reserved output reaches the window, so clients
           // measure context against the input budget that remains.
           contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
 
-    let isolatedInput key =
-        agent.IsolatedInput(SessionId key) |> Option.map BackendProjection.messageText
-
-    let memberStatus key =
-        let id = SessionId key
-
-        agent.State(id, rootOnly = true)
-        |> Option.map (fun state ->
-            let question =
-                match state with
-                | SessionState.WaitingForUser tasks ->
-                    (Volatile.Read(&presentation)).presented.TryFind id
-                    |> Option.bind (fst >> _.question)
-                    |> Option.filter (fun question ->
-                        tasks
-                        |> List.exists (fun task ->
-                            store.Task task
-                            |> Option.exists (fun current -> BackendProjection.questionId current = question.id)))
-                | _ -> None
-
-            { state = BackendProjection.runState state
-              question = question })
-
-    let driver =
-        { send =
-            fun session receipt contents ->
-                agent.SendIsolated(SessionId session, [ Part.Text contents ], receipt = MessageId receipt)
-                |> Result.map ignore
-          status = memberStatus
-          admission = SessionId >> agent.IsolatedAdmission
-          wakeOrdinary = SessionId >> agent.WakeOrdinaryInput
-          isolatedInput = isolatedInput
-          head =
-            fun session ->
-                store.Session(SessionId session)
-                |> Option.bind _.head
-                |> Option.map BackendProjection.messageText
-          attached = fun session receipt -> store.HasAttachedInput(SessionId session, MessageId receipt) }
+    let groupSnapshot row =
+        GroupProjection.snapshot
+            agent
+            store
+            (fun sid ->
+                (Volatile.Read(&presentation)).presented.TryFind sid
+                |> Option.bind (fst >> _.question))
+            row
 
     let primaryHandle (session: Session) =
-        channels.Profile(BackendProjection.sessionText session.id)
-        |> Option.bind _.name
-        |> fun profile ->
-            CollaborationChecks.sessionHandle profile session.selector (BackendProjection.sessionText session.id)
+        CollaborationChecks.sessionHandle
+            session.settings.profile
+            session.selector
+            (BackendProjection.sessionText session.id)
 
-    let discardRoot remove id =
-        try
-            agent.DiscardNewSession id
-        finally
-            remove (BackendProjection.sessionText id)
-
-    let router =
-        try
-            let discardStaged =
-                discardRoot (fun session -> channels.RemoveSession(session, true) |> ignore)
-
-            RoomCreation.rollback channels (SessionId >> discardStaged) (channels.StagedSessions())
-
-            new ChannelRouter(channels, driver, transport.Publish, failRouting)
-        // boundary: Release the Host if channel recovery or router startup fails.
-        with _ ->
-            disposeAgent ()
-            reraise ()
-
-    let discardNewRoot =
-        discardRoot (fun session -> router.RemoveSession(session, true))
+    let discardNewRoot = fun id -> agent.DiscardNewSession id
 
     let snapshotRows includeClosed =
         let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
-
-        let profiles =
-            channels.Profiles(summaries |> List.map (fun row -> BackendProjection.sessionText row.session.id))
-
-        let projection =
-            { context with
-                profile = fun id -> profiles.TryFind(BackendProjection.sessionText id) |> Option.bind _.name }
 
         [ for summary in summaries do
               let session = summary.session
               let stepping = agent.IsStepping session.id
               let state = Loop.sessionState session summary.unfinishedTasks stepping
-              let snapshot = BackendProjection.snapshotSummary projection state stepping summary
+              let snapshot = BackendProjection.snapshotSummary context state stepping summary
               yield session.id, Listing.row snapshot state summary ]
         |> List.sortBy (fun (_, row) -> -row.lastActivity, row.snapshot.session)
 
@@ -332,13 +371,10 @@ type internal AgentService
                         snapshotRows (Some false)
                         |> List.map (fun (id, row) -> id, (row.snapshot, row.lastActivity))
                         |> Map.ofList }
-        // boundary: Join the router and Host before releasing their shared channel store.
+        // boundary: Release the Host if its initial presentation cannot be read.
         with _ ->
-            try
-                (router :> IDisposable).Dispose()
-            finally
-                disposeAgent ()
-
+            ready.TrySetCanceled() |> ignore
+            disposeAgent ()
             reraise ()
 
     let sessionChanges = new ReaderWriterLockSlim()
@@ -351,7 +387,7 @@ type internal AgentService
             |> Option.iter (fun observed -> Presentation.session context observed presentation |> publishPresentation))
 
     let close =
-        // Host and router disposal join background work that can need the shared pool.
+        // Host disposal join background work that can need the shared pool.
         lazy
             Task.Factory.StartNew(
                 Action(fun () ->
@@ -360,16 +396,10 @@ type internal AgentService
                             stopping.Cancel()
                             settingsChanges.Close().GetAwaiter().GetResult()
                         finally
-                            router.Stop().GetAwaiter().GetResult()
-
                             disposeAgent ()
                     finally
-                        try
-                            (router :> IDisposable).Dispose()
-                        finally
-                            (channels :> IDisposable).Dispose()
-                            sessionChanges.Dispose()
-                            stopping.Dispose()),
+                        sessionChanges.Dispose()
+                        stopping.Dispose()),
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default
@@ -377,42 +407,54 @@ type internal AgentService
 
     member private _.OnEvent event =
         lock gate (fun () ->
-            let id = Presentation.sessionOf event
+            let updateMembers group current =
+                let prior =
+                    presentation.presented
+                    |> Map.toList
+                    |> List.choose (fun (sid, (snap, _)) -> if snap.group_id = Some group then Some sid else None)
+                    |> Set.ofList
 
-            let observed =
-                if Presentation.observes event then
-                    observeSession agent false id
-                else
-                    None
+                let current = Set.ofList current
 
-            Presentation.event context (fileLength id) event observed presentation
-            |> publishPresentation
+                Set.union (Set.difference prior current) (Set.difference current prior)
+                |> Set.iter publishSession
 
-            let channelEvent =
-                match event with
-                | Event.MessageAppended stored ->
-                    match stored.message.body with
-                    | MessageBody.Input(Source.Harness "hook:stop", _) -> None
-                    | MessageBody.Input _ when not stored.queued ->
-                        Some(ChannelMemberEvent.Input(BackendProjection.messageText stored.message.id))
-                    | MessageBody.Assistant turn ->
-                        let text =
-                            if turn.calls.IsEmpty then
-                                Some(BackendProjection.textOf turn.parts)
-                            else
-                                None
+            let publishGroup id =
+                agent.GetGroup id
+                |> Option.iter (fun row -> transport.Publish(Notification.GroupUpdated(groupSnapshot row)))
 
-                        Some(ChannelMemberEvent.Assistant(BackendProjection.messageText stored.message.id, text))
-                    | MessageBody.Notice _ -> Some ChannelMemberEvent.Notice
-                    | _ -> None
-                | Event.Delta(_, _, false, text) -> Some(ChannelMemberEvent.Delta text)
-                | Event.TaskChanged _
-                | Event.PermissionRequested _ -> Some ChannelMemberEvent.TaskChanged
-                | Event.SessionChanged _ -> Some ChannelMemberEvent.StateChanged
-                | _ -> None
+            match event with
+            | Event.GroupUpdated id ->
+                match agent.GetGroup id with
+                | Some row ->
+                    updateMembers
+                        (GroupProjection.groupKey id)
+                        (List.map (fun (m: GroupMemberRecord) -> m.sessionId) row.members)
 
-            channelEvent
-            |> Option.iter (fun event -> router.OnEvent(BackendProjection.sessionText id, event)))
+                    transport.Publish(Notification.GroupUpdated(groupSnapshot row))
+                | None -> ()
+            | Event.GroupDeleted(GroupId id) ->
+                updateMembers id []
+                transport.Publish(Notification.GroupDeleted id)
+            | Event.GroupMessage row ->
+                let m = GroupProjection.wireMessage row
+                transport.Publish(Notification.GroupMessage(m.group_id, m.session_id, m.handle, m))
+            | Event.GroupDelta(GroupId id, SessionId sid, handle, text) ->
+                transport.Publish(Notification.GroupDelta(id, sid, handle, text))
+            | _ ->
+                let id = Presentation.sessionOf event
+
+                let observed =
+                    if Presentation.observes event then
+                        observeSession agent false id
+                    else
+                        None
+
+                Presentation.event context (fileLength id) event observed presentation
+                |> publishPresentation
+
+                if observed.IsSome then
+                    agent.GroupOf id |> Option.iter publishGroup)
 
     member _.Compact(id, focus) =
         result {
@@ -420,7 +462,7 @@ type internal AgentService
             return! agent.Compact(id, ?focus = focus)
         }
 
-    member _.Host = agent
+    member _.Host: Host = agent
 
     member _.Store = store
 
@@ -444,24 +486,146 @@ type internal AgentService
 
     member _.Context = context
 
-    member _.SessionProfile id =
-        channels.Profile(BackendProjection.sessionText id)
-
     member _.PrimaryHandle session = primaryHandle session
+    member _.AcquireWorktree id path ct = hostConfig.acquireWorktree id path ct
 
-    member _.IsChatOnlyMember id =
-        channels.IsChatOnlyMember(BackendProjection.sessionText id)
+    member _.TrySealIfDrained(seal) = not (agent.Busy()) && seal ()
 
-    member _.SendChannel(session, turn, target, contents, wake) =
-        router.Send(BackendProjection.sessionText session, BackendProjection.messageText turn, target, contents, wake)
+    member _.WorktreeRequest(request: WorktreeRequest, cancellation: CancellationToken) =
+        let owner (wt: WorktreeRecord) =
+            wt.ownerSession |> Option.bind store.Session
 
-    member _.ReadChannel(session, target, after, seqs, limit) =
-        router.Read(BackendProjection.sessionText session, target, after, seqs, limit)
+        let snapshot cancellation (wt: WorktreeRecord) =
+            task {
+                let! status, ahead = WorktreeHost.inspectWorktree directory wt cancellation
+                cancellation.ThrowIfCancellationRequested()
 
-    member _.ChannelWorkReady = router.HasReadyWork
+                return
+                    { id = wt.id
+                      owner_session = wt.ownerSession |> Option.map BackendProjection.sessionText
+                      owner_title = owner wt |> Option.bind _.title
+                      repo_root = wt.repoRoot
+                      path = wt.path
+                      base_commit = wt.baseCommit
+                      state = BackendProjection.worktreeState wt.state
+                      status = status
+                      ahead_commits = ahead
+                      borrowers = agent.OpenWorktreeBorrowerCount wt.id
+                      diff_summary = wt.diffSummary
+                      created_at = wt.createdAt.ToUnixTimeMilliseconds()
+                      updated_at = wt.updatedAt.ToUnixTimeMilliseconds() }
+            }
 
-    member _.TrySealIfDrained(seal) =
-        router.TrySealIfDrained(agent.Busy, seal)
+        task {
+            match request with
+            | WorktreeRequest.List(cursor, pageSize) ->
+                let after =
+                    match cursor with
+                    | None -> Ok None
+                    | Some value ->
+                        match value.Split(':', 2) with
+                        | [| at; id |] when id <> "" ->
+                            match Int64.TryParse at with
+                            | true, timestamp -> Ok(Some(timestamp, id))
+                            | _ -> Error "Invalid worktree cursor."
+                        | _ -> Error "Invalid worktree cursor."
+
+                match after with
+                | Error reason -> return Error reason
+                | Ok after ->
+                    let size = defaultArg pageSize 50
+                    let page = store.WorktreePage(after, size + 1)
+                    let rows = ResizeArray<WorktreeSnapshot>()
+                    let mutable bytes = 0
+                    use candidates = (page :> seq<_>).GetEnumerator()
+
+                    while rows.Count < size
+                          && bytes <= ClientLimits.maxReplyUtf8Bytes
+                          && candidates.MoveNext() do
+                        let! row = snapshot cancellation candidates.Current
+
+                        let row =
+                            { row with
+                                diff_summary = row.diff_summary |> Option.map (UnicodeText.prefixUtf8Bytes 512L) }
+
+                        bytes <- bytes + (HostJson.serializeToUtf8Bytes row).Length + 1
+
+                        if bytes <= ClientLimits.maxReplyUtf8Bytes then
+                            rows.Add row
+
+                    if rows.Count = 0 && not page.IsEmpty then
+                        return Error "Worktree metadata exceeds the reply size limit."
+                    else
+                        let next =
+                            if rows.Count = page.Length then
+                                None
+                            else
+                                let last = rows[rows.Count - 1]
+                                Some $"%d{last.updated_at}:%s{last.id}"
+
+                        return Ok(WorktreeReply.Listed(List.ofSeq rows, next))
+            | WorktreeRequest.Apply(id, targetDir, reclaim) ->
+                match! agent.ApplyWorktree(id, targetDir, reclaim, cancellation) with
+                | Error reason -> return Error reason
+                | Ok(wt, stat) ->
+                    let! row = snapshot CancellationToken.None wt
+                    return Ok(WorktreeReply.Applied(row, targetDir, stat))
+            | WorktreeRequest.Reclaim id ->
+                match! agent.ReclaimWorktree(id, cancellation) with
+                | Error reason -> return Error reason
+                | Ok wt ->
+                    let! row = snapshot cancellation wt
+                    return Ok(WorktreeReply.Reclaimed row)
+            | WorktreeRequest.Prune allSealed ->
+                let reclaimed = ResizeArray<string>()
+                let skipped = ResizeArray<string>()
+
+                let failed = ResizeArray<WorktreePruneFailure>()
+
+                for wt in agent.ListWorktrees() do
+                    if wt.state = WorktreeState.Sealed || wt.state = WorktreeState.ReclaimPending then
+                        let! status, _ = WorktreeHost.inspectWorktree directory wt cancellation
+                        cancellation.ThrowIfCancellationRequested()
+
+                        let eligible =
+                            match status with
+                            | status when WorktreeHost.safeToPrune status -> true
+                            | WorktreeStatus.Dirty
+                            | WorktreeStatus.Unmerged -> allSealed
+                            | _ -> false
+
+                        if
+                            eligible
+                            && agent.OpenWorktreeBorrowerCount wt.id = 0
+                            && not (owner wt |> Option.exists (fun s -> not s.closed))
+                        then
+                            let mutable refused = false
+
+                            let guard =
+                                if allSealed then
+                                    None
+                                else
+                                    Some(WorktreeHost.verifyPrunable directory)
+
+                            match!
+                                agent.ReclaimWorktree(
+                                    wt.id,
+                                    cancellation,
+                                    ?verify = guard,
+                                    onRefused = (fun () -> refused <- true)
+                                )
+                            with
+                            | Ok _ -> reclaimed.Add wt.id
+                            | Error _ when refused -> skipped.Add wt.id
+                            | Error reason -> failed.Add { worktree_id = wt.id; reason = reason }
+                        else
+                            skipped.Add wt.id
+
+                return Ok(WorktreeReply.Pruned(List.ofSeq reclaimed, List.ofSeq skipped, List.ofSeq failed))
+        }
+
+    member _.GroupPresetRequest request =
+        lock profileGate (fun () -> GroupPresets.request directory agent store request)
 
     member _.GetProfile name =
         lock profileGate (fun () -> Profiles.get directory name)
@@ -486,12 +650,13 @@ type internal AgentService
     member _.RootToolNames = rootNames (Volatile.Read(&available))
 
     member _.ToolCatalog(session: Session) =
-        toolCatalog (agent.UnavailableBuiltInTools session) session.settings.mode session.parent session.workspaceWrite
+        catalog (agent.SessionAdapters session)
+        |> excludeTools (agent.UnavailableBuiltInTools session)
 
     member this.DraftToolCatalog(profile) =
         result {
             let! role = traverseOption (fun name -> this.GetProfile name) profile
-            let _, (catalog, _, _, _), names = Volatile.Read(&available)
+            let _, catalog, names = Volatile.Read(&available)
             let unavailable = agent.UnavailableBuiltInTools()
 
             let selected =
@@ -505,15 +670,14 @@ type internal AgentService
         }
 
     member _.Notices =
-        [ if configuration.Current.model.IsNone then
+        [ yield! worktreeNotices
+          if configuration.Current.model.IsNone then
               SettingsSnapshot.noModelNotice
           match services.liveTools with
           | Some tools -> yield! tools.notices
           | None -> yield! services.notices ]
 
-    member _.CloseSession id =
-        agent.Close id
-        router.RemoveSession(BackendProjection.sessionText id, false)
+    member _.CloseSession id = agent.Close id
 
     member _.ChangeSession<'T>(write: unit -> 'T, ?exclusive: bool) : 'T =
         let exclusive = defaultArg exclusive false
@@ -524,9 +688,6 @@ type internal AgentService
             sessionChanges.EnterReadLock()
 
         try
-            if routingFailure.Task.IsCompletedSuccessfully then
-                invalidOp "Room routing failed. The host is stopping."
-
             write ()
         finally
             if exclusive then
@@ -534,17 +695,31 @@ type internal AgentService
             else
                 sessionChanges.ExitReadLock()
 
-    member _.RoomRequest(id, request, prepareMember) =
+    member _.GroupRequest(id, request, prepareMember) =
         let exclusive =
             match request with
-            | RoomRequest.Create _
-            | RoomRequest.Edit _ -> true
+            | GroupRequest.CreateFromPreset _
+            | GroupRequest.Create _
+            | GroupRequest.Edit _ -> true
             | _ -> false
 
         this.ChangeSession(
             (fun () ->
-                RoomRequest.validate request
-                |> Result.bind (fun request -> router.Request(id, request, prepareMember, SessionId >> discardNewRoot))),
+                (match request with
+                 | GroupRequest.CreateFromPreset(name, workdir) ->
+                     GroupPresets.get directory name
+                     |> Result.map (fun preset ->
+                         GroupRequest.Create(preset.title, List.map (GroupPreset.memberSpec workdir) preset.members))
+                 | _ -> Ok request)
+                |> Result.bind GroupRequest.validate
+                |> Result.bind (fun request ->
+                    GroupProjection.request
+                        agent
+                        groupSnapshot
+                        (WorktreeHost.discardUnclaimed directory store)
+                        prepareMember
+                        id
+                        request)),
             exclusive
         )
 
@@ -564,7 +739,7 @@ type internal AgentService
             | Error reason -> Task.FromResult(Error reason))
 
     member private this.PublishTools mounts retired snapshot replace =
-        let next = catalogWithChannels snapshot
+        let next = buildCatalog snapshot
         let names = rootNames next
 
         this.ChangeSession(
@@ -684,12 +859,13 @@ type internal AgentService
     member this.DeleteSession(target, force) =
         let finalize ids remove =
             let finish () =
-                lock gate (fun () ->
-                    for id in ids do
-                        router.RemoveSession(BackendProjection.sessionText id, true))
+                let groups = ids |> List.choose agent.GroupOf |> List.distinct
 
                 remove ()
                 |> Result.map (fun deleted ->
+                    for group in groups do
+                        this.OnEvent(Event.GroupUpdated group)
+
                     lock gate (fun () -> publishPresentation ([], Presentation.removeSessions deleted presentation))
                     deleted)
 
@@ -702,9 +878,6 @@ type internal AgentService
                     |> Result.mapError (fun _ -> DeleteSessionError.NotFound)
                     |> Result.map (fun session ->
                         let deleting = agent.Delete(session.id, force, finalizeDeletion = finalize)
-
-                        if force && (store.Session session.id |> Option.exists _.closed) then
-                            router.RemoveSession(BackendProjection.sessionText session.id, false)
 
                         session.id, deleting)),
                 exclusive = true
@@ -746,13 +919,13 @@ type internal AgentService
             if requireIdle then
                 let source =
                     if contextOnly then
-                        Source.Harness "user-shell"
+                        Source.System "user-shell"
                     else
                         Source.User
 
                 agent.SendWhenIdle(id, source, parts, client, binding, budget)
             elif contextOnly then
-                agent.SendContext(id, Source.Harness "user-shell", parts, client)
+                agent.SendContext(id, Source.System "user-shell", parts, client)
             else
                 agent.Send(id, parts, client))
 
@@ -811,7 +984,7 @@ type internal AgentService
                             selector = defaultArg session.selector id
                             parent = session.parent |> Option.map BackendProjection.sessionText
                             title = session.title
-                            workdir = session.settings.directory
+                            workdir = defaultArg session.settings.directory ""
                             model = session.settings.model
                             state =
                               Loop.sessionState session summary.unfinishedTasks stepping
@@ -829,8 +1002,8 @@ type internal AgentService
                   pid = Environment.ProcessId
                   uptime_ms = elapsed started
                   connected_clients = transport.Clients
-                  db_bytes = length "agent.sqlite"
-                  wal_bytes = length "agent.sqlite-wal"
+                  db_bytes = length "galatea.sqlite"
+                  wal_bytes = length "galatea.sqlite-wal"
                   sessions_dir_bytes = sessionsBytes
                   leaf_tasks_running = running
                   leaf_tasks_pending = pending
@@ -846,20 +1019,19 @@ type internal AgentService
     member _.PrepareRootSession
         (
             settings: Settings,
-            profile,
             id,
             selector,
             title,
             existing: Session -> Result<Session, string>,
             ?publishImmediately: bool,
+            ?activatedTools: Set<string>,
             ?budget: int64
         ) =
         let length =
-            let available =
-                toolCatalog (agent.UnavailableBuiltInTools()) settings.mode (None: SessionId option) false
-                |> toolNames
-
-            instructions settings (Set.intersect settings.tools available) profile
+            agent.NewRootTools(settings, defaultArg activatedTools Set.empty)
+            |> List.map _.name
+            |> Set.ofList
+            |> instructions settings
             |> String.length
 
         let publish () = publishSession id
@@ -869,26 +1041,16 @@ type internal AgentService
                 match store.Session id with
                 | Some session -> existing session
                 | None ->
-                    let key = BackendProjection.sessionText id
-                    profile |> Option.iter (fun binding -> channels.BindProfile(key, binding))
-
-                    let removeBinding () =
-                        if profile.IsSome then
-                            channels.RemoveProfile key
-
                     let created =
-                        try
-                            agent.CreateSession(
-                                settings,
-                                id = id,
-                                selector = selector,
-                                ?title = title,
-                                ?budget = budget,
-                                preparedInstructionLength = length
-                            )
-                        with _ ->
-                            removeBinding ()
-                            reraise ()
+                        agent.CreateSession(
+                            settings,
+                            id = id,
+                            selector = selector,
+                            ?title = title,
+                            ?budget = budget,
+                            ?activatedTools = activatedTools,
+                            preparedInstructionLength = length
+                        )
 
                     match created with
                     | Ok session ->
@@ -896,9 +1058,7 @@ type internal AgentService
                             publish ()
 
                         Ok session
-                    | Error detail ->
-                        removeBinding ()
-                        Error detail)
+                    | Error detail -> Error detail)
 
         create, publish
 
@@ -915,26 +1075,12 @@ type internal AgentService
         this.FindSession(this.SubscriptionTarget text)
         |> ofOption "Session is unavailable."
 
-    member private _.ReconcileRooms() = router.Reconcile()
+    member private _.Start() = ready.SetResult()
 
-    static member Open(directory, configuration, store: Store, transport, services, failed) =
-        let channels = ChannelStore.Open store.Directory
-
-        let service =
-            try
-                new AgentService(directory, configuration, store, channels, transport, services, failed)
-            // boundary: A failed constructor cannot transfer ownership of the channel store.
-            with _ ->
-                (channels :> IDisposable).Dispose()
-                reraise ()
-
-        try
-            service.ReconcileRooms()
-            service
-        // boundary: Shut down the completed service if reconciliation fails before accepting clients.
-        with _ ->
-            (service :> IDisposable).Dispose()
-            reraise ()
+    static member Open(directory, configuration, store: Store, transport, services) =
+        let service = new AgentService(directory, configuration, store, transport, services)
+        service.Start()
+        service
 
     interface IDisposable with
         member _.Dispose() = close.Value.GetAwaiter().GetResult()

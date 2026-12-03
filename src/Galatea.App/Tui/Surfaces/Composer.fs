@@ -101,6 +101,10 @@ module Composer =
             { state with
                 feedback = localFeedback ClientOperation.Shell ("Refresh chat details before running a command.") state },
             []
+        elif String.IsNullOrEmpty view.workdir then
+            { state with
+                feedback = localFeedback ClientOperation.Shell "This Session has no workspace." state },
+            []
         elif view.shellRunning.IsSome then
             { state with
                 feedback =
@@ -164,8 +168,7 @@ module Composer =
 
     let submit (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel _ ->
-            ClientChannels.post DeliveryIntent.Auto (resolveLocal ClientOperation.ChannelPost state)
+        | ActiveSurface.Channel _ -> ClientChannels.post false (resolveLocal ClientOperation.ChannelPost state)
         | ActiveSurface.Session _ -> submitSessionComposer state
 
     let private attachmentColumns columns = max 1 (columns / 22)
@@ -203,7 +206,7 @@ module Composer =
                   yield (if shell then "Run" else "Send"), ClientAction.ComposerEnter
 
                   if state.activeChannel.IsSome && state.interaction.historySearch.IsNone then
-                      yield "Send note", ClientAction.PostRoomNote
+                      yield "Send note", ClientAction.PostGroupNote
 
               if state.activeChannel.IsNone && ClientState.executionActive state then
                   if shell && view.shellRunning.IsSome && not view.shellPending then

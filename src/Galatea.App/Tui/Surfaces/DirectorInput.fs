@@ -11,7 +11,7 @@ type internal DirectorInput =
       transportConnected: bool
       calls: CallSnapshot list
       items: ClientItem list
-      roomStreams: Map<string, int>
+      groupStreams: Map<string, int>
       historyRequest: string option
       shellRunning: bool
       sending: bool
@@ -91,9 +91,9 @@ module internal DirectorInput =
                         match message.target with
                         | MessageTarget.Session id -> id = current.session || pending.target = current.session
                         | MessageTarget.Selector(selector, _) -> current.parent.IsNone && selector = current.selector))
-            | Request.Room(_, RoomRequest.Post(cid, _, _)) ->
+            | Request.Group(_, GroupRequest.Post(cid, _, _)) ->
                 snapshot.activeChannel
-                |> Option.exists (fun channel -> channel.snapshot.room_id = cid)
+                |> Option.exists (fun channel -> channel.snapshot.group_id = cid)
             | _ -> false)
 
     let private compactRequest session (snapshot: ClientSnapshot) =
@@ -127,7 +127,7 @@ module internal DirectorInput =
             |> Option.map (fun id -> ClientState.activeCalls id snapshot)
             |> Option.defaultValue []
           items = ConversationItems.ordered conversation
-          roomStreams =
+          groupStreams =
             snapshot.activeChannel
             |> Option.map (fun channel ->
                 channel.streams

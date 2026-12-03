@@ -149,7 +149,9 @@ let tests =
                                     status = if index = 1 then "in_progress" else "pending" } ]
 
                         let mutable state =
-                            ClientState.create session.binding.workdir session.selector
+                            ClientState.create
+                                (WorkspaceSnapshot.directory session.workspace |> Option.get)
+                                session.selector
                             |> update (ClientEvent.Received(Notification.Session { session with todos = Some items }))
                             |> update (ClientEvent.Act(ClientAction.TypeComposerText "preserved draft"))
 
@@ -243,7 +245,8 @@ let tests =
                         let initial = ClientState.create (Path.GetTempPath()) "main"
 
                         let session: SessionSnapshot =
-                            { session = "s"
+                            { group_id = None
+                              session = "s"
                               selector = "main"
                               title = None
                               preview = ""
@@ -254,14 +257,13 @@ let tests =
                                 { provider = None
                                   model = "echo"
                                   reasoning_effort = None
-                                  workdir = initial.workdir
                                   tools = []
                                   permission_mode = SessionPermissionMode.Ask }
                               todos = None
                               question = None
                               root = "s"
                               profile = None
-                              workspace_write = None
+                              workspace = WorkspaceSnapshot.Dir(initial.workdir, SnapshotAccess.ReadWrite)
                               head = None
                               budget_limit = None
                               instance = "fixture"

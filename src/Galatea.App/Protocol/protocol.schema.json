@@ -213,6 +213,813 @@
       ],
       "additionalProperties": false
     },
+    "GroupPresetWire.Delete": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group_preset"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "delete"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPresetWire.Get": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group_preset"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "get"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPresetWire.List": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group_preset"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "list"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPreset": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupPresetMember"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "title",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPresetMember": {
+      "type": "object",
+      "properties": {
+        "handle": {
+          "type": "string"
+        },
+        "role_prompt": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "is_coordinator": {
+          "type": "boolean"
+        },
+        "workspace": {
+          "type": "string",
+          "enum": [
+            "none",
+            "dir_ro",
+            "dir_rw",
+            "worktree"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handle",
+        "is_coordinator",
+        "workspace"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPresetWire.Save": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group_preset"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "save"
+        },
+        "preset": {
+          "$ref": "#/$defs/GroupPreset"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "preset"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPresetWire.SaveGroup": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group_preset"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "save_group"
+        },
+        "name": {
+          "type": "string"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "name",
+        "group_id"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.Continue": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "continue"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "group_id"
+      ],
+      "additionalProperties": false
+    },
+    "GroupMemberSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "existing_session"
+            },
+            "session_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "handle": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "pattern": "^[aA][lL][lL](?![\\s\\S])"
+              }
+            },
+            "is_coordinator": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "session_id",
+            "is_coordinator"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inline_agent"
+            },
+            "spec": {
+              "$ref": "#/$defs/InlineAgentSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "spec"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InlineAgentSpec": {
+      "type": "object",
+      "anyOf": [
+        {
+          "required": [
+            "profile"
+          ]
+        },
+        {
+          "required": [
+            "role_prompt"
+          ]
+        }
+      ],
+      "if": {
+        "properties": {
+          "workspace": {
+            "enum": [
+              "dir_ro",
+              "dir_rw",
+              "worktree"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "workdir"
+        ]
+      },
+      "properties": {
+        "handle": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "pattern": "^[aA][lL][lL](?![\\s\\S])"
+          }
+        },
+        "role_prompt": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 65536,
+          "description": "At most 64 KiB of UTF-8."
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "const": "all"
+          }
+        },
+        "is_coordinator": {
+          "type": "boolean"
+        },
+        "workspace": {
+          "type": "string",
+          "enum": [
+            "none",
+            "dir_ro",
+            "dir_rw",
+            "worktree"
+          ]
+        },
+        "workdir": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "An absolute path on the host is required for coding members."
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "handle",
+        "is_coordinator",
+        "workspace"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.Create": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "create"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupMemberSpec"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "title",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.CreateFromPreset": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "create_from_preset"
+        },
+        "name": {
+          "type": "string"
+        },
+        "workdir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "name",
+        "workdir"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.Delete": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "delete"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "group_id"
+      ],
+      "additionalProperties": false
+    },
+    "GroupEdit": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "clear_coordinator": {
+          "type": "boolean"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "additions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupMemberSpec"
+          }
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupMemberEdit"
+          }
+        }
+      },
+      "required": [
+        "clear_coordinator",
+        "additions",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "GroupMemberEdit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "remove"
+            },
+            "session_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            }
+          },
+          "required": [
+            "kind",
+            "session_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "set_muted"
+            },
+            "session_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "muted": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "session_id",
+            "muted"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "set_coordinator"
+            },
+            "session_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            }
+          },
+          "required": [
+            "kind",
+            "session_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GroupWire.Edit": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "edit"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "changes": {
+          "$ref": "#/$defs/GroupEdit"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "group_id",
+        "changes"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.History": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "history"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "group_id"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.List": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "list"
+        },
+        "cursor": true
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "GroupDispatch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "note_only"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "coordinator"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "all"
+            },
+            "order": {
+              "type": "string",
+              "enum": [
+                "parallel",
+                "serial"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "order"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "handles"
+            },
+            "handles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "order": {
+              "type": "string",
+              "enum": [
+                "parallel",
+                "serial"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "handles",
+            "order"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GroupWire.Post": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "post"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "content": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 16384,
+          "description": "At most 16 KiB of UTF-8."
+        },
+        "dispatch": {
+          "$ref": "#/$defs/GroupDispatch"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "group_id",
+        "content",
+        "dispatch"
+      ],
+      "additionalProperties": false
+    },
+    "GroupWire.Subscribe": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "group"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "subscribe"
+        },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
     "HistoryWire.Context": {
       "type": "object",
       "properties": {
@@ -835,496 +1642,6 @@
       ],
       "additionalProperties": false
     },
-    "RoomWire.Continue": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "room_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "room_id"
-      ],
-      "additionalProperties": false
-    },
-    "RoomMemberSpec": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "existing_session"
-            },
-            "session_id": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            },
-            "handle": {
-              "type": "string",
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-              "not": {
-                "pattern": "^[aA][lL][lL](?![\\s\\S])"
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "session_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "inline_agent"
-            },
-            "spec": {
-              "$ref": "#/$defs/InlineAgentSpec"
-            }
-          },
-          "required": [
-            "kind",
-            "spec"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    },
-    "InlineAgentSpec": {
-      "type": "object",
-      "anyOf": [
-        {
-          "required": [
-            "profile"
-          ]
-        },
-        {
-          "required": [
-            "role_prompt"
-          ]
-        }
-      ],
-      "if": {
-        "properties": {
-          "chat_only": {
-            "const": false
-          }
-        }
-      },
-      "then": {
-        "required": [
-          "workdir"
-        ]
-      },
-      "properties": {
-        "handle": {
-          "type": "string",
-          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
-          "not": {
-            "pattern": "^[aA][lL][lL](?![\\s\\S])"
-          }
-        },
-        "role_prompt": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 65536,
-          "description": "At most 64 KiB of UTF-8."
-        },
-        "profile": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
-          "not": {
-            "const": "all"
-          }
-        },
-        "chat_only": {
-          "type": "boolean"
-        },
-        "workdir": {
-          "type": "string",
-          "pattern": "\\S",
-          "description": "An absolute path on the host is required for coding members."
-        },
-        "provider": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "model": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "reasoning_effort": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        }
-      },
-      "required": [
-        "handle",
-        "chat_only"
-      ],
-      "additionalProperties": false
-    },
-    "RoomWire.Create": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "mode": {
-          "type": "string",
-          "enum": [
-            "mention",
-            "banter"
-          ]
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RoomMemberSpec"
-          },
-          "maxItems": 16
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "title",
-        "mode",
-        "members"
-      ],
-      "additionalProperties": false
-    },
-    "RoomWire.Delete": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "room_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "room_id"
-      ],
-      "additionalProperties": false
-    },
-    "RoomEdit": {
-      "type": "object",
-      "properties": {
-        "title": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "mode": {
-          "type": "string",
-          "enum": [
-            "mention",
-            "banter"
-          ]
-        },
-        "archived": {
-          "type": "boolean"
-        },
-        "additions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RoomMemberSpec"
-          },
-          "maxItems": 16
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RoomMemberEdit"
-          },
-          "maxItems": 16
-        }
-      },
-      "required": [
-        "additions",
-        "members"
-      ],
-      "additionalProperties": false
-    },
-    "RoomMemberEdit": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "remove"
-            },
-            "member_id": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            }
-          },
-          "required": [
-            "kind",
-            "member_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "set_muted"
-            },
-            "member_id": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
-            },
-            "muted": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "kind",
-            "member_id",
-            "muted"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    },
-    "RoomWire.Edit": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "room_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "changes": {
-          "$ref": "#/$defs/RoomEdit"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "room_id",
-        "changes"
-      ],
-      "additionalProperties": false
-    },
-    "RoomWire.History": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "room_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "after": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9223372036854775807
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "room_id"
-      ],
-      "additionalProperties": false
-    },
-    "RoomWire.List": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation"
-      ],
-      "additionalProperties": false
-    },
-    "DeliveryIntent": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "auto"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "note_only"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    },
-    "RoomWire.Post": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "room_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
-        "content": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 16384,
-          "description": "At most 16 KiB of UTF-8."
-        },
-        "delivery": {
-          "$ref": "#/$defs/DeliveryIntent"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation",
-        "room_id",
-        "content",
-        "delivery"
-      ],
-      "additionalProperties": false
-    },
-    "RoomWire.Subscribe": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "room_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "operation"
-      ],
-      "additionalProperties": false
-    },
     "SessionsWire.Query": {
       "type": "object",
       "properties": {
@@ -1782,6 +2099,135 @@
       ],
       "additionalProperties": false
     },
+    "WorktreeWire.Apply": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "worktree"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "apply"
+        },
+        "worktree_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "At most 128 UTF-8 bytes.",
+          "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^\\s/\\\\\\u0000-\\u001F\\u007F-\\u009F]\u002B(?![\\s\\S])"
+        },
+        "target_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]\u002B(?![\\s\\S])",
+          "description": "A fully qualified path on the host, at most 4096 UTF-8 bytes."
+        },
+        "reclaim": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "worktree_id",
+        "target_dir",
+        "reclaim"
+      ],
+      "additionalProperties": false
+    },
+    "WorktreeWire.List": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "worktree"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "list"
+        },
+        "cursor": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "page_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "WorktreeWire.Prune": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "worktree"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "prune"
+        },
+        "all_sealed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "all_sealed"
+      ],
+      "additionalProperties": false
+    },
+    "WorktreeWire.Reclaim": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "worktree"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string",
+          "const": "reclaim"
+        },
+        "worktree_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "At most 128 UTF-8 bytes.",
+          "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^\\s/\\\\\\u0000-\\u001F\\u007F-\\u009F]\u002B(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "worktree_id"
+      ],
+      "additionalProperties": false
+    },
     "Notification": {
       "oneOf": [
         {
@@ -2154,13 +2600,34 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "room"
+              "const": "worktree"
+            },
+            "id": {
+              "type": "string"
+            },
+            "worktree": {
+              "$ref": "#/$defs/WorktreeReply"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "worktree"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "group_preset"
             },
             "id": {
               "type": "string"
             },
             "items": {
-              "$ref": "#/$defs/RoomReply"
+              "$ref": "#/$defs/GroupPresetReply"
             }
           },
           "required": [
@@ -2175,10 +2642,31 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "room_updated"
+              "const": "group"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/GroupReply"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "group_updated"
             },
             "snapshot": {
-              "$ref": "#/$defs/RoomSnapshot"
+              "$ref": "#/$defs/GroupSnapshot"
             }
           },
           "required": [
@@ -2192,9 +2680,9 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "room_deleted"
+              "const": "group_deleted"
             },
-            "room_id": {
+            "group_id": {
               "type": "string",
               "pattern": "\\S",
               "maxLength": 256,
@@ -2203,7 +2691,7 @@
           },
           "required": [
             "kind",
-            "room_id"
+            "group_id"
           ],
           "additionalProperties": false
         },
@@ -2212,9 +2700,9 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "room_message"
+              "const": "group_message"
             },
-            "room_id": {
+            "group_id": {
               "type": "string",
               "pattern": "\\S",
               "maxLength": 256,
@@ -2227,12 +2715,12 @@
               "type": "string"
             },
             "message": {
-              "$ref": "#/$defs/RoomMessage"
+              "$ref": "#/$defs/GroupMessage"
             }
           },
           "required": [
             "kind",
-            "room_id",
+            "group_id",
             "handle",
             "message"
           ],
@@ -2243,19 +2731,16 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "room_delta"
+              "const": "group_delta"
             },
-            "room_id": {
+            "group_id": {
               "type": "string",
               "pattern": "\\S",
               "maxLength": 256,
               "description": "At most 256 UTF-8 bytes."
             },
-            "member_id": {
-              "type": "string",
-              "pattern": "\\S",
-              "maxLength": 256,
-              "description": "At most 256 UTF-8 bytes."
+            "session_id": {
+              "type": "string"
             },
             "handle": {
               "type": "string"
@@ -2266,8 +2751,8 @@
           },
           "required": [
             "kind",
-            "room_id",
-            "member_id",
+            "group_id",
+            "session_id",
             "handle",
             "text"
           ],
@@ -3106,15 +3591,23 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "agent"
+              "const": "peer"
             },
-            "session": {
+            "origin_kind": {
+              "type": "string",
+              "enum": [
+                "session",
+                "group"
+              ]
+            },
+            "id": {
               "type": "string"
             }
           },
           "required": [
             "kind",
-            "session"
+            "origin_kind",
+            "id"
           ],
           "additionalProperties": false
         },
@@ -3140,7 +3633,7 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "harness"
+              "const": "system"
             },
             "name": {
               "type": "string"
@@ -3381,6 +3874,9 @@
         "state": {
           "$ref": "#/$defs/TaskRunState"
         },
+        "facts": {
+          "$ref": "#/$defs/TaskFactsSnapshot"
+        },
         "started_at_ms": {
           "type": "integer"
         },
@@ -3454,6 +3950,30 @@
           "required": [
             "kind",
             "outcome"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TaskFactsSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "shell"
+            },
+            "exit_code": {
+              "type": "integer"
+            },
+            "timed_out": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "timed_out"
           ],
           "additionalProperties": false
         }
@@ -3846,6 +4366,12 @@
         "session": {
           "type": "string"
         },
+        "group_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
         "selector": {
           "type": "string"
         },
@@ -3864,8 +4390,8 @@
         "profile": {
           "type": "string"
         },
-        "workspace_write": {
-          "type": "boolean"
+        "workspace": {
+          "$ref": "#/$defs/WorkspaceSnapshot"
         },
         "head": {
           "type": "string"
@@ -3910,6 +4436,7 @@
         "selector",
         "preview",
         "root",
+        "workspace",
         "state",
         "stepping",
         "binding",
@@ -3917,6 +4444,99 @@
         "context"
       ],
       "additionalProperties": false
+    },
+    "WorkspaceSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "dir"
+            },
+            "path": {
+              "type": "string"
+            },
+            "access": {
+              "type": "string",
+              "enum": [
+                "read_only",
+                "read_write"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "worktree"
+            },
+            "path": {
+              "type": "string"
+            },
+            "worktree_id": {
+              "type": "string"
+            },
+            "repo_root": {
+              "type": "string"
+            },
+            "base_commit": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "creating",
+                "active",
+                "sealed",
+                "reclaim_pending",
+                "reclaimed"
+              ]
+            },
+            "diff_summary": {
+              "type": "string"
+            },
+            "access": {
+              "type": "string",
+              "enum": [
+                "read_only",
+                "read_write"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "worktree_id",
+            "repo_root",
+            "base_commit",
+            "state",
+            "access"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "QuestionSnapshot": {
       "type": "object",
@@ -3977,9 +4597,6 @@
         "reasoning_effort": {
           "type": "string"
         },
-        "workdir": {
-          "type": "string"
-        },
         "tools": {
           "type": "array",
           "items": {
@@ -3998,7 +4615,6 @@
       },
       "required": [
         "model",
-        "workdir",
         "tools",
         "permission_mode"
       ],
@@ -4235,7 +4851,7 @@
         }
       ]
     },
-    "RoomReply": {
+    "WorktreeReply": {
       "oneOf": [
         {
           "type": "object",
@@ -4244,17 +4860,287 @@
               "type": "string",
               "const": "listed"
             },
-            "rooms": {
+            "worktrees": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/RoomSummary"
-              },
-              "maxItems": 128
+                "$ref": "#/$defs/WorktreeSnapshot"
+              }
+            },
+            "cursor": {
+              "type": "string"
             }
           },
           "required": [
             "kind",
-            "rooms"
+            "worktrees"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "applied"
+            },
+            "worktree": {
+              "$ref": "#/$defs/WorktreeSnapshot"
+            },
+            "target_dir": {
+              "type": "string"
+            },
+            "stat": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "worktree",
+            "target_dir",
+            "stat"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "reclaimed"
+            },
+            "worktree": {
+              "$ref": "#/$defs/WorktreeSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "worktree"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pruned"
+            },
+            "reclaimed_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "skipped_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "failed": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WorktreePruneFailure"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "reclaimed_ids",
+            "skipped_ids",
+            "failed"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WorktreeSnapshot": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "owner_session": {
+          "type": "string"
+        },
+        "owner_title": {
+          "type": "string"
+        },
+        "repo_root": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "base_commit": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "creating",
+            "active",
+            "sealed",
+            "reclaim_pending",
+            "reclaimed"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "creating",
+            "active",
+            "clean",
+            "merged",
+            "dirty",
+            "unmerged",
+            "missing",
+            "reclaimed",
+            "foreign"
+          ]
+        },
+        "ahead_commits": {
+          "type": "integer"
+        },
+        "borrowers": {
+          "type": "integer"
+        },
+        "diff_summary": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "integer"
+        },
+        "updated_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "repo_root",
+        "path",
+        "base_commit",
+        "state",
+        "status",
+        "borrowers",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "WorktreePruneFailure": {
+      "type": "object",
+      "properties": {
+        "worktree_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "GroupPresetReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "listed"
+            },
+            "names": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "names"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "found"
+            },
+            "preset": {
+              "$ref": "#/$defs/GroupPreset"
+            }
+          },
+          "required": [
+            "kind",
+            "preset"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "saved"
+            },
+            "preset": {
+              "$ref": "#/$defs/GroupPreset"
+            }
+          },
+          "required": [
+            "kind",
+            "preset"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "deleted"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GroupReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "listed"
+            },
+            "groups": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GroupSummary"
+              }
+            },
+            "next_cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "groups"
           ],
           "additionalProperties": false
         },
@@ -4266,7 +5152,7 @@
               "const": "saved"
             },
             "snapshot": {
-              "$ref": "#/$defs/RoomSnapshot"
+              "$ref": "#/$defs/GroupSnapshot"
             }
           },
           "required": [
@@ -4282,7 +5168,7 @@
               "type": "string",
               "const": "deleted"
             },
-            "room_id": {
+            "group_id": {
               "type": "string",
               "pattern": "\\S",
               "maxLength": 256,
@@ -4291,7 +5177,7 @@
           },
           "required": [
             "kind",
-            "room_id"
+            "group_id"
           ],
           "additionalProperties": false
         },
@@ -4303,7 +5189,7 @@
               "const": "posted"
             },
             "message": {
-              "$ref": "#/$defs/RoomMessage"
+              "$ref": "#/$defs/GroupMessage"
             }
           },
           "required": [
@@ -4319,7 +5205,7 @@
               "type": "string",
               "const": "continued"
             },
-            "room_id": {
+            "group_id": {
               "type": "string",
               "pattern": "\\S",
               "maxLength": 256,
@@ -4328,7 +5214,7 @@
           },
           "required": [
             "kind",
-            "room_id"
+            "group_id"
           ],
           "additionalProperties": false
         },
@@ -4340,7 +5226,7 @@
               "const": "history"
             },
             "page": {
-              "$ref": "#/$defs/RoomHistory"
+              "$ref": "#/$defs/GroupHistory"
             }
           },
           "required": [
@@ -4357,7 +5243,7 @@
               "const": "subscribed"
             },
             "snapshot": {
-              "$ref": "#/$defs/RoomSnapshot"
+              "$ref": "#/$defs/GroupSnapshot"
             }
           },
           "required": [
@@ -4367,10 +5253,10 @@
         }
       ]
     },
-    "RoomSummary": {
+    "GroupSummary": {
       "type": "object",
       "properties": {
-        "room_id": {
+        "group_id": {
           "type": "string",
           "pattern": "\\S",
           "maxLength": 256,
@@ -4379,41 +5265,35 @@
         "title": {
           "type": "string"
         },
-        "mode": {
-          "type": "string",
-          "enum": [
-            "mention",
-            "banter"
-          ]
-        },
         "archived": {
           "type": "boolean"
+        },
+        "coordinator": {
+          "type": "string"
         },
         "handles": {
           "type": "array",
           "items": {
             "type": "string"
-          },
-          "maxItems": 16
+          }
         },
         "updated_at": {
           "type": "integer"
         }
       },
       "required": [
-        "room_id",
+        "group_id",
         "title",
-        "mode",
         "archived",
         "handles",
         "updated_at"
       ],
       "additionalProperties": false
     },
-    "RoomSnapshot": {
+    "GroupSnapshot": {
       "type": "object",
       "properties": {
-        "room_id": {
+        "group_id": {
           "type": "string",
           "pattern": "\\S",
           "maxLength": 256,
@@ -4421,13 +5301,6 @@
         },
         "title": {
           "type": "string"
-        },
-        "mode": {
-          "type": "string",
-          "enum": [
-            "mention",
-            "banter"
-          ]
         },
         "archived": {
           "type": "boolean"
@@ -4444,14 +5317,13 @@
         "members": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/RoomMember"
+            "$ref": "#/$defs/GroupMember"
           }
         }
       },
       "required": [
-        "room_id",
+        "group_id",
         "title",
-        "mode",
         "archived",
         "created_at",
         "updated_at",
@@ -4460,23 +5332,29 @@
       ],
       "additionalProperties": false
     },
-    "RoomMember": {
+    "GroupMember": {
       "type": "object",
       "properties": {
-        "member_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
         "session_id": {
           "type": "string"
         },
         "handle": {
           "type": "string"
         },
-        "chat_only": {
+        "is_coordinator": {
           "type": "boolean"
+        },
+        "worktree_id": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string",
+          "enum": [
+            "none",
+            "dir_ro",
+            "dir_rw",
+            "worktree"
+          ]
         },
         "muted": {
           "type": "boolean"
@@ -4501,19 +5379,19 @@
         }
       },
       "required": [
-        "member_id",
         "session_id",
         "handle",
-        "chat_only",
+        "is_coordinator",
+        "workspace",
         "muted",
         "pending_wakes"
       ],
       "additionalProperties": false
     },
-    "RoomMessage": {
+    "GroupMessage": {
       "type": "object",
       "properties": {
-        "room_id": {
+        "group_id": {
           "type": "string",
           "pattern": "\\S",
           "maxLength": 256,
@@ -4533,12 +5411,6 @@
             "system"
           ]
         },
-        "member_id": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 256,
-          "description": "At most 256 UTF-8 bytes."
-        },
         "session_id": {
           "type": "string"
         },
@@ -4553,7 +5425,7 @@
         }
       },
       "required": [
-        "room_id",
+        "group_id",
         "seq",
         "id",
         "sender_kind",
@@ -4563,10 +5435,10 @@
       ],
       "additionalProperties": false
     },
-    "RoomHistory": {
+    "GroupHistory": {
       "type": "object",
       "properties": {
-        "room_id": {
+        "group_id": {
           "type": "string",
           "pattern": "\\S",
           "maxLength": 256,
@@ -4575,7 +5447,7 @@
         "messages": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/RoomMessage"
+            "$ref": "#/$defs/GroupMessage"
           },
           "maxItems": 8
         },
@@ -4584,7 +5456,7 @@
         }
       },
       "required": [
-        "room_id",
+        "group_id",
         "messages"
       ],
       "additionalProperties": false

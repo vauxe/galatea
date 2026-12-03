@@ -23,7 +23,7 @@ module internal QuestionActions =
                     match panel.state with
                     | PanelPage.Question _ ->
                         { panel with
-                            state = PanelPage.Question(QuestionModel.Room(Some key)) }
+                            state = PanelPage.Question(QuestionModel.Group(Some key)) }
                     | _ -> panel)
                 state
 
@@ -39,7 +39,7 @@ module internal QuestionActions =
 
             match state.panel with
             | Some { state = PanelPage.Question _ } -> selectQuestion key state, []
-            | _ -> PanelRouter.openPanel (PanelPage.Question(QuestionModel.Room(Some key))) state, []
+            | _ -> PanelRouter.openPanel (PanelPage.Question(QuestionModel.Group(Some key))) state, []
         | None -> state, []
 
     let stepQuestion delta (state: ClientSnapshot) =
@@ -60,7 +60,7 @@ module internal QuestionActions =
             |> Option.exists (fun row -> questionKey row = (sid, question))
         then
             { state with
-                roomAnswerOptions = state.roomAnswerOptions.Add((state.active.target, sid, question), value) },
+                groupAnswerOptions = state.groupAnswerOptions.Add((state.active.target, sid, question), value) },
             []
         else
             state, []

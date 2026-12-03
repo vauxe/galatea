@@ -32,12 +32,13 @@ let private item id parent selector activity priority lastActivity =
            activity = activity
            priority = priority
            last_activity = lastActivity
-           binding = {| workdir = (absolutePath "/project") |} |}
+           workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite) |}
 
     |> QueryResponseFixtures.entry
 
 let private snapshot id state =
-    { session = id
+    { group_id = None
+      session = id
       selector = id
       title = None
       preview = ""
@@ -48,14 +49,13 @@ let private snapshot id state =
         { provider = None
           model = "test"
           reasoning_effort = None
-          workdir = (absolutePath "/project")
           tools = []
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = id
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
       head = None
       budget_limit = None
       instance = "fixture"
@@ -77,8 +77,8 @@ let private withSessionPanel entries check =
                 ClientPanel.create
                     (PanelId 0L)
                     initial.selected
-                    (PanelPage.Workspace
-                        { WorkspaceModel.Empty with
+                    (PanelPage.Hub
+                        { HubModel.Empty with
                             page = Some("", panelResponse entries) })
 
             { initial with panel = Some panel }
@@ -116,7 +116,7 @@ let private withSessionPanel entries check =
                     state
                     |> PanelRouter.update (fun panel ->
                         { ClientPanel.updateSessions
-                              (WorkspaceModel.accept SessionsQuery.empty (panelResponse nextEntries))
+                              (HubModel.accept SessionsQuery.empty (panelResponse nextEntries))
                               panel with
                             request = None }))
 
@@ -145,7 +145,7 @@ let private withSessionPanel entries check =
     }
 
 let private focusSessionList (presentation: TestPresentation) (cancellation: CancellationToken) =
-    presentation.TabToMetric("workspace:list", cancellation)
+    presentation.TabToMetric("hub:list", cancellation)
 
 let private waitForFocusedSession (presentation: TestPresentation) (shown: string) (cancellation: CancellationToken) =
     task {
@@ -296,7 +296,7 @@ let private existingTests =
                       palette = TerminalTheme.createForBackground None }
 
                 for name in
-                    [ PanelKind.Workspace
+                    [ PanelKind.Hub
                       PanelKind.Search
                       PanelKind.Rewind
                       PanelKind.Settings
@@ -378,7 +378,7 @@ let private existingTests =
                              activity = "Idle"
                              priority = 2
                              last_activity = 3L
-                             binding = {| workdir = (absolutePath "/project") |} |}
+                             workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite) |}
                       HostJson.serializeToElement
                           {| session = "two"
                              selector = "random-two"
@@ -388,7 +388,7 @@ let private existingTests =
                              activity = "Idle"
                              priority = 2
                              last_activity = 2L
-                             binding = {| workdir = (absolutePath "/project") |} |}
+                             workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite) |}
                       HostJson.serializeToElement
                           {| session = "three"
                              selector = "random-three"
@@ -398,11 +398,11 @@ let private existingTests =
                              activity = "Idle"
                              priority = 2
                              last_activity = 1L
-                             binding = {| workdir = (absolutePath "/project") |} |} ]
+                             workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite) |} ]
                     |> List.map QueryResponseFixtures.entry
 
                 let rows =
-                    WorkspaceRows.rows (ClientState.create (absolutePath "/project") "draft") entries Set.empty
+                    HubRows.rows (ClientState.create (absolutePath "/project") "draft") entries Set.empty
 
                 Expect.equal (rows |> List.map _.id) [ "one"; "two"; "three" ] "IDs remain routing keys"
                 Expect.stringContains rows[0].label "会议计划" "title wins"
@@ -419,7 +419,7 @@ let private existingTests =
                                   { snapshot "one" SessionRunState.Idle with
                                       title = Some "新标题" } ] }
 
-                let refreshed = WorkspaceRows.rows renamed entries Set.empty
+                let refreshed = HubRows.rows renamed entries Set.empty
                 Expect.stringContains refreshed[0].label "新标题" "live Session update overrides loaded panel row"
 
             testCase "rows keep children nested and promote live attention"
@@ -431,7 +431,7 @@ let private existingTests =
                       item "root-c" None "Project C" "Idle" 2 30L ]
 
                 let initial =
-                    WorkspaceRows.rows (ClientState.create (absolutePath "/project") "draft") loaded Set.empty
+                    HubRows.rows (ClientState.create (absolutePath "/project") "draft") loaded Set.empty
 
                 Expect.equal
                     (initial |> List.map _.id)
@@ -441,10 +441,7 @@ let private existingTests =
                 Expect.stringStarts initial[2].label "▸ Project A" "a parent offers a disclosure"
 
                 let expanded =
-                    WorkspaceRows.rows
-                        (ClientState.create (absolutePath "/project") "draft")
-                        loaded
-                        (Set.singleton "root-a")
+                    HubRows.rows (ClientState.create (absolutePath "/project") "draft") loaded (Set.singleton "root-a")
 
                 Expect.equal
                     (expanded |> List.map _.id)
@@ -472,7 +469,7 @@ let private existingTests =
                                             TaskRunState.Waiting ]
                                       SessionRecords.empty ] }
 
-                let updated = WorkspaceRows.rows live loaded (Set.singleton "root-a")
+                let updated = HubRows.rows live loaded (Set.singleton "root-a")
 
                 Expect.equal
                     (updated |> List.map _.id)
@@ -481,7 +478,7 @@ let private existingTests =
 
                 Expect.stringContains updated[3].label "Needs resolution: shell" "live Call names the activity"
 
-                let collapsed = WorkspaceRows.rows live loaded Set.empty
+                let collapsed = HubRows.rows live loaded Set.empty
                 Expect.equal (collapsed |> List.map _.id) [ "root-b"; "root-c"; "root-a" ] "collapse hides child"
                 Expect.stringStarts collapsed[2].label "▸ Project A" "parent shows collapsed state"
 
@@ -496,9 +493,7 @@ let private existingTests =
 
                     { snapshot =
                         { stored.snapshot with
-                            binding =
-                                { stored.snapshot.binding with
-                                    workdir = absolutePath directory } }
+                            workspace = WorkspaceSnapshot.Dir(absolutePath directory, SnapshotAccess.ReadWrite) }
                       activity = stored.activity
                       priority = stored.priority
                       lastActivity = stored.last_activity
@@ -640,7 +635,7 @@ let private existingTests =
             <| fun () ->
                 let opened, _ =
                     (ClientTransition.update 0L)
-                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Workspace))
+                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Hub))
                         (ClientState.create (absolutePath "/project") "draft")
 
                 let firstId = opened.panel.Value.request.Value
@@ -687,7 +682,7 @@ let private existingTests =
             <| fun () ->
                 let opened, _ =
                     (ClientTransition.update 0L)
-                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Workspace))
+                        (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Hub))
                         (ClientState.create (absolutePath "/project") "a")
 
                 let requestId = opened.panel.Value.request.Value
@@ -735,7 +730,7 @@ let private existingTests =
                         |> update (
                             ClientAction.SetEditor(EditorKey.Message parent.session, TextEditor "Parent draft. ")
                         )
-                        |> update (ClientAction.OpenPanel PanelKind.Workspace)
+                        |> update (ClientAction.OpenPanel PanelKind.Hub)
 
                     let mutable invalidate = ignore
 
@@ -885,7 +880,7 @@ let private existingTests =
                                activity = activity
                                priority = 2
                                last_activity = if id = "first" then 20L else 10L
-                               binding = {| workdir = (absolutePath "/project") |} |}
+                               workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite) |}
                         |> QueryResponseFixtures.entry
 
                     let entries =
@@ -899,7 +894,7 @@ let private existingTests =
                                 do! presentation.WaitFor("compare retry behavior", cancellation)
                                 do! focusSessionList presentation cancellation
                                 presentation.Push "/"
-                                do! presentation.TabToMetric("workspace:entry:workspace-query", cancellation)
+                                do! presentation.TabToMetric("hub:entry:hub-query", cancellation)
 
                                 for query in [ "shared"; "PROJECT"; "second"; "retry" ] do
                                     presentation.Push("\u0001\u000b" + query)
@@ -919,12 +914,12 @@ let private existingTests =
                                 do! focusSessionList presentation cancellation
                                 do! waitForFocusedSession presentation "Shared work" cancellation
 
-                                let listBounds = presentation.Bounds "workspace:list" |> Option.get
+                                let listBounds = presentation.Bounds "hub:list" |> Option.get
 
                                 Expect.isGreaterThanOrEqual
                                     listBounds.Height
                                     4
-                                    "the narrow list keeps room for navigation"
+                                    "the narrow list keeps group for navigation"
                             })
                 }
 
@@ -1108,7 +1103,7 @@ module private PanelInteraction =
 
     open Galatea.App.ClientPanelTestFixture
 
-    let private workspace rooms =
+    let private workspace groups =
         let state = sessions ()
 
         let request =
@@ -1116,10 +1111,13 @@ module private PanelInteraction =
             |> Map.toSeq
             |> Seq.pick (fun (id, pending) ->
                 match pending.request with
-                | Request.Room(_, RoomRequest.List) -> Some id
+                | Request.Group(_, GroupRequest.List None) -> Some id
                 | _ -> None)
 
-        ClientTransition.update 0L (ClientEvent.Received(Notification.Room(request, RoomReply.Listed rooms))) state
+        ClientTransition.update
+            0L
+            (ClientEvent.Received(Notification.Group(request, GroupReply.Listed(groups, None))))
+            state
         |> fst
 
     let tests =
@@ -1128,17 +1126,17 @@ module private PanelInteraction =
             [ testCase "Sessions Enter opens and Right expands without opening a childless row"
               <| fun () ->
                   let state = sessions ()
-                  let expanded, effects = invoke "Right" (main PanelKind.Workspace) state
+                  let expanded, effects = invoke "Right" (main PanelKind.Hub) state
                   Expect.isEmpty effects "expansion starts no request"
                   Expect.isTrue (expanded.panel.Value.sessions.Value.expandedSessions.Contains "root") "expanded"
-                  let collapsed, _ = invoke "Left" (main PanelKind.Workspace) expanded
+                  let collapsed, _ = invoke "Left" (main PanelKind.Hub) expanded
                   Expect.isEmpty collapsed.panel.Value.sessions.Value.expandedSessions "collapsed"
 
                   let only =
                       state
                       |> panelState (
-                          PanelPage.Workspace
-                              { WorkspaceModel.Empty with
+                          PanelPage.Hub
+                              { HubModel.Empty with
                                   page =
                                       Some(
                                           "",
@@ -1152,22 +1150,262 @@ module private PanelInteraction =
 
                       )
 
-                  let unchanged, effects = invoke "Right" (main PanelKind.Workspace) only
+                  let unchanged, effects = invoke "Right" (main PanelKind.Hub) only
                   Expect.equal unchanged.panel only.panel "childless Right is a no-op"
                   Expect.isEmpty effects "childless Right starts no request"
 
-                  expectAction "Enter" (main PanelKind.Workspace) (ClientAction.OpenBrowserSession "root") state
-              testCase "Workspace d confirms session deletion"
+                  expectAction "Enter" (main PanelKind.Hub) (ClientAction.OpenBrowserSession "root") state
+              testCase "Hub reclaims the selected sealed checkout and returns focus to its Session"
               <| fun () ->
-                  let deleted, _ = invoke "d" (main PanelKind.Workspace) (sessions ())
-                  Expect.isSome deleted.panel.Value.sessions.Value.deletion "inline confirmation opens"
+                  let initial = sessions ()
+
+                  let workspace state =
+                      WorkspaceSnapshot.Worktree(
+                          "/tree",
+                          "wt",
+                          "/repo",
+                          "base",
+                          state,
+                          Some "edit",
+                          SnapshotAccess.ReadWrite
+                      )
+
+                  let update state status =
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.Received(
+                              Notification.Session
+                                  { root with
+                                      workspace = workspace status }
+                          ))
+                          state
+                      |> fst
+
+                  let state = update initial SnapshotWorktreeState.Sealed
+                  let before, _ = frame 110 40 ignore state
+                  Expect.stringContains before "Reclaim worktree…" "row action"
+                  let confirming, effects = invoke "r" (main PanelKind.Hub) state
+                  Expect.isEmpty effects "R only opens confirmation"
+
+                  Expect.equal
+                      confirming.panel.Value.sessions.Value.confirmation
+                      (Some(HubConfirmation.ReclaimWorktree("root", "wt")))
+                      "selected checkout"
+
+                  let warning, _ = frame 110 40 ignore confirming
+
+                  Expect.stringContains
+                      warning
+                      "Remove the managed worktree checkout from disk? Session history is kept."
+                      "explicit consequence"
+
+                  let pending, sends =
+                      invoke "Enter" (inPanel PanelKind.Hub "detail:confirm-delete") confirming
+
+                  let id =
+                      sends
+                      |> List.pick (function
+                          | ClientEffect.Send(Request.Worktree(id, WorktreeRequest.Reclaim "wt")) -> Some id
+                          | _ -> None)
+
+                  let wt =
+                      { id = "wt"
+                        owner_session = Some "root"
+                        owner_title = None
+                        repo_root = "/repo"
+                        path = "/tree"
+                        base_commit = "base"
+                        state = SnapshotWorktreeState.Reclaimed
+                        status = WorktreeStatus.Reclaimed
+                        ahead_commits = None
+                        borrowers = 0
+                        diff_summary = Some "edit"
+                        created_at = 0L
+                        updated_at = 1L }
+
+                  let refused, _ =
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.Received(
+                              Notification.Problem
+                                  { id = Some id
+                                    session = None
+                                    code = ProblemCode.Refused
+                                    text = "busy checkout" }
+                          ))
+                          pending
+
+                  Expect.isNone refused.panel.Value.sessions.Value.confirmation "reclaim refusal clears confirmation"
+
+                  Expect.equal
+                      refused.panel.Value.notice
+                      (Some(PanelNotice.Attention "busy checkout"))
+                      "failure remains visible"
+
+                  let focusedRefusal = resolveFocused refused
+
+                  Expect.equal
+                      focusedRefusal.interaction.terminal.FocusedKey
+                      (panelKey HubModel.listKey focusedRefusal)
+                      "refusal restores list focus"
+
+                  let retryable = update refused SnapshotWorktreeState.ReclaimPending
+                  let retryScreen, _ = frame 110 40 ignore retryable
+                  Expect.stringContains retryScreen "Reclaim worktree…" "pending reclaim offers retry"
+                  let retry, _ = invoke "r" (main PanelKind.Hub) retryable
+
+                  Expect.equal
+                      retry.panel.Value.sessions.Value.confirmation
+                      confirming.panel.Value.sessions.Value.confirmation
+                      "R retries pending checkout"
+
+                  let completed, _ =
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.Received(Notification.Worktree(id, WorktreeReply.Reclaimed wt)))
+                          pending
+
+                  Expect.isNone completed.panel.Value.sessions.Value.confirmation "confirmation cleared"
+
+                  Expect.equal
+                      completed.panel.Value.notice
+                      (Some(PanelNotice.Info "Worktree reclaimed; Session history kept."))
+                      "notice"
+
+                  let focused = resolveFocused completed
+
+                  Expect.equal
+                      focused.interaction.terminal.FocusedKey
+                      (panelKey HubModel.listKey focused)
+                      "Hub list focus"
+
+                  let refreshed = update completed SnapshotWorktreeState.Reclaimed
+                  let screen, _ = frame 110 40 ignore refreshed
+                  Expect.stringContains screen "reclaimed" "updated row"
+
+                  Expect.isFalse
+                      (screen.Contains("Reclaim worktree…", StringComparison.Ordinal))
+                      "reclaimed row has no reclaim action"
+              testCase "Hub confirms close and apply on the selected row and restores focus on success or refusal"
+              <| fun () ->
+                  let initial = sessions ()
+                  let dir = "/repo"
+
+                  let tree =
+                      WorkspaceSnapshot.Worktree(
+                          "/checkout",
+                          "wt",
+                          dir,
+                          "base",
+                          SnapshotWorktreeState.Sealed,
+                          Some "edit",
+                          SnapshotAccess.ReadWrite
+                      )
+
+                  let parent =
+                      { root with
+                          session = "parent"
+                          workspace = WorkspaceSnapshot.Dir(dir, SnapshotAccess.ReadWrite) }
+
+                  let sealedState =
+                      { initial with
+                          sessions =
+                              initial.sessions
+                                  .Add("parent", parent)
+                                  .Add(
+                                      "root",
+                                      { root with
+                                          parent = Some "parent"
+                                          workspace = tree
+                                          state = SessionRunState.Closed }
+                                  ) }
+
+                  let wt =
+                      { id = "wt"
+                        owner_session = Some "root"
+                        owner_title = None
+                        repo_root = dir
+                        path = "/checkout"
+                        base_commit = "base"
+                        state = SnapshotWorktreeState.Sealed
+                        status = WorktreeStatus.Dirty
+                        ahead_commits = None
+                        borrowers = 0
+                        diff_summary = Some "edit"
+                        created_at = 0L
+                        updated_at = 1L }
+
+                  let actions =
+                      [ "c",
+                        initial,
+                        "Close…",
+                        "Close this session and any open descendants",
+                        HubConfirmation.CloseSession "root",
+                        (fun id -> Request.Control(id, ControlRequest.Close "root")),
+                        (fun id -> Notification.Accepted(id, "root", "control", 0L)),
+                        "Session closed. History is kept."
+                        "m",
+                        sealedState,
+                        "Apply to repo…",
+                        "Apply sealed worktree changes to /repo?",
+                        HubConfirmation.ApplyWorktree("root", "wt", dir),
+                        (fun id -> Request.Worktree(id, WorktreeRequest.Apply("wt", dir, false))),
+                        (fun id -> Notification.Worktree(id, WorktreeReply.Applied(wt, dir, "1 file changed"))),
+                        "Applied worktree wt to /repo." ]
+
+                  for key, state, label, warning, confirmation, makeRequest, accepted, notice in actions do
+                      Expect.stringContains (frame 140 40 ignore state |> fst) label "selected row button"
+                      let confirming, effects = invoke key (main PanelKind.Hub) state
+                      Expect.isEmpty effects "keyboard shortcut opens confirmation"
+
+                      Expect.equal
+                          confirming.panel.Value.sessions.Value.confirmation
+                          (Some confirmation)
+                          "action and target"
+
+                      Expect.stringContains (frame 140 40 ignore confirming |> fst) warning "confirmation warning"
+
+                      let pending, sends =
+                          invoke "Enter" (inPanel PanelKind.Hub "detail:confirm-delete") confirming
+
+                      let request =
+                          sends
+                          |> List.pick (function
+                              | ClientEffect.Send request -> Some request
+                              | _ -> None)
+
+                      let id = Request.id request
+                      Expect.equal request (makeRequest id) "confirmed wire request"
+
+                      for reply, status in
+                          [ accepted id, PanelNotice.Info notice
+                            Notification.Problem
+                                { id = Some id
+                                  session = None
+                                  code = ProblemCode.Refused
+                                  text = "refused" },
+                            PanelNotice.Attention "refused" ] do
+                          let finished, _ = ClientTransition.update 0L (ClientEvent.Received reply) pending
+                          Expect.isNone finished.panel.Value.sessions.Value.confirmation "confirmation cleared"
+                          Expect.isNone finished.panel.Value.request "request cleared"
+                          Expect.equal finished.panel.Value.notice (Some status) "result visible"
+                          let focused = resolveFocused finished
+
+                          Expect.equal
+                              focused.interaction.terminal.FocusedKey
+                              (panelKey HubModel.listKey focused)
+                              "list focus"
+              testCase "Hub d confirms session deletion"
+              <| fun () ->
+                  let deleted, _ = invoke "d" (main PanelKind.Hub) (sessions ())
+                  Expect.isSome deleted.panel.Value.sessions.Value.confirmation "inline confirmation opens"
                   let screen, _ = frame 110 40 ignore deleted
                   Expect.stringContains screen "[Force delete]" "confirmation action retained"
-              testCase "Workspace list Enter is inert during Session deletion confirmation"
+              testCase "Hub list Enter is inert during Session deletion confirmation"
               <| fun () ->
-                  let deleted, _ = invoke "d" (main PanelKind.Workspace) (workspace [])
+                  let deleted, _ = invoke "d" (main PanelKind.Hub) (workspace [])
 
-                  for row in [ WorkspaceRowId.Session "root"; WorkspaceRowId.NewRoom RoomTemplate.Roleplay ] do
+                  for row in [ HubRowId.Session "root"; HubRowId.NewGroup ] do
                       let confirmed =
                           PanelRouter.update
                               (ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row }))
@@ -1175,59 +1413,54 @@ module private PanelInteraction =
 
                       let actions = ResizeArray<ClientAction>()
                       let _, tree = frame 110 40 actions.Add confirmed
-                      press "Enter" (find (main PanelKind.Workspace) tree)
+                      press "Enter" (find (main PanelKind.Hub) tree)
                       Expect.isEmpty actions "refocusing the list cannot activate its selected row"
-              testCase "Workspace n creates a blank room or private Session according to the selected row"
+              testCase "Hub n creates a blank group or private Session according to the selected row"
               <| fun () ->
                   let state = workspace []
 
-                  let room =
-                      { room_id = "room-1"
-                        title = "Room"
-                        mode = RoomMode.Banter
+                  let group =
+                      { coordinator = None
+                        group_id = "group-1"
+                        title = "Group"
+
                         archived = false
                         handles = []
                         updated_at = 0L }
 
                   for row, snapshot, expected in
-                      [ WorkspaceRowId.Room room.room_id,
-                        workspace [ room ],
-                        ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank)
-                        WorkspaceRowId.NewRoom RoomTemplate.Roleplay,
-                        state,
-                        ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank)
-                        WorkspaceRowId.Session "root", state, ClientAction.NewSession "" ] do
+                      [ HubRowId.Group group.group_id,
+                        workspace [ group ],
+                        ClientAction.Channel(ChannelAction.CreateGroup)
+                        HubRowId.NewGroup, state, ClientAction.Channel(ChannelAction.CreateGroup)
+                        HubRowId.Session "root", state, ClientAction.NewSession "" ] do
                       snapshot
                       |> PanelRouter.update (
                           ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
                       )
-                      |> expectAction "n" (main PanelKind.Workspace) expected
-              testCase "Workspace n opens a blank room while Rooms are loading"
+                      |> expectAction "n" (main PanelKind.Hub) expected
+              testCase "Hub n opens a blank group while Groups are loading"
               <| fun () ->
                   let loading =
                       sessions ()
                       |> PanelRouter.update (
                           ClientPanel.updateSessions (fun browser ->
                               { browser with
-                                  workspaceStart = WorkspaceStart.Rooms })
+                                  hubStart = HubStart.Groups })
                       )
 
                   let screen, _ = frame 110 40 ignore loading
-                  Expect.stringContains screen "Loading rooms" "the Rooms placeholder is visible"
+                  Expect.stringContains screen "Loading groups" "the Groups placeholder is visible"
 
-                  expectAction
-                      "n"
-                      (main PanelKind.Workspace)
-                      (ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank))
-                      loading
-              testCase "Workspace focused pagination shows loading while another page is requested"
+                  expectAction "n" (main PanelKind.Hub) (ClientAction.Channel(ChannelAction.CreateGroup)) loading
+              testCase "Hub focused pagination shows loading while another page is requested"
               <| fun () ->
                   let pending =
                       sessions ()
                       |> PanelRouter.update (
                           ClientPanel.updateSessions (fun browser ->
                               { browser with
-                                  focusedRow = Some(WorkspaceRowId.MoreSessions "older") })
+                                  focusedRow = Some(HubRowId.MoreSessions "older") })
                       )
                       |> apply (ClientAction.SearchSessions(Some "older"))
 

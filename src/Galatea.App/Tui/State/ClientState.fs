@@ -37,7 +37,7 @@ module internal ClientState =
                 match state.drafts.TryFind id with
                 | Some(PromptDraft.Submitted _) -> false
                 | _ -> true
-            | Request.Room(_, RoomRequest.Post _) -> pending.unconfirmed
+            | Request.Group(_, GroupRequest.Post _) -> pending.unconfirmed
             | _ -> false)
 
     let unconfirmedText (state: ClientSnapshot) id (pending: PendingRequest) =
@@ -46,7 +46,7 @@ module internal ClientState =
             pending.target = target && admissionUnknown id state
             ->
             Some message.text
-        | ActiveSurface.Channel active, Request.Room(_, RoomRequest.Post(channel, text, _)) when
+        | ActiveSurface.Channel active, Request.Group(_, GroupRequest.Post(channel, text, _)) when
             active = channel && admissionUnknown id state
             ->
             Some text
@@ -60,7 +60,7 @@ module internal ClientState =
         function
         | ClientAction.Channel _
         | ClientAction.ChannelContinue -> Some ClientOperation.ChannelManagement
-        | ClientAction.PostRoomNote -> Some ClientOperation.ChannelPost
+        | ClientAction.PostGroupNote -> Some ClientOperation.ChannelPost
         | ClientAction.AnswerQuestion _
         | ClientAction.SubmitQuestionAnswer _ -> Some ClientOperation.Answer
         | ClientAction.PanelMessage(_, PanelMsg.Rename RenameMsg.Submit) -> Some ClientOperation.Rename
@@ -114,12 +114,12 @@ module internal ClientState =
           lastSession = selector
           channelReturn = None
           channels = Map.empty
-          roomSummaries = []
-          roomListError = None
-          deletedRooms = Set.empty
+          groupSummaries = []
+          groupListError = None
+          deletedGroups = Set.empty
           subscribedChannel = None
           channelOpenVersion = 0L
-          roomAnswerOptions = Map.empty
+          groupAnswerOptions = Map.empty
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
           panelSequence = 0L
@@ -226,7 +226,7 @@ module internal ClientState =
 
     let desiredChannelSubscription state =
         match state.panel with
-        | Some { state = PanelPage.RoomEditor(ChannelDetail.Loading room) } -> Some room
+        | Some { state = PanelPage.GroupEditor(ChannelDetail.Loading group) } -> Some group
         | _ ->
             match state.active with
             | ActiveSurface.Session _ -> state.channelReturn |> Option.map _.channelId
@@ -258,7 +258,7 @@ module internal ClientState =
         && state.interaction.omniPalette.IsNone
         && state.interaction.shortcuts.IsNone
 
-    let canNavigateWorkspace (state: ClientSnapshot) =
+    let canNavigateHub (state: ClientSnapshot) =
         state.panel.IsNone
         && state.interaction.omniPalette.IsNone
         && state.interaction.shortcuts.IsNone
@@ -643,7 +643,7 @@ module internal ClientState =
         let view = conversation state
 
         match state.activeChannel with
-        | Some room -> runningChannelMembers room > 0
+        | Some group -> runningChannelMembers group > 0
         | None when view.shellMode -> view.shellRunning.IsSome || view.shellPending
         | None ->
             hasPendingCancel state.selected state
@@ -657,7 +657,7 @@ module internal ClientState =
 
     let answerEditorKey session question (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel room -> EditorKey.RoomAnswer(room, session, question)
+        | ActiveSurface.Channel group -> EditorKey.GroupAnswer(group, session, question)
         | ActiveSurface.Session key -> EditorKey.PrivateAnswer(key, session, question)
 
     let pendingAnswers (state: ClientSnapshot) =
@@ -761,25 +761,25 @@ module internal ClientState =
 
             next, effects
 
-    let requestRoomCandidates cursor state =
+    let requestGroupCandidates cursor state =
         let id, next = requestId state
 
         let query =
             { SessionsQuery.empty with
                 cursor = cursor }
 
-        sendRequest (RequestContext.RoomCandidates cursor.IsSome) (Request.Sessions(id, query)) next
+        sendRequest (RequestContext.GroupCandidates cursor.IsSome) (Request.Sessions(id, query)) next
 
     let initializePanel (panel: ClientPanel) (state: ClientSnapshot) =
         match panel.state with
         | PanelPage.ProfileDetail { mode = ProfileDetail.Loading name } when panel.request.IsNone && state.connected ->
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
-        | PanelPage.RoomEditor(ChannelDetail.Edit { selection = Some RoomEditorSelection.ExistingSessions
-                                                    candidatesLoaded = false }) when
+        | PanelPage.GroupEditor(ChannelDetail.Edit { selection = Some GroupEditorSelection.ExistingSessions
+                                                     candidatesLoaded = false }) when
             panel.request.IsNone && state.connected
             ->
-            requestRoomCandidates None state
+            requestGroupCandidates None state
         | PanelPage.Status _ when state.connected ->
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.HostStatus id) next
@@ -818,8 +818,8 @@ module internal ClientState =
             | _ -> []
 
         match panel.state with
-        | PanelPage.RoomEditor(ChannelDetail.Edit { selection = Some(RoomEditorSelection.Inline index) }) ->
-            [ FormField.Room(RoomField.Member(index, ChannelMemberField.RolePrompt)) ]
+        | PanelPage.GroupEditor(ChannelDetail.Edit { selection = Some(GroupEditorSelection.Inline index) }) ->
+            [ FormField.Group(GroupField.Member(index, ChannelMemberField.RolePrompt)) ]
         | _ ->
             fields
             |> List.choose (fun field ->
@@ -1071,13 +1071,13 @@ module internal ClientState =
     let prepareEvent event (state: ClientSnapshot) =
         let state =
             match event with
-            | ClientEvent.Received(Notification.Room(_, RoomReply.Subscribed(Some snapshot))) when
-                desiredChannelSubscription state = Some snapshot.room_id
+            | ClientEvent.Received(Notification.Group(_, GroupReply.Subscribed(Some snapshot))) when
+                desiredChannelSubscription state = Some snapshot.group_id
                 ->
-                clearChannelSubscriptionError snapshot.room_id state
-            | ClientEvent.Received(Notification.RoomDeleted cid) -> clearChannelSubscriptionError cid state
-            | ClientEvent.Received(Notification.RoomMessage(cid, _, _, _))
-            | ClientEvent.Received(Notification.RoomDelta(cid, _, _, _)) when
+                clearChannelSubscriptionError snapshot.group_id state
+            | ClientEvent.Received(Notification.GroupDeleted cid) -> clearChannelSubscriptionError cid state
+            | ClientEvent.Received(Notification.GroupMessage(cid, _, _, _))
+            | ClientEvent.Received(Notification.GroupDelta(cid, _, _, _)) when
                 desiredChannelSubscription state = Some cid
                 ->
                 clearChannelSubscriptionError cid state
@@ -1086,9 +1086,11 @@ module internal ClientState =
             | ClientEvent.Received(Notification.History(id, _))
             | ClientEvent.Received(Notification.Sessions(id, _))
             | ClientEvent.Received(Notification.Capabilities(id, _))
-            | ClientEvent.Received(Notification.Room(id, _))
+            | ClientEvent.Received(Notification.Group(id, _))
+            | ClientEvent.Received(Notification.GroupPreset(id, _))
             | ClientEvent.Received(Notification.Profile(id, _))
             | ClientEvent.Received(Notification.HostStatus(id, _))
+            | ClientEvent.Received(Notification.Worktree(id, _))
             | ClientEvent.Received(Notification.Deleted(id, _, _))
             | ClientEvent.Received(Notification.Renamed(id, _)) ->
                 match state.pending.TryFind id with
@@ -1122,9 +1124,7 @@ module internal ClientState =
         let showChannel =
             state.activeChannel.IsSome
             || state.channelReturn.IsSome
-            || PanelRouter.exists
-                (fun panel -> panel.name = PanelKind.Workspace || panel.name = PanelKind.RoomEditor)
-                state
+            || PanelRouter.exists (fun panel -> panel.name = PanelKind.Hub || panel.name = PanelKind.GroupEditor) state
 
         let feedback =
             ClientFeedback.selectWhere
@@ -1683,7 +1683,11 @@ module internal ClientState =
                 let snapshot = state.sessions.TryFind id
 
                 let view =
-                    ((draft state (snapshot |> Option.map _.binding.workdir |> Option.defaultValue ""))
+                    ((draft
+                        state
+                        (snapshot
+                         |> Option.bind (_.workspace >> WorkspaceSnapshot.directory)
+                         |> Option.defaultValue ""))
                      |> ConversationState.bind (id))
 
                 { state with

@@ -1,7 +1,7 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 2L
+    let schemaVersion = 1L
 
     let schema =
         """
@@ -9,6 +9,7 @@ module internal StoreSchema =
             id TEXT PRIMARY KEY NOT NULL,
             parent_id TEXT REFERENCES sessions(id),
             root_id TEXT NOT NULL,
+            origin_turn_id TEXT,
             title TEXT,
             selector TEXT,
             head_id TEXT,
@@ -16,12 +17,13 @@ module internal StoreSchema =
             spent TEXT NOT NULL,
             budget INTEGER,
             closed INTEGER NOT NULL DEFAULT 0,
+            auto_close INTEGER NOT NULL DEFAULT 0 CHECK(auto_close IN (0, 1)),
             created_at INTEGER NOT NULL,
+            parent_reported_id TEXT,
             needs_recovery INTEGER NOT NULL DEFAULT 0,
             last_activity_at INTEGER NOT NULL,
-            workspace_write INTEGER NOT NULL DEFAULT 0
-                CHECK (workspace_write IN (0, 1) AND (workspace_write = 0 OR parent_id IS NOT NULL)),
-            first_user_id TEXT
+            first_user_id TEXT,
+            activated_tools TEXT NOT NULL DEFAULT '[]'
         ) STRICT;
         CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
         CREATE INDEX sessions_recovery ON sessions(id) WHERE needs_recovery = 1;
@@ -35,7 +37,7 @@ module internal StoreSchema =
             client_id TEXT,
             client_digest TEXT,
             origin_id TEXT,
-            queued INTEGER NOT NULL DEFAULT 0,
+            queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0, 1)),
             kind TEXT NOT NULL,
             has_error INTEGER NOT NULL DEFAULT 0,
             body TEXT NOT NULL,
@@ -47,7 +49,7 @@ module internal StoreSchema =
             UNIQUE (session_id, client_id)
         ) STRICT;
         CREATE INDEX messages_session ON messages(session_id, seq);
-        CREATE INDEX messages_session_queued ON messages(session_id, seq) WHERE queued > 0;
+        CREATE INDEX messages_session_queued ON messages(session_id, seq) WHERE queued = 1;
         CREATE INDEX messages_queued_user ON messages(session_id, seq) WHERE queued = 1 AND kind = 'user';
         CREATE INDEX messages_session_time ON messages(session_id, created_at) WHERE queued = 0;
         CREATE VIRTUAL TABLE messages_fts USING fts5(body_text, tokenize='trigram');
@@ -61,9 +63,91 @@ module internal StoreSchema =
             state TEXT NOT NULL,
             done INTEGER NOT NULL DEFAULT 0,
             output TEXT NOT NULL,
+            facts TEXT,
             started_at INTEGER,
             finished_at INTEGER
         ) STRICT;
         CREATE INDEX tasks_session ON tasks(session_id);
         CREATE INDEX tasks_unfinished ON tasks(session_id) WHERE done = 0;
+        CREATE TABLE worktrees (
+            id TEXT PRIMARY KEY NOT NULL,
+            owner_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            repo_root TEXT NOT NULL,
+            path TEXT NOT NULL,
+            base_commit TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('creating', 'active', 'sealed', 'reclaim_pending', 'reclaimed')),
+            diff_summary TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE INDEX worktrees_updated ON worktrees(updated_at DESC,id);
+        CREATE UNIQUE INDEX worktrees_live_path ON worktrees(path) WHERE state <> 'reclaimed';
+
+        CREATE TABLE groups (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            agent_hops INTEGER NOT NULL DEFAULT 0 CHECK(agent_hops >= 0),
+            archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE group_positions (
+            group_id TEXT PRIMARY KEY NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            last_position INTEGER NOT NULL CHECK(last_position >= 0),
+            last_speaker_position INTEGER CHECK(last_speaker_position >= 0)
+        ) STRICT;
+
+        CREATE TABLE group_members (
+            group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+            handle TEXT NOT NULL COLLATE NOCASE,
+            position INTEGER NOT NULL CHECK(position >= 0),
+            is_coordinator INTEGER NOT NULL DEFAULT 0 CHECK(is_coordinator IN (0, 1)),
+            muted INTEGER NOT NULL DEFAULT 0 CHECK(muted IN (0, 1)),
+            delivered_seq INTEGER NOT NULL DEFAULT 0 CHECK(delivered_seq >= 0),
+            joined_at INTEGER NOT NULL,
+            PRIMARY KEY (group_id, session_id),
+            UNIQUE (group_id, handle),
+            UNIQUE (group_id, position)
+        ) STRICT;
+        CREATE UNIQUE INDEX one_coordinator_per_group ON group_members(group_id) WHERE is_coordinator = 1;
+
+        CREATE TABLE group_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            sender_kind TEXT NOT NULL CHECK(sender_kind IN ('user', 'agent', 'system')),
+            session_id TEXT,
+            handle TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            post_id TEXT UNIQUE,
+            post_digest TEXT,
+            CHECK((post_id IS NULL) = (post_digest IS NULL)),
+            CHECK((sender_kind = 'agent' AND session_id IS NOT NULL)
+               OR (sender_kind <> 'agent' AND session_id IS NULL))
+        ) STRICT;
+
+        CREATE TABLE group_wakes (
+            input_id TEXT PRIMARY KEY NOT NULL,
+            group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('parallel', 'serial', 'continue')),
+            chain_id TEXT,
+            step_no INTEGER,
+            trigger_seq INTEGER NOT NULL DEFAULT 0 CHECK(trigger_seq >= 0),
+            attached_seq INTEGER CHECK(attached_seq >= 0),
+            created_at INTEGER NOT NULL,
+            CHECK((kind = 'serial') = (chain_id IS NOT NULL)),
+            CHECK((chain_id IS NULL) = (step_no IS NULL)),
+            CHECK(step_no IS NULL OR step_no >= 1),
+            FOREIGN KEY (group_id, session_id) REFERENCES group_members(group_id, session_id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE UNIQUE INDEX group_wakes_chain_step ON group_wakes(chain_id, step_no) WHERE chain_id IS NOT NULL;
+        CREATE INDEX group_wakes_session ON group_wakes(session_id, created_at);
+        CREATE INDEX group_wakes_group ON group_wakes(group_id, chain_id, step_no);
+
+        CREATE INDEX group_timeline ON group_messages(group_id, seq);
         """

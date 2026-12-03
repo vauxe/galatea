@@ -40,7 +40,7 @@ module internal StoreRecovery =
                    SELECT task_id FROM background WHERE kind = 'result'
                    EXCEPT SELECT task_id FROM background WHERE kind = 'task'
                    EXCEPT SELECT background_task_id FROM messages
-                       WHERE session_id = @session AND queued > 0 AND queued = 1 AND kind = 'task'
+                       WHERE session_id = @session AND queued = 1 AND kind = 'task'
                )
                SELECT 1 FROM unreported u JOIN tasks t ON t.id = u.task_id
                WHERE t.session_id = @session LIMIT 1;"""
@@ -55,7 +55,7 @@ module internal StoreRecovery =
         let queuedReports =
             query
                 transaction
-                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1 AND kind = 'task' ORDER BY seq;"
+                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'task' ORDER BY seq;"
                 [ "@session", box id ]
                 readMessage
 
@@ -85,3 +85,28 @@ module internal StoreRecovery =
             []
         else
             appendAfter transaction current.id current.head messages
+
+    let unreportedHead tx (SessionId id) =
+        query
+            tx
+            $"SELECT %s{messageColumns} FROM messages WHERE id =
+                  (SELECT head_id FROM sessions WHERE id=@id AND head_id IS NOT parent_reported_id)"
+            [ "@id", box id ]
+            readMessage
+        |> List.tryHead
+
+    let markChildReported tx (SessionId child) (MessageId headId) =
+        execute
+            tx
+            "UPDATE sessions SET parent_reported_id = @headId WHERE id = @child"
+            [ "@headId", box headId; "@child", box child ]
+        |> ignore
+
+    let parentForReport tx (child: Session) =
+        match child.lineage with
+        | SessionLineage.Child(parent, origin) when isOnBranch tx parent None true origin ->
+            sessionIn tx parent |> Option.filter (fun s -> not s.closed)
+        | _ -> None
+
+    let childReport child parts =
+        MessageBody.Input(Source.Peer(PeerOrigin.Session child), parts)

@@ -34,7 +34,8 @@ let palette = TerminalTheme.avatarPalette
 let interaction = AvatarInteraction.createCompanion CompanionOptions.defaults
 
 let session stepping =
-    { instance = "fixture"
+    { group_id = None
+      instance = "fixture"
       session = "main"
       selector = "main"
       title = None
@@ -42,7 +43,7 @@ let session stepping =
       parent = None
       root = "main"
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
       head = None
       state =
         if stepping then
@@ -56,7 +57,6 @@ let session stepping =
         { provider = Some "test"
           model = "deepseek-reasoner"
           reasoning_effort = None
-          workdir = "/tmp"
           tools = []
           permission_mode = SessionPermissionMode.Auto }
       budget_limit = None

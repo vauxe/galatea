@@ -130,14 +130,14 @@ module internal ClientRuntimeEvents =
                     match request.request, request.context with
                     | Request.Message _, _
                     | Request.AnswerPayload _, _
-                    | Request.Room(_, RoomRequest.Post _), _
+                    | Request.Group(_, GroupRequest.Post _), _
                     | Request.Control(_, ControlRequest.Fork _), _
                     | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ -> true
                     | _ -> false)
                 |> Map.map (fun _ pending ->
                     match pending.request with
                     | Request.AnswerPayload _
-                    | Request.Room(_, RoomRequest.Post _) -> { pending with unconfirmed = true }
+                    | Request.Group(_, GroupRequest.Post _) -> { pending with unconfirmed = true }
                     | _ -> pending)
 
             let next =
@@ -184,12 +184,12 @@ module internal ClientRuntimeEvents =
                              |> Map.fold
                                  (fun feedback id pending ->
                                      match pending.request, pending.context with
-                                     | Request.Room(_, RoomRequest.Post _), _ ->
+                                     | Request.Group(_, GroupRequest.Post _), _ ->
                                          ClientFeedback.report
                                              (requestOwner pending)
                                              id
                                              (Some pending.target)
-                                             "Connection dropped before the room post was confirmed."
+                                             "Connection dropped before the group post was confirmed."
                                              feedback
                                      | _, RequestContext.SessionMetadata when pending.current ->
                                          ClientFeedback.report
@@ -300,6 +300,7 @@ module internal ClientRuntimeEvents =
 
         let refreshed, effects =
             match next.panel with
+            | Some { state = PanelPage.Hub _ } -> HubActions.search None next
             | Some({ state = PanelPage.Settings _ | PanelPage.ModelPicker _ } as panel)
             | Some({ state = PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } } as panel) ->
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next

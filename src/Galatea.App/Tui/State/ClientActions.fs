@@ -107,7 +107,7 @@ module internal ClientActions =
             if name = PanelKind.Question then
                 PanelPage.Question(
                     if state.activeChannel.IsSome then
-                        QuestionModel.Room state.channelQuestion
+                        QuestionModel.Group state.channelQuestion
                     else
                         QuestionModel.Private(selectedSession state |> Option.bind _.question)
                 )
@@ -139,10 +139,10 @@ module internal ClientActions =
         | None -> next, []
         | Some panel ->
             match name with
-            | PanelKind.Workspace ->
-                let next, sessions = WorkspaceActions.search None next
-                let next, rooms = ClientChannels.list next
-                next, sessions @ rooms
+            | PanelKind.Hub ->
+                let next, sessions = HubActions.search None next
+                let next, groups = ClientChannels.list next
+                next, sessions @ groups
             | PanelKind.Settings
             | PanelKind.ModelPicker when next.connected ->
                 let request = SettingsRequest.Get None
@@ -161,22 +161,21 @@ module internal ClientActions =
         | Some page ->
             let state =
                 match state.panel with
-                | Some { state = PanelPage.Workspace browser } when name = PanelKind.Workspace && browser.attentionOnly ->
+                | Some { state = PanelPage.Hub browser } when name = PanelKind.Hub && browser.attentionOnly ->
                     PanelRouter.openPanel page state
                 | _ -> state
 
             openPanel PanelRouter.openPanel page state
 
-    let actOpenWorkspace start (state: ClientSnapshot) =
+    let actOpenHub start (state: ClientSnapshot) =
         let focused =
             match start, state.active with
-            | (WorkspaceStart.Rooms | WorkspaceStart.Relevant), ActiveSurface.Channel cid ->
-                Some(WorkspaceRowId.Room cid)
+            | (HubStart.Groups | HubStart.Relevant), ActiveSurface.Channel cid -> Some(HubRowId.Group cid)
             | _ -> None
 
         let browser =
-            { WorkspaceModel.Empty with
-                workspaceStart = start
+            { HubModel.Empty with
+                hubStart = start
                 focusedRow = focused }
 
         let state =
@@ -184,11 +183,11 @@ module internal ClientActions =
             |> PanelRouter.update (
                 ClientPanel.updateSessions (fun current ->
                     { current with
-                        workspaceStart = start
+                        hubStart = start
                         focusedRow = focused })
             )
 
-        openPanel PanelRouter.openPanel (PanelPage.Workspace browser) state
+        openPanel PanelRouter.openPanel (PanelPage.Hub browser) state
 
     let actOpenModelSettings state =
         let settings =
@@ -217,11 +216,11 @@ module internal ClientActions =
 
     let actOpenAttention (state: ClientSnapshot) =
         match state.panel |> Option.bind _.sessions with
-        | Some browser when browser.attentionOnly -> openPanel PanelRouter.openPanel (PanelPage.Workspace browser) state
+        | Some browser when browser.attentionOnly -> openPanel PanelRouter.openPanel (PanelPage.Hub browser) state
         | _ ->
             let page =
-                PanelPage.Workspace
-                    { WorkspaceModel.Empty with
+                PanelPage.Hub
+                    { HubModel.Empty with
                         attentionOnly = true }
 
 
@@ -829,7 +828,7 @@ module internal ClientActions =
             | PanelKind.ModelPicker -> Some FormField.ModelFilter, true
             | PanelKind.Settings -> Some FormField.SettingsFilter, true
             | PanelKind.Tools -> Some FormField.CapabilityQuery, true
-            | PanelKind.Workspace -> Some FormField.WorkspaceQuery, true
+            | PanelKind.Hub -> Some FormField.HubQuery, true
             | PanelKind.PathPicker -> Some FormField.PathFilter, true
             | PanelKind.Profiles -> Some FormField.ProfileFilter, true
             | _ -> None, false
@@ -842,7 +841,7 @@ module internal ClientActions =
 
     let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
         match panel.state with
-        | PanelPage.Workspace { deletion = Some _ } when panel.request.IsNone -> "Esc Back"
+        | PanelPage.Hub { confirmation = Some _ } when panel.request.IsNone -> "Esc Back"
         | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } when panel.request.IsNone -> "Esc Back"
         | PanelPage.Search { query = query } when query.Length > 0 -> "Esc Clear filter"
         | _ when (panelDismissFilter state panel).IsSome -> "Esc Clear filter"
@@ -861,8 +860,8 @@ module internal ClientActions =
                 []
             )
         | None,
-          Some { state = PanelPage.Workspace { deletion = Some _ }
-                 request = None } -> Some(WorkspaceActions.act DetailAction.CancelSessionDelete state)
+          Some { state = PanelPage.Hub { confirmation = Some _ }
+                 request = None } -> Some(HubActions.act DetailAction.CancelHubConfirmation state)
         | None,
           Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ }
                  request = None } -> Some(closePanel state)
@@ -897,7 +896,7 @@ module internal ClientActions =
 
                 Some(
                     match currentPanel.name with
-                    | PanelKind.Workspace -> WorkspaceActions.search None cleared
+                    | PanelKind.Hub -> HubActions.search None cleared
                     | PanelKind.Tools -> refreshCapabilities "" cleared
                     | PanelKind.PathPicker ->
                         PanelRouter.update
@@ -956,7 +955,7 @@ module internal ClientActions =
                 if pendingHistoryChange then
                     "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
                 elif pendingChannelPost then
-                    "An unconfirmed room post remains. Retry it before exiting, or use /quit."
+                    "An unconfirmed group post remains. Retry it before exiting, or use /quit."
                 else
                     "Recovered drafts remain. Review them before exiting, or use /quit."
 
@@ -1074,7 +1073,7 @@ module internal ClientActions =
                 before.coveredPanels |> List.exists (fun (covered, _) -> covered.scope = scope)
                 ->
                 PanelPickers.resume picker next
-            | Some({ state = PanelPage.ProfileDetail _ | PanelPage.RoomEditor _ } as panel) when
+            | Some({ state = PanelPage.ProfileDetail _ | PanelPage.GroupEditor _ } as panel) when
                 before.coveredPanels
                 |> List.exists (fun (covered, _) -> covered.scope = panel.scope)
                 ->

@@ -10,9 +10,10 @@ let private config =
     Config.QuickThrowOnFailure.WithMaxTest(300).WithEndSize(30).WithQuietOnSuccess(true)
 
 let private directory =
-    { directory = "/work"
+    { directory = Some "/work"
       sessionDirectory = "/data/sessions/s"
       readablePaths = []
+      worktreeRoot = None
       protectedPaths = [ "/work/.git/hooks"; "/work/state" ]
       home = "/home/user" }
 

@@ -12,7 +12,7 @@ type internal HostModelTurnPorts =
       isOpen: SessionId -> bool
       append: SessionId -> MessageBody -> StoredMessage option
       captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
-      freezeInstructions: Session -> string -> unit
+      freezeInstructions: Session -> ModelRequest -> unit
       contextView: SessionId -> ContextView
       frozenInstructions: Session -> string option
       compact:
@@ -40,7 +40,8 @@ module internal HostModelTurn =
 
             let canBlock =
                 ports.runtime.Run(fun () ->
-                    current.parent.IsNone
+                    not (ports.runtime.GroupTurns.ContainsKey current.id)
+                    && current.parent.IsNone
                     && ports.isOpen current.id
                     && HostState.stopBlockCount current.id ports.runtime.State < maxStopHookBlocks)
 
@@ -55,7 +56,7 @@ module internal HostModelTurn =
             match outcome with
             | Error reason ->
                 let appended =
-                    ports.append current.id (MessageBody.Input(Source.Harness "hook:stop", [ Part.Text reason ]))
+                    ports.append current.id (MessageBody.Input(Source.System "hook:stop", [ Part.Text reason ]))
 
                 if appended.IsSome then
                     ports.runtime.Run(fun () ->
@@ -80,7 +81,7 @@ module internal HostModelTurn =
                     ports.runtime.Run(fun () -> ports.captureRequest current adapters)
 
                 let request = assemble path
-                ports.freezeInstructions current request.instructions
+                ports.freezeInstructions current request
                 view, request
 
             let view, request = buildRequest path
@@ -143,9 +144,20 @@ module internal HostModelTurn =
                 let charge invoke =
                     ports.runtime.ChargeTurn(ports.store, current.id, cancellation, invoke)
 
+                let groupDelta text =
+                    ports.runtime.Run(fun () ->
+                        match ports.runtime.GroupTurns.TryGetValue current.id with
+                        | true,
+                          { wake = wake
+                            post = GroupTurnPost.Unposted } ->
+                            ports.store.GroupWakeHandle wake.inputId
+                            |> Option.map (fun handle -> Event.GroupDelta(wake.groupId, current.id, handle, text))
+                        | _ -> None)
+                    |> Option.iter ports.config.publish
+
                 let! result =
                     task {
-                        match! HostModel.stream charge ports.config current after request cancellation with
+                        match! HostModel.stream charge ports.config current after groupDelta request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
                             let plan = (ports.contextView current.id).Compaction
                             let! compacted = ports.compact current None None request.messages plan cancellation
@@ -159,6 +171,7 @@ module internal HostModelTurn =
                                         ports.config
                                         current
                                         (List.tryLast path |> Option.map _.id)
+                                        groupDelta
                                         (snd (buildRequest path))
                                         cancellation
                             else
@@ -200,7 +213,18 @@ module internal HostModelTurn =
                             return! ports.attachTools adapters current.id turn assistant cancellation
                         | TurnCompletion.Natural ->
                             ports.config.publish (Event.MessageAppended assistant)
-                            return! finishTurn ports current turn cancellation
+                            let! more = finishTurn ports current turn cancellation
+
+                            if not more then
+                                ports.runtime.Run(fun () ->
+                                    match ports.runtime.GroupTurns.TryGetValue current.id with
+                                    | true, active ->
+                                        ports.runtime.GroupTurns[current.id] <-
+                                            { active with
+                                                finalReply = Some(assistant.message.id, Loop.textOf turn.parts) }
+                                    | _ -> ())
+
+                            return more
                         | TurnCompletion.Incomplete reason ->
                             ports.config.publish (Event.MessageAppended assistant)
 

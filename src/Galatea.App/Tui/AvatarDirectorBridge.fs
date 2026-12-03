@@ -39,7 +39,7 @@ module internal AvatarDirectorBridge =
               then
                   yield item.id, ClientText.length item.textContent
           if connected snapshot then
-              yield! Map.toList snapshot.roomStreams ]
+              yield! Map.toList snapshot.groupStreams ]
         |> Map.ofList
 
     let private modelActive

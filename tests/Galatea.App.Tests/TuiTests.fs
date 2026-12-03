@@ -64,7 +64,8 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
     }
 
 let private session =
-    { session = "s"
+    { group_id = None
+      session = "s"
       selector = "main"
       title = None
       preview = ""
@@ -75,14 +76,13 @@ let private session =
         { provider = None
           model = "echo"
           reasoning_effort = Some "high"
-          workdir = "/tmp"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = "s"
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
       head = None
       budget_limit = Some 100L
       instance = "fixture"
@@ -101,6 +101,7 @@ let private call state _observation sequence =
       arguments = None
       result = None
       summary = None
+      facts = None
       awaitingApproval = false
       problem = None }
 
@@ -1750,7 +1751,7 @@ let tests =
                                             Notification.Session
                                                 { session with
                                                     session = admittedSession
-                                                    binding = { session.binding with workdir = root } }
+                                                    workspace = WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite) }
                                         ))
                                         ui
 

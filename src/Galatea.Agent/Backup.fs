@@ -7,7 +7,8 @@ open Microsoft.Data.Sqlite
 /// Portable copies of a store: the database and every Session directory. Both operations need exclusive
 /// access, so no host is running against the store while it is copied or replaced.
 module Backup =
-    let private database directory = Path.Combine(directory, "agent.sqlite")
+    let private database directory =
+        Path.Combine(directory, "galatea.sqlite")
 
     /// Holds the store lock exclusively, or returns None while any host has the store open.
     let private exclusive (directory: string) =

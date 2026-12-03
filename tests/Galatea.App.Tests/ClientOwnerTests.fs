@@ -403,7 +403,7 @@ let private integrationTests =
                       [ PanelKind.Settings, Some FormField.SettingsFilter
                         PanelKind.Search, None
                         PanelKind.Tools, Some FormField.CapabilityQuery
-                        PanelKind.Workspace, Some FormField.WorkspaceQuery ] do
+                        PanelKind.Hub, Some FormField.HubQuery ] do
                       for key in [ "\u001b"; "\u0003" ] do
                           do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel kind))
 

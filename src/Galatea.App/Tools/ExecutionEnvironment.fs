@@ -130,7 +130,7 @@ module internal ExecutionEnvironment =
         |> Seq.tryFind isExecutable
         |> ofOption "setsid is required for unsandboxed commands on Linux and WSL2."
 
-    let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory command =
+    let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory worktrees command =
         result {
             do!
                 check
@@ -156,7 +156,7 @@ module internal ExecutionEnvironment =
                         (basePlan.program :: basePlan.arguments)
 
                 let! program, arguments, realWorkdir, filter =
-                    Sandbox.command sandbox access workingDirectory tempDirectory invocation
+                    Sandbox.command sandbox access workingDirectory tempDirectory worktrees invocation
 
                 return
                     { basePlan with

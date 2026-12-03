@@ -103,11 +103,11 @@ module ClientKeys =
           action KeyActionId.ToggleUiOverlay KeyScope.Global "Toggle avatar UI overlay" [ alt "V" ]
           action KeyActionId.OpenModelPicker KeyScope.Global "Open model picker" [ alt "P" ]
           action KeyActionId.PromptHistory KeyScope.Composer "Search prompt history" [ ctrl "R" ]
-          action KeyActionId.SpaceBack KeyScope.Global "Back or open Workspace" [ altKey Key.Left ]
+          action KeyActionId.SpaceBack KeyScope.Global "Back or open Hub" [ altKey Key.Left ]
           action KeyActionId.EmptySpaceBack KeyScope.Composer "Back from an empty composer" [ KeyPress.Of Key.Left ]
           action KeyActionId.SpaceForward KeyScope.Global "Open selection or enter child" [ altKey Key.Right ]
-          action KeyActionId.SpacePrevious KeyScope.Global "Previous room, session, or sibling" [ altKey Key.Up ]
-          action KeyActionId.SpaceNext KeyScope.Global "Next room, session, or sibling" [ altKey Key.Down ] ]
+          action KeyActionId.SpacePrevious KeyScope.Global "Previous group, session, or sibling" [ altKey Key.Up ]
+          action KeyActionId.SpaceNext KeyScope.Global "Next group, session, or sibling" [ altKey Key.Down ] ]
 
     let private actionsById =
         actions |> List.map (fun item -> item.id, item) |> Map.ofList

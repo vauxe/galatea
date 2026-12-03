@@ -379,7 +379,7 @@ module internal ClientRuntime =
                     state.pending
                     |> Map.exists (fun _ pending ->
                         match pending.request with
-                        | Request.Room(_, RoomRequest.Post _) -> true
+                        | Request.Group(_, GroupRequest.Post _) -> true
                         | _ -> false)
 
                 if stopHost && not pendingChannelPost then
@@ -414,7 +414,7 @@ module internal ClientRuntime =
                                             |> Map.exists (fun id pending ->
                                                 match pending.request with
                                                 | Request.Message _
-                                                | Request.Room(_, RoomRequest.Post _) ->
+                                                | Request.Group(_, GroupRequest.Post _) ->
                                                     not (ClientState.admissionUnknown id state)
                                                 | _ -> false)))
 
@@ -635,7 +635,7 @@ module internal ClientRuntime =
                         (ClientState.desiredChannelSubscription state)
                         lastSubscribedChannel
                         (reconnected || retry)
-                        (fun id target -> Request.Room(id, RoomRequest.Subscribe target))
+                        (fun id target -> Request.Group(id, GroupRequest.Subscribe target))
                         (fun id target -> channelSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
@@ -655,14 +655,14 @@ module internal ClientRuntime =
                 | Some pending ->
                     match pending.request with
                     | Request.Message _
-                    | Request.Room(_, RoomRequest.Post _) -> exitRejected <- true
+                    | Request.Group(_, GroupRequest.Post _) -> exitRejected <- true
                     | _ -> ()
                 | None -> ()
             | _ -> ()
 
             let event =
                 match event, channelSubscriptionRequest with
-                | ClientEvent.Received(Notification.Room(id, RoomReply.Subscribed _)), Some(request, _) when
+                | ClientEvent.Received(Notification.Group(id, GroupReply.Subscribed _)), Some(request, _) when
                     id = request
                     ->
                     channelSubscriptionRequest <- None

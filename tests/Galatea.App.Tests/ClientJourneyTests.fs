@@ -63,7 +63,8 @@ let private settings =
 
 let private sessionNotice id selector title state _runningCalls =
     Notification.Session
-        { session = id
+        { group_id = None
+          session = id
           selector = selector
           title = title
           preview = ""
@@ -74,14 +75,13 @@ let private sessionNotice id selector title state _runningCalls =
             { provider = None
               model = "echo"
               reasoning_effort = None
-              workdir = Path.GetTempPath()
               tools = []
               permission_mode = SessionPermissionMode.Ask }
           todos = None
           question = None
           root = id
           profile = None
-          workspace_write = None
+          workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
           head = None
           budget_limit = None
           instance = "fixture"
@@ -273,7 +273,7 @@ let private todoJourney =
                       head = Some "copied-summary" }
 
               let initial =
-                  ClientState.create root.binding.workdir root.selector
+                  ClientState.create (WorkspaceSnapshot.directory root.workspace |> Option.get) root.selector
                   |> note root
                   |> act (ClientAction.TypeComposerText "draft for source")
 
@@ -2132,24 +2132,20 @@ let tests =
                             | other -> failtestf "Expected Sessions query, got %A" other
 
                             do! presentation.WaitFor("Archived session", cancellation)
-                            do! presentation.WaitForFocusedMetric("workspace:list", cancellation)
+                            do! presentation.WaitForFocusedMetric("hub:list", cancellation)
                             presentation.Push "d"
 
-                            do!
-                                presentation.WaitForFocusedMetric(
-                                    "workspace:button:detail:cancel-delete",
-                                    cancellation
-                                )
+                            do! presentation.WaitForFocusedMetric("hub:button:detail:cancel-delete", cancellation)
 
-                            do! presentation.TabToMetric("workspace:list", cancellation)
+                            do! presentation.TabToMetric("hub:list", cancellation)
                             presentation.Push "/"
-                            do! presentation.WaitForFocusedMetric("workspace:entry:workspace-query", cancellation)
+                            do! presentation.WaitForFocusedMetric("hub:entry:hub-query", cancellation)
                             presentation.Push "no matching sessions"
                             do! presentation.WaitForEditorCursor("no matching sessions".Length, cancellation)
 
-                            do! presentation.TabToMetric("workspace:button:detail:cancel-delete", cancellation)
+                            do! presentation.TabToMetric("hub:button:detail:cancel-delete", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForNoBounds("workspace:button:detail:confirm-delete", cancellation)
+                            do! presentation.WaitForNoBounds("hub:button:detail:confirm-delete", cancellation)
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Permanently delete")
@@ -2164,7 +2160,8 @@ let tests =
                             withClient (fun presentation reader writer _ _ cancellation ->
                                 task {
                                     let baseSession =
-                                        { session = "sess-gate"
+                                        { group_id = None
+                                          session = "sess-gate"
                                           selector = "main"
                                           title = Some "Gate check"
                                           preview = ""
@@ -2175,7 +2172,6 @@ let tests =
                                             { provider = None
                                               model = "echo"
                                               reasoning_effort = Some "high"
-                                              workdir = Path.GetTempPath()
                                               tools = []
                                               permission_mode = SessionPermissionMode.Ask }
                                           todos = None
@@ -2187,7 +2183,8 @@ let tests =
                                                   options = [ "Deny"; "Approve once" ] }
                                           root = "sess-gate"
                                           profile = None
-                                          workspace_write = None
+                                          workspace =
+                                            WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                           head = Some "a1"
                                           budget_limit = None
                                           instance = "fixture"
@@ -2306,7 +2303,8 @@ let tests =
                             withClient (fun presentation reader writer _ _ cancellation ->
                                 task {
                                     let rootSession =
-                                        { session = "sess-root"
+                                        { group_id = None
+                                          session = "sess-root"
                                           selector = "main"
                                           title = Some "Root session"
                                           preview = ""
@@ -2317,14 +2315,14 @@ let tests =
                                             { provider = Some "openai"
                                               model = "gpt-5.5"
                                               reasoning_effort = Some "high"
-                                              workdir = Path.GetTempPath()
                                               tools = []
                                               permission_mode = SessionPermissionMode.Ask }
                                           todos = None
                                           question = None
                                           root = "sess-root"
                                           profile = None
-                                          workspace_write = None
+                                          workspace =
+                                            WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                           head = None
                                           budget_limit = None
                                           instance = "fixture"
@@ -2721,7 +2719,8 @@ let tests =
                             withClient (fun presentation reader writer _ _ cancellation ->
                                 task {
                                     let session =
-                                        { session = "sess-rewind"
+                                        { group_id = None
+                                          session = "sess-rewind"
                                           selector = "main"
                                           title = Some "Rewind check"
                                           preview = ""
@@ -2732,14 +2731,14 @@ let tests =
                                             { provider = None
                                               model = "echo"
                                               reasoning_effort = Some "high"
-                                              workdir = Path.GetTempPath()
                                               tools = []
                                               permission_mode = SessionPermissionMode.Ask }
                                           todos = None
                                           question = None
                                           root = "sess-rewind"
                                           profile = None
-                                          workspace_write = None
+                                          workspace =
+                                            WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                           head = Some "rec-4"
                                           budget_limit = None
                                           instance = "fixture"

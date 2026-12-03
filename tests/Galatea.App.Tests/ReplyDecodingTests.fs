@@ -75,9 +75,9 @@ let private roundTrips =
       Notification.Renamed("rename", "s")
       for source in
           [ InputSource.User
-            InputSource.Agent "child"
+            InputSource.Peer(OriginKind.Session, "child")
             InputSource.Task "t"
-            InputSource.Harness "user-shell" ] do
+            InputSource.System "user-shell" ] do
           message (MessageContent.Input(source, content, true))
       message (MessageContent.Assistant(content, Some "thinking", [ HistoryResponseFixtures.call "c" "shell" "{}" ]))
       message (MessageContent.Result("c", ToolReply.Finished outcome))

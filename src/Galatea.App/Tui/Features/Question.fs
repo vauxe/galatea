@@ -34,10 +34,10 @@ module internal Question =
                 title
                 content
 
-        let room = state.activeChannel.IsSome
+        let group = state.activeChannel.IsSome
 
         let target =
-            if room then
+            if group then
                 QuestionActions.currentQuestion state
                 |> Option.map (fun (sid, _, question) -> sid, question)
             else
@@ -50,7 +50,7 @@ module internal Question =
             pending
             |> List.filter (fun (_, sid, id, _) ->
                 match target with
-                | Some(session, question) when room -> session = sid && question.id = id
+                | Some(session, question) when group -> session = sid && question.id = id
                 | _ -> true)
 
         PanelContent.build {
@@ -79,14 +79,14 @@ module internal Question =
             match target with
             | Some(session, question) ->
                 let active =
-                    room
+                    group
                     || (ClientState.selectedSession state
                         |> Option.bind _.question
                         |> Option.exists (fun current -> current.id = question.id))
 
                 let approval = QuestionSnapshot.isApproval question
 
-                if room then
+                if group then
                     yield
                         buttons
                             [ if waiting.Length > 1 then
@@ -98,7 +98,7 @@ module internal Question =
                                       button (("detail:next-member:" + session)) "›" (fun () ->
                                           dispatch (ClientAction.ChannelQuestion 1))
                               yield
-                                  button (("detail:open-member-session:" + session)) "Open private chat" (fun () ->
+                                  button (("detail:open-member-session:" + session)) "Inspect Session" (fun () ->
                                       dispatch (ClientAction.OpenChannelSession session)) ]
 
                 let choices =
@@ -144,7 +144,7 @@ module internal Question =
 
                     if not question.options.IsEmpty then
                         let slot =
-                            if room then
+                            if group then
                                 ("answer:" + session + ":" + question.id)
                             else
                                 ""
@@ -157,9 +157,9 @@ module internal Question =
                                 (fun () -> question.options |> List.tryItem index |> Option.iter submit))
 
                         let selected, select =
-                            if room then
-                                state.roomAnswerOptions.TryFind(state.active.target, session, question.id),
-                                (fun value -> dispatch (ClientAction.SelectRoomAnswer(session, question.id, value)))
+                            if group then
+                                state.groupAnswerOptions.TryFind(state.active.target, session, question.id),
+                                (fun value -> dispatch (ClientAction.SelectGroupAnswer(session, question.id, value)))
                             else
                                 let key: ListSelection =
                                     { panel = PanelKind.Question
@@ -176,7 +176,7 @@ module internal Question =
                                 select
                                 rows
                             |> Ui.bind (fun bindings ->
-                                if room && waiting.Length > 1 then
+                                if group && waiting.Length > 1 then
                                     bindings.Bind(
                                         KeyPress.Of Key.Left,
                                         fun () -> dispatch (ClientAction.ChannelQuestion -1)
@@ -235,8 +235,8 @@ module internal Question =
             | None when pendingDisplay.IsEmpty ->
                 yield
                     (text (
-                        if room then
-                            "No room members are waiting for an answer."
+                        if group then
+                            "No group members are waiting for an answer."
                         else
                             "There is no unanswered question in this Session."
                     ))
@@ -268,7 +268,7 @@ module internal Question =
         let question =
             match model with
             | QuestionModel.Private value -> value
-            | QuestionModel.Room _ -> None
+            | QuestionModel.Group _ -> None
 
         let state = frame.state
 

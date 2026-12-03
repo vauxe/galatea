@@ -16,7 +16,8 @@ tui.json                     # terminal client preferences
 AGENTS.md                    # optional user instructions
 memory/<workspace>/MEMORY.md # optional workspace memory
 skills/<skill>/SKILL.md      # installed Skills
-profiles/<name>.md           # root Session templates
+profiles/<name>.md           # single-Session role templates
+groups/<name>.json           # reusable Group team presets
 keys/<provider>-<id>.key     # owner-only (0600) API key files (when used)
 chatgpt/default.json         # ChatGPT registration (when used)
 chatgpt/host-id
@@ -24,11 +25,12 @@ provider-scope.key           # private HMAC key for cross-process API-key replay
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
-agent/agent.sqlite           # Sessions, selectors, messages, tasks (SQLite WAL)
-agent/channels.sqlite        # room timelines, memberships, deliveries, and profile bindings (SQLite WAL v3)
+agent/galatea.sqlite         # unified SQLite WAL v1 store (Sessions, messages, tasks, worktrees, Groups)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
+
+Host-managed Git worktrees live outside `GALATEA_HOME` in a sibling directory (`<parent>/<name>-worktrees/<id>`, for example `~/.galatea-worktrees/<id>`) so the OS sandbox masks `GALATEA_HOME` without hiding worktrees while keeping modified or unmerged worktrees intact across restarts. Closing a writer automatically reclaims a zero-change checkout (with no modified, untracked, or ignored files, no commits beyond `base_commit`, and no open borrowers) into `reclaimed` audit metadata, while preserving modified checkouts as `sealed` until pruned via `galatea worktrees prune`, reclaimed in `/hub`, or deleted with the owning Session.
 
 The first launch creates an empty `config.json` and a fresh store without overwriting existing data. If a store already exists without `config.json`, startup fails instead of installing defaults. Backend settings live in `config.json` here; workspaces can supply limited model defaults via [project configuration](#project-configuration).
 
@@ -69,7 +71,11 @@ Review the change and explain concrete risks.
 
 The YAML frontmatter requires `name` to match the filename. Use 1–64 lowercase ASCII letters, digits, underscores, or hyphens, starting with a letter or digit. The name `all` is reserved. The host rejects linked profile files and a linked profiles directory. It accepts up to 256 profiles, 80 KiB per file, and 64 KiB of strict UTF-8 Markdown per prompt. The remaining frontmatter fields are optional. An absent `tools` uses the normal root tool set. `tools: []` creates a chat-only role.
 
-The Markdown body replaces the built-in persona and retains environment and selected tool guidance. Set `raw_prompt: true` to send the Markdown body verbatim as the system prompt, without reading user or workspace `AGENTS.md` or `MEMORY.md`. Clients can override the profile's prompt, flags, and binding fields at creation. A Session without a named profile keeps the built-in persona when `raw_prompt` is false, and appends its Session instructions. Children inherit the root's persona and raw prompt mode. Raw mode changes prompt assembly only. Tool selection and permissions still apply.
+The Markdown body replaces the built-in persona and retains environment and selected tool guidance. Set `raw_prompt: true` to send the Markdown body verbatim as the system prompt, without reading user or workspace `AGENTS.md` or `MEMORY.md`. Clients can override the profile's prompt, flags, and binding fields at creation. A Session without a named profile keeps the built-in persona when `raw_prompt` is false, and appends its Session instructions. Each spawned Session freezes its own resolved `profile` and `rawPrompt` independently of its root. Raw mode changes prompt assembly only. Tool selection and permissions still apply.
+
+### Group presets
+
+Group presets save reusable multi-agent teams as plain JSON under `<GALATEA_HOME>/groups/<name>.json` and are managed via the [Group preset protocol](client.md#groups) or `/hub` / Group editor. Each preset defines `name`, `title`, and a list of members (`handle`, `is_coordinator`, `workspace` `none`, `dir_ro`, `dir_rw`, or `worktree`, optional `profile`, `role_prompt`, `provider`, `model`, and `reasoning_effort`). Groups containing borrowed read-only worktree members (`Worktree(_, ReadOnly)`) cannot be saved as presets so a blind reviewer is never silently turned into a writable checkout. Launching from a preset supplies a single target directory to spin up the entire team atomically.
 
 ### Workspace memory
 
@@ -90,6 +96,9 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 | `galatea -c` or `galatea --continue` | Opens the most recently active open root Session in the current working directory. Use `--workdir` to search another directory. |
 | `galatea -r <selector>` or `galatea --resume <selector>` | Opens the selected Session. |
 | `galatea list` | Prints each Session's selector, state, title, and working directory, starting the background host if needed. |
+| `galatea worktrees [list] [--json]` | Lists managed Git worktrees with ID, state, cleanliness/merge status, owner Session, open borrower count, and checkout path, starting the background host if needed. |
+| `galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]` | Applies a `sealed` managed worktree's non-ignored changes (including commits, force-staged files, and untracked files) cleanly as unstaged working-tree edits into a clean same-repository target working tree (defaulting to the current directory), refusing dirty targets, conflicts, managed worktree targets, and submodule gitlink changes. `--reclaim` reclaims the checkout afterward when unborrowed. |
+| `galatea worktrees prune [--id <id>] [--all-sealed] [--json]` | Reclaims sealed managed worktree checkouts without deleting Session history. Default prunes clean/merged checkouts with no open borrowers; `--id <id>` reclaims one worktree explicitly; `--all-sealed` reclaims all unborrowed sealed checkouts (including dirty or unmerged ones). |
 | `galatea status [--watch] [--json]` | Prints live facts and the open Session tree from an already running host. |
 | `galatea debug request <session> [--json]` | Prints a host-redacted preview of the Session's next model request and an adjacent-turn prompt-cache audit from an already running host. Never starts a host or mutates Session state. |
 | `galatea delete <session> [--force]` | Deletes a Session and its descendants by ID or root selector (starting the host if needed). `--force` closes and stops an open or active subtree first. |
@@ -107,7 +116,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 Interactive launches require a terminal on both stdin and stdout; use print mode (`galatea -p [prompt]` or `galatea --print [prompt]`) for redirected input or output. Redirected stdin must be valid UTF-8 and precedes the positional prompt when both are supplied. Combined input must be non-whitespace within 64 KiB; pass `--` before a positional prompt starting with a dash.
 
-By default, print mode creates a new root Session. Pass `--continue` (`-c`) to reuse the most recently active open root in the canonical working directory (exiting with code 2 if none matches), or `--resume <selector>` (`-r`) to target a specific open Session. The two flags are mutually exclusive. Interactive continuation resolves the target on a short connection before attaching on a fresh one so the terminal receives the normal host greeting, open Session snapshots, and startup notices.
+By default, print mode creates a new root Session. Pass `--continue` (`-c`) to reuse the most recently active open standalone root in the canonical working directory (skipping grouped roots, exiting with code 2 if none matches), or `--resume <selector>` (`-r`) to target a specific open Session (explicitly naming a grouped Session returns a refusal directing input to the Group). The two flags are mutually exclusive. Interactive continuation resolves the target on a short connection before attaching on a fresh one so the terminal receives the normal host greeting, open Session snapshots, and startup notices.
 
 In print mode, `--workdir` selects an existing directory, `--max-budget` sets a positive token budget, and `--provider`, `--model`, `--effort`, and `--permission-mode auto|ask|plan|bypass` override Session settings. For resumed Sessions, print mode submits `require_idle: true` and any overrides atomically on the `message` request (`idle_overrides`) so a busy Session is refused without altering its settings or budget.
 
@@ -133,7 +142,7 @@ Image paste invokes `powershell.exe` on WSL2, `osascript` on macOS, `wl-paste` o
 
 One host serves each application data directory. Background, foreground, and standalone hosts all acquire `supervisor.lock` before opening the store and run [startup recovery](agent.md#host-startup-and-recovery) on flagged Sessions.
 
-When no shared host is running, interactive launches, `-p`, `list`, and `delete` start `galatea host --background`. The host detaches from the terminal session and logs to `supervisor.log`. After an initial startup grace period for the first client connection, it exits as soon as no admitted clients remain and all running Sessions, unfinished tasks, and channel work have drained, or immediately on `galatea stop`. An explicit foreground `galatea host` stays alive until stopped.
+When no shared host is running, interactive launches, `-p`, `list`, `worktrees`, and `delete` start `galatea host --background`. The host detaches from the terminal session and logs to `supervisor.log`. After an initial startup grace period for the first client connection, it exits as soon as no admitted clients remain and all running Sessions, unfinished tasks, worktree seals/reclaims, and Group work have drained, or immediately on `galatea stop`. An explicit foreground `galatea host` stays alive until stopped.
 
 The background host inherits its environment at launch. Closing the last idle client stops the background host automatically so the next launch picks up updated environment variables; if background work is still running, run `galatea stop` or choose **Stop tasks & exit** before relaunching.
 
@@ -321,15 +330,15 @@ Pass an absolute registration path to manage another account. Without a path, th
 
 ## Store and backup
 
-The Session store uses SQLite WAL schema version 2 (migrating v1 Session stores automatically at startup) and the room store (`channels.sqlite`) uses schema version 3 (dropping legacy v1 or v2 channel tables before creating v3 room tables while preserving `session_profiles`, and rejecting unknown future versions; run `galatea backup` beforehand if you want an offline copy of legacy channel data; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, room database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
+Galatea uses a single SQLite WAL database (`agent/galatea.sqlite`, schema `user_version` 1; see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Opening a data directory that contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted. Backup and restore stage `galatea.sqlite` and `agent/sessions/` together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
-- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, `provider-scope.key`, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
-- **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.
+- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy `galatea.sqlite` (including committed WAL data) and copies all Session directories into an empty or absent destination. Workspace files, managed worktree checkouts, config, credentials, `provider-scope.key`, Skills, profiles, Group presets, `AGENTS.md`, and memory stay outside the backup.
+- **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown` and seals any restored worktree whose recorded path lies outside the new host's managed worktree root so restored instances cannot write to another host's checkout. Because `provider-scope.key` is bound to its canonical data directory and stays outside `agent/` backups, restored API-key Sessions fall back cleanly to neutral rendering for prior turns.
 
 Inspect a closed store read-only with:
 
 ```sh
-sqlite3 -readonly ~/.galatea/agent/agent.sqlite '.schema'
+sqlite3 -readonly ~/.galatea/agent/galatea.sqlite '.schema'
 ```
 
 ## Limits
@@ -338,13 +347,13 @@ Summary of fixed code limits (each owning document defines exact behavior):
 
 | bound | value | owner |
 |---|---|---|
-| concurrent leaf tasks per host | 16 (built-ins exempt) | [Agent core](agent.md#host-configuration) |
-| child agent nesting depth | 1 | [Agent core](agent.md#delegation) |
+| concurrent leaf tasks per host | 16 (built-ins exempt; excess tasks queue) | [Agent core](agent.md#host-configuration) |
+| child agent nesting depth | 1 (root Sessions only; no grandchildren) | [Agent core](agent.md#delegation) |
 | inline tool result | 30,000 chars (saved with 2,000-char preview) | [Agent core](agent.md#loop) |
 | provider SSE event | 4,194,304 UTF-16 code units | [Providers](providers.md#response-limits) |
 | provider response body | 4 MiB + 512 B per output token | [Providers](providers.md#response-limits) |
 | MCP tool discovery | 256 pages or 4,096 tools | [Execution](execution.md#mcp) |
 | local attached clients | 32 socket connections | [Shared host connections](#shared-host-connections) |
-| queued client inputs per Session | 64 pending messages (internal task/agent reports exempt) | [Agent core](agent.md#store) |
+| queued client inputs per Session | 64 pending messages (internal task/peer reports exempt) | [Agent core](agent.md#store) |
 
 Within a budgeted root subtree, charged provider operations serialize across Sessions sharing that root (child spend counts toward its root); at most one admitted charged operation can overshoot.

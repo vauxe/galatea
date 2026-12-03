@@ -106,7 +106,9 @@ type Request =
     | [<WireCase("history", "id", "")>] ReadHistory of id: string * request: HistoryRead
     | [<WireCase("rename", "id", "")>] Rename of id: string * request: RenameRequest
     | [<WireCase("profile", "id", "")>] Profile of id: string * request: ProfileRequest
-    | [<WireCase("room", "id", "")>] Room of id: string * request: RoomRequest
+    | [<WireCase("worktree", "id", "")>] Worktree of id: string * worktree: WorktreeRequest
+    | [<WireCase("group_preset", "id", "")>] GroupPreset of id: string * request: GroupPresetRequest
+    | [<WireCase("group", "id", "")>] Group of id: string * request: GroupRequest
     | [<WireCase("subscribe", "id", "session_id?")>] Subscribe of id: string * session: string option
     | [<WireCase("host_status", "id")>] HostStatus of id: string
     | [<WireCase("delete_session", "id", "session_id", "force=false")>] DeleteSession of
@@ -131,7 +133,9 @@ module Request =
         | Request.ReadHistory(id, _)
         | Request.Settings(id, _)
         | Request.Profile(id, _)
-        | Request.Room(id, _)
+        | Request.Worktree(id, _)
+        | Request.GroupPreset(id, _)
+        | Request.Group(id, _)
         | Request.Subscribe(id, _)
         | Request.Btw(id, _, _)
         | Request.HostStatus id
@@ -194,11 +198,13 @@ type Notification =
     | ToolCatalogChanged
     | Renamed of id: string * session: string
     | Profile of id: string * items: ProfileReply
-    | Room of id: string * items: RoomReply
-    | RoomUpdated of snapshot: RoomSnapshot
-    | RoomDeleted of room_id: string
-    | RoomMessage of room_id: string * session_id: string option * handle: string * message: RoomMessage
-    | RoomDelta of room_id: string * member_id: string * handle: string * text: string
+    | Worktree of id: string * worktree: WorktreeReply
+    | GroupPreset of id: string * items: GroupPresetReply
+    | Group of id: string * items: GroupReply
+    | GroupUpdated of snapshot: GroupSnapshot
+    | GroupDeleted of group_id: string
+    | GroupMessage of group_id: string * session_id: string option * handle: string * message: GroupMessage
+    | GroupDelta of group_id: string * session_id: string * handle: string * text: string
     | Subscribed of id: string * session_id: string option
     | Btw of id: string * session: string * answer: string
     | HostStatus of id: string * status: HostStatusSnapshot
@@ -215,7 +221,9 @@ module Response =
         | Notification.Capabilities(id, _) -> Some id
         | Notification.Renamed(id, _) -> Some id
         | Notification.Profile(id, _) -> Some id
-        | Notification.Room(id, _) -> Some id
+        | Notification.Worktree(id, _) -> Some id
+        | Notification.GroupPreset(id, _) -> Some id
+        | Notification.Group(id, _) -> Some id
         | Notification.Subscribed(id, _) -> Some id
         | Notification.Btw(id, _, _) -> Some id
         | Notification.HostStatus(id, _) -> Some id
@@ -244,7 +252,9 @@ module Response =
             | Request.Btw(_, session, _), Notification.Btw(_, target, _) -> target = session
             | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
             | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
-            | Request.Room(_, req), Notification.Room(_, reply) -> RoomRequest.matches req reply
+            | Request.Worktree(_, req), Notification.Worktree(_, reply) -> WorktreeRequest.matches req reply
+            | Request.GroupPreset(_, req), Notification.GroupPreset(_, reply) -> GroupPresetRequest.matches req reply
+            | Request.Group(_, req), Notification.Group(_, reply) -> GroupRequest.matches req reply
             | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
             | Request.Answer(_, _, question, _), Notification.Accepted(_, _, input, _) -> question = input
             | _ -> false
@@ -314,9 +324,15 @@ module Protocol =
             | Request.Profile(id, profile) ->
                 let! profile = ProfileRequest.validate profile
                 return Request.Profile(id, profile)
-            | Request.Room(id, room) ->
-                let! room = RoomRequest.validate room
-                return Request.Room(id, room)
+            | Request.Worktree(id, req) ->
+                let! req = WorktreeRequest.validate req
+                return Request.Worktree(id, req)
+            | Request.GroupPreset(id, group_preset) ->
+                let! group_preset = GroupPresetRequest.validate group_preset
+                return Request.GroupPreset(id, group_preset)
+            | Request.Group(id, group) ->
+                let! group = GroupRequest.validate group
+                return Request.Group(id, group)
             | Request.HostStatus _
             | Request.QuitAgent _ -> return request
         }
@@ -377,3 +393,5 @@ module Protocol =
     let encode (notification: Notification) = HostJson.serialize notification
 
     let encodeStatus (status: HostStatusSnapshot) = HostJson.serialize status
+
+    let encodeWorktreeReply (reply: WorktreeReply) = HostJson.serialize reply

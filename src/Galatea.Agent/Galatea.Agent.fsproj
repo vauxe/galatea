@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
+    <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
     <Compile Include="Types.fs" />
     <Compile Include="Context.fs" />
     <Compile Include="Permissions.fs" />
@@ -9,11 +11,15 @@
     <Compile Include="StoreSchema.fs" />
     <Compile Include="HistoryQuery.fs" />
     <Compile Include="StoreSql.fs" />
+    <Compile Include="StoreWorktrees.fs" />
     <Compile Include="StoreSessions.fs" />
     <Compile Include="StoreMessages.fs" />
     <Compile Include="StoreTasks.fs" />
     <Compile Include="StoreRecovery.fs" />
+    <Compile Include="GroupRows.fs" />
+    <Compile Include="HostGroups.fs" />
     <Compile Include="Store.fs" />
+    <Compile Include="StoreGroups.fs" />
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />
     <Compile Include="Classifier.fs" />
@@ -23,7 +29,10 @@
     <Compile Include="SessionQuery.fs" />
     <Compile Include="Recovery.fs" />
     <Compile Include="HostHistory.fs" />
+    <Compile Include="HostWorktrees.fs" />
+    <Compile Include="ToolSearch.fs" />
     <Compile Include="HostTools.fs" />
+    <Compile Include="GroupToolArguments.fs" />
     <Compile Include="HostModel.fs" />
     <Compile Include="HostTaskRunner.fs" />
     <Compile Include="HostRuntime.fs" />

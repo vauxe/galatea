@@ -37,17 +37,20 @@ module internal AgentRequests =
                     (Path.IsPathFullyQualified workdir && Directory.Exists workdir)
                     "workdir must be an existing absolute directory."
 
-            return! HostFilePath.fullPath workdir
+            return! HostFilePath.resolveRealPath workdir
         }
 
     let private prepareSession (service: AgentService) (setup: SessionSetup) =
         result {
             do! SessionSetup.validate setup
-            let! workdir = setup.workdir |> ofOption "New Sessions require an explicit workdir."
-            let! full = existingDirectory workdir
+            let! full = traverseOption existingDirectory setup.workdir
             let! profile = traverseOption service.GetProfile setup.profile
             let! config = service.Configuration.Reload()
-            let! defaults = Config.projectModel service.Directory full config
+
+            let! defaults =
+                match full with
+                | Some path -> Config.projectModel service.Directory path config
+                | None -> Ok config.model
 
             let choose requested field =
                 requested |> Option.orElseWith (fun () -> profile |> Option.bind field)
@@ -76,83 +79,75 @@ module internal AgentRequests =
                     selected
                     |> Option.bind _.reasoningEffort
                     |> Option.orElse (Option.flatten effort)
-                  directory = full
+                  workspace =
+                    full
+                    |> Option.map (fun path -> Workspace.Dir(path, WorkspaceAccess.ReadWrite))
+                    |> Option.defaultValue Workspace.None
+                  profile = setup.profile
+                  rawPrompt = choose setup.raw_prompt _.raw_prompt |> Option.defaultValue false
                   tools = defaultArg whitelist available
                   mode =
                     choose setup.permission_mode _.permission_mode
                     |> Option.map PermissionModes.toCore
                     |> Option.defaultValue config.permissions.mode }
 
-            let binding =
-                if setup.profile.IsSome || setup.raw_prompt = Some true then
-                    Some
-                        { name = setup.profile
-                          rawPrompt =
-                            setup.raw_prompt
-                            |> Option.orElseWith (fun () -> profile |> Option.bind _.raw_prompt)
-                            |> Option.defaultValue false }
-                else
-                    None
-
-            return settings, binding, (profile |> Option.bind _.display_name)
+            return settings, (profile |> Option.bind _.display_name)
         }
 
     let private prepareMember (service: AgentService) spec =
-        let validate = CollaborationChecks.handle "$.handle"
+        let key () = Guid.NewGuid().ToString("N")
+
+        let prepare id handle coordinator acquire =
+            { sessionId = id
+              handle = handle
+              isCoordinator = coordinator
+              acquire =
+                fun () ->
+                    acquire ()
+                    |> Result.map (fun (session, wt) -> GroupMemberEdit.Add(session, handle, coordinator), wt) }
 
         result {
             match spec with
-            | RoomMemberSpec.ExistingSession(id, requested) ->
-                let! session = service.FindSession(SessionId id) |> ofOption "The root Session is unavailable."
-                do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a room."
-                let! handle = validate (defaultArg requested (service.PrimaryHandle session))
+            | GroupMemberSpec.ExistingSession(id, requested, memberRole) ->
+                let! session = service.FindSession(SessionId id) |> ofOption "The Session is unavailable."
+                do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a group."
 
-                let chatOnly =
-                    session.settings.tools.IsEmpty
-                    && (service.SessionProfile session.id |> Option.exists _.rawPrompt)
+                let! handle =
+                    CollaborationChecks.handle "$.handle" (defaultArg requested (service.PrimaryHandle session))
 
-                return ExistingMember(ChannelRouting.memberOf (text session.id) handle chatOnly)
-
-            | RoomMemberSpec.InlineAgent spec ->
-                let workdir =
-                    if spec.chat_only then
-                        spec.workdir |> Option.defaultValue service.Store.Directory
-                    else
-                        spec.workdir |> Option.defaultValue ""
-
+                return prepare session.id handle memberRole (fun () -> Ok(GroupMemberSession.Existing session.id, None))
+            | GroupMemberSpec.InlineAgent spec ->
                 let setup =
                     { SessionSetup.empty with
                         profile = spec.profile
                         instructions = spec.role_prompt
-                        workdir = Some workdir
-                        tools = if spec.chat_only then Some [] else None
-                        raw_prompt = if spec.chat_only then Some true else None
+                        workdir =
+                            if spec.workspace = GroupWorkspace.None then
+                                None
+                            else
+                                spec.workdir
                         provider = spec.provider
                         model = spec.model
                         reasoning_effort = Option.map Some spec.reasoning_effort }
 
-                let! settings, binding, title = prepareSession service setup
-                let selector = spec.handle + "-" + Guid.NewGuid().ToString("N")
-                let id = Selectors.session selector
-                do! check (service.Store.Session(id).IsNone) "The generated root selector is already in use."
+                let! settings, _ = prepareSession service setup
+                let id = SessionId(key ())
 
-                let create, publish =
-                    service.PrepareRootSession(
-                        settings,
-                        binding,
-                        id,
-                        selector,
-                        title |> Option.orElse (Some spec.handle),
-                        (fun _ -> Error "The generated root selector is already in use."),
-                        publishImmediately = false
-                    )
+                let acquire () =
+                    let create workspace worktree =
+                        GroupMemberSession.Create(id, { settings with workspace = workspace }), worktree
 
-                return
-                    NewSession(
-                        ChannelRouting.memberOf (text id) spec.handle spec.chat_only,
-                        create >> Result.map ignore,
-                        publish
-                    )
+                    match spec.workspace, settings.directory with
+                    | GroupWorkspace.None, _ -> Ok(create Workspace.None None)
+                    | GroupWorkspace.DirRo, Some path -> Ok(create (Workspace.Dir(path, WorkspaceAccess.ReadOnly)) None)
+                    | GroupWorkspace.DirRw, Some path ->
+                        Ok(create (Workspace.Dir(path, WorkspaceAccess.ReadWrite)) None)
+                    | GroupWorkspace.Worktree, Some path ->
+                        (service.AcquireWorktree id path CancellationToken.None).GetAwaiter().GetResult()
+                        |> Result.map (fun wt -> create (Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)) (Some wt))
+                    | _ -> Error "This member requires a directory."
+
+                return prepare id spec.handle spec.is_coordinator acquire
         }
 
     /// Hash length-prefixed fields with distinct tags for options and target cases.
@@ -230,13 +225,6 @@ module internal AgentRequests =
 
     let private prepareBinding (service: AgentService) (session: Session) (change: BindingRequest) =
         result {
-            let chatOnly = service.IsChatOnlyMember session.id
-
-            do!
-                check
-                    (not chatOnly || (change.tools |> Option.forall List.isEmpty))
-                    "Chat-only room members cannot enable tools."
-
             let! directory = change.workdir |> traverseOption existingDirectory
 
             let! applyBinding =
@@ -258,12 +246,6 @@ module internal AgentRequests =
 
             let apply current =
                 let updated = applyBinding current
-
-                let updated =
-                    if chatOnly then
-                        { updated with tools = Set.empty }
-                    else
-                        updated
 
                 match provider with
                 | None -> Ok updated
@@ -296,13 +278,17 @@ module internal AgentRequests =
                 result {
                     do! usable session
 
+                    do!
+                        check
+                            (service.Host.GroupOf session.id).IsNone
+                            "This Session belongs to a Group. Post in the Group instead."
+
                     let! binding =
                         request.idle_overrides
                         |> Option.bind _.binding
                         |> traverseOption (prepareBinding service session)
 
-                    let workdir =
-                        binding |> Option.bind fst |> Option.defaultValue session.settings.directory
+                    let workdir = binding |> Option.bind fst |> Option.orElse session.settings.directory
 
                     return workdir, Option.map snd binding, None, (fun () -> Ok session)
                 }
@@ -322,12 +308,11 @@ module internal AgentRequests =
                     | None when request.idle_overrides.IsSome -> Error "Idle overrides require an existing Session."
                     | None ->
                         prepareSession service setup
-                        |> Result.map (fun (settings, binding, title) ->
+                        |> Result.map (fun (settings, title) ->
                             let create () =
                                 let create, _ =
                                     service.PrepareRootSession(
                                         settings,
-                                        binding,
                                         id,
                                         selector,
                                         title,
@@ -428,12 +413,19 @@ module internal AgentRequests =
 
             let create, publish =
                 service.PrepareRootSession(
-                    source.settings,
-                    service.SessionProfile source.root,
+                    (match source.settings.workspace with
+                     | Workspace.Worktree(wt, _) ->
+                         { source.settings with
+                             workspace =
+                                 service.Store.GetWorktree wt.id
+                                 |> Workspace.reviewMount "Worktree unavailable."
+                                 |> Result.defaultValue Workspace.None }
+                     | _ -> source.settings),
                     id,
                     selector,
                     source.title,
                     (fun _ -> Error "The fork selector already names a Session."),
+                    activatedTools = source.activatedTools,
                     publishImmediately = false
                 )
 
@@ -715,14 +707,24 @@ module internal AgentRequests =
                 service.ChangeSession(fun () ->
                     Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text)))
                 |> Ok)
+        | Request.Worktree(id, request) ->
+            runAsync (fun () ->
+                task {
+                    let! reply = service.WorktreeRequest(request, cancellation)
+                    return Result.map (fun value -> Notification.Worktree(id, value)) reply
+                })
+        | Request.GroupPreset(id, request) ->
+            runSync (fun () ->
+                service.GroupPresetRequest request
+                |> Result.map (fun reply -> Notification.GroupPreset(id, reply)))
         | Request.Profile(id, request) ->
             runSync (fun () ->
                 service.ProfileRequest request
                 |> Result.map (fun reply -> Notification.Profile(id, reply)))
-        | Request.Room(id, request) ->
+        | Request.Group(id, request) ->
             runSync (fun () ->
-                service.RoomRequest(id, request, prepareMember service)
-                |> Result.map (fun reply -> Notification.Room(id, reply)))
+                service.GroupRequest(id, request, prepareMember service)
+                |> Result.map (fun reply -> Notification.Group(id, reply)))
         | Request.HostStatus id ->
             runSync (fun () ->
                 service.ChangeSession(fun () -> service.HostStatus cancellation)
@@ -872,19 +874,8 @@ module internal AgentBackend =
                             use transport: ClientTransport = create config
                             use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                            let routingFailure = TaskCompletionSource<exn>()
-
                             use service =
-                                AgentService.Open(
-                                    directory,
-                                    configuration,
-                                    store,
-                                    transport,
-                                    services,
-                                    (fun failure ->
-                                        routingFailure.TrySetResult failure |> ignore
-                                        shutdown.Cancel())
-                                )
+                                AgentService.Open(directory, configuration, store, transport, services)
 
                             onReady service transport
 
@@ -917,10 +908,7 @@ module internal AgentBackend =
 
                             do! transport.Complete()
 
-                            if routingFailure.Task.IsCompletedSuccessfully then
-                                return Error routingFailure.Task.Result.Message
-                            else
-                                return running.Result
+                            return running.Result
             with
             // A stop signal during startup (for example while MCP servers start) is an ordinary shutdown.
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> return Ok()

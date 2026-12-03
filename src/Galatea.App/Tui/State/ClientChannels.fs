@@ -12,7 +12,9 @@ module internal ClientChannels =
     open ClientState
 
     let private empty snapshot =
-        { snapshot = snapshot
+        { order = GroupOrder.Parallel
+          note = false
+          snapshot = snapshot
           messages = Map.empty
           streams = Map.empty
           syncedThrough = 0L
@@ -22,7 +24,7 @@ module internal ClientChannels =
         { state with
             channels = state.channels |> Map.change cid (Option.map transform) }
 
-    let private canStream (member_: RoomMember) =
+    let private canStream (member_: GroupMember) =
         not member_.muted
         && member_.turn_active = Some true
         && match member_.state with
@@ -30,19 +32,19 @@ module internal ClientChannels =
            | _ -> false
 
     let private settleQuestions cid settled (state: ClientSnapshot) =
-        let keep room sid question =
-            room <> cid || not (settled (sid, question))
+        let keep group sid question =
+            group <> cid || not (settled (sid, question))
 
         { state with
-            roomAnswerOptions =
-                state.roomAnswerOptions
-                |> Map.filter (fun (room, sid, question) _ -> keep room sid question)
+            groupAnswerOptions =
+                state.groupAnswerOptions
+                |> Map.filter (fun (group, sid, question) _ -> keep group sid question)
             pending =
                 state.pending
                 |> Map.filter (fun _ pending ->
                     match pending.context, pending.request with
-                    | RequestContext.ChannelAnswer room, Request.AnswerPayload(sid, question, _) ->
-                        keep room sid question
+                    | RequestContext.ChannelAnswer group, Request.AnswerPayload(sid, question, _) ->
+                        keep group sid question
                     | _ -> true)
             interaction =
                 { state.interaction with
@@ -50,7 +52,7 @@ module internal ClientChannels =
                         state.interaction.editors
                         |> Map.filter (fun key _ ->
                             match key with
-                            | EditorKey.RoomAnswer(room, sid, question) -> keep room sid question
+                            | EditorKey.GroupAnswer(group, sid, question) -> keep group sid question
                             | _ -> true) } }
 
     let private clearAnswerErrors cid (retained: Set<string * string>) (state: ClientSnapshot) =
@@ -70,7 +72,7 @@ module internal ClientChannels =
 
         { state with feedback = feedback }
 
-    let private mergeSnapshot (snapshot: RoomSnapshot) (state: ClientSnapshot) =
+    let private mergeSnapshot (snapshot: GroupSnapshot) (state: ClientSnapshot) =
         let members =
             snapshot.members
             |> List.map (fun m ->
@@ -80,17 +82,17 @@ module internal ClientChannels =
                     { m with question = None })
 
         let snapshot = { snapshot with members = members }
-        let cid = snapshot.room_id
+        let cid = snapshot.group_id
 
         let view =
             state.channels.TryFind cid |> Option.defaultWith (fun () -> empty snapshot)
 
         let streamingMembers =
-            snapshot.members |> List.filter canStream |> List.map _.member_id |> Set.ofList
+            snapshot.members |> List.filter canStream |> List.map _.session_id |> Set.ofList
 
         let questions members =
             members
-            |> List.choose (fun (member_: RoomMember) ->
+            |> List.choose (fun (member_: GroupMember) ->
                 member_.question |> Option.map (fun q -> member_.session_id, q.id))
             |> Set.ofList
 
@@ -104,12 +106,12 @@ module internal ClientChannels =
                 settleQuestions cid settled.Contains state
 
         let state = clearAnswerErrors cid retained state
-        let summary = RoomSummary.ofSnapshot snapshot
+        let summary = GroupSummary.ofSnapshot snapshot
 
         { state with
-            roomSummaries =
-                state.roomSummaries
-                |> List.map (fun room -> if room.room_id = cid then summary else room)
+            groupSummaries =
+                state.groupSummaries
+                |> List.map (fun group -> if group.group_id = cid then summary else group)
             channels =
                 state.channels.Add(
                     cid,
@@ -119,51 +121,54 @@ module internal ClientChannels =
                                 latest_seq = max view.snapshot.latest_seq snapshot.latest_seq }
                         streams =
                             view.streams
-                            |> Map.filter (fun memberId _ -> streamingMembers.Contains memberId) }
+                            |> Map.filter (fun sessionId _ -> streamingMembers.Contains sessionId) }
                 ) }
 
-    let private applySnapshot (snapshot: RoomSnapshot) (state: ClientSnapshot) =
-        if state.deletedRooms.Contains snapshot.room_id then
+    let private applySnapshot (snapshot: GroupSnapshot) (state: ClientSnapshot) =
+        if state.deletedGroups.Contains snapshot.group_id then
             state
         else
             mergeSnapshot snapshot state
 
     let private send cid scope operation state =
         let id, next = requestId state
-        sendAs cid scope RequestContext.Default (Request.Room(id, operation)) next
+        sendAs cid scope RequestContext.Default (Request.Group(id, operation)) next
 
     let manage operation (state: ClientSnapshot) =
         send state.selected (state.panel |> Option.map _.scope) operation state
 
-    let roomListPending (state: ClientSnapshot) =
+    let groupListPending (state: ClientSnapshot) =
         state.pending
         |> Map.exists (fun _ pending ->
             match pending.request with
-            | Request.Room(_, RoomRequest.List) -> true
+            | Request.Group(_, GroupRequest.List _) -> true
             | _ -> false)
 
     let list (state: ClientSnapshot) =
-        let needsRooms (panel: ClientPanel) =
+        let needsGroups (panel: ClientPanel) =
             panel.sessions |> Option.exists (fun browser -> not browser.attentionOnly)
 
         if
             state.connected
-            && PanelRouter.exists needsRooms state
-            && not (roomListPending state)
+            && PanelRouter.exists needsGroups state
+            && not (groupListPending state)
         then
             let id, next = requestId state
-            let next = { next with roomListError = None }
-            sendBackground state.selected None RequestContext.Default (Request.Room(id, RoomRequest.List)) next
+            let next = { next with groupListError = None }
+            sendBackground state.selected None RequestContext.Default (Request.Group(id, GroupRequest.List None)) next
         else
             state, []
 
-    let matchingRooms (query: string) (rooms: RoomSummary list) =
+    let matchingGroups (query: string) (groups: GroupSummary list) =
         let matches (text: string) =
             text.Contains(query, StringComparison.OrdinalIgnoreCase)
 
-        rooms
-        |> List.filter (fun room -> matches room.title || matches room.room_id || List.exists matches room.handles)
-        |> List.sortBy (fun room -> -room.updated_at, room.room_id)
+        groups
+        |> List.filter (fun group ->
+            matches group.title
+            || matches group.group_id
+            || List.exists matches group.handles)
+        |> List.sortBy (fun group -> -group.updated_at, group.group_id)
 
     let historyFailure cid (state: ClientSnapshot) =
         state.feedback.conditions.TryFind(operationOwner cid ClientOperation.ChannelHistory)
@@ -190,7 +195,7 @@ module internal ClientChannels =
                 cid
                 None
                 RequestContext.Default
-                (Request.Room(id, RoomRequest.History(cid, Some view.syncedThrough)))
+                (Request.Group(id, GroupRequest.History(cid, Some view.syncedThrough)))
                 next
         | _ -> state, []
 
@@ -212,21 +217,21 @@ module internal ClientChannels =
         operationOwner cid ClientOperation.ChannelSubscription
 
     let private editorPanel snapshot =
-        RoomEditorModel.Empty(RoomEditorMode.Manage snapshot)
-        |> RoomEditorModel.seed (RoomForms.channelSeed snapshot)
+        GroupEditorModel.Empty(GroupEditorMode.Manage snapshot)
+        |> GroupEditorModel.seed (GroupForms.channelSeed snapshot)
         |> ChannelDetail.Edit
-        |> PanelPage.RoomEditor
+        |> PanelPage.GroupEditor
 
-    let manageRoom (view: ChannelView) state =
+    let manageGroup (view: ChannelView) state =
         state |> PanelRouter.openPanel (editorPanel view.snapshot), []
 
     let openChannel cid (state: ClientSnapshot) =
         if state.channels.ContainsKey cid then
             show cid state |> catchUp cid
-        elif state.connected && not (state.deletedRooms.Contains cid) then
+        elif state.connected && not (state.deletedGroups.Contains cid) then
             { state with
                 channelOpenVersion = state.channelOpenVersion + 1L }
-            |> PanelRouter.openPanel (PanelPage.RoomEditor(ChannelDetail.Loading cid)),
+            |> PanelRouter.openPanel (PanelPage.GroupEditor(ChannelDetail.Loading cid)),
             []
         else
             state, []
@@ -234,7 +239,7 @@ module internal ClientChannels =
     let openSession sid (state: ClientSnapshot) =
         match state.activeChannel with
         | Some view when view.snapshot.members |> List.exists (fun m -> m.session_id = sid) ->
-            let cid = view.snapshot.room_id
+            let cid = view.snapshot.group_id
 
             let returning =
                 { channelId = cid
@@ -268,14 +273,14 @@ module internal ClientChannels =
         | Some cid -> change cid (fun view -> { view with streams = Map.empty }) next
         | None -> next
 
-    let private mergeMessage (message: RoomMessage) (view: ChannelView) =
+    let private mergeMessage (message: GroupMessage) (view: ChannelView) =
         { view with
             messages = view.messages.Add(message.seq, message)
             snapshot =
                 { view.snapshot with
                     latest_seq = max view.snapshot.latest_seq message.seq } }
 
-    let private receiveMessage cid (message: RoomMessage) state =
+    let private receiveMessage cid (message: GroupMessage) state =
         if desiredChannelSubscription state = Some cid then
             change
                 cid
@@ -287,7 +292,7 @@ module internal ClientChannels =
 
                     { mergeMessage message view with
                         streams =
-                            message.member_id
+                            message.session_id
                             |> Option.map view.streams.Remove
                             |> Option.defaultValue view.streams
                         syncedThrough =
@@ -299,8 +304,8 @@ module internal ClientChannels =
         else
             state
 
-    let private receiveHistory id (page: RoomHistory) state =
-        match state.channels.TryFind page.room_id with
+    let private receiveHistory id (page: GroupHistory) state =
+        match state.channels.TryFind page.group_id with
         | Some view when view.historyRequest = Some id ->
             let cursor =
                 page.next_after
@@ -309,7 +314,7 @@ module internal ClientChannels =
 
             let next =
                 change
-                    page.room_id
+                    page.group_id
                     (fun view ->
                         { List.fold (fun current message -> mergeMessage message current) view page.messages with
                             historyRequest = None
@@ -317,25 +322,25 @@ module internal ClientChannels =
                     state
 
             if cursor > view.syncedThrough then
-                catchUp page.room_id next
+                catchUp page.group_id next
             else
                 next, []
         | _ -> state, []
 
-    let private receiveDelta cid memberId handle (text: string) state =
+    let private receiveDelta cid sessionId handle (text: string) state =
         let append (view: ChannelView) =
             if
                 view.snapshot.members
-                |> List.exists (fun m -> m.member_id = memberId && canStream m)
+                |> List.exists (fun m -> m.session_id = sessionId && canStream m)
             then
                 let previous =
-                    view.streams.TryFind memberId
+                    view.streams.TryFind sessionId
                     |> Option.defaultWith (fun () ->
                         { handle = handle
                           text = ClientText.ofString ""
                           utf8Bytes = 0L })
 
-                let remaining = RoomLimits.maximumContentBytes - previous.utf8Bytes
+                let remaining = GroupLimits.maximumContentBytes - previous.utf8Bytes
 
                 let suffix = UnicodeText.prefixUtf8Bytes remaining text
 
@@ -345,7 +350,7 @@ module internal ClientChannels =
                     { view with
                         streams =
                             view.streams.Add(
-                                memberId,
+                                sessionId,
                                 { handle = handle
                                   text = ClientText.append suffix previous.text
                                   utf8Bytes = previous.utf8Bytes + int64 (Encoding.UTF8.GetByteCount suffix) }
@@ -358,13 +363,13 @@ module internal ClientChannels =
         else
             state
 
-    let private messageEntry (message: RoomMessage) =
+    let private messageEntry (message: GroupMessage) =
         { id = message.id
           kind =
             match message.sender_kind with
-            | RoomActorKind.User -> TranscriptKind.UserMessage
-            | RoomActorKind.Agent -> TranscriptKind.AssistantMessage
-            | RoomActorKind.System -> TranscriptKind.Notice
+            | GroupActorKind.User -> TranscriptKind.UserMessage
+            | GroupActorKind.Agent -> TranscriptKind.AssistantMessage
+            | GroupActorKind.System -> TranscriptKind.Notice
           summary = TranscriptSummary.plain ("@" + message.handle)
           text = message.content
           readFailed = false
@@ -373,7 +378,7 @@ module internal ClientChannels =
           expanded = true }
 
     let private history =
-        ConditionalWeakTable<Map<int64, RoomMessage>, TranscriptEntry list * Lazy<Map<string, TranscriptEntry>>>()
+        ConditionalWeakTable<Map<int64, GroupMessage>, TranscriptEntry list * Lazy<Map<string, TranscriptEntry>>>()
 
     let private historyEntries messages =
         history.GetValue(
@@ -383,7 +388,7 @@ module internal ClientChannels =
                 entries, lazy (entries |> List.map (fun entry -> entry.id, entry) |> Map.ofList)
         )
 
-    let private streamPrefix = "room-stream:"
+    let private streamPrefix = "group-stream:"
 
     let private streamEntry id (stream: ChannelStream) text =
         { id = id
@@ -426,33 +431,21 @@ module internal ClientChannels =
                   view.streams |> Seq.sortBy (fun (KeyValue(sid, stream)) -> stream.handle, sid) do
                   yield streamEntry (streamPrefix + sid) stream (ClientText.materialize stream.text) ]
 
-    let eligible (member_: RoomMember) =
+    let eligible (member_: GroupMember) =
         not member_.muted
         && member_.state.IsSome
         && member_.state <> Some SessionRunState.Closed
 
     let canContinue (state: ClientSnapshot) (view: ChannelView) =
         state.connected
-        && view.snapshot.mode = RoomMode.Banter
         && not view.snapshot.archived
         && List.exists eligible view.snapshot.members
-        && not (
-            view.snapshot.members
-            |> List.exists (fun member_ -> member_.turn_active = Some true || member_.pending_wakes > 0)
-        )
-        && not (
-            state.pending
-            |> Map.exists (fun _ pending ->
-                match pending.request with
-                | Request.Room(_, (RoomRequest.Continue id | RoomRequest.Post(id, _, _))) -> id = view.snapshot.room_id
-                | _ -> false)
-        )
 
-    let continueRoom (state: ClientSnapshot) =
+    let continueGroup (state: ClientSnapshot) =
         match state.activeChannel with
         | Some view when canContinue state view ->
-            let room = view.snapshot.room_id
-            send room None (RoomRequest.Continue room) state
+            let group = view.snapshot.group_id
+            send group None (GroupRequest.Continue group) state
         | _ -> state, []
 
     let sendingPost cid (state: ClientSnapshot) =
@@ -461,21 +454,87 @@ module internal ClientChannels =
 
     let postReason (state: ClientSnapshot) (view: ChannelView) =
         if view.snapshot.archived then
-            Some "This room is archived."
+            Some "This group is archived."
         elif not state.connected then
             Some "Reconnect to send."
         elif
             state.pending
             |> Map.exists (fun _ pending ->
                 match pending.request with
-                | Request.Room(_, RoomRequest.Post(cid, _, _)) -> cid = view.snapshot.room_id
+                | Request.Group(_, GroupRequest.Post(cid, _, _)) -> cid = view.snapshot.group_id
                 | _ -> false)
         then
-            Some "A room message is awaiting confirmation."
+            Some "A group message is awaiting confirmation."
         else
             None
 
-    let post intent (state: ClientSnapshot) =
+    let private mention =
+        System.Text.RegularExpressions.Regex(
+            @"(?<![\p{L}\p{N}_@/.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_/-]|\.[a-zA-Z0-9])"
+        )
+
+    let target (view: ChannelView) note text =
+        let members = view.snapshot.members
+
+        let names =
+            mention.Matches(text: string)
+            |> Seq.map (fun hit -> hit.Groups[1].Value.ToLowerInvariant())
+            |> Seq.distinct
+            |> Seq.toList
+
+        let all () = Ok(GroupDispatch.All view.order)
+
+        if note || view.note then
+            Ok GroupDispatch.NoteOnly
+        elif List.contains "all" names then
+            all ()
+        elif not names.IsEmpty then
+            names
+            |> ResultWorkflow.traverse (fun name ->
+                match
+                    members
+                    |> List.tryFind (fun m -> m.handle.Equals(name, StringComparison.OrdinalIgnoreCase))
+                with
+                | Some m when eligible m -> Ok m.handle
+                | _ -> Error("Unavailable member @" + name))
+            |> Result.map (fun handles -> GroupDispatch.Handles(handles, view.order))
+        else
+            match members |> List.tryFind _.is_coordinator with
+            | Some m when eligible m -> Ok GroupDispatch.Coordinator
+            | Some m -> Error("Coordinator @" + m.handle + " is unavailable.")
+            | None -> all ()
+
+    let targetLabel view text =
+        match target view false text with
+        | Error reason -> reason
+        | Ok GroupDispatch.NoteOnly -> "→ note"
+        | Ok GroupDispatch.Coordinator -> "→ @" + (view.snapshot.members |> List.find _.is_coordinator).handle
+        | Ok(GroupDispatch.All order) ->
+            sprintf "→ @all (%d) · %s" (view.snapshot.members |> List.filter eligible |> List.length) order.key
+        | Ok(GroupDispatch.Handles(names, order)) -> "→ @" + String.concat ", @" names + " · " + order.key
+
+    let toggleOrder (state: ClientSnapshot) =
+        match state.activeChannel with
+        | Some view ->
+            change
+                view.snapshot.group_id
+                (fun v ->
+                    { v with
+                        order =
+                            if v.order = GroupOrder.Parallel then
+                                GroupOrder.Serial
+                            else
+                                GroupOrder.Parallel })
+                state,
+            []
+        | None -> state, []
+
+    let toggleNote (state: ClientSnapshot) =
+        match state.activeChannel with
+        | Some view -> change view.snapshot.group_id (fun v -> { v with note = not v.note }) state, []
+        | None -> state, []
+
+    let post note (state: ClientSnapshot) =
         match state.activeChannel with
         | None -> state, []
         | Some view ->
@@ -485,20 +544,26 @@ module internal ClientChannels =
             let reason =
                 postReason state view
                 |> Option.orElseWith (fun () ->
-                    if int64 (Encoding.UTF8.GetByteCount text) > RoomLimits.maximumContentBytes then
-                        Some "Room messages must be at most 16 KiB of UTF-8."
+                    if int64 (Encoding.UTF8.GetByteCount text) > GroupLimits.maximumContentBytes then
+                        Some "Group messages must be at most 16 KiB of UTF-8."
                     else
                         None)
 
-            match reason with
-            | Some reason -> validationFailed ClientOperation.ChannelPost reason state
-            | None when String.IsNullOrWhiteSpace text -> state, []
-            | None ->
-                let cid = view.snapshot.room_id
+            match reason, target view note text with
+            | Some reason, _
+            | _, Error reason -> validationFailed ClientOperation.ChannelPost reason state
+            | None, _ when String.IsNullOrWhiteSpace text -> state, []
+            | None, Ok intent ->
+                let cid = view.snapshot.group_id
                 let id, next = requestId state
 
                 let next, effects =
-                    sendAs cid None RequestContext.Default (Request.Room(id, RoomRequest.Post(cid, text, intent))) next
+                    sendAs
+                        cid
+                        None
+                        RequestContext.Default
+                        (Request.Group(id, GroupRequest.Post(cid, text, intent)))
+                        next
 
                 let cleared = editor.Replace ""
 
@@ -512,7 +577,7 @@ module internal ClientChannels =
 
     let fail id request reason (state: ClientSnapshot) =
         match request with
-        | RoomRequest.History(cid, _) ->
+        | GroupRequest.History(cid, _) ->
             change
                 cid
                 (fun view ->
@@ -521,10 +586,10 @@ module internal ClientChannels =
                     else
                         view)
                 state
-        | RoomRequest.Post _ -> ClientDrafts.recover id AdmissionState.Refused state
-        | RoomRequest.List ->
+        | GroupRequest.Post _ -> ClientDrafts.recover id AdmissionState.Refused state
+        | GroupRequest.List _ ->
             { state with
-                roomListError = Some reason }
+                groupListError = Some reason }
         | _ -> state
 
     let disconnected (state: ClientSnapshot) =
@@ -549,7 +614,7 @@ module internal ClientChannels =
                 state
             else
                 let id, next = requestId state
-                let reason = "The room was deleted. Draft preserved in Alerts."
+                let reason = "The group was deleted. Draft preserved in Alerts."
 
                 ClientDrafts.retain
                     id
@@ -564,8 +629,8 @@ module internal ClientChannels =
         let next =
             { state with
                 channels = state.channels.Remove cid
-                roomSummaries = List.filter (fun room -> room.room_id <> cid) state.roomSummaries
-                deletedRooms = state.deletedRooms.Add cid
+                groupSummaries = List.filter (fun group -> group.group_id <> cid) state.groupSummaries
+                deletedGroups = state.deletedGroups.Add cid
                 subscribedChannel = state.subscribedChannel |> Option.filter ((<>) cid)
                 channelReturn =
                     state.channelReturn
@@ -579,7 +644,7 @@ module internal ClientChannels =
             (next, state.pending)
             ||> Map.fold (fun current id pending ->
                 match pending.request with
-                | Request.Room(_, RoomRequest.Post(room, _, _)) when room = cid ->
+                | Request.Group(_, GroupRequest.Post(group, _, _)) when group = cid ->
                     ClientDrafts.recover
                         id
                         AdmissionState.Unknown
@@ -594,7 +659,7 @@ module internal ClientChannels =
                     active = ActiveSurface.Session state.lastSession }
 
             match next.panel with
-            | Some { state = PanelPage.Workspace _ | PanelPage.RoomEditor _ } ->
+            | Some { state = PanelPage.Hub _ | PanelPage.GroupEditor _ } ->
                 { next with
                     coveredPanels =
                         next.coveredPanels
@@ -607,8 +672,9 @@ module internal ClientChannels =
     let private closeDeletedDetail cid (state: ClientSnapshot) =
         let deleted (panel: ClientPanel) =
             match panel.state with
-            | PanelPage.RoomEditor(ChannelDetail.ConfirmDelete(room, _) | ChannelDetail.Loading room)
-            | PanelPage.RoomEditor(ChannelDetail.Edit { mode = RoomEditorMode.Manage { room_id = room } }) -> room = cid
+            | PanelPage.GroupEditor(ChannelDetail.ConfirmDelete(group, _) | ChannelDetail.Loading group)
+            | PanelPage.GroupEditor(ChannelDetail.Edit { mode = GroupEditorMode.Manage { group_id = group } }) ->
+                group = cid
             | _ -> false
 
         let next =
@@ -634,7 +700,7 @@ module internal ClientChannels =
 
             let next =
                 match next.panel with
-                | Some { state = PanelPage.RoomEditor(ChannelDetail.Loading room) } when room = cid ->
+                | Some { state = PanelPage.GroupEditor(ChannelDetail.Loading group) } when group = cid ->
                     PanelRouter.update
                         (fun panel ->
                             { panel with
@@ -659,11 +725,11 @@ module internal ClientChannels =
                         actionOwner = Some owner } },
             []
 
-    let private saveSummary (snapshot: RoomSnapshot) (state: ClientSnapshot) =
+    let private saveSummary (snapshot: GroupSnapshot) (state: ClientSnapshot) =
         { state with
-            roomSummaries =
-                RoomSummary.ofSnapshot snapshot
-                :: List.filter (fun room -> room.room_id <> snapshot.room_id) state.roomSummaries }
+            groupSummaries =
+                GroupSummary.ofSnapshot snapshot
+                :: List.filter (fun group -> group.group_id <> snapshot.group_id) state.groupSummaries }
 
     let private reply id response (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -676,27 +742,51 @@ module internal ClientChannels =
             let completed = PanelRouter.complete pending id next
 
             match pending.request, response with
-            | Request.Room(_, RoomRequest.List), RoomReply.Listed summaries ->
-                let rooms =
+            | Request.Group(_, GroupRequest.List cursor), GroupReply.Listed(summaries, nextCursor) ->
+                let groups =
                     summaries
-                    |> List.filter (fun room -> not (next.deletedRooms.Contains room.room_id))
+                    |> List.filter (fun group -> not (next.deletedGroups.Contains group.group_id))
 
-                { next with roomSummaries = rooms }, []
-            | _, RoomReply.History page -> receiveHistory id page completed
-            | _, RoomReply.Posted message ->
+                let previous = if cursor.IsSome then next.groupSummaries else []
+
+                let groups =
+                    match List.tryLast previous, groups with
+                    | Some prior, first :: rest when prior.group_id = first.group_id ->
+                        let merged =
+                            { first with
+                                handles = prior.handles @ first.handles }
+
+                        List.take (previous.Length - 1) previous @ (merged :: rest)
+                    | _ -> previous @ groups
+
+                let next = { next with groupSummaries = groups }
+
+                match nextCursor with
+                | None -> next, []
+                | Some cursor ->
+                    let id, next = requestId next
+
+                    sendBackground
+                        next.selected
+                        None
+                        RequestContext.Default
+                        (Request.Group(id, GroupRequest.List(Some cursor)))
+                        next
+            | _, GroupReply.History page -> receiveHistory id page completed
+            | _, GroupReply.Posted message ->
                 change
-                    message.room_id
+                    message.group_id
                     (mergeMessage message)
                     { completed with
                         drafts = completed.drafts.Remove id
                         feedback = ClientFeedback.resolve (requestOwner pending) completed.feedback },
                 []
-            | _, RoomReply.Deleted cid -> delete cid completed |> closeDeletedDetail cid, []
-            | Request.Room(_, RoomRequest.Edit _), RoomReply.Saved snapshot when
-                not (next.deletedRooms.Contains snapshot.room_id)
+            | _, GroupReply.Deleted cid -> delete cid completed |> closeDeletedDetail cid, []
+            | Request.Group(_, GroupRequest.Edit _), GroupReply.Saved snapshot when
+                not (next.deletedGroups.Contains snapshot.group_id)
                 ->
-                let cid = snapshot.room_id
-                // A subscribed room receives the current snapshot before the edit receipt.
+                let cid = snapshot.group_id
+                // A subscribed group receives the current snapshot before the edit receipt.
                 let next =
                     if next.subscribedChannel = Some cid then
                         next
@@ -713,13 +803,13 @@ module internal ClientChannels =
                         notice = None
                         state = editorPanel saved })
                 |> catchUp cid
-            | Request.Room(_, RoomRequest.Create _), RoomReply.Saved snapshot when
-                not (next.deletedRooms.Contains snapshot.room_id)
+            | Request.Group(_, (GroupRequest.Create _ | GroupRequest.CreateFromPreset _)), GroupReply.Saved snapshot when
+                not (next.deletedGroups.Contains snapshot.group_id)
                 ->
                 let next = applySnapshot snapshot completed |> saveSummary snapshot
 
                 if ownsPage then
-                    show snapshot.room_id next |> catchUp snapshot.room_id
+                    show snapshot.group_id next |> catchUp snapshot.group_id
                 else
                     next, []
             | _ -> completed, []
@@ -727,10 +817,10 @@ module internal ClientChannels =
 
     let receive notification (state: ClientSnapshot) =
         match notification with
-        | Notification.Room(_, RoomReply.Subscribed(Some snapshot)) when
-            desiredChannelSubscription state = Some snapshot.room_id
+        | Notification.Group(_, GroupReply.Subscribed(Some snapshot)) when
+            desiredChannelSubscription state = Some snapshot.group_id
             ->
-            let cid = snapshot.room_id
+            let cid = snapshot.group_id
 
             let next =
                 applySnapshot
@@ -739,17 +829,17 @@ module internal ClientChannels =
                         subscribedChannel = Some cid }
 
             match next.panel with
-            | Some { state = PanelPage.RoomEditor(ChannelDetail.Loading room) } when room = cid ->
+            | Some { state = PanelPage.GroupEditor(ChannelDetail.Loading group) } when group = cid ->
                 show cid next |> catchUp cid
             | _ -> catchUp cid next
-        | Notification.Room(_, RoomReply.Subscribed None) when (desiredChannelSubscription state).IsNone ->
+        | Notification.Group(_, GroupReply.Subscribed None) when (desiredChannelSubscription state).IsNone ->
             { state with subscribedChannel = None }, []
-        | Notification.Room(id, response) -> reply id response state
-        | Notification.RoomUpdated snapshot when state.channels.ContainsKey snapshot.room_id ->
+        | Notification.Group(id, response) -> reply id response state
+        | Notification.GroupUpdated snapshot when state.channels.ContainsKey snapshot.group_id ->
             applySnapshot snapshot state, []
-        | Notification.RoomDeleted cid -> delete cid state |> closeDeletedDetail cid, []
-        | Notification.RoomMessage(cid, _, _, message) -> receiveMessage cid message state, []
-        | Notification.RoomDelta(cid, sid, handle, text) -> receiveDelta cid sid handle text state, []
+        | Notification.GroupDeleted cid -> delete cid state |> closeDeletedDetail cid, []
+        | Notification.GroupMessage(cid, _, _, message) -> receiveMessage cid message state, []
+        | Notification.GroupDelta(cid, sid, handle, text) -> receiveDelta cid sid handle text state, []
         | _ -> state, []
 
     let settleAnswer cid sid question (state: ClientSnapshot) =

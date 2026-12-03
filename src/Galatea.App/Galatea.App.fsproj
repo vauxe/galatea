@@ -5,6 +5,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
+    <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
     <Compile Include="Common/StrictJson.fs" />
     <Compile Include="Common/WireValueContracts.fs" />
     <Compile Include="Common/WireValue.fs" />
@@ -103,7 +105,7 @@
     <Compile Include="Tui/Core/PanelScope.fs" />
     <Compile Include="Tui/Core/SurfaceIdentity.fs" />
     <Compile Include="Tui/Core/PanelIdentity.fs" />
-    <Compile Include="Tui/Features/RoomEditorFields.fs" />
+    <Compile Include="Tui/Features/GroupEditorFields.fs" />
     <Compile Include="Tui/Features/Config/FormFields.fs" />
     <Compile Include="Tui/Core/EditorIdentity.fs" />
     <Compile Include="Tui/Features/PathPickerState.fs" />
@@ -132,8 +134,8 @@
     <Compile Include="Tui/ClientGit.fs" />
     <Compile Include="Tui/State/AvatarInteraction.fs" />
     <Compile Include="Tui/State/SessionRecords.fs" />
-    <Compile Include="Tui/Features/WorkspaceModel.fs" />
-    <Compile Include="Tui/Features/RoomEditorModel.fs" />
+    <Compile Include="Tui/Features/HubModel.fs" />
+    <Compile Include="Tui/Features/GroupEditorModel.fs" />
     <Compile Include="Tui/Features/QuestionModel.fs" />
     <Compile Include="Tui/Features/SetupWizard.fs" />
     <Compile Include="Tui/State/ClientModel.fs" />
@@ -144,7 +146,7 @@
     <Compile Include="Tui/State/ClientConversations.fs" />
     <Compile Include="Tui/App/PanelEditors.fs" />
     <Compile Include="Tui/Features/Config/ConfigFieldForms.fs" />
-    <Compile Include="Tui/Features/RoomForms.fs" />
+    <Compile Include="Tui/Features/GroupForms.fs" />
     <Compile Include="Tui/Features/Config/ConfigForms.fs" />
     <Compile Include="Tui/State/ClientShell.fs" />
     <Compile Include="Tui/State/ClientRequests.fs" />
@@ -153,14 +155,14 @@
     <Compile Include="Tui/State/ClientDrafts.fs" />
     <Compile Include="Tui/State/ClientChannels.fs" />
     <Compile Include="Tui/Features/QuestionActions.fs" />
-    <Compile Include="Tui/Features/WorkspaceActions.fs" />
+    <Compile Include="Tui/Features/HubActions.fs" />
     <Compile Include="Tui/State/ClientManagementReplies.fs" />
     <Compile Include="Tui/Features/Tools.fs" />
     <Compile Include="Tui/State/ClientNotifications.fs" />
     <Compile Include="Tui/State/ClientRuntimeEvents.fs" />
     <Compile Include="Tui/Features/Config/SettingsActions.fs" />
     <Compile Include="Tui/App/PanelPickers.fs" />
-    <Compile Include="Tui/Features/RoomEditorActions.fs" />
+    <Compile Include="Tui/Features/GroupEditorActions.fs" />
     <Compile Include="Tui/Features/Config/ConfigDetailActions.fs" />
     <Compile Include="Tui/Features/ProfileActions.fs" />
     <Compile Include="Tui/ConversationView.fs" />
@@ -184,7 +186,7 @@
     <Compile Include="Tui/Features/ToolsView.fs" />
     <Compile Include="Tui/Features/Question.fs" />
     <Compile Include="Tui/Features/Inspectors/StatusPanel.fs" />
-    <Compile Include="Tui/Features/Workspace.fs" />
+    <Compile Include="Tui/Features/Hub.fs" />
     <Compile Include="Tui/Features/Config/SettingsPanel.fs" />
     <Compile Include="Tui/Chrome/FormWidgets.fs" />
     <Compile Include="Tui/Features/Config/ConfigFormView.fs" />
@@ -194,7 +196,7 @@
     <Compile Include="Tui/Features/SetupRosterView.fs" />
     <Compile Include="Tui/Features/SetupWizardView.fs" />
     <Compile Include="Tui/Features/Profiles.fs" />
-    <Compile Include="Tui/Features/RoomEditor.fs" />
+    <Compile Include="Tui/Features/GroupEditor.fs" />
     <Compile Include="Tui/Features/PathPicker.fs" />
     <Compile Include="Tui/Features/ModelPicker.fs" />
     <Compile Include="Tui/Features/Inspectors/CallPanel.fs" />
@@ -258,17 +260,15 @@
     <Compile Include="ClientSettings.fs" />
 
     <Compile Include="Backend/Profiles.fs" />
-    <Compile Include="Backend/ChannelDatabase.fs" />
-    <Compile Include="Backend/ChannelStore.fs" />
+    <Compile Include="Backend/WorktreeHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="Backend/AgentInstructions.fs" />
     <Compile Include="Backend/BackendContent.fs" />
     <Compile Include="Backend/BackendProjection.fs" />
+    <Compile Include="Backend/GroupPresets.fs" />
     <Compile Include="Backend/RequestInspection.fs" />
     <Compile Include="Backend/BackendPresentation.fs" />
-    <Compile Include="Backend/ChannelRoutingLogic.fs" />
-    <Compile Include="Backend/ChannelTools.fs" />
-    <Compile Include="Backend/ChannelRouting.fs" />
+    <Compile Include="Backend/GroupProjection.fs" />
     <Compile Include="Backend/Composition.fs" />
     <Compile Include="Backend/AgentService.fs" />
     <Compile Include="Backend/AgentBackend.fs" />
@@ -286,6 +286,7 @@
   <ItemGroup>
     <EmbeddedResource Include="default-config.json" LogicalName="Galatea.default-config.json" />
     <EmbeddedResource Include="Providers/models.json" LogicalName="Galatea.models.json" />
+    <EmbeddedResource Include="Tools/galatea-query.md" LogicalName="Galatea.galatea-query.md" />
     <EmbeddedResource Include="Guide.md" LogicalName="Galatea.guide.md" />
     <EmbeddedResource Include="Instructions.md" LogicalName="Galatea.instructions.md" />
   </ItemGroup>

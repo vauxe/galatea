@@ -20,7 +20,7 @@ type internal HostQueriesPorts =
       budgetSpent: Session -> bool
       captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
       finishStep: SessionId -> CancellationTokenSource -> bool -> unit
-      freezeInstructions: Session -> string -> unit
+      freezeInstructions: Session -> ModelRequest -> unit
       compact:
           Session
               -> string option
@@ -79,13 +79,15 @@ type internal HostQueries(ports: HostQueriesPorts) =
                 |> Result.bind (fun current ->
                     if shutdown.IsCancellationRequested then
                         Error "The host is stopping."
+                    elif (store.GroupOf id).IsSome then
+                        Error "This Session belongs to a Group; post in the Group instead."
                     elif budgetSpent current then
                         Error "The Session budget is spent."
                     elif
                         isStepping id
                         || runtime.Suspended.ContainsKey id
                         || runtime.StepPublications.ContainsKey id
-                        || runtime.IsolatedTurns.ContainsKey id
+                        || runtime.ClientTurns.ContainsKey id
                         || store.HasQueued id
                         || not (store.UnfinishedTasks id).IsEmpty
                     then
@@ -175,7 +177,7 @@ type internal HostQueries(ports: HostQueriesPorts) =
                                             None
                                         else
                                             token.Token.ThrowIfCancellationRequested()
-                                            freezeInstructions current request.instructions
+                                            freezeInstructions current request
                                             Some candidate
 
                                     let! _ =

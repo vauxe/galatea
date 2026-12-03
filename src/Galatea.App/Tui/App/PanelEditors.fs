@@ -38,8 +38,8 @@ module ClientPanelUpdate =
         let update (panel: ClientPanel) =
             match action with
             | PanelAction.ClearSelectedField -> ClientPanel.clearSettingEdit panel
-            | PanelAction.SetField((FormField.Detail _ | FormField.Room _), _)
-            | PanelAction.SetFieldText((FormField.Detail _ | FormField.Room _), _) when panel.request.IsSome -> panel
+            | PanelAction.SetField((FormField.Detail _ | FormField.Group _), _)
+            | PanelAction.SetFieldText((FormField.Detail _ | FormField.Group _), _) when panel.request.IsSome -> panel
             | PanelAction.SetField(field, editor) -> ClientPanel.withEditor field editor panel
             | PanelAction.SetFieldText(field, value) ->
                 let editor = ClientEditors.pageEditor panel field value
@@ -51,7 +51,7 @@ module ClientPanelUpdate =
         let next = PanelRouter.update update state
 
         match next.panel, action with
-        | Some panel, PanelAction.SetWorkspaceRow _ when panel.name = PanelKind.Workspace ->
+        | Some panel, PanelAction.SetHubRow _ when panel.name = PanelKind.Hub ->
             let terminal = next.interaction.terminal
             let key = panel.listViewKey ""
 

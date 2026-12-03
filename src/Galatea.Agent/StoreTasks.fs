@@ -14,12 +14,13 @@ module internal StoreTasks =
           name = reader.GetString 3
           arguments = reader.GetString 4
           state = Json.read<TaskState> (reader.GetString 5)
+          facts = text reader 10 |> Option.map TaskFactsJson.read
           output = FileRef(reader.GetString 6)
           startedAt = integer reader 7 |> Option.map ofUnix
           finishedAt = integer reader 8 |> Option.map ofUnix }
 
     let taskColumns =
-        "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id"
+        "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id, facts"
 
     let doneFlag =
         function
@@ -31,16 +32,17 @@ module internal StoreTasks =
             Json.read<TaskState> (reader.GetString 0))
         |> List.tryHead
 
-    let setTaskState transaction (TaskId id) state now =
+    let setTaskStateWithFacts transaction (TaskId id) state now (facts: TaskFacts option) =
         let doneValue = doneFlag state
 
         execute
             transaction
-            """UPDATE tasks SET state = @state, done = @done,
+            """UPDATE tasks SET state = @state, done = @done, facts = @facts,
                    started_at = CASE WHEN @running = 1 AND started_at IS NULL THEN @now ELSE started_at END,
                    finished_at = CASE WHEN @done = 1 THEN @now ELSE finished_at END
                WHERE id = @id;"""
-            [ "@state", box (Json.write state)
+            [ "@facts", optional (Option.map TaskFactsJson.write facts)
+              "@state", box (Json.write state)
               "@running", box (if state = TaskState.Running then 1L else 0L)
               "@done", box doneValue
               "@now", box (toUnix now)
@@ -53,6 +55,9 @@ module internal StoreTasks =
                 "UPDATE sessions SET needs_recovery = 1 WHERE needs_recovery = 0 AND id = (SELECT session_id FROM tasks WHERE id = @id);"
                 [ "@id", box id ]
             |> ignore
+
+    let setTaskState transaction id state now =
+        setTaskStateWithFacts transaction id state now None
 
     let tasksIn transaction (SessionId id) =
         query
@@ -152,6 +157,7 @@ module internal StoreTasks =
           name = call.name
           arguments = call.arguments
           state = state
+          facts = None
           output = output
           startedAt = None
           finishedAt = None }

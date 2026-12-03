@@ -115,7 +115,7 @@ module internal AuthCommands =
     let private configBaseline directory =
         if
             File.Exists(Config.configurationPath directory)
-            || File.Exists(Path.Combine(Config.storeDirectory directory, "agent.sqlite"))
+            || File.Exists(Path.Combine(Config.storeDirectory directory, "galatea.sqlite"))
         then
             Config.read directory |> Result.map Some
         else

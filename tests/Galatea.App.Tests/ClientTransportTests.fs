@@ -963,8 +963,8 @@ let tests =
 
                                                     Expect.equal
                                                         (snapshot
-                                                            .GetProperty("binding")
-                                                            .GetProperty("workdir")
+                                                            .GetProperty("workspace")
+                                                            .GetProperty("path")
                                                             .GetString())
                                                         root
                                                         "retained binding determines the directory"
@@ -1089,7 +1089,7 @@ let tests =
                                                                 ClientState.create root "draft"
                                                                 |> (ClientTransition.update 0L) (
                                                                     ClientEvent.Act(
-                                                                        ClientAction.OpenPanel PanelKind.Workspace
+                                                                        ClientAction.OpenPanel PanelKind.Hub
                                                                     )
                                                                 )
 

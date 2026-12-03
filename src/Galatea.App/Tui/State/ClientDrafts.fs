@@ -195,6 +195,14 @@ module internal ClientDrafts =
             selectedSession
                 { state with
                     active = ActiveSurface.Session target }
+            |> Option.bind _.group_id
+            |> Option.isSome
+        then
+            Some "Post in the Group to message this Session."
+        elif
+            selectedSession
+                { state with
+                    active = ActiveSurface.Session target }
             |> Option.exists (fun session -> session.state = SessionRunState.Closed)
         then
             Some "This chat has ended. Start a new chat."
@@ -269,7 +277,7 @@ module internal ClientDrafts =
                     | None ->
                         MessageTarget.Selector(
                             target,
-                            { workdir = Some view.workdir
+                            { workdir = Some view.workdir |> Option.filter ((<>) "")
                               provider = view.providerChoice.explicitValue
                               model = view.modelChoice.explicitValue
                               reasoning_effort = view.effortChoice.patch
@@ -281,7 +289,11 @@ module internal ClientDrafts =
                               max_budget = None }
                         )
                   text = text
-                  attachments = if contextOnly then [] else List.map _.path view.attachments
+                  attachments =
+                    if contextOnly then
+                        []
+                    else
+                        (view.attachments |> List.map _.path)
                   require_idle = None
                   idle_overrides = None
                   context_only = contextOnly }
@@ -428,7 +440,7 @@ module internal ClientDrafts =
             match pending.request with
             | Request.AnswerPayload _ when not pending.unconfirmed -> state, []
             | Request.Message _
-            | Request.Room(_, RoomRequest.Post _)
+            | Request.Group(_, GroupRequest.Post _)
             | Request.AnswerPayload _ ->
                 { state with
                     pending = state.pending.Add(id, { pending with unconfirmed = false })

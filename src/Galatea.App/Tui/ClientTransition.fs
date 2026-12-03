@@ -335,7 +335,7 @@ module ClientTransition =
                 state, []
         | ClientEvent.Act(ClientAction.OpenBrowserSession id) ->
             match state.panel with
-            | Some { state = PanelPage.Workspace browser } when WorkspaceActions.canOpenSession id state browser ->
+            | Some { state = PanelPage.Hub browser } when HubActions.canOpenSession id state browser ->
                 act (ClientAction.SelectSession id) state
             | _ -> state, []
         | ClientEvent.Act(ClientAction.OpenConversationLink(session, target)) ->
@@ -505,9 +505,9 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, Some cursor)) ->
             finish (requestCapabilities queryText (Some cursor))
         | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, None)) -> finish (refreshCapabilities queryText)
-        | ClientEvent.Act ClientAction.OpenWorkspaceRooms -> finish (actOpenWorkspace WorkspaceStart.Rooms)
-        | ClientEvent.Act ClientAction.OpenWorkspaceSessions -> finish (actOpenWorkspace WorkspaceStart.Sessions)
-        | ClientEvent.Act(ClientAction.SearchSessions cursor) -> finish (WorkspaceActions.search cursor)
+        | ClientEvent.Act ClientAction.OpenHubGroups -> finish (actOpenHub HubStart.Groups)
+        | ClientEvent.Act ClientAction.OpenHubSessions -> finish (actOpenHub HubStart.Sessions)
+        | ClientEvent.Act(ClientAction.SearchSessions cursor) -> finish (HubActions.search cursor)
         | ClientEvent.Act(ClientAction.SearchHistory cursor) -> finish (actSearchHistory cursor)
         | ClientEvent.Act(ClientAction.AppendQuestionAnswer(session, question, text)) ->
             finish (actAppendQuestionAnswer session question text)
@@ -528,24 +528,26 @@ module ClientTransition =
                     ProfileActions.update action panel state
                 | Some({ state = PanelPage.Settings _ | PanelPage.SettingsDetail _ | PanelPage.ModelPicker _ } as panel) ->
                     ConfigDetailActions.update action panel state
-                | _ -> WorkspaceActions.act action state
+                | _ -> HubActions.act action state
 
             finish apply
-        | ClientEvent.Act(ClientAction.Channel action) -> finish (RoomEditorActions.act action)
+        | ClientEvent.Act(ClientAction.Channel action) -> finish (GroupEditorActions.act action)
         | ClientEvent.Act(ClientAction.OpenChannelSession sid) -> finish (ClientChannels.openSession sid)
-        | ClientEvent.Act ClientAction.ReturnToRoomOrParent -> finish TranscriptPane.back
+        | ClientEvent.Act ClientAction.ReturnToGroupOrParent -> finish TranscriptPane.back
         | ClientEvent.Act(ClientAction.Navigate direction) -> finish (TranscriptPane.spatial direction)
-        | ClientEvent.Act ClientAction.PostRoomNote when
+        | ClientEvent.Act ClientAction.PostGroupNote when
             canSubmitInput state
             && not (state.interaction.reference.IsSome)
             && state.interaction.historySearch.IsNone
             ->
-            finish (ClientChannels.post DeliveryIntent.NoteOnly)
-        | ClientEvent.Act ClientAction.PostRoomNote -> state, []
-        | ClientEvent.Act(ClientAction.RetryRoomHistory cid) -> finish (ClientChannels.catchUp cid)
-        | ClientEvent.Act ClientAction.ChannelContinue -> finish ClientChannels.continueRoom
-        | ClientEvent.Act(ClientAction.OpenRoomQuestion sid) -> finish (QuestionActions.openQuestion sid)
-        | ClientEvent.Act(ClientAction.SelectRoomAnswer(sid, question, value)) ->
+            finish (ClientChannels.post true)
+        | ClientEvent.Act ClientAction.PostGroupNote -> state, []
+        | ClientEvent.Act(ClientAction.RetryGroupHistory cid) -> finish (ClientChannels.catchUp cid)
+        | ClientEvent.Act ClientAction.ToggleGroupOrder -> finish ClientChannels.toggleOrder
+        | ClientEvent.Act ClientAction.ToggleGroupNote -> finish ClientChannels.toggleNote
+        | ClientEvent.Act ClientAction.ChannelContinue -> finish ClientChannels.continueGroup
+        | ClientEvent.Act(ClientAction.OpenGroupQuestion sid) -> finish (QuestionActions.openQuestion sid)
+        | ClientEvent.Act(ClientAction.SelectGroupAnswer(sid, question, value)) ->
             finish (QuestionActions.selectAnswer sid question value)
         | ClientEvent.Act(ClientAction.SetQuestionDraft(key, editor)) ->
             finish (fun state -> ClientEditors.set key editor state, [])

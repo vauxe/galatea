@@ -25,25 +25,25 @@ type DeleteSessionError =
     | Stopping
 
 [<RequireQualifiedAccess>]
-type IsolatedSendError =
-    | Busy
-    | OrdinaryQueued
-    | Unavailable of string
-
-[<RequireQualifiedAccess>]
-type internal IsolatedTurnOwner =
-    | Room
-    | Client
-
-[<RequireQualifiedAccess>]
 type internal InterruptScope =
     | Session
     | Receipt
 
-type internal IsolatedTurn =
-    { owner: IsolatedTurnOwner
-      receipt: MessageId
+type internal ClientTurn =
+    { receipt: MessageId
       interrupt: InterruptScope option }
+
+[<RequireQualifiedAccess>]
+type internal GroupTurnPost =
+    | Unposted
+    | Published of seq: int64
+    | WaitRequested of seq: int64
+    | Settled
+
+type internal ActiveGroupTurn =
+    { wake: GroupWake
+      post: GroupTurnPost
+      finalReply: (MessageId * string) option }
 
 /// Lock order is lifecycle, scheduling, task runner, Store. Callbacks publish after scheduling is released.
 type internal HostRuntime() =
@@ -65,9 +65,8 @@ type internal HostRuntime() =
     let promptNotifications = Dictionary<TaskId, TaskCompletionSource<unit>>()
 
     let stepTokens = Dictionary<SessionId, CancellationTokenSource>()
-    let isolatedTurns = Dictionary<SessionId, IsolatedTurn>()
+    let clientTurns = Dictionary<SessionId, ClientTurn>()
     let stepPublications = Dictionary<SessionId, TaskCompletionSource<unit>>()
-    let childWaiters = Dictionary<SessionId, TaskCompletionSource<Outcome>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
     let charges = Dictionary<SessionId, RootCharges>()
 
@@ -244,13 +243,13 @@ type internal HostRuntime() =
     member _.ToolChanges = toolChanges
     member _.PromptNotifications = promptNotifications
     member _.StepTokens = stepTokens
-    member _.IsolatedTurns = isolatedTurns
+    member val GroupTurns = Dictionary<SessionId, ActiveGroupTurn>()
+    member val PreferOrdinary = HashSet<SessionId>()
+    member _.ClientTurns = clientTurns
     member _.StepPublications = stepPublications
 
     member _.RecordInterrupt(id, scope) =
-        match isolatedTurns.TryGetValue id with
+        match clientTurns.TryGetValue id with
         | true, turn when turn.interrupt <> Some InterruptScope.Session ->
-            isolatedTurns[id] <- { turn with interrupt = Some scope }
+            clientTurns[id] <- { turn with interrupt = Some scope }
         | _ -> ()
-
-    member _.ChildWaiters = childWaiters

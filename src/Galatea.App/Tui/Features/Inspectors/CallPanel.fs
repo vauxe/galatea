@@ -78,6 +78,9 @@ module internal CallPanel =
                   with
                   | Some arguments -> yield "Arguments: " + arguments
                   | None -> ()
+                  for facts in call |> Option.bind _.facts |> Option.toList do
+                      for key, value in RecordProjection.factRows facts do
+                          yield key + ": " + value
                   match call |> Option.bind _.problem with
                   | Some problem -> yield "Problem: " + problem
                   | None -> ()

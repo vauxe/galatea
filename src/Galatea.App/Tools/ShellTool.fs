@@ -200,7 +200,7 @@ module ShellTool =
 
         launched
 
-    let private start sandbox launch keepEnvironment directory command =
+    let private start sandbox launch keepEnvironment directory worktrees command =
         let temp = Directory.CreateTempSubdirectory "gt-"
 
         let removeTemp () =
@@ -210,7 +210,7 @@ module ShellTool =
         let mutable launched = false
 
         try
-            ExecutionEnvironment.plan sandbox launch keepEnvironment directory temp.FullName command
+            ExecutionEnvironment.plan sandbox launch keepEnvironment directory temp.FullName worktrees command
             |> Result.map (fun plan ->
                 let child = fromPlan plan
                 launched <- true
@@ -279,7 +279,10 @@ module ShellTool =
 
             let started =
                 result {
-                    if request.launch <> ShellLaunch.Sandboxed ShellAccess.ReadOnly then
+                    if
+                        request.launch <> ShellLaunch.Sandboxed ShellAccess.ReadOnly
+                        && request.launch <> ShellLaunch.Sandboxed ShellAccess.ReviewWorktree
+                    then
                         do! context.CommitIfActive ignore
 
                     cancellation.ThrowIfCancellationRequested()
@@ -287,11 +290,36 @@ module ShellTool =
                     if request.launch = ShellLaunch.Unsandboxed then
                         do! check (allowUnsandboxed ()) disabled
 
-                    return! start backend request.launch keepEnvironment context.directory request.command
+                    let! workdir = context.directory |> ofOption "Shell requires a workspace."
+
+                    match context.settings.workspace, request.launch with
+                    | Workspace.Dir(_, WorkspaceAccess.ReadOnly), ShellLaunch.Sandboxed ShellAccess.ReadOnly
+                    | Workspace.Worktree(_, WorkspaceAccess.ReadOnly), ShellLaunch.Sandboxed ShellAccess.ReviewWorktree ->
+                        ()
+                    | (Workspace.Dir(_, WorkspaceAccess.ReadOnly) | Workspace.Worktree(_, WorkspaceAccess.ReadOnly)), _ ->
+                        return! Error "This workspace is read-only."
+                    | Workspace.Worktree _,
+                      (ShellLaunch.Unsandboxed | ShellLaunch.Sandboxed(ShellAccess.Workspace NetworkAccess.Online)) ->
+                        return! Error "Managed worktrees require an offline sandbox."
+                    | _ -> ()
+
+                    let! (root, allowed) = context.worktreeReads ()
+
+                    match root, context.settings.workspace with
+                    | Some _, Workspace.Worktree(wt, _) ->
+                        do! check (List.contains wt.path allowed) "The mounted worktree is unavailable."
+                    | Some root, _ when HostFilePath.within root workdir ->
+                        return! Error "Shell access here requires a managed worktree mount."
+                    | _ -> ()
+
+                    return! start backend request.launch keepEnvironment workdir (root, allowed) request.command
                 }
 
             match started with
-            | Error reason -> return Outcome.Failed reason
+            | Error reason ->
+                return
+                    { outcome = Outcome.Failed reason
+                      facts = Some(TaskFacts.Shell(None, false)) }
             | Ok child ->
                 let release =
                     lazy
@@ -364,7 +392,16 @@ module ShellTool =
                         | _, Some reason -> ShellEnd.ProcessFailed reason
 
                     cancellation.ThrowIfCancellationRequested()
-                    return outcome capture.Text captured ending
+
+                    let facts =
+                        match ending with
+                        | ShellEnd.Exited code -> TaskFacts.Shell(Some code, false)
+                        | ShellEnd.TimedOut _ -> TaskFacts.Shell(None, true)
+                        | ShellEnd.ProcessFailed _ -> TaskFacts.Shell(None, false)
+
+                    return
+                        { outcome = outcome capture.Text captured ending
+                          facts = Some facts }
                 finally
                     release.Value |> ignore
         }
@@ -372,6 +409,7 @@ module ShellTool =
     let internal createWithPolicy offered sandbox environment allowUnsandboxed shellAccess : ToolAdapter =
         let sandboxDescription, properties =
             match shellAccess with
+            | ShellAccess.ReviewWorktree
             | ShellAccess.ReadOnly -> "Run a shell command in a read-only, offline OS sandbox.", ""
             | ShellAccess.ChildWorkspace ->
                 "Run an offline shell command with writes confined to this workdir and a private temporary directory.",
@@ -413,9 +451,41 @@ module ShellTool =
           run =
             fun context arguments cancellation ->
                 match parse (allowUnsandboxed ()) shellAccess arguments with
-                | Error reason -> Task.FromResult(Outcome.Failed reason)
+                | Error reason ->
+                    Task.FromResult
+                        { outcome = Outcome.Failed reason
+                          facts = Some(TaskFacts.Shell(None, false)) }
                 | Ok request ->
-                    execute sandbox allowUnsandboxed (environment context.settings) context request cancellation }
+                    task {
+                        try
+                            return!
+                                execute
+                                    sandbox
+                                    allowUnsandboxed
+                                    (environment context.settings)
+                                    context
+                                    request
+                                    cancellation
+                        // boundary: Shell process failures settle with unknown effects and no observed exit code.
+                        with error ->
+                            cancellation.ThrowIfCancellationRequested()
+
+                            return
+                                { outcome = Outcome.Unknown error.Message
+                                  facts = Some(TaskFacts.Shell(None, false)) }
+                    } }
 
     let create sandbox environment allowUnsandboxed shellAccess =
         createWithPolicy (allowUnsandboxed ()) sandbox environment allowUnsandboxed shellAccess
+
+    let forSession sandbox environment allowUnsandboxed (caps: SessionCapabilities) =
+        let access =
+            match caps.workspace with
+            | Workspace.Worktree(_, WorkspaceAccess.ReadOnly) -> ShellAccess.ReviewWorktree
+            | _ when caps.mode = PermissionMode.Plan || not (Workspace.isWritable caps.workspace) ->
+                ShellAccess.ReadOnly
+            | Workspace.Worktree _ -> ShellAccess.ChildWorkspace
+            | _ when caps.isChild -> ShellAccess.ChildWorkspace
+            | _ -> ShellAccess.Workspace NetworkAccess.Offline
+
+        createWithPolicy caps.allowUnsandboxed sandbox environment allowUnsandboxed access

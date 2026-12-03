@@ -5,13 +5,13 @@ type PanelKind =
     | Settings
     | SettingsDetail
     | Profiles
-    | RoomEditor
+    | GroupEditor
     | ProfileDetail
     | ModelPicker
     | ChoicePicker
     | BackdropDim
     | PathPicker
-    | Workspace
+    | Hub
     | Search
     | Status
     | Context
@@ -32,13 +32,13 @@ type PanelKind =
         | PanelKind.Settings -> "settings"
         | PanelKind.SettingsDetail -> "settings-detail"
         | PanelKind.Profiles -> "profiles"
-        | PanelKind.RoomEditor -> "room-editor"
+        | PanelKind.GroupEditor -> "group-editor"
         | PanelKind.ProfileDetail -> "profile-detail"
         | PanelKind.ModelPicker -> "model-picker"
         | PanelKind.ChoicePicker -> "choice-picker"
         | PanelKind.BackdropDim -> "backdrop-dim"
         | PanelKind.PathPicker -> "path-picker"
-        | PanelKind.Workspace -> "workspace"
+        | PanelKind.Hub -> "hub"
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
         | PanelKind.Context -> "context"

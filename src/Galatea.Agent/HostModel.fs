@@ -36,9 +36,12 @@ module internal HostModel =
     let private publishRetry (config: HostConfig) id number wait message =
         config.publish (Event.Retry(id, number, wait, message))
 
-    let stream charge (config: HostConfig) (current: Session) after request cancellation =
+    let stream charge (config: HostConfig) (current: Session) after groupDelta request cancellation =
         let emit reasoning text =
             config.publish (Event.Delta(current.id, after, reasoning, text))
+
+            if not reasoning then
+                groupDelta text
 
         streamWith charge config current emit (publishRetry config current.id) request cancellation
 
@@ -47,7 +50,7 @@ module internal HostModel =
           session = current.id
           parent = None
           at = config.clock ()
-          body = MessageBody.Input(Source.Harness "compaction", [ Part.Text text ]) }
+          body = MessageBody.Input(Source.System "compaction", [ Part.Text text ]) }
 
     let private summaryText (turn: AssistantTurn) =
         let text = Loop.textOf turn.parts

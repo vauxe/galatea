@@ -85,16 +85,18 @@ type ChannelStream =
       utf8Bytes: int64 }
 
 type ChannelView =
-    { snapshot: RoomSnapshot
-      messages: Map<int64, RoomMessage>
+    { order: GroupOrder
+      note: bool
+      snapshot: GroupSnapshot
+      messages: Map<int64, GroupMessage>
       streams: Map<string, ChannelStream>
       syncedThrough: int64
       historyRequest: string option }
 
 [<RequireQualifiedAccess>]
 type PanelPage =
-    | Workspace of WorkspaceModel
-    | RoomEditor of ChannelDetail
+    | Hub of HubModel
+    | GroupEditor of ChannelDetail
     | Question of QuestionModel
     | Settings of SettingsModel
     | ModelPicker of ModelPickerModel
@@ -119,8 +121,8 @@ type PanelPage =
 
     member this.kind =
         match this with
-        | PanelPage.Workspace _ -> PanelKind.Workspace
-        | PanelPage.RoomEditor _ -> PanelKind.RoomEditor
+        | PanelPage.Hub _ -> PanelKind.Hub
+        | PanelPage.GroupEditor _ -> PanelKind.GroupEditor
         | PanelPage.Question _ -> PanelKind.Question
         | PanelPage.Settings _ -> PanelKind.Settings
         | PanelPage.SettingsDetail _ -> PanelKind.SettingsDetail
@@ -146,8 +148,8 @@ type PanelPage =
 
     member this.surface =
         match this with
-        | PanelPage.Workspace _
-        | PanelPage.RoomEditor _ -> PanelSurface.Sheet
+        | PanelPage.Hub _
+        | PanelPage.GroupEditor _ -> PanelSurface.Sheet
         | PanelPage.Question _ -> (PanelSurface.Dock None)
         | PanelPage.ModelPicker _
         | PanelPage.ChoicePicker _
@@ -187,11 +189,11 @@ type PanelPage =
             { PanelMeta.standard with
                 destructive = true
                 transcriptOverlay = TranscriptOverlay.Cover }
-        | PanelPage.Workspace local ->
+        | PanelPage.Hub local ->
             { PanelMeta.standard with
-                destructive = local.deletion.IsSome
+                destructive = local.confirmation.IsSome
                 transcriptOverlay = TranscriptOverlay.Cover }
-        | PanelPage.RoomEditor detail ->
+        | PanelPage.GroupEditor detail ->
             { PanelMeta.standard with
                 destructive =
                     match detail with
@@ -283,8 +285,8 @@ type ClientPanel =
 
     member this.tryEditor field =
         match this.state, field with
-        | PanelPage.RoomEditor(ChannelDetail.Edit model), FormField.Room field -> model.fields.TryFind field
-        | PanelPage.Workspace model, FormField.WorkspaceQuery -> Some model.filter
+        | PanelPage.GroupEditor(ChannelDetail.Edit model), FormField.Group field -> model.fields.TryFind field
+        | PanelPage.Hub model, FormField.HubQuery -> Some model.filter
         | PanelPage.ModelPicker model, FormField.ModelFilter -> Some model.filter
         | PanelPage.Settings model, FormField.SettingsFilter -> Some model.filter
         | PanelPage.Tools model, FormField.CapabilityQuery -> Some model.filter
@@ -311,7 +313,7 @@ type ClientPanel =
 
     member this.sessions =
         match this.state with
-        | PanelPage.Workspace browser -> Some browser
+        | PanelPage.Hub browser -> Some browser
         | _ -> None
 
     member this.sessionPage = this.sessions |> Option.bind _.page |> Option.map snd
@@ -343,9 +345,9 @@ module ClientPanel =
 
     let updateSessions update panel =
         match panel.state with
-        | PanelPage.Workspace browser ->
+        | PanelPage.Hub browser ->
             { panel with
-                state = PanelPage.Workspace(update browser) }
+                state = PanelPage.Hub(update browser) }
         | _ -> panel
 
     let withEditors editors panel =
@@ -363,17 +365,17 @@ module ClientPanel =
 
     let withEditor field editor panel =
         match panel.state, field with
-        | PanelPage.RoomEditor(ChannelDetail.Edit model), FormField.Room field ->
+        | PanelPage.GroupEditor(ChannelDetail.Edit model), FormField.Group field ->
             { panel with
                 state =
-                    PanelPage.RoomEditor(
+                    PanelPage.GroupEditor(
                         ChannelDetail.Edit
                             { model with
                                 fields = model.fields.Add(field, editor) }
                     ) }
-        | PanelPage.Workspace model, FormField.WorkspaceQuery ->
+        | PanelPage.Hub model, FormField.HubQuery ->
             { panel with
-                state = PanelPage.Workspace { model with filter = editor } }
+                state = PanelPage.Hub { model with filter = editor } }
         | PanelPage.ModelPicker model, FormField.ModelFilter ->
             { panel with
                 state =
@@ -454,7 +456,7 @@ type PanelAction =
     | SetFieldText of FormField * string
     | ClearSelectedField
     | SelectList of ListSelection * string
-    | SetWorkspaceRow of WorkspaceRowId option
+    | SetHubRow of HubRowId option
     | ToggleExpandedSession of string
 
 
@@ -492,7 +494,7 @@ module internal PanelInteraction =
             | _ ->
                 { panel with
                     listSelections = panel.listSelections.Add(key, value) }
-        | PanelAction.SetWorkspaceRow(Some row) ->
+        | PanelAction.SetHubRow(Some row) ->
             panel
             |> ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
         | PanelAction.ToggleExpandedSession id ->
@@ -540,8 +542,8 @@ type RequestContext =
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
     | ConversationBody of displayId: string
-    | RoomCandidates of append: bool
-    | RoomProfile of draft: int
+    | GroupCandidates of append: bool
+    | GroupProfile of draft: int
     | ChannelAnswer of channelId: string
     | SetupBind
     | SettingsRead of panel: PanelKind
@@ -966,14 +968,16 @@ type ClientAction =
     | Detail of DetailAction
     | Channel of ChannelAction
     | OpenChannelSession of string
-    | ReturnToRoomOrParent
+    | ReturnToGroupOrParent
     | Navigate of SpatialNavigation
-    | PostRoomNote
-    | RetryRoomHistory of string
+    | ToggleGroupOrder
+    | ToggleGroupNote
+    | PostGroupNote
+    | RetryGroupHistory of string
     | ChannelContinue
     | ChannelQuestion of int
-    | OpenRoomQuestion of session: string
-    | SelectRoomAnswer of session: string * question: string * optionId: string
+    | OpenGroupQuestion of session: string
+    | SelectGroupAnswer of session: string * question: string * optionId: string
     | BrowseTools
     | BrowseSetting of FormField
     | SearchCapabilities
@@ -987,8 +991,8 @@ type ClientAction =
     | SelectSession of string
     | VisitSession of session: string * destination: SessionDestination
     | OpenPanel of PanelKind
-    | OpenWorkspaceRooms
-    | OpenWorkspaceSessions
+    | OpenHubGroups
+    | OpenHubSessions
     | OpenAttention
     | InspectConversationItem of id: string
     | Escape
@@ -1231,12 +1235,12 @@ type ClientSnapshot =
         lastSession: string
         channelReturn: ChannelReturn option
         channels: Map<string, ChannelView>
-        roomSummaries: RoomSummary list
-        roomListError: string option
-        deletedRooms: Set<string>
+        groupSummaries: GroupSummary list
+        groupListError: string option
+        deletedGroups: Set<string>
         subscribedChannel: string option
         channelOpenVersion: int64
-        roomAnswerOptions: Map<string * string * string, string>
+        groupAnswerOptions: Map<string * string * string, string>
         requestPrefix: string
         requestSequence: int64
         panelSequence: int64
@@ -1280,7 +1284,7 @@ type ClientSnapshot =
         this.panel
         |> Option.bind (fun panel ->
             match panel.state with
-            | PanelPage.Question(QuestionModel.Room selected) -> selected
+            | PanelPage.Question(QuestionModel.Group selected) -> selected
             | _ -> None)
 
     member this.selected =

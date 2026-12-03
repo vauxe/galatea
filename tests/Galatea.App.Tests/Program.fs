@@ -23,7 +23,7 @@ let private run argv =
               ClientAvatarJourneyTests.tests
               RequestValidationTests.tests
               QuestionInteractionTests.tests
-              ClientChannelTests.tests
+              ClientGroupTests.tests
               GlyphAtlasTests.tests
               AvatarTests.tests
               AvatarWorkerTests.tests

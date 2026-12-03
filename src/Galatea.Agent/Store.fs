@@ -19,7 +19,6 @@ type internal AttachedObservation =
 
 type internal SessionObservationMetadata =
     { session: Session
-      depth: int
       lastActivityAt: DateTimeOffset
       unfinishedTasks: TaskRecord list
       todos: TodoItem list option
@@ -57,7 +56,7 @@ type Store
     static let connect directory mode =
         new SqliteConnection(
             SqliteConnectionStringBuilder(
-                DataSource = Path.Combine(directory, "agent.sqlite"),
+                DataSource = Path.Combine(directory, "galatea.sqlite"),
                 Mode = mode,
                 Pooling = false,
                 DefaultTimeout = 10
@@ -71,7 +70,10 @@ type Store
         try
             connection.Open()
             use pragmas = connection.CreateCommand()
-            pragmas.CommandText <- "PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;"
+
+            pragmas.CommandText <-
+                "PRAGMA busy_timeout = 10000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA query_only = ON;"
+
             pragmas.ExecuteNonQuery() |> ignore
             connection
         with _ ->
@@ -95,17 +97,242 @@ type Store
         query
             transaction
             """SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
-               AND (@requiringStep = 0 OR kind <> 'harness') LIMIT 1;"""
+               AND (@requiringStep = 0 OR kind <> 'system') LIMIT 1;"""
             [ "@session", box id; "@requiringStep", box requiringStep ]
             ignore
         |> List.isEmpty
         |> not
 
-    let validateBinding (current: Session) (next: Settings) =
-        if current.workspaceWrite && next.directory <> current.settings.directory then
-            Error "A writable child Session is bound to its original workdir."
+
+    let deliverChildReport tx childId now allowClosedAutoClose =
+        match sessionIn tx childId with
+        | Some child when
+            (not child.closed || (allowClosedAutoClose && child.autoClose))
+            && child.parent.IsSome
+            ->
+            match unreportedHead tx childId with
+            | Some head ->
+                ChildReport.parts head.body
+                |> Option.bind (fun parts ->
+                    markChildReported tx childId head.id
+
+                    parentForReport tx child
+                    |> Option.map (fun parent ->
+                        queueMessage tx parent.id 1L None None (childReport childId parts) now |> ignore
+                        parent.id))
+            | None -> None
+        | _ -> None
+
+    let validateBinding tx (current: Session) (next: Settings) =
+        let next = sessionSettings current.parent next
+
+        if
+            next.workspace <> current.settings.workspace
+            && (current.parent.IsSome
+                || (Workspace.worktreeRef current.settings.workspace).IsSome
+                || (Workspace.worktreeRef next.workspace).IsSome)
+        then
+            Error "Child Sessions and managed worktrees are bound to their original workspace."
+        elif next.workspace <> current.settings.workspace then
+            StoreWorktrees.checkDirectory tx next.workspace |> Result.map (fun () -> next)
         else
             Ok next
+
+    let borrowerError = "Cannot reclaim a worktree while an open Session mounts it."
+
+    let checkReclaimAccess tx excluded borrowerError (row: WorktreeRecord) =
+        if
+            row.ownerSession
+            |> Option.bind (sessionIn tx)
+            |> Option.exists (fun owner -> not owner.closed)
+        then
+            Error "Cannot reclaim a worktree while its owner Session is open."
+        elif StoreWorktrees.hasOpenWorktreeBorrowers tx row.id excluded then
+            Error borrowerError
+        else
+            Ok row
+
+    member internal _.ReadTransaction action = read action
+
+    member internal _.WriteTransaction(action: SqliteTransaction -> Result<'T, string>) =
+        lock writeGate (fun () ->
+            use tx = writeConnection.BeginTransaction(deferred = false)
+
+            try
+                let result = action tx
+
+                if Result.isOk result then
+                    tx.Commit()
+
+                result
+            with :? SqliteException as error when error.SqliteErrorCode = 19 ->
+                Error error.Message)
+
+    member _.GetWorktree(id: string) =
+        read (fun tx -> StoreWorktrees.get tx id)
+
+    member _.ListWorktrees() =
+        read (fun tx -> query tx (StoreWorktrees.select + " ORDER BY created_at,id") [] StoreWorktrees.read)
+
+    member internal _.HasPendingChildWork(id) =
+        read (fun tx ->
+            hasQueuedIn tx id true
+            || hasUnfinishedIn tx id
+            // A background task commits its outcome before it queues the notification.
+            || hasUnreportedBackgroundTask tx id)
+
+    member _.DeliverChildReport(childId: SessionId, now: DateTimeOffset) =
+        write (fun tx -> deliverChildReport tx childId now false)
+
+    member internal _.DeliverChildReport(childId, now, allowClosedAutoClose, sealFailure) =
+        write (fun tx ->
+            let parent = deliverChildReport tx childId now allowClosedAutoClose
+
+            let notice =
+                sealFailure
+                |> Option.bind (fun reason ->
+                    sessionIn tx childId
+                    |> Option.map (fun child ->
+                        let body = MessageBody.Notice("Worktree seal failed: " + reason)
+
+                        let stored =
+                            appendAfter tx childId child.head [ body, None, now ] |> List.exactlyOne
+
+                        markChildReported tx childId stored.message.id
+                        stored))
+
+            parent, notice)
+
+    member _.WorktreePage(after: (int64 * string) option, take: int) =
+        read (fun tx ->
+            let where, parameters =
+                match after with
+                | Some(at, id) ->
+                    " WHERE updated_at < @at OR (updated_at = @at AND id > @id)", [ "@at", box at; "@id", box id ]
+                | None -> "", []
+
+            query
+                tx
+                (StoreWorktrees.select + where + " ORDER BY updated_at DESC,id LIMIT @take")
+                (("@take", box take) :: parameters)
+                StoreWorktrees.read)
+
+    member internal _.OwnedWorktrees(ids: SessionId list) =
+        let owners = ids |> List.map (fun (SessionId id) -> id)
+
+        read (fun tx ->
+            query
+                tx
+                (StoreWorktrees.select
+                 + " WHERE owner_session_id IN (SELECT value FROM json_each(@owners)) ORDER BY id")
+                [ "@owners", box (Json.write owners) ]
+                StoreWorktrees.read)
+
+    member this.RegisterWorktree(wt, owner, now) =
+        this.WriteTransaction(fun tx -> StoreWorktrees.register tx wt owner now)
+
+    member _.ActiveWorktreeCount() = read StoreWorktrees.activeCount
+
+    member this.ReserveWorktree(wt: WorktreeRef, now, ?maxActive: int) =
+        this.WriteTransaction(fun tx ->
+            let overlaps (session: Session) =
+                match session.settings.workspace with
+                | Workspace.Dir(path, WorkspaceAccess.ReadWrite) when not session.closed ->
+                    StoreWorktrees.overlaps path wt.path
+                | _ -> false
+
+            match maxActive with
+            | Some limit when StoreWorktrees.activeCount tx >= limit -> Error(StoreWorktrees.activeLimitError limit)
+            | _ when sessionsIn tx |> List.exists overlaps ->
+                Error "A writable directory overlaps the managed worktree."
+            | _ -> StoreWorktrees.register tx wt None now)
+
+    member _.ActivateWorktree(id, now) =
+        write (fun tx -> StoreWorktrees.change tx id WorktreeState.Creating WorktreeState.Active None now)
+
+    member _.SealWorktree(id, diffSummary, now) =
+        write (fun tx ->
+            match StoreWorktrees.get tx id with
+            | Some row when
+                row.state <> WorktreeState.ReclaimPending
+                && row.state <> WorktreeState.Reclaimed
+                ->
+                StoreWorktrees.change tx id row.state WorktreeState.Sealed diffSummary now
+            | _ -> Error "The worktree is unavailable for sealing.")
+
+    member _.TryBeginAutoReclaimWorktree(id, now) =
+        write (fun tx ->
+            match StoreWorktrees.get tx id with
+            | Some row when
+                row.state = WorktreeState.Sealed
+                && (checkReclaimAccess tx Set.empty borrowerError row |> Result.isOk)
+                ->
+                StoreWorktrees.change tx id row.state WorktreeState.ReclaimPending None now
+                |> Result.map (fun () -> true)
+            | _ -> Ok false)
+
+    member internal _.WorktreeForApply(id, reclaim) =
+        read (fun tx ->
+            match StoreWorktrees.get tx id with
+            | Some row when row.state = WorktreeState.Sealed ->
+                if reclaim then
+                    checkReclaimAccess tx Set.empty borrowerError row
+                else
+                    Ok row
+            | _ -> Error "A sealed managed worktree is required.")
+
+    member internal _.BeginWorktreeReclaim(id, now, excludeSessions, borrowerError) =
+        write (fun tx ->
+            match StoreWorktrees.get tx id with
+            | None -> Error "The worktree is unavailable."
+            | Some row when row.state = WorktreeState.Reclaimed -> Error "The worktree has already been reclaimed."
+            | Some row when
+                row.ownerSession.IsSome
+                && (row.state = WorktreeState.Creating || row.state = WorktreeState.Active)
+                ->
+                Error "Cannot reclaim an active worktree. Close its Session first."
+            | Some row ->
+                checkReclaimAccess tx excludeSessions borrowerError row
+                |> Result.bind (fun row ->
+                    StoreWorktrees.change tx id row.state WorktreeState.ReclaimPending None now
+                    |> Result.map (fun () -> row)))
+
+    member this.BeginWorktreeReclaim(id, now) =
+        this.BeginWorktreeReclaim(id, now, Set.empty, borrowerError)
+
+    member _.RestoreSealedWorktree(id: string, now: DateTimeOffset) =
+        write (fun tx ->
+            match StoreWorktrees.get tx id with
+            | Some row ->
+                StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Sealed row.diffSummary now
+            | None -> Error "The worktree is unavailable.")
+
+    member _.MarkWorktreeReclaimed(id, now) =
+        write (fun tx -> StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Reclaimed None now)
+
+    member _.OpenWorktreeBorrowerCount(id) =
+        read (fun tx -> StoreWorktrees.openWorktreeBorrowerCount tx id)
+
+    member _.HasOpenWorktreeBorrowers(id, ?excludeSessions) =
+        read (fun tx -> StoreWorktrees.hasOpenWorktreeBorrowers tx id (defaultArg excludeSessions Set.empty))
+
+    member _.MarkUnclaimedWorktreeForReclaim(id, now) =
+        write (fun tx ->
+            match StoreWorktrees.get tx id with
+            | Some wt when
+                wt.ownerSession.IsNone
+                && wt.state <> WorktreeState.Reclaimed
+                && not (StoreWorktrees.hasOpenWorktreeBorrowers tx id Set.empty)
+                ->
+                StoreWorktrees.change tx id wt.state WorktreeState.ReclaimPending None now
+            | _ -> Error "An unclaimed worktree with no open borrowers is required.")
+
+    member _.RemoveReclaimedWorktree(id) =
+        write (fun tx ->
+            execute
+                tx
+                "DELETE FROM worktrees WHERE id=@id AND owner_session_id IS NULL AND state='reclaim_pending'"
+                [ "@id", box id ] = 1)
 
     member internal _.ActiveHistoryQueries = Volatile.Read(&activeHistoryQueries)
 
@@ -150,7 +377,7 @@ type Store
                             Error "History query interrupted."
                         else
                             HistoryQuery.run
-                                (Path.Combine(directory, "agent.sqlite"))
+                                (Path.Combine(directory, "galatea.sqlite"))
                                 current
                                 sql
                                 maxChars
@@ -171,6 +398,7 @@ type Store
     /// Opens a store directory, creating it and its schema when absent.
     /// Every host holds a shared lock; exclusive maintenance takes it exclusively.
     static member Open(directory: string) =
+        Galatea.HostPaths.hasDatabase directory |> ignore
         Directory.CreateDirectory directory |> ignore
         Directory.CreateDirectory(Path.Combine(directory, "sessions")) |> ignore
 
@@ -188,7 +416,7 @@ type Store
             writeConnection.Open()
 
             let checkVersion found =
-                if found <> 0L && found <> 1L && found <> schemaVersion then
+                if found <> 0L && found <> schemaVersion then
                     raise (
                         InvalidDataException
                             $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
@@ -216,12 +444,26 @@ type Store
                     create.Transaction <- transaction
                     create.CommandText <- schema + $"PRAGMA user_version = %d{schemaVersion};"
                     create.ExecuteNonQuery() |> ignore
-                elif found = 1L then
-                    execute
-                        transaction
-                        $"ALTER TABLE messages ADD COLUMN last_todo_id TEXT; PRAGMA user_version = %d{schemaVersion};"
-                        []
-                    |> ignore
+                else
+                    // Earlier version 1 stores could persist nested children and child Group members.
+                    let incompatible =
+                        query
+                            transaction
+                            """SELECT 1 FROM sessions c WHERE c.parent_id IS NOT NULL
+                               AND (c.root_id <> c.parent_id
+                                    OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id=c.parent_id AND p.parent_id IS NULL))
+                               UNION ALL
+                               SELECT 1 FROM group_members m WHERE NOT EXISTS
+                                   (SELECT 1 FROM sessions s WHERE s.id=m.session_id AND s.parent_id IS NULL)
+                               LIMIT 1"""
+                            []
+                            ignore
+
+                    if not incompatible.IsEmpty then
+                        raise (
+                            InvalidDataException
+                                "This store contains a child or Group member without a valid Root Session."
+                        )
 
                 transaction.Commit()
 
@@ -248,7 +490,7 @@ type Store
 
     /// Creates a Session. A child shares its parent's root; a missing parent is refused. A caller-chosen `id`
     /// names files, so it must be a plain, unused file name.
-    member _.CreateSession
+    member this.CreateSession
         (
             settings: Settings,
             parent: SessionId option,
@@ -256,25 +498,116 @@ type Store
             now: DateTimeOffset,
             ?id: SessionId,
             ?selector: string,
-            ?budget: int64
+            ?budget: int64,
+            ?origin: MessageId,
+            ?activatedTools: Set<string>
         ) =
-        write (fun transaction -> createSession transaction settings parent title now id selector false budget)
+        this.WriteTransaction(fun transaction ->
+            let inherited =
+                if parent.IsSome then
+                    Set.empty
+                else
+                    Set.intersect settings.tools (defaultArg activatedTools Set.empty)
 
-    member internal _.CreateAgentSession(settings, parent, origin, prompt, now, workspaceWrite) =
-        write (fun transaction ->
-            createSession transaction settings (Some parent) None now None None workspaceWrite None
-            |> Result.map (fun child ->
-                queueFromAgent transaction child.id origin parent prompt now |> ignore
-                child))
+            createSession transaction settings parent title now id selector origin budget false inherited)
+
+    member this.ActivateTools(id: SessionId, names: string list) =
+        this.WriteTransaction(fun tx ->
+            match sessionIn tx id with
+            | Some current when not current.closed && current.parent.IsNone ->
+                let activated = Set.union current.activatedTools (Set.ofList names)
+
+                if activated <> current.activatedTools then
+                    let (SessionId sid) = id
+
+                    execute
+                        tx
+                        "UPDATE sessions SET activated_tools=@tools WHERE id=@id;"
+                        [ "@id", box sid; "@tools", box (Json.write (Set.toList activated)) ]
+                    |> ignore
+
+                Ok activated
+            | _ -> Error "Tool activation requires an open root Session.")
+
+    member private this.WithForkTransaction (target, directoryExistsError) action =
+        let destination = this.SessionDirectory target
+        let mutable createdDirectory = false
+        let mutable committed = false
+
+        try
+            let result =
+                this.WriteTransaction(fun tx ->
+                    let copyFork context parent origin =
+                        if context = SpawnContext.Fork then
+                            let path = pathIn tx parent (Some origin) true false
+                            let files = forkFiles path
+
+                            if not files.IsEmpty then
+                                if Directory.Exists destination then
+                                    raise (IOException directoryExistsError)
+
+                                Directory.CreateDirectory destination |> ignore
+                                createdDirectory <- true
+                                copyForkFiles (this.SessionDirectory parent) destination files
+
+                            appendChildFork tx target path
+
+                    action tx copyFork)
+
+            committed <- Result.isOk result
+            result
+        finally
+            if createdDirectory && not committed then
+                Directory.Delete(destination, true)
+
+    member internal this.SpawnChildSession
+        (settings, parent, origin, prompt, autoClose, now, context, childId, ?authorizeMount)
+        =
+
+        this.WithForkTransaction (childId, "The child Session directory already exists.") (fun tx copyFork ->
+            let mountAllowed =
+                match authorizeMount, settings.workspace with
+                | Some check, Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
+                    StoreWorktrees.get tx wt.id |> Option.exists (check (sessionIn tx parent).Value)
+                | _ -> true
+
+            if not mountAllowed then
+                Error "The requested worktree is unavailable."
+            elif not (isOnBranch tx parent None true origin) then
+                Error "The calling turn is no longer active."
+            else
+                createSession
+                    tx
+                    settings
+                    (Some parent)
+                    None
+                    now
+                    (Some childId)
+                    None
+                    (Some origin)
+                    None
+                    autoClose
+                    Set.empty
+                |> Result.map (fun child ->
+                    copyFork context parent origin
+
+                    queueFromAgent tx child.id origin parent prompt now |> ignore
+                    (sessionIn tx child.id).Value))
+
+    member this.CreateAgentSession(settings, parent, origin, prompt, now, context, ?id) =
+        this.SpawnChildSession(
+            settings,
+            parent,
+            origin,
+            prompt,
+            false,
+            now,
+            context,
+            defaultArg id (SessionId(newId ()))
+        )
 
     member _.Session(id) =
         read (fun transaction -> sessionIn transaction id)
-
-    member internal _.SessionDepth(current: Session) =
-        if current.parent.IsNone then
-            0
-        else
-            read (fun transaction -> sessionDepthIn transaction current)
 
     member internal _.ChargingSessions(id) =
         read (fun transaction ->
@@ -310,25 +643,18 @@ type Store
                 [ "@parent", box parent ]
                 readSession)
 
-    member _.Descendants(SessionId id) =
-        read (fun transaction ->
-            query
-                transaction
-                $"""WITH RECURSIVE tree(child) AS (
-                    SELECT id FROM sessions WHERE parent_id = @id
-                    UNION ALL
-                    SELECT s.id FROM tree t JOIN sessions s ON s.parent_id = t.child
-                )
-                SELECT %s{sessionColumns} FROM tree CROSS JOIN sessions ON id = child;"""
-                [ "@id", box id ]
-                readSession)
+    member this.Descendants(id) = this.DirectChildren id
 
     member _.UpdateSession(SessionId id as session, change: Session -> Session) =
         write (fun transaction ->
             match sessionIn transaction session with
             | None -> None
             | Some current ->
-                let next = change current
+                let changed = change current
+
+                let next =
+                    { changed with
+                        settings = sessionSettings current.parent changed.settings }
 
                 execute
                     transaction
@@ -367,10 +693,10 @@ type Store
             | Some current when current.closed -> Error "The Session is closed."
             | Some current ->
                 change current.settings
-                |> validateBinding current
+                |> validateBinding transaction current
                 |> Result.bind (fun next ->
                     if
-                        next.directory <> current.settings.directory
+                        next.workspace <> current.settings.workspace
                         && (unfinishedTasksIn transaction session
                             |> List.exists (fun task ->
                                 match task.state with
@@ -388,14 +714,26 @@ type Store
 
                         Ok()))
 
-    member internal _.CloseSessions(sessions, ?rewind: SessionId * MessageId option * MessageId list) =
+    member internal _.CloseSessions(sessions, now, ?rewind) =
         write (fun transaction ->
-            for SessionId id in sessions do
-                execute transaction "UPDATE sessions SET closed = 1 WHERE id = @id;" [ "@id", box id ]
-                |> ignore
+            for session in sessions do
+                closeSession transaction session now
 
-            rewind
-            |> Option.iter (fun (session, head, detached) -> moveHead transaction session head detached))
+            let owners =
+                match rewind with
+                | Some(session, head, detached, abandonedChildren) ->
+                    for SessionId child in abandonedChildren do
+                        execute
+                            transaction
+                            "UPDATE sessions SET parent_reported_id=head_id WHERE id=@id"
+                            [ "@id", box child ]
+                        |> ignore
+
+                    moveHead transaction session head detached
+                    session :: sessions
+                | None -> sessions
+
+            owners |> List.collect (fun sid -> GroupRows.cancelSession transaction sid now))
 
     /// Points the Session at an earlier message and can detach queued reports without deleting them.
     member internal _.MoveHead(session, head: MessageId option, ?detachQueued: MessageId list) =
@@ -411,7 +749,7 @@ type Store
             appendAfter transaction session current.head [ body, None, now ]
             |> List.exactlyOne)
 
-    member internal _.AppendTurnResults(session, replies, now, ?cancelled, ?notice, ?completed) =
+    member internal _.AppendTurnResults(session, replies, now, ?cancelled, ?notice, ?completed, ?groupYield) =
         write (fun transaction ->
             let current = sessionIn transaction session |> Option.get
 
@@ -433,6 +771,9 @@ type Store
                   for reason in Option.toList notice do
                       MessageBody.Notice reason, None, now ]
 
+            groupYield
+            |> Option.iter (fun (wake, seq: int64) -> GroupRows.completeWake transaction wake seq)
+
             appendAfter transaction session current.head bodies)
 
     /// Appends a fork's message prefix and advances its head in one transaction.
@@ -451,7 +792,7 @@ type Store
                 |> List.map (fun message ->
                     let origin =
                         match message.body with
-                        | MessageBody.Input(Source.Agent _, _) ->
+                        | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _) ->
                             let (MessageId messageId) = message.id
 
                             query
@@ -474,7 +815,7 @@ type Store
         read (fun transaction ->
             query
                 transaction
-                $"SELECT %s{storedMessageColumns}, origin_id FROM messages WHERE session_id = @session AND client_id IS NULL AND kind = 'agent' ORDER BY seq;"
+                $"SELECT %s{storedMessageColumns}, origin_id FROM messages WHERE session_id = @session AND client_id IS NULL AND kind = 'peer' ORDER BY seq;"
                 [ "@session", box id ]
                 (fun reader -> readStoredMessage reader, text reader 7 |> Option.map MessageId))
 
@@ -492,7 +833,7 @@ type Store
 
                     let full =
                         query transaction """SELECT count(*) FROM
-                               (SELECT 1 FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1
+                               (SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
                                 AND client_id IS NOT NULL LIMIT 64);""" [ "@session", box id ] (fun reader ->
                             reader.GetInt64 0 = 64L)
                         |> List.exactlyOne
@@ -521,7 +862,7 @@ type Store
                     let settings =
                         match binding with
                         | None -> Ok current.settings
-                        | Some change -> change current.settings |> Result.bind (validateBinding current)
+                        | Some change -> change current.settings |> Result.bind (validateBinding transaction current)
 
                     settings
                     |> Result.map (fun next ->
@@ -546,98 +887,23 @@ type Store
 
                         stored, Some(current, next)))
 
-    // An unmounted channel receipt cannot attach as ordinary input, including after restart.
-    member internal _.QueueIsolated(session, parts, now, ?receipt) =
-        write (fun transaction ->
-            let body = MessageBody.Input(Source.User, parts)
-
-            match receipt with
-            | Some id -> queueMessageWithId id transaction session 2L None None body now
-            | None -> queueMessage transaction session 2L None None body now)
-
     member _.HasAttachedInput(SessionId session, MessageId message) =
         read (fun transaction ->
             query
                 transaction
-                "SELECT 1 FROM messages WHERE session_id = @session AND id = @message AND queued = 0 AND kind = 'user';"
-                [ "@session", box session; "@message", box message ]
+                "SELECT 1 FROM messages WHERE session_id = @session AND id = @id AND queued = 0;"
+                [ "@session", box session; "@id", box message ]
                 ignore
             |> List.isEmpty
             |> not)
-
-    member internal _.DiscardIsolatedInputs(?receipt: MessageId) =
-        write (fun transaction ->
-            let filter, parameters =
-                match receipt with
-                | Some(MessageId id) -> "queued > 0 AND queued = 2 AND id = @receipt", [ "@receipt", box id ]
-                | None -> "queued > 0 AND queued = 2", []
-
-            execute
-                transaction
-                ("DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM messages WHERE "
-                 + filter
-                 + ");")
-                parameters
-            |> ignore
-
-            execute transaction ("DELETE FROM messages WHERE " + filter + ";") parameters
-            |> ignore)
 
     /// The message a client request identity produced, with its sequence and content digest.
     member _.Received(session, clientId: string) =
         read (fun transaction -> byClientId transaction session clientId)
 
     /// Attaches queued input after the head in arrival order and returns it.
-    member _.AttachQueued(SessionId id as session, ?isolated: MessageId) =
-        write (fun transaction ->
-            let filter, parameters =
-                match isolated with
-                | Some(MessageId receipt) -> "queued > 0 AND queued = 2 AND id = @receipt", [ "@receipt", box receipt ]
-                | None -> "queued > 0 AND queued = 1", []
-
-            let queued =
-                query
-                    transaction
-                    $"SELECT %s{storedMessageColumns} FROM messages WHERE session_id = @session AND %s{filter} ORDER BY seq;"
-                    (("@session", box id) :: parameters)
-                    readStoredMessage
-
-            match queued with
-            | [] -> []
-            | _ ->
-                let mutable head = (sessionIn transaction session |> Option.get).head
-
-                let attached =
-                    [ for stored in queued do
-                          let (MessageId message) = stored.message.id
-
-                          execute
-                              transaction
-                              """UPDATE messages SET queued = 0, parent_id = @parent,
-                                     first_user_id = coalesce((SELECT first_user_id FROM messages WHERE id = @parent), first_user_id),
-                                     last_background_id = coalesce(last_background_id,
-                                         (SELECT last_background_id FROM messages WHERE id = @parent)),
-                                     last_todo_id = (SELECT last_todo_id FROM messages WHERE id = @parent)
-                                 WHERE id = @id;"""
-                              [ "@parent", optional (head |> Option.map (fun (MessageId p) -> p))
-                                "@id", box message ]
-                          |> ignore
-
-                          let parent = head
-                          head <- Some stored.message.id
-
-                          yield
-                              { stored with
-                                  queued = false
-                                  message = { stored.message with parent = parent } } ]
-
-                let last = List.last attached
-
-                let dirty =
-                    attached |> List.exists (fun stored -> needsRecovery stored.message.body)
-
-                setHead transaction session last.message dirty
-                attached)
+    member _.AttachQueued(session) =
+        write (fun tx -> attachQueued tx session)
 
     member internal _.HasQueued(id, ?requiringStep: bool) =
         read (fun transaction -> hasQueuedIn transaction id (defaultArg requiringStep false))
@@ -764,7 +1030,7 @@ type Store
                 let detached =
                     query
                         transaction
-                        "SELECT id FROM messages WHERE session_id = @id AND queued > 0 AND queued = 1 ORDER BY seq;"
+                        "SELECT id FROM messages WHERE session_id = @id AND queued = 1 ORDER BY seq;"
                         [ "@id", box id ]
                         (fun reader -> MessageId(reader.GetString 0))
 
@@ -798,7 +1064,7 @@ type Store
                 transaction
                 $"SELECT %s{sessionColumns}, last_activity_at, first_user_id FROM sessions WHERE id = @id;"
                 [ "@id", box id ]
-                (fun reader -> readSession reader, ofUnix (reader.GetInt64 12), text reader 13 |> Option.map MessageId)
+                (fun reader -> readSession reader, ofUnix (reader.GetInt64 14), text reader 15 |> Option.map MessageId)
             |> List.tryHead
             |> Option.map (fun (session, lastActivity, indexedPreview) ->
                 let sameHead = cached |> Option.filter (fun entry -> entry.head = session.head)
@@ -815,7 +1081,6 @@ type Store
                         |> List.exactlyOne
 
                 { session = session
-                  depth = sessionDepthIn transaction session
                   lastActivityAt = lastActivity
                   unfinishedTasks = unfinishedTasksIn transaction sessionId
                   todos =
@@ -851,13 +1116,7 @@ type Store
             then
                 None
             else
-                let attachedPreview =
-                    match cached with
-                    | Some entry when current.head = cachedHead -> entry.firstUserId
-                    | Some entry when extendsCachedHead -> entry.firstUserId |> Option.orElse snapshot.indexedPreview
-                    | _ when current.parent.IsNone -> snapshot.indexedPreview
-                    | _ -> attachedPreviewIdIn transaction current snapshot.indexedPreview
-
+                let attachedPreview = snapshot.indexedPreview
                 let previewId = attachedPreview |> Option.orElse snapshot.queuedPreview
 
                 let preview =
@@ -997,14 +1256,14 @@ type Store
         write (fun transaction -> createTask transaction session turn call state)
 
     /// Moves a task to a new state, stamping start and finish times. Returns the previous state.
-    member internal _.SetTaskState(id, state, now) =
+    member internal _.SetTaskState(id, state, now, ?facts) =
         write (fun transaction ->
             let previous = taskStateIn transaction id
 
             match previous with
             | Some(TaskState.Done _)
             | None -> ()
-            | Some _ -> setTaskState transaction id state now
+            | Some _ -> setTaskStateWithFacts transaction id state now facts
 
             previous)
 
@@ -1048,15 +1307,27 @@ type Store
     member _.Tasks(session) =
         read (fun transaction -> tasksIn transaction session)
 
-    member internal _.DeleteRows(SessionId id) =
+    member internal _.DeleteRows(SessionId id, ?reclaimed: string list) =
         write (fun transaction ->
             let removed =
-                query transaction """WITH RECURSIVE tree(id, depth) AS (
-                           SELECT id, 0 FROM sessions WHERE id = @id
-                           UNION ALL SELECT s.id, t.depth + 1 FROM sessions s JOIN tree t ON s.parent_id = t.id)
-                       SELECT id FROM tree ORDER BY depth DESC;""" [ "@id", box id ] (fun reader -> reader.GetString 0)
+                query
+                    transaction
+                    "SELECT id FROM sessions WHERE parent_id = @id OR id = @id ORDER BY id = @id;"
+                    [ "@id", box id ]
+                    (fun reader -> reader.GetString 0)
+
+            for sid in removed do
+                GroupRows.cancelSession transaction (SessionId sid) DateTimeOffset.UtcNow
+                |> ignore
 
             let json = Json.write removed
+
+            execute
+                transaction
+                """DELETE FROM worktrees WHERE state IN ('reclaim_pending', 'reclaimed')
+                                   AND id IN (SELECT value FROM json_each(@reclaimed)) AND owner_session_id IN (SELECT value FROM json_each(@ids))"""
+                [ "@reclaimed", box (Json.write (defaultArg reclaimed [])); "@ids", box json ]
+            |> ignore
 
             execute
                 transaction

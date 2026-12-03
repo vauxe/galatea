@@ -1,0 +1,158 @@
+namespace Galatea.Agent
+
+open System.IO
+open Microsoft.Data.Sqlite
+open StoreSql
+
+module internal StoreWorktrees =
+    let key =
+        function
+        | WorktreeState.Creating -> "creating"
+        | WorktreeState.Active -> "active"
+        | WorktreeState.Sealed -> "sealed"
+        | WorktreeState.Reclaimed -> "reclaimed"
+        | WorktreeState.ReclaimPending -> "reclaim_pending"
+
+    let private state =
+        function
+        | "creating" -> WorktreeState.Creating
+        | "active" -> WorktreeState.Active
+        | "sealed" -> WorktreeState.Sealed
+        | "reclaimed" -> WorktreeState.Reclaimed
+        | "reclaim_pending" -> WorktreeState.ReclaimPending
+        | value -> raise (InvalidDataException $"Invalid worktree state '%s{value}'.")
+
+    let read (r: SqliteDataReader) =
+        { id = r.GetString 0
+          ownerSession = text r 1 |> Option.map SessionId
+          repoRoot = r.GetString 2
+          path = r.GetString 3
+          baseCommit = r.GetString 4
+          state = state (r.GetString 5)
+          diffSummary = text r 6
+          createdAt = ofUnix (r.GetInt64 7)
+          updatedAt = ofUnix (r.GetInt64 8) }
+
+    let select =
+        "SELECT id,owner_session_id,repo_root,path,base_commit,state,diff_summary,created_at,updated_at FROM worktrees"
+
+    let get tx id =
+        query tx (select + " WHERE id=@id") [ "@id", box id ] read |> List.tryHead
+
+    let activeCount tx =
+        query tx "SELECT count(*) FROM worktrees WHERE state IN ('creating','active')" [] (fun r -> r.GetInt32 0)
+        |> List.exactlyOne
+
+    let activeLimitError limit =
+        $"Active managed worktree limit reached (%d{limit}). Close finished child Sessions with agent_manage(close) or reclaim unused worktrees before creating another."
+
+    let overlaps first second =
+        Permissions.within first second || Permissions.within second first
+
+    let openBorrowers tx worktreeId excludeSessions =
+        let tree = get tx worktreeId
+
+        query tx "SELECT id,settings FROM sessions WHERE closed=0" [] (fun r ->
+            let id = SessionId(r.GetString 0)
+
+            if
+                Set.contains id excludeSessions
+                || (tree |> Option.bind _.ownerSession) = Some id
+            then
+                None
+            else
+                match (Json.read<Settings> (r.GetString 1)).workspace with
+                | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) when wt.id = worktreeId -> Some id
+                | Workspace.Dir(path, _) when tree |> Option.exists (fun wt -> overlaps path wt.path) -> Some id
+                | _ -> None)
+        |> List.choose id
+
+    let openWorktreeBorrowerCount tx id =
+        openBorrowers tx id Set.empty |> List.length
+
+    let hasOpenWorktreeBorrowers tx id excluded =
+        openBorrowers tx id excluded |> List.isEmpty |> not
+
+    let checkPath tx candidate =
+        let paths =
+            query tx "SELECT path FROM worktrees WHERE state <> 'reclaimed'" [] (fun r -> r.GetString 0)
+
+        if paths |> List.exists (overlaps candidate) then
+            Error "Managed worktree paths overlap."
+        else
+            Ok()
+
+    let checkDirectory tx workspace =
+        match workspace with
+        | Workspace.Dir(path, WorkspaceAccess.ReadWrite) -> checkPath tx path
+        | Workspace.Dir(path, WorkspaceAccess.ReadOnly) ->
+            let removing =
+                query tx "SELECT path FROM worktrees WHERE state='reclaim_pending'" [] (fun r -> r.GetString 0)
+
+            if removing |> List.exists (overlaps path) then
+                Error "The directory overlaps a worktree being reclaimed."
+            else
+                Ok()
+        | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
+            get tx wt.id
+            |> Workspace.reviewMount "The requested worktree is unavailable."
+            |> Result.bind (fun mount ->
+                if workspace = mount then
+                    Ok()
+                else
+                    Error "The worktree reference has changed.")
+        | _ -> Ok()
+
+    let register tx (wt: WorktreeRef) owner now =
+        checkPath tx wt.path
+        |> Result.bind (fun () ->
+            let count =
+                execute
+                    tx
+                    """INSERT INTO worktrees(id,owner_session_id,repo_root,path,base_commit,state,created_at,updated_at)
+                               VALUES(@id,@owner,@repo,@path,@base,'creating',@now,@now) ON CONFLICT DO NOTHING"""
+                    [ "@id", box wt.id
+                      "@owner", optional (owner |> Option.map (fun (SessionId id) -> id))
+                      "@repo", box wt.repoRoot
+                      "@path", box wt.path
+                      "@base", box wt.baseCommit
+                      "@now", box (toUnix now) ]
+
+            if count = 1 then
+                Ok()
+            else
+                Error "The worktree is already registered.")
+
+    let change tx id expected next summary now =
+        let changed =
+            execute
+                tx
+                "UPDATE worktrees SET state=@next,diff_summary=CASE WHEN @next='sealed' THEN @summary ELSE diff_summary END,updated_at=@now WHERE id=@id AND state=@expected"
+                [ "@id", box id
+                  "@expected", box (key expected)
+                  "@next", box (key next)
+                  "@summary", optional (summary: string option)
+                  "@now", box (toUnix now) ]
+
+        if changed = 1 then
+            Ok()
+        else
+            Error "The worktree state changed or the worktree is unavailable."
+
+    let claim tx (SessionId session) (wt: WorktreeRef) now =
+        let changed =
+            execute
+                tx
+                """UPDATE worktrees SET owner_session_id=@owner,updated_at=@now
+                            WHERE id=@id AND repo_root=@repo AND path=@path AND base_commit=@base AND state='active' AND owner_session_id IS NULL"""
+                [ "@owner", box session
+                  "@now", box (toUnix now)
+                  "@id", box wt.id
+                  "@repo", box wt.repoRoot
+                  "@path", box wt.path
+                  "@base", box wt.baseCommit ]
+
+        if changed = 1 then
+            Ok()
+        else
+            Error "An unclaimed active worktree is required."

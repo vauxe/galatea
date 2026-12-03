@@ -47,7 +47,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
 
         String.concat
             "\n"
-            [ "Working directory: " + request.settings.directory
+            [ "Working directory: " + defaultArg request.settings.directory "(none)"
               "Recent user requests:"
               for text in request.userMessages do
                   "- " + cap text
@@ -85,7 +85,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
                             session = SessionId "classifier"
                             parent = None
                             at = DateTimeOffset.UnixEpoch
-                            body = MessageBody.Input(Source.Harness "auto-mode", [ Part.Text(describe request) ]) } ] }
+                            body = MessageBody.Input(Source.System "auto-mode", [ Part.Text(describe request) ]) } ] }
 
                 match! (model modelRequest.settings).stream modelRequest (fun _ _ -> ()) cancellation with
                 | Error error -> return Error error.message

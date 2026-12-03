@@ -21,7 +21,7 @@ type FooterTone =
 type ComposerFooter =
     { context: string
       hintParts: string list
-      workspace: bool
+      hub: bool
       noticeTone: FooterTone
       action: FooterAction option }
 
@@ -447,7 +447,7 @@ module BottomChrome =
             if
                 state.interaction.avatar.IsSome
                 && not state.interaction.exiting
-                && ClientState.canNavigateWorkspace state
+                && ClientState.canNavigateHub state
             then
                 hints @ [ "Alt+V Hide UI" ]
             else
@@ -455,12 +455,12 @@ module BottomChrome =
 
         let hints =
             if
-                ClientState.canNavigateWorkspace state
+                ClientState.canNavigateHub state
                 && state.channelReturn.IsNone
                 && (ClientState.selectedSession state
                     |> Option.forall (fun session -> session.parent.IsNone))
             then
-                hints @ [ "Alt+← Workspace" ]
+                hints @ [ "Alt+← Hub" ]
             else
                 hints
 
@@ -479,7 +479,7 @@ module BottomChrome =
 
         { context = context
           hintParts = fitHints hintWidth hints
-          workspace = workspace
+          hub = workspace
           noticeTone = tone
           action = action }
 
@@ -529,7 +529,7 @@ module BottomChrome =
         let muted text = segment palette.Muted text None
 
         let context =
-            if footer.workspace then
+            if footer.hub then
                 let mode =
                     ClientChrome.abbreviate leftWidth (if privateChat then modeLabel else permissionLabel snapshot)
 
@@ -606,7 +606,7 @@ module BottomChrome =
                   let action =
                       match hint with
                       | "? keys" -> Some("footer.keys", ClientAction.OpenShortcuts)
-                      | "Alt+← Workspace" -> Some("footer.workspace", ClientAction.Navigate SpatialNavigation.Back)
+                      | "Alt+← Hub" -> Some("footer.hub", ClientAction.Navigate SpatialNavigation.Back)
                       | "Alt+V Hide UI" -> Some("footer.hide", ClientAction.Avatar AvatarAction.ToggleUiOverlay)
                       | _ -> None
 
@@ -751,8 +751,14 @@ module BottomChrome =
                 snapshot.channelReturn
                 |> Option.bind (fun returning -> snapshot.channels.TryFind returning.channelId)
                 |> Option.map (fun channel ->
-                    "Return to room #"
+                    "Return to group #"
                     + ClientChrome.abbreviate (max 1 (columns / 4)) (singleLine channel.snapshot.title))
+
+                |> Option.orElseWith (fun () ->
+                    ClientState.selectedSession snapshot
+                    |> Option.bind _.group_id
+                    |> Option.filter (fun _ -> snapshot.activeChannel.IsNone)
+                    |> Option.map (fun _ -> "Post in Group"))
 
             let backWidth =
                 back |> Option.map (TextWidth.measure >> (+) 2) |> Option.defaultValue 0
@@ -771,16 +777,24 @@ module BottomChrome =
 
             let copies = if layout.supportingRows = 0 then copyControls else []
 
-            let continueRoom =
+            let continueGroup =
                 snapshot.activeChannel
                 |> Option.filter (ClientChannels.canContinue snapshot)
                 |> Option.map (fun _ ->
-                    button "room:continue" "Continue" (fun () -> dispatch ClientAction.ChannelContinue))
+                    button "group:continue" "Continue" (fun () -> dispatch ClientAction.ChannelContinue))
                 |> Option.toList
+
+            let groupControls =
+                match snapshot.activeChannel with
+                | Some _ ->
+                    [ button "group:order" "Order" (fun () -> dispatch ClientAction.ToggleGroupOrder)
+                      button "group:note" "Note" (fun () -> dispatch ClientAction.ToggleGroupNote) ]
+                | None -> []
 
             let ruleColumns =
                 columns
-                - List.sumBy UiMeasure.width continueRoom
+                - List.sumBy UiMeasure.width groupControls
+                - List.sumBy UiMeasure.width continueGroup
                 - alertWidth
                 - backWidth
                 - sharingWidth
@@ -790,9 +804,10 @@ module BottomChrome =
                 match snapshot.activeChannel with
                 | Some view ->
                     let hint =
-                        if view.snapshot.archived then "Archived"
-                        elif view.snapshot.mode = RoomMode.Banter then "Banter"
-                        else "Mention · @handle or @all"
+                        if view.snapshot.archived then
+                            "Archived"
+                        else
+                            ClientChannels.targetLabel view (ClientState.composerEditor snapshot).Text
 
                     let hint = ClientChrome.abbreviate (max 1 (ruleColumns - 2)) hint
                     let remaining = max 0 (ruleColumns - TextWidth.measure hint - 3)
@@ -839,7 +854,8 @@ module BottomChrome =
             Ui.horizontal
                 [ ruleSegments dispatch segments |> Ui.fillWidth
                   yield! copies
-                  yield! continueRoom
+                  yield! groupControls
+                  yield! continueGroup
                   if sharingWidth > 0 then
                       Ui.canvas
                           { Focusable = true
@@ -859,7 +875,7 @@ module BottomChrome =
                           bindings.Bind(KeyPress.Of Key.Space, toggle)
                           bindings.Click <- Some(fun _ -> toggle ()))
                   for label in Option.toList back do
-                      button "room:back" label (fun () -> dispatch ClientAction.ReturnToRoomOrParent)
+                      button "group:back" label (fun () -> dispatch ClientAction.ReturnToGroupOrParent)
                       |> Ui.fixedWidth backWidth
                   if alertWidth > 0 then
                       Ui.styledButton (TerminalTheme.foreground palette.Attention) alert (fun () ->
@@ -938,7 +954,7 @@ module BottomChrome =
                                   | _ -> ()
                                   if pending > 0 then
                                       yield
-                                          "room:answer",
+                                          "group:answer",
                                           sprintf "Answer (%d)" pending,
                                           ClientAction.OpenPanel PanelKind.Question ]
 

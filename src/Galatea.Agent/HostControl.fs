@@ -7,6 +7,7 @@ open System.Threading.Tasks
 
 type internal HostControlPorts =
     { config: HostConfig
+      worktrees: HostWorktrees
       store: Store
       runtime: HostRuntime
       shutdown: CancellationTokenSource
@@ -22,6 +23,7 @@ type internal HostControlPorts =
       clearClosed: SessionId list -> unit
       subtree: Session -> Session list
       openOrActive: Session -> bool
+      sealStopped: SessionId -> Task<Result<WorktreeRecord option, string>>
       stopClosed: SessionId -> unit
       waitForIdle: TimeSpan -> (unit -> Task array) -> Task<bool>
       cancel: CancellationTokenSource -> unit
@@ -43,7 +45,9 @@ type internal HostControl(ports: HostControlPorts) =
             ports.runtime.Update(HostState.invalidateReportedInput id)
 
         if
-            next.directory <> previous.directory
+            next.workspace <> previous.workspace
+            || next.rawPrompt <> previous.rawPrompt
+            || next.profile <> previous.profile
             || next.tools <> previous.tools
             || next.mode <> previous.mode
             || next.instructions <> previous.instructions
@@ -57,10 +61,20 @@ type internal HostControl(ports: HostControlPorts) =
             ?id: SessionId,
             ?selector: string,
             ?preparedInstructionLength: int,
-            ?budget: int64
+            ?budget: int64,
+            ?activatedTools: Set<string>
         ) =
         ports.runtime.Run(fun () ->
-            ports.store.CreateSession(settings, None, title, now (), ?id = id, ?selector = selector, ?budget = budget)
+            ports.store.CreateSession(
+                settings,
+                None,
+                title,
+                now (),
+                ?id = id,
+                ?selector = selector,
+                ?budget = budget,
+                ?activatedTools = activatedTools
+            )
             |> Result.map (fun current ->
                 preparedInstructionLength
                 |> Option.iter (InstructionSnapshot.PreparedLength >> ports.cacheInstructions current)
@@ -78,30 +92,39 @@ type internal HostControl(ports: HostControlPorts) =
         | Ok() -> ()
         | Error failure -> raise failure
 
-    member _.Send(id, parts: Part list, ?client: ClientRequest) =
+    member private _.PrivateSession(id) =
+        if (ports.store.GroupOf id).IsSome then
+            Error "This Session belongs to a Group; post in the Group instead."
+        else
+            Ok()
+
+    member this.Send(id, parts: Part list, ?client: ClientRequest) =
         ports.runtime.Run(fun () ->
-            ports.requireOpen id
+            this.PrivateSession id
+            |> Result.bind (fun () -> ports.requireOpen id)
             |> Result.bind (fun _ ->
                 ports.store.Queue(id, MessageBody.Input(Source.User, parts), now (), ?client = client))
             |> Result.map (fun stored ->
                 if stored.queued then
-                    if not (ports.runtime.IsolatedTurns.ContainsKey id) then
+                    if not (ports.runtime.ClientTurns.ContainsKey id) then
                         ports.runtime.Update(HostState.resetStopBlocks id)
 
                     ports.wake id
 
                 stored))
 
-    member _.SendWhenIdle(id, source, parts, client, binding, budget) =
+    member this.SendWhenIdle(id, source, parts, client, binding, budget) =
         ports.runtime.Run(fun () ->
             let busy =
                 ports.shutdown.IsCancellationRequested
                 || ports.isStepping id
                 || ports.runtime.Suspended.ContainsKey id
                 || ports.runtime.StepPublications.ContainsKey id
-                || ports.runtime.IsolatedTurns.ContainsKey id
+                || ports.runtime.ClientTurns.ContainsKey id
 
-            ports.store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy)
+            this.PrivateSession id
+            |> Result.bind (fun _ ->
+                ports.store.QueueWhenIdle(id, MessageBody.Input(source, parts), now (), client, binding, budget, busy))
             |> Result.map (fun (stored, admitted) ->
                 admitted
                 |> Option.iter (fun (previous, next) ->
@@ -111,12 +134,11 @@ type internal HostControl(ports: HostControlPorts) =
                         ports.runtime.BudgetChanged previous.root
 
                     match source with
-                    | Source.Harness _ -> ()
+                    | Source.System _ -> ()
                     | Source.User ->
-                        ports.runtime.IsolatedTurns.Add(
+                        ports.runtime.ClientTurns.Add(
                             id,
-                            { owner = IsolatedTurnOwner.Client
-                              receipt = stored.message.id
+                            { receipt = stored.message.id
                               interrupt = None }
                         )
 
@@ -128,63 +150,10 @@ type internal HostControl(ports: HostControlPorts) =
 
                 stored))
 
-    member private _.CheckIsolated(id) =
-        ports.requireOpen id
-        |> Result.mapError IsolatedSendError.Unavailable
-        |> Result.bind (fun _ ->
-            if ports.shutdown.IsCancellationRequested then
-                Error(IsolatedSendError.Unavailable "The host is stopping.")
-            elif
-                ports.isStepping id
-                || ports.runtime.Suspended.ContainsKey id
-                || ports.runtime.IsolatedTurns.ContainsKey id
-            then
-                Error IsolatedSendError.Busy
-            elif ports.store.HasQueued(id, requiringStep = true) then
-                Error IsolatedSendError.OrdinaryQueued
-            else
-                Ok())
-
-    member this.IsolatedAdmission(id) =
-        ports.runtime.Run(fun () -> this.CheckIsolated id)
-
-    member this.WakeOrdinaryInput(id) =
+    member this.SendContext(id, source: Source, parts: Part list, ?client: ClientRequest) =
         ports.runtime.Run(fun () ->
-            if this.CheckIsolated id = Error IsolatedSendError.OrdinaryQueued then
-                ports.wake id)
-
-    member this.SendIsolated(id, parts: Part list, receipt) =
-        ports.runtime.Run(fun () ->
-            match this.CheckIsolated id with
-            | Ok() ->
-                let stored = ports.store.QueueIsolated(id, parts, now (), ?receipt = receipt)
-
-                ports.runtime.IsolatedTurns.Add(
-                    id,
-                    { owner = IsolatedTurnOwner.Room
-                      receipt = stored.message.id
-                      interrupt = None }
-                )
-
-                ports.runtime.Update(HostState.resetStopBlocks id)
-                ports.wake id
-                Ok stored
-            | Error IsolatedSendError.OrdinaryQueued ->
-                ports.wake id
-                Error IsolatedSendError.OrdinaryQueued
-            | Error refusal -> Error refusal)
-
-    member _.IsolatedInput(id: SessionId) =
-        ports.runtime.Run(fun () ->
-            match ports.runtime.IsolatedTurns.TryGetValue id with
-            | true,
-              { owner = IsolatedTurnOwner.Room
-                receipt = input } -> Some input
-            | _ -> None)
-
-    member _.SendContext(id, source: Source, parts: Part list, ?client: ClientRequest) =
-        ports.runtime.Run(fun () ->
-            ports.requireOpen id
+            this.PrivateSession id
+            |> Result.bind (fun () -> ports.requireOpen id)
             |> Result.bind (fun _ -> ports.store.Queue(id, MessageBody.Input(source, parts), now (), ?client = client)))
 
     member _.Interrupt(id: SessionId, receipt: MessageId option) =
@@ -192,10 +161,13 @@ type internal HostControl(ports: HostControlPorts) =
             let pending =
                 ports.runtime.Run(fun () ->
                     let scope =
-                        match receipt, ports.runtime.IsolatedTurns.TryGetValue id with
+                        match receipt, ports.runtime.ClientTurns.TryGetValue id with
                         | None, _ -> Some InterruptScope.Session
                         | Some input, (true, turn) when turn.receipt = input -> Some InterruptScope.Receipt
-                        | _ -> None
+                        | Some input, _ ->
+                            match ports.runtime.GroupTurns.TryGetValue id with
+                            | true, { wake = wake } when wake.inputId = input -> Some InterruptScope.Receipt
+                            | _ -> None
 
                     scope
                     |> Option.map (fun scope ->
@@ -273,7 +245,7 @@ type internal HostControl(ports: HostControlPorts) =
                 |> Result.bind (fun current ->
                     change current.settings
                     |> Result.bind (fun next ->
-                        let directoryChanged = next.directory <> current.settings.directory
+                        let directoryChanged = next.workspace <> current.settings.workspace
                         let modeChanged = next.mode <> current.settings.mode
 
                         let enteringPlan = modeChanged && next.mode = PermissionMode.Plan
@@ -362,24 +334,31 @@ type internal HostControl(ports: HostControlPorts) =
 
     member _.StopTask(id: TaskId) = ports.stopTask id
 
-    member _.Close(id: SessionId) =
+    member _.Close(id: SessionId, ?condition: Session -> bool, ?seal) =
         ports.runtime.Close(fun () ->
-            let stopping =
+            let seals, notices, groups =
                 ports.runtime.Run(fun () ->
                     match ports.store.Session id with
-                    | Some current ->
+                    | Some current when defaultArg condition (fun _ -> true) current ->
                         let active = ports.subtree current |> List.filter ports.openOrActive
-
                         let closed = active |> List.filter (fun child -> not child.closed) |> List.map _.id
 
-                        if not closed.IsEmpty then
-                            ports.store.CloseSessions closed
-                            ports.clearClosed closed
+                        let notices =
+                            if closed.IsEmpty then
+                                []
+                            else
+                                ports.store.CloseSessions(closed, now ())
 
-                        active |> List.map (fun (current: Session) -> current.id)
-                    | None -> [])
+                        let seal = defaultArg seal ports.sealStopped
+                        let seals = active |> List.map (fun s -> s.id, seal s.id)
+                        ports.clearClosed closed
+                        seals, notices, closed |> List.choose ports.store.GroupOf |> List.distinct
+                    | _ -> [], [], [])
 
-            stopping |> List.iter ports.stopClosed)
+            notices |> List.iter (Event.GroupMessage >> publish)
+            groups |> List.iter (Event.GroupUpdated >> publish)
+            seals |> List.iter (fst >> ports.stopClosed)
+            seals)
 
     member this.Delete
         (
@@ -402,18 +381,21 @@ type internal HostControl(ports: HostControlPorts) =
                 | Some sessions when not force && List.exists ports.openOrActive sessions ->
                     Error DeleteSessionError.ActiveSubtree
                 | Some sessions ->
-                    let ids =
-                        if force then
-                            this.Close id
-                            // Closing can capture a child created after the initial subtree read.
-                            id :: (ports.store.Descendants id |> List.map _.id)
-                        else
-                            sessions |> List.map _.id
+                    ports.worktrees.CheckDeleteBorrowers sessions
+                    |> Result.mapError DeleteSessionError.StorageFailure
+                    |> Result.map (fun () ->
+                        let ids =
+                            if force then
+                                this.Close id |> ignore
+                                // Closing can capture a child created after the initial subtree read.
+                                id :: (ports.store.Descendants id |> List.map _.id)
+                            else
+                                sessions |> List.map _.id
 
-                    for session in ids do
-                        deleting.Add session |> ignore
+                        for session in ids do
+                            deleting.Add session |> ignore
 
-                    Ok ids)
+                        ids))
 
         task {
             match stopping with
@@ -450,16 +432,22 @@ type internal HostControl(ports: HostControlPorts) =
                         match finalize (fun () -> ()) with
                         | Error refusal -> return Error refusal
                         | Ok _ ->
-                            match ports.store.DeleteDirectories ids with
-                            | Error failure -> return Error(DeleteSessionError.StorageFailure failure.Message)
-                            | Ok() ->
-                                let remove () =
-                                    finalize (fun () ->
-                                        let deleted = ports.store.DeleteRows id
-                                        ports.clearClosed deleted
-                                        deleted)
+                            let remove () =
+                                finalize (fun () -> ports.store.OwnedWorktrees ids)
+                                |> Result.bind (fun trees ->
+                                    ports.worktrees.ReclaimForDelete(trees, marked)
+                                    |> Result.mapError DeleteSessionError.StorageFailure)
+                                |> Result.bind (fun reclaimed ->
+                                    ports.store.DeleteDirectories ids
+                                    |> Result.mapError (fun failure ->
+                                        DeleteSessionError.StorageFailure failure.Message)
+                                    |> Result.bind (fun () ->
+                                        finalize (fun () ->
+                                            let deleted = ports.store.DeleteRows(id, reclaimed = reclaimed)
+                                            ports.clearClosed deleted
+                                            deleted)))
 
-                                return defaultArg finalizeDeletion (fun _ remove -> remove ()) ids remove
+                            return defaultArg finalizeDeletion (fun _ remove -> remove ()) ids remove
                 finally
                     ports.runtime.Close(fun () ->
                         for session in ids do
@@ -483,24 +471,27 @@ type internal HostControl(ports: HostControlPorts) =
                             let abandonedChildren =
                                 ports.store.DirectChildren id
                                 |> List.filter (fun child ->
-                                    ports.store.AgentInputs child.id
-                                    |> List.exists (fun (stored, origin) ->
-                                        match stored.message.body with
-                                        | MessageBody.Input(Source.Agent parent, _) when parent = id ->
-                                            match origin with
-                                            | Some turn -> not (kept.Contains turn)
-                                            | None ->
-                                                invalidOp
-                                                    "An input from a parent Session must have an initiating turn."
-                                        | _ -> false))
+                                    match child.lineage with
+                                    | SessionLineage.Child(_, turn) ->
+                                        not (kept.Contains turn)
+                                        || (ports.store.AgentInputs child.id
+                                            |> List.exists (fun (_, origin) ->
+                                                origin |> Option.exists (kept.Contains >> not)))
+                                    | SessionLineage.Root _ -> false)
 
                             let closed =
                                 abandonedChildren
-                                |> List.collect (fun child -> child :: ports.store.Descendants child.id)
                                 |> List.filter (fun child -> not child.closed)
                                 |> List.map _.id
 
-                            ports.store.CloseSessions(closed, rewind = (id, head, detached))
+                            let notices =
+                                ports.store.CloseSessions(
+                                    closed,
+                                    now (),
+                                    rewind = (id, head, detached, abandonedChildren |> List.map _.id)
+                                )
+
+                            closed |> List.iter (ports.sealStopped >> ignore)
                             ports.clearContext id
                             ports.runtime.Update(HostState.resetSessionMetrics id)
                             ports.config.onSessionCleared id
@@ -511,8 +502,11 @@ type internal HostControl(ports: HostControlPorts) =
                                 |> List.filter (fun task -> not (kept.Contains task.turn))
                                 |> List.map (fun task -> ports.prepareStopTask task false)
 
-                            closed, stops)))
-            |> Result.map (fun (closed, stops) ->
+                            closed, stops, notices, ports.store.GroupOf id)))
+            |> Result.map (fun (closed, stops, notices, group) ->
+                notices |> List.iter (Event.GroupMessage >> publish)
+                group |> Option.iter (Event.GroupUpdated >> publish)
+
                 for stop in stops do
                     stop ()
 

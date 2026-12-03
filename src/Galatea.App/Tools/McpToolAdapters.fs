@@ -495,7 +495,8 @@ module McpToolAdapters =
                             match result with
                             | Ok response -> outcome prepareImage context name response
                             | Error reason -> Outcome.Failed reason
-                } }
+                }
+                |> ToolResult.fromTask }
 
     let private discover (client: McpClient) cancellation =
         task {

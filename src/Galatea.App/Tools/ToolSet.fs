@@ -39,10 +39,6 @@ type internal ToolSet =
       refreshShell: (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) -> CancellationToken -> Task<unit>
       close: unit -> Task }
 
-    member this.tools = (this.snapshot ()).tools
-    member this.planTools = (this.snapshot ()).planTools
-    member this.childTools = (this.snapshot ()).childTools
-    member this.writableChildTools = (this.snapshot ()).writableChildTools
     member this.notices = this.getNotices ()
 
     interface IAsyncDisposable with
@@ -80,37 +76,35 @@ module internal ToolSet =
 
         let web = WebFetchTool.create options.webRedirectDecision
 
-        let scopedShell =
-            ShellTool.create options.shell options.shellEnvironment options.allowUnsandboxed
+        let decorate (adapter: ToolAdapter) =
+            { adapter with
+                run =
+                    fun context arguments cancellation ->
+                        let active =
+                            if context.isChild || context.settings.mode = PermissionMode.Plan then
+                                adapter
+                            else
+                                HookRunner.decorate (options.hooks ()) adapter
 
-        let offline = scopedShell ShellAccess.ReadOnly
-        let writable = scopedShell ShellAccess.ChildWorkspace
+                        active.run context arguments cancellation }
 
         let build skills external offered =
-            let shell =
-                ShellTool.createWithPolicy
-                    offered
-                    options.shell
-                    options.shellEnvironment
-                    options.allowUnsandboxed
-                    (ShellAccess.Workspace NetworkAccess.Offline)
-
-            let tools = files @ [ web; shell ] @ skills @ external
-
-            let decorate adapter =
-                { adapter with
-                    run =
-                        fun context arguments cancellation ->
-                            (HookRunner.decorate (options.hooks ()) adapter).run context arguments cancellation }
-
-            { tools = List.map decorate tools
-              planTools = readers @ [ web; offline ] @ skills @ external
-              childTools = readers @ [ web; offline ] @ skills
-              writableChildTools = files @ [ web; writable ] @ skills }
+            { adapters = files @ [ web ] @ skills @ external |> List.map decorate
+              shell =
+                Some(fun caps ->
+                    ShellTool.forSession
+                        options.shell
+                        options.shellEnvironment
+                        options.allowUnsandboxed
+                        { caps with
+                            allowUnsandboxed = offered && caps.allowUnsandboxed }
+                    |> decorate) }
 
         let validate next =
-            (next.snapshot.tools |> List.map _.spec) @ Host.BuiltInTools
-            |> List.countBy _.name
+            (next.snapshot.adapters |> List.map (_.spec >> _.name))
+            @ [ "shell" ]
+            @ (Host.BuiltInTools |> List.map _.name)
+            |> List.countBy id
             |> List.tryFind (fun (_, count) -> count > 1)
             |> function
                 | Some(name, _) -> Error $"Two tools are named %s{name}."
@@ -119,11 +113,7 @@ module internal ToolSet =
         let mutable active =
             { build = build [] []
               allowUnsandboxed = false
-              snapshot =
-                { tools = []
-                  planTools = []
-                  childTools = []
-                  writableChildTools = [] }
+              snapshot = ToolSnapshot.defaults []
               mounts = Map.empty
               notices = [] }
 

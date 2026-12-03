@@ -105,15 +105,35 @@ let private generate () =
             Some schema
         | "Profile", ("display_name" | "provider" | "model" | "reasoning_effort")
         | "InlineAgentSpec", ("provider" | "model" | "reasoning_effort")
-        | "RoomMemberSpec", "session_id"
-        | "RoomWire.Create", "title"
-        | "RoomEdit", "title"
-        | _, ("room_id" | "member_id") -> Some(identity ())
+        | "GroupMemberSpec", "session_id"
+        | "GroupWire.Create", "title"
+        | "GroupEdit", "title"
+        | "GroupMemberEdit", "session_id"
+        | _, "group_id" -> Some(identity ())
+        | "WorktreeWire.Apply", "target_dir" ->
+            let schema = valueSchema "string"
+            schema["minLength"] <- JsonValue.Create 1
+            schema["maxLength"] <- JsonValue.Create 4096
+            schema["pattern"] <- JsonValue.Create @"^[^\u0000-\u001F\u007F-\u009F]+(?![\s\S])"
+            schema["description"] <- JsonValue.Create "A fully qualified path on the host, at most 4096 UTF-8 bytes."
+            Some schema
+        | ("WorktreeWire.Apply" | "WorktreeWire.Reclaim"), "worktree_id" ->
+            let schema = valueSchema "string"
+            schema["maxLength"] <- JsonValue.Create 128
+            schema["description"] <- JsonValue.Create "At most 128 UTF-8 bytes."
+            schema["pattern"] <- JsonValue.Create @"^(?!\.{1,2}(?![\s\S]))[^\s/\\\u0000-\u001F\u007F-\u009F]+(?![\s\S])"
+            Some schema
+        | "WorktreeWire.List", "page_size" ->
+            let schema = valueSchema "integer"
+            schema["minimum"] <- JsonValue.Create 1
+            schema["maximum"] <- JsonValue.Create 100
+            Some schema
+        | "WorktreeWire.List", "cursor" -> Some(identity ())
         | "InlineAgentSpec", "workdir" ->
             let schema = nonBlankText ()
             schema["description"] <- JsonValue.Create "An absolute path on the host is required for coding members."
             Some schema
-        | ("RoomMemberSpec" | "InlineAgentSpec"), "handle" ->
+        | ("GroupMemberSpec" | "InlineAgentSpec"), "handle" ->
             let schema = valueSchema "string"
             schema["pattern"] <- JsonValue.Create @"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\s\S])"
             let reserved = JsonObject()
@@ -125,12 +145,12 @@ let private generate () =
             schema["maxLength"] <- JsonValue.Create ClientLimits.maxInstructionsUtf8Bytes
             schema["description"] <- JsonValue.Create "At most 64 KiB of UTF-8."
             Some schema
-        | "RoomWire.Post", "content" ->
+        | "GroupWire.Post", "content" ->
             let schema = nonBlankText ()
-            schema["maxLength"] <- JsonValue.Create RoomLimits.maximumContentBytes
+            schema["maxLength"] <- JsonValue.Create GroupLimits.maximumContentBytes
             schema["description"] <- JsonValue.Create "At most 16 KiB of UTF-8."
             Some schema
-        | "RoomWire.History", "after" ->
+        | "GroupWire.History", "after" ->
             let schema = valueSchema "integer"
             schema["minimum"] <- JsonValue.Create 0
             schema["maximum"] <- JsonValue.Create Int64.MaxValue
@@ -256,11 +276,7 @@ let private generate () =
                     let schema = shape target
 
                     match typeName, name with
-                    | "RoomWire.Create", "members"
-                    | "RoomEdit", ("additions" | "members")
-                    | "RoomSummary", "handles" -> schema["maxItems"] <- JsonValue.Create RoomLimits.maximumMembers
-                    | "RoomReply", "rooms" -> schema["maxItems"] <- JsonValue.Create RoomLimits.maximumRooms
-                    | "RoomHistory", "messages" -> schema["maxItems"] <- JsonValue.Create RoomLimits.historyPageSize
+                    | "GroupHistory", "messages" -> schema["maxItems"] <- JsonValue.Create GroupLimits.historyPageSize
                     | _ -> ()
 
                     if typeName = "ContextBreakdownSnapshot" && name = "top_consumers" then
@@ -285,9 +301,9 @@ let private generate () =
         if typeName = "InlineAgentSpec" then
             schema["anyOf"] <- JsonArray(requires "profile", requires "role_prompt")
             let condition = JsonObject()
-            let chatOnly = JsonObject()
-            chatOnly["const"] <- JsonValue.Create false
-            condition["properties"] <- JsonObject([ KeyValuePair("chat_only", chatOnly :> JsonNode) ])
+            let directoryWorkspace = JsonObject()
+            directoryWorkspace["enum"] <- strings [ "dir_ro"; "dir_rw"; "worktree" ]
+            condition["properties"] <- JsonObject([ KeyValuePair("workspace", directoryWorkspace :> JsonNode) ])
             schema["if"] <- condition
             schema["then"] <- requires "workdir"
 
@@ -336,14 +352,14 @@ let private generate () =
           "ProfileWire.List", "profile", Some "list"
           "ProfileWire.Named", "profile", Some "get"
           "ProfileWire.Save", "profile", Some "save"
-          "RoomWire.List", "room", Some "list"
-          "RoomWire.Create", "room", Some "create"
-          "RoomWire.Edit", "room", Some "edit"
-          "RoomWire.Delete", "room", Some "delete"
-          "RoomWire.Post", "room", Some "post"
-          "RoomWire.Continue", "room", Some "continue"
-          "RoomWire.History", "room", Some "history"
-          "RoomWire.Subscribe", "room", Some "subscribe" ]
+          for kind, prefix, target in
+              [ "group", "GroupWire.", typeof<GroupRequest>
+                "worktree", "WorktreeWire.", typeof<WorktreeRequest>
+                "group_preset", "GroupPresetWire.", typeof<GroupPresetRequest> ] do
+              let contract = WireContract.describe target
+
+              for case in FSharpType.GetUnionCases(target, flags) do
+                  prefix + case.Name, kind, Some contract.cases[case.Tag].name ]
 
     let rec contractFields target selected =
         let contract = WireContract.describe target
@@ -402,6 +418,11 @@ let private generate () =
             |> Array.distinctBy (fun (name, _, _) -> name)
 
         let definition = objectFields name fields None
+
+        if kind = "group" || kind = "group_preset" || kind = "worktree" then
+            let properties = nonNull definition["properties"]
+            (nonNull properties["kind"])["const"] <- JsonValue.Create kind
+            (nonNull properties["operation"])["const"] <- JsonValue.Create(Option.get operation)
 
         if name = "RequestWire.Submit" then
             let condition = JsonObject()
@@ -465,11 +486,18 @@ let tests =
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
 
-          testCase "room history has an optional bounded sequence and no page size"
+          testCase "workspace snapshots reject unknown access and state values"
+          <| fun () ->
+              for raw in
+                  [ """{"kind":"dir","path":"/repo","access":"write"}"""
+                    """{"kind":"worktree","path":"/repo","worktree_id":"id","repo_root":"/git","base_commit":"a","state":"pending"}""" ] do
+                  use json = JsonDocument.Parse raw
+                  Expect.isError (HostJson.decode<WorkspaceSnapshot> json.RootElement) "unknown enum"
+          testCase "group history has an optional bounded sequence and no page size"
           <| fun () ->
               use document = JsonDocument.Parse(generate ())
               let definitions = document.RootElement.GetProperty "$defs"
-              let history = definitions.GetProperty "RoomWire.History"
+              let history = definitions.GetProperty "GroupWire.History"
               let fields = history.GetProperty "properties"
               let after = fields.GetProperty "after"
               Expect.equal (after.GetProperty("type").GetString()) "integer" "cursor type"
@@ -479,7 +507,7 @@ let tests =
 
               Expect.sequenceEqual
                   (history.GetProperty("required").EnumerateArray() |> Seq.map _.GetString())
-                  [ "kind"; "id"; "operation"; "room_id" ]
+                  [ "kind"; "id"; "operation"; "group_id" ]
                   "initial history can omit the cursor"
 
           testCase "model discovery accepts only a configured provider name or the default registration"
@@ -735,14 +763,20 @@ let tests =
               Expect.contains cases "startup_notice" "startup notices have a typed shape"
               Expect.contains cases "capabilities" "capabilities have a distinct reply shape"
 
-              let roomCases =
+              let groupCases =
                   cases
-                  |> Set.filter (fun name -> nonNull name |> _.StartsWith("room", StringComparison.Ordinal))
+                  |> Set.filter (fun name -> nonNull name |> _.StartsWith("group", StringComparison.Ordinal))
 
               Expect.equal
-                  roomCases
-                  (set [ "room"; "room_updated"; "room_deleted"; "room_message"; "room_delta" ])
-                  "only new room notification kinds are emitted"
+                  groupCases
+                  (set
+                      [ "group"
+                        "group_updated"
+                        "group_preset"
+                        "group_deleted"
+                        "group_message"
+                        "group_delta" ])
+                  "only new group notification kinds are emitted"
 
               let codes =
                   definitions.GetProperty("ProtocolProblem").GetProperty("properties").GetProperty("code")

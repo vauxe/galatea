@@ -11,7 +11,7 @@ module internal TranscriptPane =
     let canEmptyBack (state: ClientSnapshot) =
         let editor = ClientState.composerEditor state
 
-        ClientState.canNavigateWorkspace state
+        ClientState.canNavigateHub state
         && ClientState.composerFocused state
         && editor.Length = 0
         && not editor.HasSelection
@@ -24,10 +24,12 @@ module internal TranscriptPane =
 
     let back (state: ClientSnapshot) =
         match state.active, state.channelReturn, parent state with
-        | ActiveSurface.Channel _, _, _ -> ClientActions.actOpenWorkspace WorkspaceStart.Rooms state
+        | ActiveSurface.Channel _, _, _ -> ClientActions.actOpenHub HubStart.Groups state
         | _, Some _, _ -> ClientChannels.returnToChannel state
+        | _, None, _ when ClientState.selectedSession state |> Option.bind _.group_id |> Option.isSome ->
+            ClientChannels.openChannel (ClientState.selectedSession state |> Option.bind _.group_id |> Option.get) state
         | _, None, Some id -> ClientState.selectSession true id state
-        | _ -> ClientActions.actOpenPanel PanelKind.Workspace state
+        | _ -> ClientActions.actOpenPanel PanelKind.Hub state
 
     let private children parent (state: ClientSnapshot) =
         state.sessions
@@ -73,9 +75,9 @@ module internal TranscriptPane =
 
     let spatial direction (state: ClientSnapshot) =
         match direction, state.panel with
-        | SpatialNavigation.Back, Some panel when panel.name = PanelKind.Workspace -> ClientState.closePanel state
+        | SpatialNavigation.Back, Some panel when panel.name = PanelKind.Hub -> ClientState.closePanel state
         | _, Some _ -> state, []
-        | _, None when not (ClientState.canNavigateWorkspace state) -> state, []
+        | _, None when not (ClientState.canNavigateHub state) -> state, []
         | SpatialNavigation.EmptyBack, None when not (canEmptyBack state) -> state, []
         | (SpatialNavigation.Back | SpatialNavigation.EmptyBack), None -> back state
         | SpatialNavigation.Forward, None ->
@@ -102,8 +104,7 @@ module internal TranscriptPane =
         let button color key label action =
             ClientChrome.clickChip color key label (fun () -> dispatch action)
 
-        [ yield
-              button palette.SecondaryAccent "strip.workspace" "Workspace" (ClientAction.OpenPanel PanelKind.Workspace)
+        [ yield button palette.SecondaryAccent "strip.hub" "Hub" (ClientAction.OpenPanel PanelKind.Hub)
           for parentId in Option.toList parent do
               yield button palette.Accent "strip.parent" "↑ Parent" (ClientAction.SelectSession parentId)
           for (child: SessionSnapshot) in children do
@@ -134,14 +135,14 @@ module internal TranscriptPane =
         let pending =
             members |> List.filter (fun member_ -> member_.question.IsSome) |> List.length
 
-        let manage = ClientAction.Channel(ChannelAction.Manage view.snapshot.room_id)
+        let manage = ClientAction.Channel(ChannelAction.Manage view.snapshot.group_id)
         let approvals = ClientAction.OpenPanel PanelKind.Question
 
         let fixedControls =
-            [ yield chip palette.SecondaryAccent "strip.workspace" "Workspace" ClientAction.OpenWorkspaceRooms
+            [ yield chip palette.SecondaryAccent "strip.hub" "Hub" ClientAction.OpenHubGroups
               yield chip palette.SecondaryAccent "strip.manage" "Manage" manage
               if pending > 0 then
-                  yield chip palette.Attention "room:pending" (sprintf "▲ %d pending" pending) approvals ]
+                  yield chip palette.Attention "group:pending" (sprintf "▲ %d pending" pending) approvals ]
 
         let badges =
             [ for member_ in members do
@@ -160,10 +161,12 @@ module internal TranscriptPane =
                   let badge =
                       chip
                           color
-                          ("room:member:" + member_.member_id)
-                          (marker + ClientChrome.abbreviate 14 (safe ("@" + member_.handle)))
+                          ("group:member:" + member_.session_id)
+                          (marker
+                           + ClientChrome.abbreviate 14 (safe ("@" + member_.handle))
+                           + GroupForms.memberLabel member_.is_coordinator member_.workspace)
                           (if member_.question.IsSome then
-                               ClientAction.OpenRoomQuestion member_.session_id
+                               ClientAction.OpenGroupQuestion member_.session_id
                            else
                                ClientAction.OpenChannelSession member_.session_id)
 
@@ -183,7 +186,7 @@ module internal TranscriptPane =
 
             chip
                 (if pending > 0 then palette.Attention else palette.Muted)
-                "room:overflow"
+                "group:overflow"
                 label
                 (if pending > 0 then approvals else manage)
 
@@ -205,14 +208,14 @@ module internal TranscriptPane =
         fixedControls @ shown
         |> ClientChrome.fitRow width
         |> Ui.horizontal
-        |> Ui.key "room.members"
+        |> Ui.key "group.members"
 
     let internal transcriptTip (reader: TranscriptState) (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
         match state.activeChannel with
         | _ when not state.connected || not reader.Follow -> None
-        | Some room when ClientState.runningChannelMembers room > 0 && room.streams.IsEmpty -> Some "Working…"
+        | Some group when ClientState.runningChannelMembers group > 0 && group.streams.IsEmpty -> Some "Working…"
         | Some _ -> None
         | None when ClientState.hasPendingCancel state.selected state -> Some "Stopping…"
         | None when view.shellMode -> None
@@ -493,21 +496,24 @@ module internal TranscriptPane =
                   let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
                   yield row
               match snapshot.activeChannel with
-              | Some room ->
-                  let cid = room.snapshot.room_id
+              | Some group ->
+                  let cid = group.snapshot.group_id
 
-                  if room.historyRequest.IsSome then
-                      yield Ui.text "Loading room messages…"
+                  if group.historyRequest.IsSome then
+                      yield Ui.text "Loading group messages…"
                   else
                       match ClientChannels.historyFailure cid snapshot with
                       | Some condition ->
                           yield
                               Ui.horizontal
-                                  [ Ui.text ("Room history unavailable. " + ClientChrome.singleLine condition.text)
+                                  [ Ui.text ("Group history unavailable. " + ClientChrome.singleLine condition.text)
                                     |> Ui.fillWidth
                                     if snapshot.connected then
-                                        ClientChrome.hintControl palette "room.retry-history" "Retry history" (fun () ->
-                                            dispatch (ClientAction.RetryRoomHistory cid)) ]
+                                        ClientChrome.hintControl
+                                            palette
+                                            "group.retry-history"
+                                            "Retry history"
+                                            (fun () -> dispatch (ClientAction.RetryGroupHistory cid)) ]
                       | None -> ()
 
                   if ClientChannels.sendingPost cid snapshot then
@@ -518,13 +524,13 @@ module internal TranscriptPane =
         |> (if occupied then scrim else id)
 
     let bindNavigation dispatch (snapshot: ClientSnapshot) bindings =
-        if ClientState.canNavigateWorkspace snapshot then
+        if ClientState.canNavigateHub snapshot then
             for key, direction in
                 [ KeyActionId.SpaceBack, SpatialNavigation.Back
                   KeyActionId.SpaceForward, SpatialNavigation.Forward
                   KeyActionId.SpacePrevious, SpatialNavigation.Previous
                   KeyActionId.SpaceNext, SpatialNavigation.Next ] do
                 bindAction bindings key (fun () -> dispatch (ClientAction.Navigate direction))
-        elif snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Workspace) then
+        elif snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Hub) then
             bindAction bindings KeyActionId.SpaceBack (fun () ->
                 dispatch (ClientAction.Navigate SpatialNavigation.Back))

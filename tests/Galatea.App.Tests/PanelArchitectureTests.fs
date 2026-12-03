@@ -180,12 +180,12 @@ let tests =
               Expect.stringContains view "The remote filesystem" "beginning of filesystem error"
               Expect.stringContains view "unavailable." "wrapped ending of filesystem error"
 
-          testCase "Workspace deletion shows activity beside feedback and removes confirmation buttons"
+          testCase "Hub deletion shows activity beside feedback and removes confirmation buttons"
           <| fun () ->
               let pending =
                   sessions ()
                   |> apply (ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"))
-                  |> apply (ClientAction.Detail DetailAction.DeleteSession)
+                  |> apply (ClientAction.Detail DetailAction.AcceptHubConfirmation)
 
               let during =
                   { pending with
@@ -202,12 +202,9 @@ let tests =
               let offline =
                   { ClientState.create "/project" "draft" with
                       connected = false }
-                  |> openPanel PanelKind.Workspace
+                  |> openPanel PanelKind.Hub
 
-              Expect.stringContains
-                  (frame 110 40 ignore offline |> fst)
-                  "Reconnect to load sessions."
-                  "offline workspace"
+              Expect.stringContains (frame 110 40 ignore offline |> fst) "Reconnect to load sessions." "offline Hub"
 
           testCase "Offline Tools explains read-only rows and refresh refusal"
           <| fun () ->
@@ -1159,9 +1156,9 @@ let tests =
               Expect.isTrue (TranscriptPane.showsLanding draft) "an empty draft shows Landing"
               Expect.isTrue (TranscriptPane.showsLanding shortcuts) "Landing stays above Shortcuts"
               Expect.isFalse (TranscriptPane.showsLanding reference) "a reference popup uses the work area"
-              Expect.isTrue (TranscriptPane.canEmptyBack draft) "Left on an empty composer opens Workspace"
+              Expect.isTrue (TranscriptPane.canEmptyBack draft) "Left on an empty composer opens Hub"
               Expect.isFalse (TranscriptPane.canEmptyBack shortcuts) "Left in Shortcuts reaches the composer editor"
-              Expect.isFalse (ClientState.canNavigateWorkspace reference) "spatial keys stay out of a live reference"
+              Expect.isFalse (ClientState.canNavigateHub reference) "spatial keys stay out of a live reference"
 
               let blocked = reference |> apply (ClientAction.Navigate SpatialNavigation.Back)
 
@@ -1170,7 +1167,7 @@ let tests =
                   reference.interaction.composerTray
                   "navigation preserves the reference"
 
-              Expect.isNone blocked.panel "navigation does not open Workspace over the popup"
+              Expect.isNone blocked.panel "navigation does not open Hub over the popup"
 
               let question =
                   { id = "q"

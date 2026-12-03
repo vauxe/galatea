@@ -318,7 +318,7 @@ module Context =
                     parent = None
                     body =
                         MessageBody.Input(
-                            Source.Harness "compaction",
+                            Source.System "compaction",
                             [ Part.Text "Earlier conversation was omitted to fit the context window." ]
                         ) }
 

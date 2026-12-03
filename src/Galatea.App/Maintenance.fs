@@ -24,7 +24,7 @@ module internal Maintenance =
         | :? SqliteException as failure -> Error failure.Message
 
     let private hasStore directory =
-        File.Exists(Path.Combine(directory, "agent.sqlite"))
+        File.Exists(Path.Combine(directory, "galatea.sqlite"))
 
     let private emptyDestination destination =
         check
@@ -60,7 +60,7 @@ module internal Maintenance =
                 return! Error failure.Message
         }
 
-    let private copyStore copy mode source parent publish =
+    let private copyStore copy source parent publish =
         result {
             let staged = Path.Combine(parent, ".galatea-copy-" + Guid.NewGuid().ToString("N"))
 
@@ -72,7 +72,6 @@ module internal Maintenance =
 
             try
                 do! copy source staged
-                ChannelDatabase.copy mode source staged
                 return! publish staged
             finally
                 if Directory.Exists staged then
@@ -97,8 +96,7 @@ module internal Maintenance =
                 let parent = Path.GetDirectoryName destination |> nonNull
 
                 return!
-                    copyStore Galatea.Agent.Backup.create SqliteOpenMode.ReadWrite source parent (fun staged ->
-                        publishCopy staged destination)
+                    copyStore Galatea.Agent.Backup.create source parent (fun staged -> publishCopy staged destination)
             })
 
     let restore directory source =
@@ -118,7 +116,7 @@ module internal Maintenance =
                         Path.GetDirectoryName directory |> nonNull
 
                 return!
-                    copyStore Galatea.Agent.Backup.restore SqliteOpenMode.ReadOnly source parent (fun staged ->
+                    copyStore Galatea.Agent.Backup.restore source parent (fun staged ->
                         result {
                             use! _claim = BackendDiscovery.claimSupervisor directory
                             do! emptyDestination store

@@ -157,7 +157,7 @@ module internal WebFetchTool =
             return url, defaultArg maximum 30_000
         }
 
-    let private redirect (decision: Settings -> Uri -> Decision) settings (current: Uri) (location: Uri) =
+    let private redirect (decision: Settings -> Uri -> Decision) (settings: Settings) (current: Uri) (location: Uri) =
         result {
             let original = location.OriginalString
 
@@ -357,9 +357,9 @@ module internal WebFetchTool =
               schema =
                 """{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":100000}},"required":["url"],"additionalProperties":false}""" }
           source = ToolSource.Local "Galatea"
-          kind = ToolKind.Read
+          kind = ToolKind.ReadWithoutWorkspace
           inlineWait = fun _ -> timeout
           target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)
-          run = run }
+          run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask }
 
     let create checkRedirect = createWith handler checkRedirect

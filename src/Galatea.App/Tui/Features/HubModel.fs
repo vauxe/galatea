@@ -4,63 +4,61 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
-type SessionDeletion =
-    | Confirm of session: string * force: bool
+type HubConfirmation =
+    | CloseSession of session: string
+    | ApplyWorktree of session: string * worktreeId: string * targetDir: string
+    | ReclaimWorktree of session: string * worktreeId: string
+    | DeleteSession of session: string * force: bool
     | ForceSubtree of session: string
 
 [<RequireQualifiedAccess>]
-type RoomTemplate =
-    | Roleplay
-    | Roundtable
-    | Blank
-
-[<RequireQualifiedAccess>]
-type WorkspaceRowId =
-    | Room of string
+type HubRowId =
+    | Group of string
     | Session of string
-    | NewRoom of RoomTemplate
+    | Presets
+    | NewGroup
     | MoreSessions of string
 
 [<RequireQualifiedAccess>]
-type WorkspaceStart =
+type HubStart =
     | Relevant
-    | Rooms
+    | Groups
     | Sessions
 
-type WorkspaceModel =
+type HubModel =
     { filter: TextEditor
       page: (string * SessionPage) option
       expandedSessions: Set<string>
-      focusedRow: WorkspaceRowId option
-      workspaceStart: WorkspaceStart
+      focusedRow: HubRowId option
+      hubStart: HubStart
       attentionOnly: bool
-      deletion: SessionDeletion option }
+      confirmation: HubConfirmation option }
 
     static member Empty =
         { filter = EmptyEditor.value
           page = None
           expandedSessions = Set.empty
           focusedRow = None
-          workspaceStart = WorkspaceStart.Relevant
+          hubStart = HubStart.Relevant
           attentionOnly = false
-          deletion = None }
+          confirmation = None }
 
-module WorkspaceModel =
-    let listKey = "workspace:list"
-    let cancelKey = "workspace:button:detail:cancel-delete"
+module HubModel =
+    let listKey = "hub:list"
+    let cancelKey = "hub:button:detail:cancel-delete"
 
-    let query (model: WorkspaceModel) =
+    let query (model: HubModel) =
         { SessionsQuery.empty with
             include_ended = true
             attention_only = model.attentionOnly
             query = Some(model.filter.Text.Trim()) }
 
-    let cursor pending (model: WorkspaceModel) =
+    let cursor pending (model: HubModel) =
         match model.page with
         | Some(query, page) when not pending && query = model.filter.Text.Trim() -> page.cursor
         | _ -> None
 
-    let accept (query: SessionsQuery) (page: SessionPage) (browser: WorkspaceModel) =
+    let accept (query: SessionsQuery) (page: SessionPage) (browser: HubModel) =
 
         let previous =
             if query.cursor.IsSome then
@@ -76,7 +74,7 @@ module WorkspaceModel =
 
         let focusedRow, expanded =
             match browser.focusedRow, query.cursor with
-            | Some(WorkspaceRowId.MoreSessions selected), Some cursor when selected = cursor ->
+            | Some(HubRowId.MoreSessions selected), Some cursor when selected = cursor ->
                 let existing = previous |> List.map _.snapshot.session |> Set.ofList
 
                 let firstNew =
@@ -98,8 +96,8 @@ module WorkspaceModel =
 
                     let id = entry.snapshot.session
 
-                    Some(WorkspaceRowId.Session id), Set.union browser.expandedSessions (ancestors id Set.empty)
-                | None -> page.cursor |> Option.map WorkspaceRowId.MoreSessions, browser.expandedSessions
+                    Some(HubRowId.Session id), Set.union browser.expandedSessions (ancestors id Set.empty)
+                | None -> page.cursor |> Option.map HubRowId.MoreSessions, browser.expandedSessions
             | _ -> browser.focusedRow, browser.expandedSessions
 
         { browser with
@@ -118,8 +116,11 @@ module WorkspaceModel =
                     { page with
                         entries = List.filter (fun entry -> keep entry.snapshot.session) page.entries })
             expandedSessions = Set.difference model.expandedSessions ids
-            deletion =
-                model.deletion
+            confirmation =
+                model.confirmation
                 |> Option.filter (function
-                    | SessionDeletion.Confirm(id, _)
-                    | SessionDeletion.ForceSubtree id -> keep id) }
+                    | HubConfirmation.CloseSession id
+                    | HubConfirmation.ApplyWorktree(id, _, _)
+                    | HubConfirmation.DeleteSession(id, _)
+                    | HubConfirmation.ReclaimWorktree(id, _)
+                    | HubConfirmation.ForceSubtree id -> keep id) }

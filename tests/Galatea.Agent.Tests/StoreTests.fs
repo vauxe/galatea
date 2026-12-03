@@ -18,7 +18,9 @@ let private settings =
       instructions = None
       model = "m"
       effort = None
-      directory = "/work"
+      profile = None
+      rawPrompt = false
+      workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
       tools = Set.ofList [ "read"; "shell" ]
       mode = PermissionMode.Ask }
 
@@ -40,7 +42,7 @@ let private withDirectory (body: string -> unit) =
         cleanDirectory directory
 
 let private invalidateBody directory (MessageId id) =
-    let database = Path.Combine(directory, "agent.sqlite")
+    let database = Path.Combine(directory, "galatea.sqlite")
     use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
     connection.Open()
     use command = connection.CreateCommand()
@@ -80,7 +82,11 @@ let private issueTask (store: Store) session toolCall state =
     store.CreateTask(session, toolCall, state, turn)
 
 let private created (store: Store) (settings, parent, title, now, id) =
-    match store.CreateSession(settings, parent, title, now, ?id = id) with
+    let origin =
+        parent
+        |> Option.map (fun parent -> store.Append(parent, MessageBody.Notice "delegate", now).message.id)
+
+    match store.CreateSession(settings, parent, title, now, ?id = id, ?origin = origin) with
     | Ok session -> session
     | Error message -> failtest message
 
@@ -138,7 +144,7 @@ let private storageRegressions =
                           writer.Kill(entireProcessTree = true)
 
                   Expect.equal writer.ExitCode 0 "the subprocess committed before exiting without closing SQLite"
-                  let db = Path.Combine(directory, "agent.sqlite")
+                  let db = Path.Combine(directory, "galatea.sqlite")
                   Expect.isTrue (File.Exists(db + "-wal")) "the crashed writer left a WAL"
 
                   do
@@ -175,7 +181,7 @@ let private storageRegressions =
               let model _ =
                   failtest "invalid rewind cannot call the model"
 
-              use host = new Host(store, HostConfig.defaults model [])
+              use host = new Host(store, HostConfig.defaults store model [])
 
               for id in [ foreign; pending; MessageId "missing" ] do
                   Expect.isError (host.Rewind(root.id, Some id)) "Host rejects the invalid target"
@@ -187,13 +193,41 @@ let private storageRegressions =
               Expect.equal (store.Log root.id) before "invalid rewind did not detach queued input"
               Expect.equal (store.Session root.id |> Option.bind _.head) (Some attached) "the original head is intact")
 
+      testCase "rewinding an open private child settles its restored answer and clears an empty head"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let root = created store (settings, None, None, now, None)
+              let child = created store (settings, Some root.id, None, now, None)
+              let first = store.Append(child.id, assistant [], now).message.id
+              store.Append(child.id, MessageBody.Notice "later", now) |> ignore
+              Expect.equal (store.DeliverChildReport(child.id, now)) (Some root.id) "later head reported"
+
+              store.CloseSessions([], now, rewind = (child.id, Some first, [], [])) |> ignore
+              let before = store.Log root.id
+              store.RecoverPrivateChildren now
+              Expect.equal (store.Log root.id) before "restoring the old answer produces no report"
+
+              store.MoveHead(child.id, None)
+
+              let reported =
+                  store.ReadTransaction(fun tx ->
+                      StoreSql.query
+                          tx
+                          "SELECT parent_reported_id FROM sessions WHERE id=@session"
+                          [ GroupRows.session child.id ]
+                          (fun reader -> StoreSql.text reader 0)
+                      |> List.exactlyOne)
+
+              Expect.isNone reported "empty head clears the settled message ID")
+
       testCase "a rolled back row deletion leaves closed rows available to retry after file cleanup"
       <| fun () ->
           withDirectory (fun directory ->
               use store = Store.Open directory
               let root = created store (settings, None, None, now, Some(SessionId "root"))
               let child = created store (settings, Some root.id, None, now, None)
-              let leaf = created store (settings, Some child.id, None, now, None)
+              let leaf = created store (settings, Some root.id, None, now, None)
 
               for session in [ root; child; leaf ] do
                   let folder = store.SessionDirectory session.id
@@ -201,7 +235,7 @@ let private storageRegressions =
                   File.WriteAllText(Path.Combine(folder, "keep.txt"), "keep")
                   store.Append(session.id, user "keep", now) |> ignore
 
-              let db = Path.Combine(directory, "agent.sqlite")
+              let db = Path.Combine(directory, "galatea.sqlite")
               use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
               connection.Open()
               use command = connection.CreateCommand()
@@ -215,7 +249,14 @@ let private storageRegressions =
 
               for session in [ root; child; leaf ] do
                   Expect.isSome (store.Session session.id) "every row survived the rollback"
-                  Expect.equal (bodies (store.Path session.id)) [ user "keep" ] "each transcript is intact"
+
+                  Expect.equal
+                      (bodies (store.Path session.id))
+                      (if session.id = root.id then
+                           [ MessageBody.Notice "delegate"; MessageBody.Notice "delegate"; user "keep" ]
+                       else
+                           [ user "keep" ])
+                      "each transcript is intact"
 
                   Expect.isFalse (Directory.Exists(store.SessionDirectory session.id)) "directories were removed first"
 
@@ -223,7 +264,12 @@ let private storageRegressions =
               command.ExecuteNonQuery() |> ignore
 
               let deleted = store.Delete root.id
-              Expect.equal deleted [ root.id; child.id; leaf.id ] "descendant rows can be removed with foreign keys on"
+
+              Expect.equal
+                  (Set.ofList deleted)
+                  (set [ root.id; child.id; leaf.id ])
+                  "descendant rows can be removed with foreign keys on"
+
               Expect.isNone (store.Session leaf.id) "the row deletion has committed"
 
               Expect.isFalse
@@ -237,7 +283,7 @@ let private storageRegressions =
               let root = created store (settings, None, None, now, None)
               let child = created store (settings, Some root.id, None, now, None)
 
-              let db = Path.Combine(directory, "agent.sqlite")
+              let db = Path.Combine(directory, "galatea.sqlite")
               use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
               connection.Open()
               use command = connection.CreateCommand()
@@ -266,18 +312,127 @@ let private storageRegressions =
               store.AddSpend(root.id, usage)
               Expect.equal (spent root.id) (Some(Usage.add usage usage)) "the root is charged once for its own usage")
 
+      testCase "concurrent MCP activations persist a sorted union and closed Sessions refuse updates"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let s = created store (settings, None, None, now, None)
+              let names = [| for i in 12..-1..1 -> $"remote_%02d{i}" |]
+
+              names
+              |> Array.Parallel.iter (fun name ->
+                  store.ActivateTools(s.id, [ name; name ])
+                  |> Result.defaultWith failtest
+                  |> ignore)
+
+              let expected = Set.ofArray names
+              Expect.equal (store.ActivateTools(s.id, [])) (Ok expected) "empty search preserves the union"
+
+              let stored =
+                  store.QueryHistory(
+                      s,
+                      "SELECT activated_tools FROM sessions WHERE id=$session_id",
+                      30000,
+                      CancellationToken.None
+                  )
+                  |> Result.defaultWith failtest
+                  |> Json.read<JsonElement>
+
+              Expect.equal
+                  (stored.GetProperty("rows").[0].[0].GetString() |> nonNull)
+                  (Json.write (Set.toList expected))
+                  "sorted persisted JSON"
+
+              store.CloseSessions([ s.id ], now) |> ignore
+              Expect.isError (store.ActivateTools(s.id, [ "later" ])) "closed Session refuses activation"
+              Expect.equal (store.Session s.id).Value.activatedTools expected "refusal leaves activation unchanged")
+
+      testCase "version 1 stores refuse previously permitted Group children and grandchildren before recovery"
+      <| fun () ->
+          for groupChild in [ true; false ] do
+              withDirectory (fun directory ->
+                  use store = Store.Open directory
+                  let root = created store (settings, None, None, now, Some(SessionId "root"))
+
+                  let child =
+                      created store (settings, Some root.id, None, now, Some(SessionId "child"))
+
+                  let group = GroupId "team"
+
+                  store.CreateGroup(group, "Team", [], now)
+                  |> Result.defaultWith failtest
+                  |> ignore
+
+                  Expect.isError
+                      (store.WriteTransaction(fun tx -> GroupRows.add tx group child.id "helper" false now))
+                      "row insertion itself rejects a private child"
+
+                  Expect.isNone (store.GroupOf child.id) "no membership committed"
+                  let peer = created store (settings, Some root.id, None, now, Some(SessionId "peer"))
+
+                  store.WriteTransaction(fun tx ->
+                      let sql =
+                          if groupChild then
+                              "INSERT INTO group_members(group_id,session_id,handle,position,joined_at) VALUES('team','child','worker',0,0)"
+                          else
+                              "UPDATE sessions SET parent_id='child' WHERE id='peer'"
+
+                      StoreSql.execute tx sql [] |> ignore
+                      Ok())
+                  |> Result.defaultWith failtest
+
+                  if not groupChild then
+                      Expect.throwsT<InvalidDataException>
+                          (fun () -> store.Session peer.id |> ignore)
+                          "invalid root_id"
+
+                  Expect.throwsT<InvalidDataException>
+                      (fun () -> use reopened = Store.Open directory in ())
+                      "incompatible lineage is refused before recovery")
+
+      for reference, corrupt in
+          [ "Group member",
+            "INSERT INTO group_members(group_id,session_id,handle,position,joined_at) VALUES('team','missing','worker',0,0)"
+            "parent", "UPDATE sessions SET parent_id='missing',root_id='missing' WHERE id='child'" ] do
+          testCase $"version 1 stores refuse a dangling {reference} Session reference"
+          <| fun () ->
+              withDirectory (fun directory ->
+                  use store = Store.Open directory
+                  let root = created store (settings, None, None, now, Some(SessionId "root"))
+
+                  created store (settings, Some root.id, None, now, Some(SessionId "child"))
+                  |> ignore
+
+                  store.CreateGroup(GroupId "team", "Team", [], now)
+                  |> Result.defaultWith failtest
+                  |> ignore
+
+                  let db = Path.Combine(directory, "galatea.sqlite")
+
+                  use connection =
+                      new SqliteConnection($"Data Source=%s{db};Pooling=False;Foreign Keys=False")
+
+                  connection.Open()
+                  use command = connection.CreateCommand()
+                  command.CommandText <- corrupt
+                  Expect.equal (command.ExecuteNonQuery()) 1 "orphan persisted"
+
+                  Expect.throwsT<InvalidDataException>
+                      (fun () -> use reopened = Store.Open directory in ())
+                      "opening the dirty store must fail")
+
       testCase "a fresh Session store has the schema v1 columns and indexes"
       <| fun () ->
           withDirectory (fun directory ->
               use store = Store.Open directory
 
-              let db = Path.Combine(directory, "agent.sqlite")
+              let db = Path.Combine(directory, "galatea.sqlite")
               use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
               connection.Open()
               use command = connection.CreateCommand()
 
               command.CommandText <- "PRAGMA user_version;"
-              Expect.equal (command.ExecuteScalar() :?> int64) 2L "a fresh database has schema v2"
+              Expect.equal (command.ExecuteScalar() :?> int64) 1L "a fresh database has schema v1"
 
               let names sql =
                   command.CommandText <- sql
@@ -291,6 +446,7 @@ let private storageRegressions =
                   [ "id"
                     "parent_id"
                     "root_id"
+                    "origin_turn_id"
                     "title"
                     "selector"
                     "head_id"
@@ -298,11 +454,13 @@ let private storageRegressions =
                     "spent"
                     "budget"
                     "closed"
+                    "auto_close"
                     "created_at"
+                    "parent_reported_id"
                     "needs_recovery"
                     "last_activity_at"
-                    "workspace_write"
-                    "first_user_id" ]
+                    "first_user_id"
+                    "activated_tools" ]
                   "Session columns"
 
               Expect.equal
@@ -336,6 +494,7 @@ let private storageRegressions =
                     "state"
                     "done"
                     "output"
+                    "facts"
                     "started_at"
                     "finished_at" ]
                   "task columns"
@@ -345,16 +504,23 @@ let private storageRegressions =
 
               Expect.equal
                   (names "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL ORDER BY name;")
-                  [ "messages_queued_user"
+                  [ "group_timeline"
+                    "group_wakes_chain_step"
+                    "group_wakes_group"
+                    "group_wakes_session"
+                    "messages_queued_user"
                     "messages_session"
                     "messages_session_queued"
                     "messages_session_time"
+                    "one_coordinator_per_group"
                     "sessions_activity"
                     "sessions_open_roots"
                     "sessions_parent"
                     "sessions_recovery"
                     "tasks_session"
-                    "tasks_unfinished" ]
+                    "tasks_unfinished"
+                    "worktrees_live_path"
+                    "worktrees_updated" ]
                   "explicit indexes"
 
               Expect.equal
@@ -363,7 +529,7 @@ let private storageRegressions =
                   "full-text index columns") ]
 
 let private admissionAndPagingTests =
-    [ testCase "the ordinary client queue cap preserves receipts and exempts internal and isolated inputs"
+    [ testCase "the ordinary client queue cap preserves receipts and exempts internal inputs"
       <| fun () ->
           withDirectory (fun directory ->
               use store = Store.Open directory
@@ -388,16 +554,18 @@ let private admissionAndPagingTests =
                   (Error "This request ID was already used for different content.")
                   "digest conflict wins"
 
-              for source in [ Source.Task(TaskId "task"); Source.Agent(SessionId "child") ] do
+              for source in
+                  [ Source.Task(TaskId "task")
+                    Source.Peer(PeerOrigin.Session(SessionId "child")) ] do
                   Expect.isOk
                       (store.Queue(session.id, MessageBody.Input(source, [ Part.Text "report" ]), now))
                       "internal reports are exempt"
 
-              store.QueueIsolated(session.id, [ Part.Text "isolated" ], now) |> ignore
+
               Expect.hasLength (store.AttachQueued session.id) 66 "ordinary input is attached independently"
               Expect.isOk (enqueue "overflow" "same") "attachment frees capacity")
 
-      testCase "delegated child previews follow their prompt through queue, completion, rewind, and legacy storage"
+      testCase "delegated child previews follow their prompt through queue, completion, rewind, and follow-up"
       <| fun () ->
           withDirectory (fun directory ->
               use store = Store.Open directory
@@ -405,7 +573,7 @@ let private admissionAndPagingTests =
               let rootInput = store.Append(root.id, user "root prompt", now)
 
               let delegateTo (parent: Session) origin prompt =
-                  store.CreateAgentSession(settings, parent.id, origin, prompt, now, false)
+                  store.CreateAgentSession(settings, parent.id, origin, prompt, now, SpawnContext.Fresh)
                   |> Result.defaultWith failtest
 
               let preview (session: Session) =
@@ -419,35 +587,21 @@ let private admissionAndPagingTests =
               let prompt = store.AttachQueued child.id |> List.exactlyOne
               let reply = store.Append(child.id, assistant [], now)
               Expect.equal (preview child) expected "completion keeps the prompt"
-              let grandchild = delegateTo child reply.message.id "grandchild prompt"
 
-              store.Append(
-                  child.id,
-                  MessageBody.Input(Source.Agent grandchild.id, [ Part.Text "grandchild reply" ]),
-                  now
-              )
-              |> ignore
+              for result in
+                  [ store.CreateSession(settings, Some child.id, None, now, origin = reply.message.id)
+                    store.CreateAgentSession(settings, child.id, reply.message.id, "nested", now, SpawnContext.Fork) ] do
+                  Expect.equal result (Error "Only a Root Session can create a child.") "grandchild refused"
 
-              Expect.equal (preview child) expected "grandchild report cannot overwrite the preview"
+              Expect.isEmpty (store.DirectChildren child.id) "neither call created a child"
               store.MoveHead(child.id, Some prompt.message.id)
               Expect.equal (preview child) expected "rewind restores the prompt preview"
-
-              let db = Path.Combine(directory, "agent.sqlite")
-              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
-              connection.Open()
-              use command = connection.CreateCommand()
-
-              command.CommandText <-
-                  "UPDATE sessions SET first_user_id = NULL WHERE parent_id IS NOT NULL; UPDATE messages SET first_user_id = NULL WHERE kind = 'agent';"
-
-              command.ExecuteNonQuery() |> ignore
-              Expect.equal (preview child) expected "legacy attached delegation is discovered on its active branch"
 
               store.QueueFromAgent(child.id, rootInput.message.id, root.id, "follow-up", now)
               |> ignore
 
               store.AttachQueued child.id |> ignore
-              Expect.equal (preview child) expected "a new follow-up cannot supersede a legacy prompt"
+              Expect.equal (preview child) expected "a new follow-up cannot supersede the original prompt"
               Expect.equal (preview root) (Some [ Part.Text "root prompt" ]) "root preview is unchanged")
 
       testCase "conversation paging reads a bounded window and only page tasks"
@@ -465,9 +619,9 @@ let private admissionAndPagingTests =
               let queued =
                   store.Queue(session.id, user "queued", now) |> Result.defaultWith failtest
 
-              store.QueueIsolated(session.id, [ Part.Text "isolated" ], now) |> ignore
+
               invalidateBody directory old.turn
-              let db = Path.Combine(directory, "agent.sqlite")
+              let db = Path.Combine(directory, "galatea.sqlite")
               use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
               connection.Open()
               use command = connection.CreateCommand()
@@ -493,32 +647,30 @@ let private admissionAndPagingTests =
               Expect.equal
                   (window.newestFirst |> List.take 2 |> List.map _.message.id)
                   [ queued.message.id; recent.turn ]
-                  "queued is newest, isolated is absent"
+                  "queued input is newest"
 
               Expect.equal (referenced |> List.map _.id) [ recent.id ] "only the referenced task was decoded")
 
-      testCase "hidden isolated inputs cannot advance the conversation snapshot"
+      testCase "conversation watermarks follow attached and queued arrivals through rewind"
       <| fun () ->
           withDirectory (fun directory ->
               use store = Store.Open directory
               let session = created store (settings, None, None, now, None)
               let first = store.Append(session.id, user "visible", now)
 
-              let isolated = store.QueueIsolated(session.id, [ Part.Text "isolated" ], now)
-
               let read after =
                   store.ReadConversation(session.id, after, None, None, 1, None, fun window _ -> window)
                   |> Result.defaultWith failtest
 
               let page = read 0L
-              Expect.equal page.watermark first.sequence "hidden input does not advance the snapshot"
+              Expect.equal page.watermark first.sequence "the attached head sets the snapshot"
               Expect.equal (page.newestFirst |> List.map _.message.id) [ first.message.id ] "only visible input"
-              store.AttachQueued(session.id, isolated = isolated.message.id) |> ignore
+              let attached = store.Append(session.id, user "next visible", now)
               let incremental = read page.watermark
 
               Expect.equal
                   (incremental.newestFirst |> List.map _.message.id)
-                  [ isolated.message.id ]
+                  [ attached.message.id ]
                   "attachment is delivered after the previous snapshot"
 
               store.MoveHead(session.id, Some first.message.id)
@@ -593,11 +745,11 @@ let private admissionAndPagingTests =
                   "a queued boundary cannot continue after attachment") ]
 
 let private todoTests =
-    [ testCase "v1 SQLite migrates without changing existing messages, settings or branch state"
+    [ testCase "SQLite v1 reopens existing messages, settings and branch state"
       <| fun () ->
           withDirectory (fun directory ->
               Directory.CreateDirectory directory |> ignore
-              let db = Path.Combine(directory, "agent.sqlite")
+              let db = Path.Combine(directory, "galatea.sqlite")
               let session = SessionId "legacy"
 
               do
@@ -605,8 +757,7 @@ let private todoTests =
                   connection.Open()
                   use command = connection.CreateCommand()
 
-                  let schema =
-                      StoreSchema.schema.Replace("last_todo_id TEXT DEFAULT NULL,", "", StringComparison.Ordinal)
+                  let schema = StoreSchema.schema
 
                   command.CommandText <-
                       schema
@@ -644,7 +795,7 @@ let private todoTests =
                   |> ignore
 
               use reopened = Store.Open directory
-              Expect.equal (reopened.ObserveActive(session).Value |> fst).todos (Some items) "v2 writes survive reopen")
+              Expect.equal (reopened.ObserveActive(session).Value |> fst).todos (Some items) "v1 writes survive reopen")
 
       testCase "todo state follows rewind, fork, queued attachment and Summary copies"
       <| fun () ->
@@ -714,7 +865,7 @@ let private todoTests =
               let sql =
                   "SELECT COUNT(*) FROM messages tip JOIN messages result ON result.id = tip.last_todo_id WHERE tip.session_id <> result.session_id"
 
-              let database = Path.Combine(directory, "agent.sqlite")
+              let database = Path.Combine(directory, "galatea.sqlite")
               use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
               connection.Open()
               use query = connection.CreateCommand()
@@ -767,7 +918,7 @@ let private todoTests =
               use reopened = Store.Open directory
 
               let config =
-                  HostConfig.defaults (fun _ -> failtest "recovery must not call the model") []
+                  HostConfig.defaults reopened (fun _ -> failtest "recovery must not call the model") []
 
               use _host = new Host(reopened, config)
 
@@ -786,10 +937,518 @@ let private todoTests =
                   (MessageBody.Result(request.id, TaskReply.Finished Outcome.Cancelled))
                   "the interrupted call is paired with cancellation") ]
 
+let private unifiedStoreTests =
+    [ testCase "new stores refuse either legacy database before touching Session files"
+      <| fun () ->
+          for name in [ "agent.sqlite"; "channels.sqlite" ] do
+              withDirectory (fun directory ->
+                  let files =
+                      Directory.CreateDirectory(Path.Combine(directory, "sessions", "retained"))
+
+                  let attachment = Path.Combine(files.FullName, "attachment")
+                  File.WriteAllText(attachment, "keep")
+                  File.WriteAllText(Path.Combine(directory, name), "legacy")
+
+                  Expect.throwsT<InvalidDataException>
+                      (fun () -> use store = Store.Open directory in ())
+                      "legacy layout refused"
+
+                  Expect.isFalse (File.Exists(Path.Combine(directory, "galatea.sqlite"))) "no new database"
+                  Expect.equal (File.ReadAllText attachment) "keep" "legacy attachment retained")
+      testCase "Group creation, posts, sequential dispatch and settlement are atomic"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let id = GroupId "team"
+
+              let add name lead =
+                  GroupMemberEdit.Add(GroupMemberSession.Create(SessionId name, settings), name, lead)
+
+              Expect.isError
+                  (store.CreateGroup(id, "Team", [ add "a" true; add "b" true ], now))
+                  "only one coordinator"
+
+              Expect.isNone (store.Session(SessionId "a")) "atomic creation"
+
+              store.CreateGroup(id, "Team", [ add "a" true; add "b" false ], now)
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let post names =
+                  store.PostGroupMessage(id, None, "review", GroupDispatch.Handles(names, GroupOrder.Serial), now)
+
+              Expect.isError (post [ "a"; "missing" ]) "reject the whole dispatch"
+              Expect.isEmpty (store.GroupHistory(id, 0L, 10)) "no partial append"
+              post [ "@B"; "a"; "b" ] |> Result.defaultWith failtest |> ignore
+              Expect.equal (store.ReadyGroupSessions()) [ SessionId "b" ] "caller order and distinct targets"
+              let first, _ = store.ClaimGroupWake(SessionId "b", now).Value
+
+              let reply =
+                  store.SettleGroupWake(first.inputId, true, None, Some(MessageId "reply", "answer"), now).Value
+
+              let a, _ = store.ClaimGroupWake(SessionId "a", now).Value
+              Expect.equal a.triggerSeq reply.seq "serial handoff sees committed reply"
+              store.SettleGroupWake(a.inputId, false, None, None, now) |> ignore
+              Expect.isEmpty (store.GroupPendingWakes id) "settlement drained chain"
+
+              let count table =
+                  store.QueryHistory(
+                      store.Session(a.sessionId).Value,
+                      "SELECT count(*) FROM " + table,
+                      1000,
+                      CancellationToken.None
+                  )
+
+              for table in [ "sessions"; "messages"; "messages_fts"; "tasks"; "worktrees" ] do
+                  Expect.isOk (count table) table
+
+              for table in
+                  [ "groups"
+                    "group_members"
+                    "group_messages"
+                    "group_wakes"
+                    "group_positions" ] do
+                  Expect.isError (count table) ("Group membership does not grant raw SQL access to " + table)
+
+              Expect.isOk (store.DeleteGroup(id, now)) "delete"
+              Expect.isEmpty (store.GroupHistory(id, 0L, 1)) "cascade removes messages")
+
+      testCase "bounded oldest-first claims advance only through complete messages and coalesce only covered wakes"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let g, s = GroupId "team", SessionId "reader"
+
+              store.CreateGroup(
+                  g,
+                  "Team",
+                  [ GroupMemberEdit.Add(GroupMemberSession.Create(s, settings), "reader", false) ],
+                  now
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let post text dispatch =
+                  store.PostGroupMessage(g, None, text, dispatch, now)
+                  |> Result.defaultWith failtest
+                  |> fst
+
+              let wake = GroupDispatch.All GroupOrder.Parallel
+
+              let messages =
+                  [ for i in 1..7 ->
+                        post
+                            (string i + String('語', 5300))
+                            (if i = 1 || i = 2 || i = 7 then
+                                 wake
+                             else
+                                 GroupDispatch.NoteOnly) ]
+
+              let claim () = store.ClaimGroupWake(s, now).Value
+              let first, firstInput = claim ()
+
+              let text m =
+                  match m.message.body with
+                  | MessageBody.Input(Source.Peer(PeerOrigin.Group id), [ Part.Text text ]) when id = g -> text
+                  | _ -> failtest "Group timeline input"
+
+              let prompt = text firstInput
+              Expect.isLessThanOrEqual (System.Text.Encoding.UTF8.GetByteCount prompt) 65536 "UTF-8 cap"
+              Expect.stringStarts prompt "[Group: Team | You: @reader | Members: @reader]" "neutral header"
+              let through = first.attachedSeq.Value
+              Expect.isLessThan through messages[6].seq "truncated unread messages"
+
+              Expect.stringContains
+                  prompt
+                  ($"[More unread messages after #%d{through}; use group_read to inspect.]")
+                  "cursor note"
+
+              for m in messages do
+                  Expect.equal
+                      (prompt.Contains(m.content, StringComparison.Ordinal))
+                      (m.seq <= through)
+                      "contiguous complete prefix"
+
+              let remaining = store.GroupPendingWakes g
+              Expect.hasLength remaining 2 "covered parallel wakes coalesced"
+
+              Expect.isTrue
+                  (remaining
+                   |> List.exists (fun w -> w.triggerSeq = messages[6].seq && w.attachedSeq.IsNone))
+                  "newer pending row retained"
+
+              let selected = store.ReadGroupHistory(g, 0L, Some [ messages[6].seq ], 1)
+              Expect.equal selected [ messages[6] ] "read numbered post"
+              Expect.equal (store.GetGroup g).Value.members.Head.deliveredSeq through "read did not acknowledge"
+              store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
+              let next, input = claim ()
+
+              Expect.stringContains
+                  (text input)
+                  messages[int through].content
+                  "next claim resumes with first omitted message"
+
+              store.SettleGroupWake(next.inputId, true, None, None, now) |> ignore
+              Expect.isNone (store.ClaimGroupWake(s, now)) "no redundant model turn")
+
+      testCase "byte-limited wake delivers its complete trigger and retains trailing wakes"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let group, sid = GroupId "bytes", SessionId "reader"
+
+              store.CreateGroup(
+                  group,
+                  "Team",
+                  [ GroupMemberEdit.Add(GroupMemberSession.Create(sid, settings), "reader", false) ],
+                  now
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let post text dispatch =
+                  store.PostGroupMessage(group, None, text, dispatch, now)
+                  |> Result.defaultWith failtest
+                  |> fst
+
+              for _ in 1..5 do
+                  post (String('語', 5300)) GroupDispatch.NoteOnly |> ignore
+
+              let target =
+                  post ("target" + String('字', 5300)) (GroupDispatch.All GroupOrder.Parallel)
+
+              let later = post "later" (GroupDispatch.All GroupOrder.Parallel)
+              let wake, input = store.ClaimGroupWake(sid, now).Value
+
+              match input.message.body with
+              | MessageBody.Input(_, [ Part.Text text ]) ->
+                  Expect.stringContains text target.content "complete targeted message"
+                  Expect.stringContains text "omitted; use group_read(after=0)" "older notes remain accessible"
+                  Expect.isLessThanOrEqual (System.Text.Encoding.UTF8.GetByteCount text) 65536 "UTF-8 limit"
+              | other -> failtestf "Unexpected input %A" other
+
+              Expect.equal wake.attachedSeq (Some target.seq) "cursor stops at the included trigger"
+              store.SettleGroupWake(wake.inputId, true, None, None, now) |> ignore
+
+              Expect.equal
+                  (store.GroupPendingWakes(group) |> List.map _.triggerSeq)
+                  [ later.seq ]
+                  "unseen trailing wake is pending")
+      testCase "an omitted parallel trigger remains queued even when a later post is claimed first"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let group, sid = GroupId "order", SessionId "reader"
+
+              store.CreateGroup(
+                  group,
+                  "Team",
+                  [ GroupMemberEdit.Add(GroupMemberSession.Create(sid, settings), "reader", false) ],
+                  now
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let wake = GroupDispatch.All GroupOrder.Parallel
+
+              let post time dispatch text =
+                  store.PostGroupMessage(group, None, text, dispatch, time)
+                  |> Result.defaultWith failtest
+                  |> ignore
+
+              post (now.AddSeconds 1.) wake "earlier trigger"
+
+              for _ in 2..64 do
+                  post now GroupDispatch.NoteOnly "note"
+
+              post now wake "later trigger"
+              let first, _ = store.ClaimGroupWake(sid, now).Value
+              Expect.equal first.triggerSeq 65L "scheduler selected the later post first"
+              store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
+              let second, input = store.ClaimGroupWake(sid, now).Value
+
+              match input.message.body with
+              | MessageBody.Input(_, [ Part.Text text ]) ->
+                  Expect.stringContains text "[#1] @You: earlier trigger" "omitted trigger reaches the model"
+              | other -> failtestf "Unexpected input %A" other
+
+              Expect.equal second.attachedSeq (Some 65L) "replaying an omitted trigger preserves the watermark")
+      testCase "claims cap the prefix at 64 messages and oversized final posts point to the durable reply"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let g, s = GroupId "team", SessionId "reader"
+
+              store.CreateGroup(
+                  g,
+                  "Team",
+                  [ GroupMemberEdit.Add(GroupMemberSession.Create(s, settings), "reader", false) ],
+                  now
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              for i in 1..70 do
+                  store.PostGroupMessage(g, None, string i, GroupDispatch.All GroupOrder.Parallel, now)
+                  |> Result.defaultWith failtest
+                  |> ignore
+
+              let wake, _ = store.ClaimGroupWake(s, now).Value
+              Expect.equal wake.attachedSeq (Some 64L) "64 messages"
+              Expect.hasLength (store.GroupPendingWakes g) 7 "owned row and six newer triggers"
+              let body = String.replicate 5000 "🌙"
+
+              let reply =
+                  store.SettleGroupWake(wake.inputId, true, None, Some(MessageId "final", body), now).Value
+
+              Expect.isLessThanOrEqual (System.Text.Encoding.UTF8.GetByteCount reply.content) 16384 "16 KiB post"
+              Expect.stringContains reply.content "Session reader, message final" "full reply reference"
+              Expect.isFalse (reply.content.Contains('�')) "UTF-8 boundary"
+
+              Expect.isNone
+                  (store.SettleGroupWake(wake.inputId, true, None, Some(MessageId "final", body), now))
+                  "settlement is idempotent"
+
+              let next, _ = store.ClaimGroupWake(s, now).Value
+              store.SettleGroupWake(next.inputId, true, None, None, now) |> ignore
+              Expect.isEmpty (store.GroupPendingWakes g) "covered wakes coalesced without empty calls")
+
+      testCase "a serial handoff already consumed by a parallel turn still references its trigger"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let g = GroupId "team"
+              let a, b = SessionId "a", SessionId "b"
+
+              let add s h =
+                  GroupMemberEdit.Add(GroupMemberSession.Create(s, settings), h, false)
+
+              store.CreateGroup(g, "Team", [ add a "a"; add b "b" ], now)
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let post text dispatch =
+                  store.PostGroupMessage(g, None, text, dispatch, now)
+                  |> Result.defaultWith failtest
+                  |> fst
+
+              let initial = post "serial" (GroupDispatch.All GroupOrder.Serial)
+              let first, _ = store.ClaimGroupWake(a, now).Value
+
+              post "independent" (GroupDispatch.Handles([ "b" ], GroupOrder.Parallel))
+              |> ignore
+
+              let independent, _ = store.ClaimGroupWake(b, now).Value
+              store.SettleGroupWake(independent.inputId, true, None, None, now) |> ignore
+              store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
+              let last, input = store.ClaimGroupWake(b, now).Value
+              Expect.equal last.triggerSeq initial.seq "empty reply propagated the existing trigger"
+
+              match input.message.body with
+              | MessageBody.Input(_, [ Part.Text cue ]) ->
+                  Expect.stringContains cue ($"[#%d{initial.seq}]") "reference the consumed trigger"
+              | other -> failtestf "Expected serial cue, got %A" other)
+
+      testCase "timeline worktree visibility follows the recipient mount and roster positions survive removals"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+
+              let wt: WorktreeRef =
+                  { id = "peer-worktree"
+                    path = "/managed/peer"
+                    repoRoot = "/repo"
+                    baseCommit = "base" }
+
+              store.RegisterWorktree(wt, None, now) |> Result.defaultWith failtest
+              store.ActivateWorktree(wt.id, now) |> Result.defaultWith failtest
+              let g = GroupId "team"
+
+              let add name workspace =
+                  GroupMemberEdit.Add(
+                      GroupMemberSession.Create(SessionId name, { settings with workspace = workspace }),
+                      name,
+                      name = "owner"
+                  )
+
+              let group =
+                  store.CreateGroup(
+                      g,
+                      "Team",
+                      [ add "owner" (Workspace.Worktree(wt, WorkspaceAccess.ReadWrite))
+                        add "blind" (Workspace.Worktree(wt, WorkspaceAccess.ReadOnly))
+                        add "none" Workspace.None
+                        add "dir" (Workspace.Dir("/repo", WorkspaceAccess.ReadOnly)) ],
+                      now
+                  )
+                  |> Result.defaultWith failtest
+
+              store.PostGroupMessage(g, None, "read", GroupDispatch.All GroupOrder.Parallel, now)
+              |> Result.defaultWith failtest
+              |> ignore
+
+              for m in group.members do
+                  let wake, input = store.ClaimGroupWake(m.sessionId, now).Value
+
+                  let text =
+                      match input.message.body with
+                      | MessageBody.Input(_, [ Part.Text s ]) -> s
+                      | _ -> failtest "expected timeline"
+
+                  Expect.stringContains text "@owner (coordinator)" "roster"
+
+                  Expect.equal
+                      (text.Contains("(worktree peer-worktree)", StringComparison.Ordinal))
+                      (m.handle = "owner" || m.handle = "dir")
+                      "worktree visibility"
+
+                  store.SettleGroupWake(wake.inputId, true, None, None, now) |> ignore
+
+              let before = group.members |> List.last
+
+              store.EditGroup(
+                  g,
+                  { title = None
+                    archived = None
+                    clearCoordinator = false
+                    members = [ GroupMemberEdit.Remove before.sessionId; add "later" Workspace.None ] },
+                  now
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              Expect.isGreaterThan
+                  ((store.GetGroup g).Value.members |> List.last).position
+                  before.position
+                  "positions are never reused")
+
+      testCase "Group queues and members have no business count ceiling"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+
+              let entries =
+                  [ for i in 1..257 do
+                        let handle = string i
+
+                        yield GroupMemberEdit.Add(GroupMemberSession.Create(SessionId handle, settings), handle, false) ]
+
+              let id = GroupId "large"
+
+              let group =
+                  store.CreateGroup(id, "Large", entries, now) |> Result.defaultWith failtest
+
+              Expect.hasLength group.members 257 "uncapped roster"
+
+              let post dispatch =
+                  store.PostGroupMessage(id, None, "wake", dispatch, now)
+
+              Expect.isOk (post (GroupDispatch.All GroupOrder.Parallel)) "all members can receive a wake"
+
+              for _ in 1..33 do
+                  Expect.isOk
+                      (post (GroupDispatch.Handles([ "1" ], GroupOrder.Parallel)))
+                      "no per-member queue ceiling"
+
+              Expect.hasLength (store.GroupPendingWakes id) 290 "no global wake ceiling")
+
+      testCase "fork copies the selected branch and its files, repairs unanswered calls and copies no tasks"
+      <| fun () ->
+          withDirectory (fun dir ->
+              use store = Store.Open dir
+              let parent = created store (settings, None, None, now, None)
+              let path = store.SessionDirectory parent.id
+              Directory.CreateDirectory(Path.Combine(path, "files")) |> ignore
+              File.WriteAllText(Path.Combine(path, "files", "image"), "old image")
+              File.WriteAllText(Path.Combine(path, "files", "saved"), "saved content")
+              File.WriteAllText(Path.Combine(path, "files", "other"), "unreferenced")
+
+              let parts =
+                  [ Part.Image(FileRef "files/image", "image/png")
+                    Part.Saved(FileRef "files/saved", "preview") ]
+
+              let input = store.Append(parent.id, MessageBody.Input(Source.User, parts), now)
+              let issued = call "pending"
+              let turn = store.Append(parent.id, assistant [ issued ], now)
+
+              store.CreateTask(parent.id, issued, TaskState.Running, turn.message.id)
+              |> ignore
+
+              store.Append(parent.id, MessageBody.Notice "later", now) |> ignore
+
+              let child =
+                  store.CreateAgentSession(settings, parent.id, turn.message.id, "do work", now, SpawnContext.Fork)
+                  |> Result.defaultWith failtest
+
+              Expect.equal child.lineage (SessionLineage.Child(parent.id, turn.message.id)) "precise origin"
+              Expect.isEmpty (store.Tasks child.id) "forks never start or copy side effects"
+
+              let preview () =
+                  store.ObserveSummaries()
+                  |> List.find (fun row -> row.session.id = child.id)
+                  |> _.firstUserParts
+
+              Expect.equal
+                  (preview ())
+                  (Some [ Part.Text "do work" ])
+                  "the fork preview shows its own queued assignment"
+
+              let branch = store.Path child.id
+              Expect.equal branch.Head.body input.message.body "copied turn"
+              Expect.notEqual branch.Head.id input.message.id "independent message identity"
+
+              match (List.last branch).body with
+              | MessageBody.Result(id, TaskReply.Finished(Outcome.Unknown _)) ->
+                  Expect.equal id issued.id "missing answer repaired"
+              | body -> failtestf "Unexpected fork tail %A" body
+
+              store.AttachQueued child.id |> ignore
+              Expect.equal (preview ()) (Some [ Part.Text "do work" ]) "attachment preserves the fork assignment"
+              File.WriteAllText(Path.Combine(path, "files", "image"), "changed")
+              let childFiles = Path.Combine(store.SessionDirectory child.id, "files")
+              Expect.equal (File.ReadAllText(Path.Combine(childFiles, "image"))) "old image" "isolated attachment"
+              Expect.equal (File.ReadAllText(Path.Combine(childFiles, "saved"))) "saved content" "saved output copied"
+              Expect.isFalse (File.Exists(Path.Combine(childFiles, "other"))) "only referenced files copied"
+              File.Delete(Path.Combine(path, "files", "saved"))
+              let failed = SessionId "partial"
+
+              Expect.throwsT<FileNotFoundException>
+                  (fun () ->
+                      store.CreateAgentSession(
+                          settings,
+                          parent.id,
+                          turn.message.id,
+                          "fork",
+                          now,
+                          SpawnContext.Fork,
+                          id = failed
+                      )
+                      |> ignore)
+                  "partial copy fails"
+
+              Expect.isNone (store.Session failed) "DB transaction rolled back"
+              Expect.isFalse (Directory.Exists(store.SessionDirectory failed)) "partial files cleaned up") ]
+
 let tests =
     testList
         "store"
-        [ testList "admission and pagination/integration" admissionAndPagingTests
+        [ testList
+              "facts/unit"
+              [ testCase "only complete shell facts round-trip"
+                <| fun () ->
+                    for facts in [ TaskFacts.Shell(None, true); TaskFacts.Shell(Some 0, false) ] do
+                        Expect.equal (TaskFactsJson.write facts |> TaskFactsJson.read) facts "shell facts round-trip"
+
+                    for invalid in
+                        [ """{"kind":"agent","exitCode":1,"timedOut":false}"""
+                          """{"kind":"shell","timedOut":false}"""
+                          """{"kind":"shell","exitCode":null,"timedOut":0}"""
+                          """{"kind":"shell","exitCode":0,"timedOut":false,"other":1}""" ] do
+                        Expect.throwsT<JsonException>
+                            (fun () -> TaskFactsJson.read invalid |> ignore)
+                            "invalid stored facts are refused" ]
+          testList "unified store/integration" unifiedStoreTests
+          testList "admission and pagination/integration" admissionAndPagingTests
           testList "regressions/integration" storageRegressions
           testList "todo/integration" todoTests
           testList
@@ -908,7 +1567,7 @@ let tests =
                             "recent messages"
 
                         for sql, expected in
-                            [ "SELECT COUNT(*) FROM MESSAGES", "[[4]]"
+                            [ "SELECT COUNT(*) FROM MESSAGES", "[[5]]"
                               "SELECT 1 FROM MAIN.SeSsIoNs", "[[1],[1]]"
                               "WITH cte AS (SELECT 1 FROM SESSIONS) SELECT * FROM cte", "[[1],[1]]" ] do
                             Expect.equal (query sql) expected sql
@@ -1110,6 +1769,10 @@ let tests =
                               "EXPLAIN QUERY PLAN SELECT * FROM sessions"
                               "SELECT name FROM sqlite_master"
                               "SELECT count(*) FROM sqlite_schema"
+                              "SELECT * FROM groups"
+                              "SELECT * FROM group_messages"
+                              "SELECT count(*) FROM group_wakes"
+                              "SELECT * FROM group_members"
                               "SELECT * FROM sqlite_sequence"
                               "SELECT name FROM temp.sqlite_master"
                               "SELECT sqlite_version()"
@@ -1315,7 +1978,7 @@ let tests =
                         use store = Store.Open directory
 
                         let model _ : ModelAdapter = failtest "no model request is expected"
-                        use host = new Host(store, HostConfig.defaults model [])
+                        use host = new Host(store, HostConfig.defaults store model [])
                         let root = host.CreateSession settings |> Result.defaultWith failtest
                         let child = created store (settings, Some root.id, None, now, None)
                         let closed = created store (settings, Some root.id, None, now, None)
@@ -1323,7 +1986,7 @@ let tests =
                         let closedTurn =
                             store.Append(closed.id, assistant [ call "closed" ], now).message.id
 
-                        store.CloseSessions [ closed.id ]
+                        store.CloseSessions([ closed.id ], DateTimeOffset.UtcNow) |> ignore
 
                         store.CreateTask(closed.id, call "closed", TaskState.Pending, closedTurn)
                         |> ignore
@@ -1585,7 +2248,7 @@ let tests =
                         let record =
                             store.CreateTask(root.id, call "pending", TaskState.Pending, message.message.id)
 
-                        let database = Path.Combine(directory, "agent.sqlite")
+                        let database = Path.Combine(directory, "galatea.sqlite")
                         use writer = new SqliteConnection($"Data Source=%s{database};Pooling=False")
                         writer.Open()
                         use transaction = writer.BeginTransaction(deferred = false)
@@ -1767,7 +2430,14 @@ let tests =
                         let origin = store.Append(parent.id, assistant [], now).message.id
 
                         let child =
-                            store.CreateAgentSession(settings, parent.id, origin, "child work", now, false)
+                            store.CreateAgentSession(
+                                settings,
+                                parent.id,
+                                origin,
+                                "child work",
+                                now,
+                                SpawnContext.Fresh
+                            )
                             |> Result.defaultWith failtest
 
                         let input = store.AttachQueued child.id |> List.exactlyOne
@@ -1835,7 +2505,7 @@ let tests =
                         use db =
                             new SqliteConnection(
                                 SqliteConnectionStringBuilder(
-                                    DataSource = Path.Combine(directory, "agent.sqlite"),
+                                    DataSource = Path.Combine(directory, "galatea.sqlite"),
                                     Pooling = false
                                 )
                                     .ToString()
@@ -2050,7 +2720,7 @@ let tests =
                         let model _ : ModelAdapter =
                             failtest "startup must not make a model request"
 
-                        use _host = new Host(store, HostConfig.defaults model [])
+                        use _host = new Host(store, HostConfig.defaults store model [])
                         Expect.isEmpty (candidates ()) "startup skipped the clean Session and abandoned message"
 
                         Expect.equal
@@ -2064,9 +2734,15 @@ let tests =
                         use store = Store.Open directory
                         let root = created store (settings, None, None, now, None)
                         let child = created store (settings, Some root.id, None, now, None)
-                        let closed = created store (settings, Some child.id, None, now, None)
+                        let closed = created store (settings, Some root.id, None, now, None)
+                        let child = (store.Session child.id).Value
                         let other = created store (settings, None, None, now, None)
-                        Expect.equal (store.DirectChildren root.id) [ child ] "only direct children"
+
+                        Expect.equal
+                            (store.DirectChildren root.id |> Set.ofList)
+                            (set [ child; closed ])
+                            "only direct children"
+
                         Expect.equal (store.Descendants root.id |> Set.ofList) (Set.ofList [ child; closed ]) "subtree"
                         Expect.isEmpty (store.Descendants other.id) "unrelated root has no descendants"
 
@@ -2136,7 +2812,7 @@ let tests =
 
                         append closed 6. (user "closed") |> ignore
                         let closedTurn = append closed 7. (assistant [])
-                        store.CloseSessions [ closed.id ]
+                        store.CloseSessions([ closed.id ], DateTimeOffset.UtcNow) |> ignore
                         invalidateBody directory closedTurn.id
 
                         Expect.equal
@@ -2281,7 +2957,10 @@ let tests =
                             use store = Store.Open directory
 
                             use host =
-                                new Host(store, HostConfig.defaults (fun _ -> failtest "unexpected model call") [])
+                                new Host(
+                                    store,
+                                    HostConfig.defaults store (fun _ -> failtest "unexpected model call") []
+                                )
 
                             host.CreateSession(settings, selector = "my-selector")
                             |> Result.defaultWith failtest
@@ -2307,14 +2986,24 @@ let tests =
                                 store.CreateSession(settings, None, None, now) |> Result.defaultWith failtest
 
                             let child =
-                                store.CreateSession(settings, Some parent.id, None, now)
+                                store.CreateSession(
+                                    { settings with
+                                        workspace = Workspace.Dir("/work", WorkspaceAccess.ReadOnly) },
+                                    Some parent.id,
+                                    None,
+                                    now,
+                                    origin = store.Append(parent.id, MessageBody.Notice "spawn", now).message.id
+                                )
                                 |> Result.defaultWith failtest
 
                             parent, child
 
                         let writable =
                             use store = Store.Open directory
-                            Expect.isFalse readOnly.workspaceWrite "workspace authority defaults to read-only"
+
+                            Expect.isFalse
+                                (Workspace.isWritable readOnly.settings.workspace)
+                                "workspace authority defaults to read-only"
 
                             Expect.equal
                                 (store.Session readOnly.id)
@@ -2325,24 +3014,28 @@ let tests =
 
                             store.CreateAgentSession(
                                 { settings with
-                                    directory = Path.Combine(settings.directory, "child") },
+                                    workspace = Workspace.Dir("/work/child", WorkspaceAccess.ReadWrite) },
                                 parent.id,
                                 origin,
                                 "work",
                                 now,
-                                true
+                                SpawnContext.Fresh
                             )
                             |> Result.defaultWith failtest
 
                         use store = Store.Open directory
-                        Expect.isTrue writable.workspaceWrite "workspace authority was granted"
+
+                        Expect.isTrue
+                            (Workspace.isWritable writable.settings.workspace)
+                            "workspace authority was granted"
+
                         Expect.equal (store.Session writable.id) (Some writable) "mode and binding survive reopening")
 
                 testCase "a version 3 store is refused without changing its database"
                 <| fun () ->
                     withDirectory (fun directory ->
                         Directory.CreateDirectory directory |> ignore
-                        let database = Path.Combine(directory, "agent.sqlite")
+                        let database = Path.Combine(directory, "galatea.sqlite")
 
                         do
                             use connection = new SqliteConnection("Data Source=" + database + ";Pooling=False")
@@ -2367,7 +3060,7 @@ let tests =
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 3 does not match this build (2)"
+                                "version 3 does not match this build (1)"
                                 "version refusal"
 
                         Expect.equal

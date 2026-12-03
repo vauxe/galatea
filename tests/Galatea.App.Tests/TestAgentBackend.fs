@@ -26,12 +26,16 @@ module internal TestAgentBackend =
     /// Waits until the host is idle, then reports accepted work that still needs the user.
     let waitForCompletion (service: AgentService) (admitted: string list) (cancellation: CancellationToken) =
         task {
-            let mutable idle = admitted.IsEmpty && not service.ChannelWorkReady
+            let groupWakes () =
+                service.Host.ListGroups()
+                |> List.exists (fun g -> not (service.Host.GroupPendingWakes g.id).IsEmpty)
+
+            let mutable idle = admitted.IsEmpty && not (groupWakes ())
 
             while not idle do
                 cancellation.ThrowIfCancellationRequested()
                 let! settled = service.Host.WhenStepsIdle(TimeSpan.FromSeconds 1.)
-                idle <- settled && not service.ChannelWorkReady
+                idle <- settled && not (groupWakes ())
 
                 if settled && not idle then
                     do! Task.Delay(10, cancellation)

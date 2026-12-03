@@ -386,7 +386,70 @@ let private helperProcessTests =
 let private cliTests =
     testList
         "print CLI/unit"
-        [ testCase "print flags parse to typed selections, output formats, and overrides"
+        [ testCase "worktree commands validate flags and select typed operations"
+          <| fun () ->
+              let parse args =
+                  CliArgs.worktrees (Array.ofList ("worktrees" :: args))
+
+              for args, request, json in
+                  [ [], WorktreeRequest.List(None, None), false
+                    [ "list"; "--json" ], WorktreeRequest.List(None, None), true
+                    [ "apply"; "wt" ], WorktreeRequest.Apply("wt", Directory.GetCurrentDirectory(), false), false
+                    [ "apply"; "wt"; "--json"; "--workdir"; "."; "--reclaim" ],
+                    WorktreeRequest.Apply("wt", Directory.GetCurrentDirectory(), true),
+                    true
+                    [ "prune" ], WorktreeRequest.Prune false, false
+                    [ "prune"; "--all-sealed"; "--json" ], WorktreeRequest.Prune true, true
+                    [ "prune"; "--json"; "--id"; "wt" ], WorktreeRequest.Reclaim "wt", true ] do
+                  Expect.equal (parse args) (Ok(request, json)) "CLI operation"
+
+              for id in
+                  [ "\n"
+                    "a\u0001b"
+                    "a/b"
+                    "a\\b"
+                    ".."
+                    "."
+                    "a b"
+                    "a\u2028b"
+                    String.replicate 43 "猫" ] do
+                  Expect.isError (parse [ "apply"; id ]) "invalid apply identifier"
+                  Expect.isError (parse [ "prune"; "--id"; id ]) "CLI rejects invalid identifier"
+
+                  let wire =
+                      ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Reclaim id))
+
+                  Expect.isError (Protocol.decode 1048576 wire) "wire rejects invalid identifier"
+
+              for dir in [ ""; "relative"; "/a\u0000b"; "/a\nb"; "/" + String.replicate 1366 "猫" ] do
+                  let wire =
+                      ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Apply("wt", dir, false)))
+
+                  Expect.isError (Protocol.decode 1048576 wire) "wire rejects invalid target directory"
+
+              for size in [ 0; 101 ] do
+                  let wire =
+                      ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.List(None, Some size)))
+
+                  Expect.isError (Protocol.decode 1048576 wire) "wire bounds page size"
+
+              for args in
+                  [ [ "apply" ]
+                    [ "apply"; "--json" ]
+                    [ "apply"; "wt"; "extra" ]
+                    [ "apply"; "wt"; "--workdir"; "" ]
+                    [ "apply"; "wt"; "--workdir" ]
+                    [ "apply"; "wt"; "--workdir"; "--reclaim" ]
+                    [ "apply"; "wt"; "--unknown" ]
+                    [ "prune"; "--id" ]
+                    [ "prune"; "--id"; "--json" ]
+                    [ "prune"; "--id"; "wt"; "--all-sealed" ]
+                    [ "list"; "extra" ]
+                    [ "prune"; "--unknown" ]
+                    [ "list"; "--all-sealed" ] ] do
+                  Expect.isError (parse args) "invalid worktree arguments"
+
+          testCase "print flags parse to typed selections, output formats, and overrides"
           <| fun () ->
               let cwd = Directory.GetCurrentDirectory()
               let parse args = CliArgs.parse cwd (List.toArray args)
@@ -574,7 +637,7 @@ let private printOptions (format: PrintFormat) =
     | Ok(CliInvocation.Print options) -> { options with format = format }
     | _ -> failtest "expected print options"
 
-let private scriptedPrint observe handle =
+let private scriptedPrintFor snapshot observe handle =
     let incoming = Channel.CreateUnbounded<Notification>()
     let sent = ConcurrentQueue<Request>()
 
@@ -605,15 +668,27 @@ let private scriptedPrint observe handle =
 
                 match request with
                 | Request.Subscribe(id, _) -> emit (Notification.Subscribed(id, Some "session"))
-                | Request.Sessions(id, _) ->
+                | Request.Sessions(id, query) ->
                     emit (
                         Notification.Sessions(
                             id,
                             { entries =
-                                [ { snapshot = QueryResponseFixtures.snapshot "session"
-                                    activity = "idle"
-                                    priority = 2L
-                                    last_activity = 1L } ]
+                                [ let entry =
+                                      { snapshot = snapshot
+                                        activity = "idle"
+                                        priority = 2L
+                                        last_activity = 1L }
+
+                                  yield entry
+
+                                  if query.session_id.IsNone then
+                                      yield
+                                          { entry with
+                                              snapshot =
+                                                  { snapshot with
+                                                      session = "newer"
+                                                      group_id = Some "group" }
+                                              last_activity = 2L } ]
                               cursor = None }
                         )
                     )
@@ -623,6 +698,9 @@ let private scriptedPrint observe handle =
                 Task.FromResult(Ok()) }
 
     connection, sent
+
+let private scriptedPrint =
+    scriptedPrintFor (QueryResponseFixtures.snapshot "session")
 
 let private printOutputTests =
     let input =
@@ -640,7 +718,64 @@ let private printOutputTests =
 
     testList
         "print committed output/unit"
-        [ for stage in [ "complete"; "missing commit"; "invalid retained range" ] do
+        [ testCaseTask "print refuses a resumed Group member before sending a private message"
+          <| fun () ->
+              task {
+                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 3.)
+                  use writer = new StringWriter()
+
+                  let connection, sent =
+                      scriptedPrintFor
+                          { snapshot with
+                              group_id = Some "group" }
+                          ignore
+                          (fun _ _ -> failtest "unexpected request")
+
+                  let options =
+                      { printOptions PrintFormat.Text with
+                          selection = SessionSelection.Resume "session" }
+
+                  let! result =
+                      PrintClient.run
+                          options
+                          "private"
+                          (PrintClient.RunOutput(PrintFormat.Text, writer))
+                          connection
+                          deadline.Token
+
+                  Expect.isError result "membership refuses print input"
+
+                  Expect.isFalse
+                      (sent
+                       |> Seq.exists (function
+                           | Request.Message _ -> true
+                           | _ -> false))
+                      "no private request submitted"
+              }
+          testCaseTask "print continue selects the latest standalone root in its workdir"
+          <| fun () ->
+              task {
+                  let workdir =
+                      Galatea.App.Common.HostFilePath.resolveRealPath (Path.GetTempPath())
+                      |> Result.defaultWith failtest
+
+                  let root =
+                      { snapshot with
+                          workspace = WorkspaceSnapshot.Dir(workdir, SnapshotAccess.ReadWrite) }
+
+                  let connection, _ =
+                      scriptedPrintFor root ignore (fun _ _ -> failtest "unexpected request")
+
+                  let! result =
+                      PrintClient.resolveWith
+                          ignore
+                          connection
+                          CancellationToken.None
+                          (SessionSelection.ContinueWorkdir workdir)
+
+                  Expect.equal result (Ok(Some root)) "skip a newer grouped root"
+              }
+          for stage in [ "complete"; "missing commit"; "invalid retained range" ] do
               testCaseTask ("JSON uses only verified commits with " + stage)
               <| fun () ->
                   task {
@@ -1584,18 +1719,22 @@ let private forcedRetirementTest =
                 let childPid = File.ReadAllText childPidFile |> Int32.Parse
 
                 let context =
-                    { session = SessionId "fixture"
+                    { isChild = false
+                      session = SessionId "fixture"
                       turn = MessageId "turn"
                       settings =
                         { providerProfile = None
                           instructions = None
                           model = "fixture"
                           effort = None
-                          directory = root
+                          workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                          profile = None
+                          rawPrompt = false
                           tools = Set.empty
                           mode = PermissionMode.Bypass }
-                      directory = root
+                      directory = Some root
                       sessionDirectory = root
+                      worktreeReads = fun () -> Ok(None, [])
                       reviewedPath = None
                       commitObservation = fun commit -> commit ()
                       yieldTurn = ignore
@@ -1603,7 +1742,8 @@ let private forcedRetirementTest =
                       save = fun _ _ -> failtest "The fixture has no files." }
 
                 let adapter =
-                    tools.tools |> List.find (fun tool -> tool.spec.name = "mcp__fixture__hold")
+                    (tools.snapshot ()).adapters
+                    |> List.find (fun tool -> tool.spec.name = "mcp__fixture__hold")
 
                 let running = adapter.run context "{}" CancellationToken.None
 
@@ -1630,7 +1770,9 @@ let private forcedRetirementTest =
                         waitUntil "shutdown force-closes the process group" (fun () ->
                             not (alive pid || alive childPid))
 
-                    match! running.WaitAsync(TimeSpan.FromSeconds 1.) with
+                    let! finished = running.WaitAsync(TimeSpan.FromSeconds 1.)
+
+                    match finished.outcome with
                     | Outcome.Failed _ -> ()
                     | outcome -> failtestf "Expected the forced close to end the call, got %A." outcome
                 finally
@@ -1764,6 +1906,7 @@ let private reloadProcessTests =
 
                                               let skill =
                                                   result.GetProperty("items").GetProperty("entries").EnumerateArray()
+                                                  |> Seq.filter (fun entry -> text "name" entry = "skill")
                                                   |> Seq.exactlyOne
 
                                               return text "description" skill |> nonNull
@@ -2182,7 +2325,10 @@ let private debugRequestTests =
                                       model = "fixture"
                                       effort = None
                                       mode = PermissionMode.Ask
-                                      directory = root
+                                      workspace =
+                                        Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                      profile = None
+                                      rawPrompt = false
                                       tools = set [ "read"; "mcp__private__hold" ] }
 
                                 let now = DateTimeOffset.UtcNow
@@ -2350,6 +2496,132 @@ let tests =
           testList
               "integration"
               [ guideTest
+                testCaseTask "worktree CLI lists every page and exits two after a Git removal failure"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "data")
+                            use _host = stopBackgroundHostOnExit data root
+                            let repo = Directory.CreateDirectory(Path.Combine(root, "repo")).FullName
+                            Galatea.GitFixture.run repo [ "init"; "-q" ]
+
+                            Galatea.GitFixture.run
+                                repo
+                                [ "-c"
+                                  "user.name=Fixture"
+                                  "-c"
+                                  "user.email=test@example.invalid"
+                                  "commit"
+                                  "--allow-empty"
+                                  "-qm"
+                                  "base" ]
+
+                            let ids = [ for i in 1..55 -> $"historical-%02d{i}" ]
+
+                            Galatea.App.Common.AgentDirectory.initialize data
+
+                            let! locked, winnerId =
+                                task {
+                                    use store = Store.Open(Config.storeDirectory data)
+
+                                    let! wt =
+                                        WorktreeHost.acquireWorktree
+                                            data
+                                            store
+                                            None
+                                            (SessionId "fixture")
+                                            repo
+                                            CancellationToken.None
+
+                                    let wt = wt |> Result.defaultWith failtest
+                                    let now = DateTimeOffset.UtcNow
+                                    store.SealWorktree(wt.id, Some "reviewed", now) |> Result.defaultWith failtest
+                                    Galatea.GitFixture.run repo [ "worktree"; "lock"; wt.path ]
+
+                                    for id in ids do
+                                        let row =
+                                            { wt with
+                                                id = id
+                                                path = Path.Combine(Path.GetDirectoryName(wt.path) |> nonNull, id) }
+
+                                        store.ReserveWorktree(row, now) |> Result.defaultWith failtest
+                                        store.BeginWorktreeReclaim(id, now) |> Result.defaultWith failtest |> ignore
+                                        store.MarkWorktreeReclaimed(id, now) |> Result.defaultWith failtest
+
+                                    let! winner =
+                                        WorktreeHost.acquireWorktree
+                                            data
+                                            store
+                                            None
+                                            (SessionId "candidate")
+                                            repo
+                                            CancellationToken.None
+
+                                    let winner = winner |> Result.defaultWith failtest
+                                    File.WriteAllText(Path.Combine(winner.path, "accepted"), "candidate")
+
+                                    store.SealWorktree(winner.id, Some "accepted", now)
+                                    |> Result.defaultWith failtest
+
+                                    return wt.id, winner.id
+                                }
+
+                            let! code, output, errors = command data root [ "worktrees"; "list"; "--json" ]
+                            Expect.equal code 0 errors
+
+                            let listed =
+                                (parse output).GetProperty("worktrees").EnumerateArray()
+                                |> Seq.map (text "id")
+                                |> Seq.toList
+
+                            Expect.equal
+                                (List.sort listed)
+                                (List.sort (winnerId :: locked :: ids))
+                                "single JSON document includes every page"
+
+                            let! code, output, errors = command data repo [ "worktrees"; "apply"; winnerId ]
+                            Expect.equal code 0 errors
+
+                            Expect.stringContains
+                                output
+                                ("Applied worktree " + winnerId + " to " + repo + ".")
+                                "default target"
+
+                            Expect.stringContains output "1 file changed" "stat printed"
+
+                            Expect.stringContains
+                                output
+                                ("galatea worktrees prune --id " + winnerId)
+                                "reclaim instructions"
+
+                            File.Delete(Path.Combine(repo, "accepted"))
+
+                            let! code, output, errors =
+                                command
+                                    data
+                                    root
+                                    [ "worktrees"; "apply"; winnerId; "--workdir"; repo; "--reclaim"; "--json" ]
+
+                            Expect.equal code 0 errors
+                            let applied = parse output
+                            Expect.equal (text "target_dir" applied) repo "normalized target"
+
+                            Expect.equal
+                                (text "state" (applied.GetProperty("worktree")))
+                                "reclaimed"
+                                "reclaimed snapshot"
+
+                            Expect.equal
+                                (File.ReadAllText(Path.Combine(repo, "accepted")))
+                                "candidate"
+                                "real CLI apply"
+
+                            let! code, output, errors = command data root [ "worktrees"; "prune" ]
+                            Expect.equal code 2 "failed Git removal sets process status"
+                            Expect.stringContains output "Reclaimed 0 worktree(s)" "summary printed"
+                            Expect.stringContains errors locked "failed ID printed"
+                            Expect.stringContains errors "locked" "Git error printed"
+                        })
                 testCaseTask "mock provider serves consecutive POSTs on one connection"
                 <| fun () ->
                     task {
@@ -3332,7 +3604,7 @@ let tests =
                                     return ()
                                 }
                     }
-                testCaseTask "host resets v2 before serving v3 room requests and keeps the profile binding"
+                testCaseTask "host serves Group requests and preserves the stored Session profile"
                 <| fun () ->
                     withDirectory (fun root ->
                         task {
@@ -3349,7 +3621,10 @@ let tests =
                                       instructions = Some "Existing role"
                                       model = ""
                                       effort = None
-                                      directory = root
+                                      workspace =
+                                        Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                      profile = Some "editor"
+                                      rawPrompt = true
                                       tools = Set.empty
                                       mode = PermissionMode.Ask }
 
@@ -3363,27 +3638,6 @@ let tests =
                                 |> Fixtures.ok
                                 |> ignore
 
-                                use rooms =
-                                    ChannelDatabase.connect
-                                        Microsoft.Data.Sqlite.SqliteOpenMode.ReadWriteCreate
-                                        (ChannelDatabase.path storeDirectory)
-
-                                rooms.Open()
-                                use command = rooms.CreateCommand()
-
-                                command.CommandText <-
-                                    """
-                                    CREATE TABLE channels(id TEXT PRIMARY KEY);
-                                    CREATE TABLE channel_members(channel_id TEXT);
-                                    CREATE TABLE channel_messages(channel_id TEXT);
-                                    CREATE TABLE session_profiles(session_id TEXT PRIMARY KEY, profile TEXT, raw_prompt INTEGER NOT NULL);
-                                    INSERT INTO channels VALUES('old-room');
-                                    INSERT INTO session_profiles VALUES('existing','editor',1);
-                                    PRAGMA user_version = 2;
-                                    """
-
-                                command.ExecuteNonQuery() |> ignore
-
                             use host = start data root [ "host" ]
                             let errors = host.StandardError.ReadToEndAsync()
                             let output = host.StandardOutput.ReadToEndAsync()
@@ -3393,12 +3647,12 @@ let tests =
                                     (fun () ->
                                         task {
                                             do!
-                                                waitUntil "room host listens" (fun () ->
+                                                waitUntil "group host listens" (fun () ->
                                                     Fixtures.hasSharedHost data || host.HasExited)
 
                                             if host.HasExited then
                                                 let! detail = errors
-                                                failtestf "Room host exited before listening: %s" detail
+                                                failtestf "Group host exited before listening: %s" detail
 
                                             use client = new Client(data, root)
                                             let! existing = client.Until(fun item -> text "kind" item = "session")
@@ -3409,16 +3663,18 @@ let tests =
                                                 "profile visible at attach"
 
                                             client.SendRaw(
-                                                ClientProtocol.encode (Request.Room("rooms", RoomRequest.List))
+                                                ClientProtocol.encode (
+                                                    Request.Group("groups", GroupRequest.List None)
+                                                )
                                             )
 
-                                            let! listed = client.Until(hasId "rooms")
-                                            Expect.equal (text "kind" listed) "room" "new room envelope"
+                                            let! listed = client.Until(hasId "groups")
+                                            Expect.equal (text "kind" listed) "group" "new group envelope"
 
                                             Expect.equal
-                                                (listed.GetProperty("items").GetProperty("rooms").GetArrayLength())
+                                                (listed.GetProperty("items").GetProperty("groups").GetArrayLength())
                                                 0
-                                                "old rooms are offline"
+                                                "old groups are offline"
 
                                             client.SendRaw """{"kind":"channel","id":"legacy","operation":"list"}"""
                                             let! refused = client.Until(hasId "legacy")
@@ -3430,18 +3686,9 @@ let tests =
                             Expect.equal host.ExitCode 0 detail
                             let! _ = output
 
-                            Expect.isFalse
-                                (File.Exists(Path.Combine(storeDirectory, "channels.v2.backup.sqlite")))
-                                "startup creates no legacy archive"
-
-                            use rooms = ChannelStore.Open storeDirectory
-
-                            Expect.equal
-                                (rooms.Profile "existing")
-                                (Some
-                                    { name = Some "editor"
-                                      rawPrompt = true })
-                                "binding remains exact"
+                            use reopened = Store.Open storeDirectory
+                            let stored = (reopened.Session(SessionId "existing")).Value.settings
+                            Expect.equal (stored.profile, stored.rawPrompt) (Some "editor", true) "frozen settings"
                         })
 
                 testCaseTask "consecutive list commands attach through background host retirement"
@@ -3499,7 +3746,10 @@ let tests =
                                       instructions = None
                                       model = "echo"
                                       effort = None
-                                      directory = root
+                                      workspace =
+                                        Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                      profile = None
+                                      rawPrompt = false
                                       tools = Set.empty
                                       mode = PermissionMode.Ask }
 
@@ -3663,7 +3913,10 @@ let tests =
                                       instructions = None
                                       model = "stored-model"
                                       effort = None
-                                      directory = root
+                                      workspace =
+                                        Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                      profile = None
+                                      rawPrompt = false
                                       tools = Set.empty
                                       mode = PermissionMode.Ask }
 
@@ -3678,6 +3931,7 @@ let tests =
                                                  Some(Galatea.App.Backend.Selectors.session selector)
                                              else
                                                  None),
+                                        ?origin = Fixtures.originFor store parent,
                                         ?selector = (if parent.IsNone then Some selector else None)
                                     )
                                     |> Result.defaultWith failtest

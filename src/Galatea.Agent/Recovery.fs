@@ -5,17 +5,11 @@ open System
 module internal Recovery =
     let interrupted = "The host stopped before this task finished."
 
-    let internal interruptionFor (task: TaskRecord) =
-        if task.name = BuiltInTool.Agent then
-            "The host stopped before this child agent finished. Its final answer is unknown. Use session_query to query messages and tasks by the child session_id, then either resume it with agent_send or start a new agent."
-        else
-            interrupted
-
     let private reconcile interruption (tasks: TaskRecord list) (path: Message list) =
         let outcome (task: TaskRecord) =
             match task.state with
             | _ when task.name = BuiltInTool.Todo -> Outcome.Cancelled
-            | TaskState.Running -> Outcome.Unknown(interruption task)
+            | TaskState.Running -> Outcome.Unknown(interruption)
             | TaskState.Pending
             | TaskState.Approved
             | TaskState.WaitingForPermission _
@@ -101,7 +95,7 @@ module internal Recovery =
                     let parts =
                         match task.state with
                         | TaskState.Done result -> Loop.describeOutcome task result
-                        | TaskState.Running -> [ Part.Text(interruption task) ]
+                        | TaskState.Running -> [ Part.Text(interruption) ]
                         | TaskState.Pending
                         | TaskState.Approved
                         | TaskState.WaitingForPermission _
@@ -111,10 +105,9 @@ module internal Recovery =
                 else
                     None) }
 
-    let internal plan = reconcile interruptionFor
+    let internal plan = reconcile interrupted
 
-    let internal close =
-        reconcile (fun _ -> "The Session closed before this task finished.")
+    let internal close = reconcile "The Session closed before this task finished."
 
     let internal apply (store: Store) (session: SessionId) (plan: RecoveryPlan) (now: DateTimeOffset) =
         store.ApplyRecovery(session, plan, now)
@@ -122,3 +115,78 @@ module internal Recovery =
     let internal recover (store: Store) (sessions: Session list) (now: DateTimeOffset) =
         for session in sessions do
             store.Recover(session.id, plan, now) |> ignore
+
+[<AutoOpen>]
+module PrivateChildRecovery =
+    open StoreSql
+    open StoreSessions
+    open StoreMessages
+
+    type private ChildRecovery =
+        | Finished of Part list
+        | Interrupted
+
+    open StoreRecovery
+
+    type Store with
+        member store.RecoverPrivateChildren(now: DateTimeOffset) =
+            store.WriteTransaction(fun tx ->
+                let children =
+                    query
+                        tx
+                        $"SELECT %s{sessionColumns} FROM sessions WHERE (closed=0 OR (auto_close=1 AND head_id IS NOT parent_reported_id)) AND parent_id IS NOT NULL ORDER BY created_at,id"
+                        []
+                        readSession
+
+                let pending =
+                    children
+                    |> List.choose (fun child ->
+                        let queued =
+                            query
+                                tx
+                                "SELECT 1 FROM messages WHERE session_id=@session AND queued=1 LIMIT 1"
+                                [ GroupRows.session child.id ]
+                                ignore
+
+                        if not child.closed && not queued.IsEmpty then
+                            Some(child, Interrupted)
+                        else
+                            unreportedHead tx child.id
+                            |> Option.bind (fun head ->
+                                if not child.closed && Loop.needsStep (Some head.body) then
+                                    Some(child, Interrupted)
+                                else
+                                    ChildReport.parts head.body |> Option.map (fun parts -> child, Finished parts)))
+
+                for child, state in pending do
+                    let headId, parts =
+                        match state with
+                        | Finished parts ->
+                            if child.autoClose && not child.closed then
+                                closeSession tx child.id now
+
+                            child.head.Value, parts
+                        | Interrupted ->
+                            attachQueued tx child.id |> ignore
+                            let current = (sessionIn tx child.id).Value
+                            let notice = MessageBody.Notice "The host stopped before this child turn finished."
+
+                            let head =
+                                appendAfter tx child.id current.head [ notice, None, now ] |> List.exactlyOne
+
+                            let (SessionId cid) = child.id
+
+                            head.message.id,
+                            [ Part.Text
+                                  $"The host stopped before child Session %s{cid} finished. Its final answer is unknown. Use session_query to inspect its messages and tasks, then resume with agent_send or close it with agent_manage." ]
+
+                    markChildReported tx child.id headId
+
+                    match parentForReport tx child with
+                    | Some parent ->
+                        appendAfter tx parent.id parent.head [ childReport child.id parts, None, now ]
+                        |> ignore
+                    | None -> ()
+
+                Ok())
+            |> Result.defaultWith invalidOp

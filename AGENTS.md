@@ -55,7 +55,7 @@ This file defines the development workflow for Galatea. See [CONTRIBUTING.md](CO
 ## Store compatibility
 
 - Before changing persisted data, identify any compatibility baseline whose stored data must remain readable. For incompatible SQL, record, or codec changes, increment the affected store's version. Keep the version unchanged for compatible edits.
-- The Session store uses `schemaVersion` in `src/Galatea.Agent/StoreSchema.fs` for SQLite `user_version`. The channel store sets `PRAGMA user_version` for `channels.sqlite` in `src/Galatea.App/Backend/ChannelStore.fs`.
+- The unified store uses `schemaVersion` in `src/Galatea.Agent/StoreSchema.fs` for SQLite `user_version` on `galatea.sqlite`.
 - Use one new version per unpublished breaking change while intermediate formats need no continued use, and test in fresh temporary stores. Never reassign a baseline's version.
 - Define the supported storage baseline before the first public release. Add migrations only for formats that must stay compatible, validate stored records strictly, and reject missing required fields.
 - See [Store and backup](docs/configuration.md#store-and-backup) for compatibility checks and backup procedures.

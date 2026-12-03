@@ -25,7 +25,7 @@ module internal ClientNotifications =
                 key
                 (fun v ->
                     ({ v with
-                        workdir = snapshot.binding.workdir
+                        workdir = defaultArg (WorkspaceSnapshot.directory snapshot.workspace) ""
                         historyThrough =
                             if v.session = Some snapshot.session then
                                 v.historyThrough
@@ -125,7 +125,9 @@ module internal ClientNotifications =
 
         let directoryChanged =
             previousOpt
-            |> Option.exists (fun previous -> previous.binding.workdir <> snapshot.binding.workdir)
+            |> Option.exists (fun previous ->
+                WorkspaceSnapshot.directory previous.workspace
+                <> WorkspaceSnapshot.directory snapshot.workspace)
 
         let key =
             state.conversations
@@ -158,8 +160,17 @@ module internal ClientNotifications =
                             |> Option.defaultValue "Reasoning effort cleared."
                         )
                     )
-                elif previous.binding.workdir <> snapshot.binding.workdir then
-                    Some(ClientFeedback.confirm (sprintf "Working directory: %s." snapshot.binding.workdir))
+                elif
+                    WorkspaceSnapshot.directory previous.workspace
+                    <> WorkspaceSnapshot.directory snapshot.workspace
+                then
+                    Some(
+                        ClientFeedback.confirm (
+                            sprintf
+                                "Working directory: %s."
+                                (defaultArg (WorkspaceSnapshot.directory snapshot.workspace) "(none)")
+                        )
+                    )
                 elif previous.binding.permission_mode <> snapshot.binding.permission_mode then
                     Some(ClientFeedback.permissionMode snapshot.binding.permission_mode)
                 elif previous.binding.tools <> snapshot.binding.tools then
@@ -531,6 +542,17 @@ module internal ClientNotifications =
         | None -> state, []
         | Some pending ->
             let active = state.panel |> Option.exists (PanelRouter.matchesRequest pending id)
+
+            let state =
+                match pending.request with
+                | Request.Control(_, ControlRequest.Close _) when pending.current ->
+                    PanelRouter.replyWithFocus
+                        pending
+                        id
+                        (HubActions.completed "Session closed. History is kept.")
+                        state
+                | _ -> state
+
             let next = confirmAdmission id pending state
 
             match pending.request with
@@ -559,6 +581,7 @@ module internal ClientNotifications =
                         []
                     | _ -> next, []
                 | _ -> next, []
+            | Request.Control(_, ControlRequest.Close _)
             | Request.Control(_, ControlRequest.Budget _) -> next, []
             | Request.AnswerPayload(_, question, _) -> acceptedAnswer session question pending next
             | Request.Control(_, ControlRequest.Compact _)
@@ -583,7 +606,7 @@ module internal ClientNotifications =
             match owned, problem.id with
             | Some pending, Some id ->
                 let accept panel =
-                    let updated, outcome = WorkspaceActions.refuse problem pending panel
+                    let updated, outcome = HubActions.refuse problem pending panel
 
                     { ClientPanel.withRequest None updated with
                         notice = Some(PanelNotice.Attention problem.text) },
@@ -657,7 +680,7 @@ module internal ClientNotifications =
                     next
 
             match request.request with
-            | Request.Room(_, operation) -> ClientChannels.fail problemId operation problem.text next, []
+            | Request.Group(_, operation) -> ClientChannels.fail problemId operation problem.text next, []
             | Request.Message message ->
                 let waiting =
                     if message.target.IsSelector then
@@ -1216,24 +1239,26 @@ module internal ClientNotifications =
                 match pending.request, pending.current with
                 | Request.Sessions _, true when
                     (match pending.context with
-                     | RequestContext.RoomCandidates _ -> true
+                     | RequestContext.GroupCandidates _ -> true
                      | _ -> false)
                     ->
                     let apply (panel: ClientPanel) =
                         match pending.context, panel.state with
-                        | RequestContext.RoomCandidates append, PanelPage.RoomEditor(ChannelDetail.Edit editor) ->
+                        | RequestContext.GroupCandidates append, PanelPage.GroupEditor(ChannelDetail.Edit editor) ->
                             let previous = if append then editor.candidates else []
 
                             let candidates =
                                 previous
                                 @ (data.entries
                                    |> List.filter (fun row ->
-                                       row.snapshot.parent.IsNone && row.snapshot.state <> SessionRunState.Closed))
+                                       row.snapshot.parent.IsNone
+                                       && row.snapshot.group_id.IsNone
+                                       && row.snapshot.state <> SessionRunState.Closed))
                                 |> List.distinctBy (fun entry -> entry.snapshot.session)
 
                             { panel with
                                 state =
-                                    PanelPage.RoomEditor(
+                                    PanelPage.GroupEditor(
                                         ChannelDetail.Edit
                                             { editor with
                                                 candidatesLoaded = true
@@ -1251,7 +1276,7 @@ module internal ClientNotifications =
                         pending
                         id
                         (fun panel ->
-                            { ClientPanel.updateSessions (WorkspaceModel.accept query data) panel with
+                            { ClientPanel.updateSessions (HubModel.accept query data) panel with
                                 request = None
                                 notice = None })
                         next,
@@ -1498,14 +1523,16 @@ module internal ClientNotifications =
                         pending = state.pending.Remove id },
                 []
             | _ -> state, []
+        | Notification.GroupPreset(id, reply) -> ClientManagementReplies.groupPresetReply id reply state
         | Notification.Profile(id, reply) -> ClientManagementReplies.profileReply id reply state
         | Notification.HostStatus(id, status) -> ClientManagementReplies.hostStatus id status state
+        | Notification.Worktree(id, reply) -> ClientManagementReplies.worktreeReply id reply state
         | Notification.Deleted(id, session, count) -> ClientManagementReplies.deleted id session count state
-        | Notification.Room _
-        | Notification.RoomUpdated _
-        | Notification.RoomDeleted _
-        | Notification.RoomMessage _
-        | Notification.RoomDelta _ -> ClientChannels.receive notification state
+        | Notification.Group _
+        | Notification.GroupUpdated _
+        | Notification.GroupDeleted _
+        | Notification.GroupMessage _
+        | Notification.GroupDelta _ -> ClientChannels.receive notification state
         | Notification.Subscribed _ -> state, []
         | Notification.Quitting _ ->
             { state with

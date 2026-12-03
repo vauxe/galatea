@@ -39,25 +39,22 @@ type private CachedObservation =
       lastUsed: int64 }
 
 type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime, catalog: ToolCatalog) =
-    let instructionSnapshots = Dictionary<SessionId, string * InstructionSnapshot>()
+    let instructionSnapshots =
+        Dictionary<SessionId, Workspace * bool * InstructionSnapshot>()
+
     let observations = Dictionary<SessionId, CachedObservation>()
     let pendingObservations = Dictionary<SessionId, obj>()
     let observationLimit = 256
 
-    let toolsAtDepth depth (adapters: Map<string, ToolAdapter>) (current: Session) =
-        Loop.offered
-            config.maxDepth
-            depth
-            HostTools.builtins
-            (adapters |> Map.values |> Seq.map _.spec |> Seq.toList)
-            current.settings
+    let offeredTools (adapters: Map<string, ToolAdapter>) (current: Session) =
+        let member_ = store.GroupMember current.id
 
-    let offeredTools adapters current =
-        toolsAtDepth (store.SessionDepth current) adapters current
+        HostTools.offered config current.parent.IsSome member_ adapters current.settings current.activatedTools
 
-    let cachedInstructions (current: Session) =
+    let cachedInstructions (current: Session) searchOffered =
         match instructionSnapshots.TryGetValue current.id with
-        | true, (directory, snapshot) when directory = current.settings.directory -> Some snapshot
+        | true, (directory, search, snapshot) when directory = current.settings.workspace && search = searchOffered ->
+            Some snapshot
         | _ -> None
 
     let renderedInstructions =
@@ -65,8 +62,15 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
         | Some(InstructionSnapshot.Rendered rendered) -> Some rendered
         | _ -> None
 
+    let searchOffered (tools: ToolSpec list) =
+        tools |> List.exists (fun spec -> spec.name = BuiltInTool.ToolSearch)
+
+    let shouldOfferSearch (current: Session) =
+        ToolSearch.deferred config.deferredMcpThreshold (catalog.Adapters current) current.settings
+        |> Option.isSome
+
     let frozenInstructions current =
-        cachedInstructions current |> renderedInstructions
+        cachedInstructions current (shouldOfferSearch current) |> renderedInstructions
 
     let cachedLength (current: Session) =
         function
@@ -80,7 +84,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
     let forgetInstructions id =
         instructionSnapshots.Remove id |> ignore
 
-    let cacheInstructions (current: Session) snapshot =
+    let cacheInstructions (current: Session) search snapshot =
         if
             instructionSnapshots.Count >= 256
             && not (instructionSnapshots.ContainsKey current.id)
@@ -93,14 +97,25 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
             for id in idle do
                 forgetInstructions id
 
-        instructionSnapshots[current.id] <- current.settings.directory, snapshot
+        instructionSnapshots[current.id] <- current.settings.workspace, search, snapshot
 
-    let freezeInstructions current rendered =
+    let freezeInstructions current (request: ModelRequest) =
         runtime.Run(fun () ->
-            if (frozenInstructions current).IsNone then
+            let search = shouldOfferSearch current
+
+            if (cachedInstructions current search |> renderedInstructions).IsNone then
                 match store.Session current.id with
                 | Some latest when not latest.closed && latest.settings = current.settings ->
-                    cacheInstructions current (InstructionSnapshot.Rendered rendered)
+                    // Rendering runs outside the gate. A roster edit may have invalidated this prefix meanwhile.
+                    let member_ = store.GroupMember current.id
+                    let offered = request.tools |> List.map _.name |> Set.ofList
+
+                    if
+                        offered.Contains BuiltInTool.ToolSearch = search
+                        && ([ BuiltInTool.GroupRead; BuiltInTool.GroupPost ]
+                            |> List.forall (fun name -> offered.Contains name = HostTools.available member_ name))
+                    then
+                        cacheInstructions current search (InstructionSnapshot.Rendered request.instructions)
                 | _ -> ())
 
     let contextView id =
@@ -112,8 +127,10 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
 
     let captureRequest (current: Session) adapters =
         let view = HostState.contextView current.id runtime.State
-        let frozen = frozenInstructions current
         let tools = offeredTools adapters current
+
+        let frozen =
+            cachedInstructions current (searchOffered tools) |> renderedInstructions
 
         let assemble path =
             let rendered = renderPrefix current tools frozen
@@ -157,14 +174,12 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
         |> Option.defaultWith (fun () ->
             (renderPrefix current (offeredTools (catalog.Adapters current) current) None).Length)
 
-    let captureEstimate (current: Session) depth =
-        HostState.contextView current.id runtime.State,
-        toolsAtDepth depth (catalog.Adapters current) current,
-        cachedInstructions current
+    let captureEstimate (current: Session) =
+        let tools = offeredTools (catalog.Adapters current) current
+        HostState.contextView current.id runtime.State, tools, cachedInstructions current (searchOffered tools)
 
     let estimateContext chooseLength (current: Session) path =
-        let view, tools, instructions =
-            runtime.Run(fun () -> captureEstimate current (store.SessionDepth current))
+        let view, tools, instructions = runtime.Run(fun () -> captureEstimate current)
 
         let length = chooseLength current tools instructions
 
@@ -291,7 +306,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
                 None
             | Some snapshot ->
                 let stepping = runtime.State.stepping.Contains id
-                let estimate = captureEstimate snapshot.session snapshot.depth
+                let estimate = captureEstimate snapshot.session
 
                 let pending =
                     if snapshot.session.closed then
@@ -402,8 +417,8 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
 
     let clearContext id =
         match instructionSnapshots.TryGetValue id with
-        | true, (directory, InstructionSnapshot.Rendered rendered) ->
-            instructionSnapshots[id] <- directory, InstructionSnapshot.PreparedLength rendered.Length
+        | true, (directory, search, InstructionSnapshot.Rendered rendered) ->
+            instructionSnapshots[id] <- directory, search, InstructionSnapshot.PreparedLength rendered.Length
         | _ -> ()
 
         invalidateObservation id
@@ -412,7 +427,10 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
 
     member _.OfferedTools = offeredTools
     member _.FrozenInstructions = frozenInstructions
-    member _.CacheInstructions = cacheInstructions
+
+    member _.CacheInstructions current snapshot =
+        cacheInstructions current (shouldOfferSearch current) snapshot
+
     member _.ForgetInstructions = forgetInstructions
     member _.ForgetSession = forgetSession
     member _.FreezeInstructions = freezeInstructions

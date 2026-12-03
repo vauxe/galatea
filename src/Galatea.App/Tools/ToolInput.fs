@@ -14,9 +14,8 @@ module internal ToolJson =
         StrictJson.parseObject "Arguments" arguments
 
     /// Parses an object, rejecting duplicate members and members outside `allowed`.
-    let parseObject (allowed: string list) (arguments: string) =
+    let onlyFields (allowed: string list) (root: JsonElement) =
         result {
-            let! root = parseAnyObject arguments
 
             match
                 root.EnumerateObject()
@@ -25,6 +24,9 @@ module internal ToolJson =
             | Some property -> return! Error $"Unknown argument '%s{property.Name}'."
             | None -> return root
         }
+
+    let parseObject allowed arguments =
+        parseAnyObject arguments |> Result.bind (onlyFields allowed)
 
     let private field (root: JsonElement) (name: string) =
         match root.TryGetProperty name with
@@ -79,13 +81,15 @@ module internal ToolPaths =
             Ok path
 
     /// Resolves an absolute path, or a path relative to the Session working directory.
-    let resolve (directory: string) (path: string) =
+    let resolve (directory: string option) (path: string) =
         valid path
         |> Result.bind (fun path ->
-            if Path.IsPathFullyQualified path then
+            if directory.IsNone then
+                Error "This Session has no workspace."
+            elif Path.IsPathFullyQualified path then
                 HostFilePath.resolveRealPath path
-            elif Path.IsPathFullyQualified directory then
-                HostFilePath.fullPathFrom directory path
+            elif Path.IsPathFullyQualified directory.Value then
+                HostFilePath.fullPathFrom directory.Value path
                 |> Result.bind HostFilePath.resolveRealPath
             else
                 Error "The Session working directory is not an absolute path.")
@@ -120,6 +124,7 @@ module internal ToolPaths =
                     sessionCandidate scope.sessionDirectory path |> Option.filter exists
 
             match session with
+            | _ when scope.directory.IsNone -> Error "This Session has no workspace."
             | Some file -> HostFilePath.resolveRealPath file
             | None -> resolve scope.directory path)
 
@@ -128,6 +133,30 @@ module internal ToolPaths =
         | Some reviewed when not (HostFilePath.samePath reviewed path) ->
             Error "The resolved path changed after the permission decision."
         | _ -> Ok path
+
+    let outsideGitMetadata comparison (root: string) (path: string) =
+        path.Substring(root.Length).Split(Path.DirectorySeparatorChar)
+        |> Array.forall (fun part -> not (String.Equals(part, ".git", comparison)))
+
+    let writable (context: ToolContext) path =
+        result {
+            let! path = confirm context path
+
+            match context.settings.workspace with
+            | Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) ->
+                let! actual = HostFilePath.resolveRealPath wt.path
+
+                do!
+                    check
+                        (HostFilePath.samePath actual wt.path
+                         && HostFilePath.within actual path
+                         && outsideGitMetadata Galatea.HostPaths.comparison actual path)
+                        "Managed worktree writes must stay inside the worktree and outside its Git metadata."
+            | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> ()
+            | _ -> return! Error "A writable workspace is required."
+
+            return path
+        }
 
     let scopeOf (context: ToolContext) : ToolScope =
         { directory = context.directory

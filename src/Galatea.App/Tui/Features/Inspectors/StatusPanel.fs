@@ -64,13 +64,24 @@ module internal StatusPanel =
                   for parent in Option.toList snapshot.parent do
                       "Parent", plain parent
 
-                      "Workspace",
-                      plain (
-                          if snapshot.workspace_write = Some true then
-                              "read-write"
-                          else
-                              "read-only"
-                      )
+                  "Workspace",
+                  plain (
+                      match snapshot.workspace with
+                      | WorkspaceSnapshot.None -> "none"
+                      | WorkspaceSnapshot.Dir(_, SnapshotAccess.ReadOnly) -> "dir ro"
+                      | WorkspaceSnapshot.Dir _ -> "dir rw"
+                      | WorkspaceSnapshot.Worktree(_, _, _, _, state, _, access) ->
+                          "Worktree · " + access.key + " · " + state.key
+                  )
+
+                  match snapshot.workspace with
+                  | WorkspaceSnapshot.Worktree(_, id, _, commit, _, diff, _) ->
+                      "Worktree ID", plain id
+                      "Base commit", plain commit
+
+                      for summary in Option.toList diff do
+                          "Diff summary", plain summary
+                  | _ -> ()
 
                   for profile in Option.toList snapshot.profile do
                       "Profile", emphasized profile
@@ -215,7 +226,19 @@ module internal StatusPanel =
                   let running = ClientState.runningCalls snapshot state
 
                   if running > 0 then
-                      "Running tasks", plain (string<int> running) ]
+                      "Running tasks", plain (string<int> running)
+
+                  for records in Option.toList (state.records.TryFind snapshot.session) do
+                      let latest =
+                          records.tasks
+                          |> Map.values
+                          |> Seq.choose (fun task -> task.facts |> Option.map (fun facts -> task, facts))
+                          |> Seq.sortByDescending (fun (task, _) -> task.started_at_ms, task.id)
+                          |> Seq.distinctBy (fun (task, _) -> task.name)
+
+                      for task, facts in latest do
+                          for key, value in RecordProjection.factRows facts do
+                              task.name + " · " + key, plain value ]
 
         [ "Session", sessionRows
           "Model and context", modelRows

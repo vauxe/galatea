@@ -34,7 +34,9 @@ let private keyFileTests =
                             instructions = None
                             model = "test"
                             effort = None
-                            directory = directory
+                            workspace = Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                            profile = None
+                            rawPrompt = false
                             tools = Set.empty
                             mode = Galatea.Agent.PermissionMode.Auto }
 
@@ -176,7 +178,9 @@ let tests =
                           instructions = None
                           model = "first"
                           effort = Some "low"
-                          directory = "/tmp"
+                          workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                          profile = None
+                          rawPrompt = false
                           tools = Set.empty
                           mode = Galatea.Agent.PermissionMode.Auto }
 

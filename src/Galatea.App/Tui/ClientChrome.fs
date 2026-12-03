@@ -138,8 +138,8 @@ module ClientChrome =
 
         ClientState.hasQuestions state
         || (match state.activeChannel with
-            | Some room ->
-                room.snapshot.members
+            | Some group ->
+                group.snapshot.members
                 |> List.exists (fun member_ ->
                     member_.turn_active = Some true
                     && (member_.state = Some SessionRunState.Waiting
@@ -313,7 +313,7 @@ module ClientChrome =
             | 0 -> None
             | running ->
                 Some
-                    { id = view.snapshot.room_id
+                    { id = view.snapshot.group_id
                       state = ActivityState.Channel running
                       additional = 0 }
         | None -> sessionActivity state

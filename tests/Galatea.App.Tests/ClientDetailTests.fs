@@ -85,7 +85,8 @@ let private refuse id code reason state =
 let private example = SettingsFixtures.defaults
 
 let private session id parent root state =
-    { instance = "instance"
+    { group_id = None
+      instance = "instance"
       session = id
       selector = id
       title = Some id
@@ -93,7 +94,7 @@ let private session id parent root state =
       parent = parent
       root = root
       profile = Some "reviewer"
-      workspace_write = Some true
+      workspace = WorkspaceSnapshot.Dir("/work", SnapshotAccess.ReadWrite)
       head = None
       state = state
       stepping = false
@@ -103,7 +104,6 @@ let private session id parent root state =
         { provider = Some "openai"
           model = "echo"
           reasoning_effort = None
-          workdir = "/work"
           tools = []
           permission_mode = SessionPermissionMode.Auto }
       budget_limit = None
@@ -1378,7 +1378,7 @@ let private existingTests =
             <| fun () ->
                 let draft = ClientState.create "/work" "draft"
                 let root = session "root" None "root" SessionRunState.Closed
-                let opened, effects = act (ClientAction.OpenPanel PanelKind.Workspace) draft
+                let opened, effects = act (ClientAction.OpenPanel PanelKind.Hub) draft
 
                 let id =
                     sent effects
@@ -1396,7 +1396,7 @@ let private existingTests =
                         opened
 
                 let confirming, _ = detail (DetailAction.ConfirmSessionDelete "root") browsing
-                let deleting, effects = detail DetailAction.DeleteSession confirming
+                let deleting, effects = detail DetailAction.AcceptHubConfirmation confirming
                 let id = sent effects |> List.exactlyOne |> Request.id
 
                 let scope = deleting.panel.Value.keyScope
@@ -1404,21 +1404,21 @@ let private existingTests =
                 let deleting =
                     ClientTransition.commitTerminal
                         { deleting.interaction.terminal with
-                            FocusedKey = scope.key (PanelKeys.button PanelKind.Workspace "detail:confirm-delete") }
+                            FocusedKey = scope.key (PanelKeys.button PanelKind.Hub "detail:confirm-delete") }
                         deleting
 
                 let failed = refuse id ProblemCode.ActiveSubtree "Force is required." deleting
-                Expect.equal failed.focusOrigin.key (Some(scope.key WorkspaceModel.cancelKey)) "refusal focuses Cancel"
+                Expect.equal failed.focusOrigin.key (Some(scope.key HubModel.cancelKey)) "refusal focuses Cancel"
 
                 Expect.equal
-                    failed.panel.Value.sessions.Value.deletion
-                    (Some(SessionDeletion.ForceSubtree "root"))
+                    failed.panel.Value.sessions.Value.confirmation
+                    (Some(HubConfirmation.ForceSubtree "root"))
                     "force confirmation is distinct"
 
                 Expect.isTrue failed.panel.Value.state.meta.destructive "force confirmation declares destructive mode"
 
                 Expect.isNonEmpty failed.feedback.conditions "the original refusal is visible"
-                let deleting, effects = detail DetailAction.DeleteSession failed
+                let deleting, effects = detail DetailAction.AcceptHubConfirmation failed
                 let id = sent effects |> List.exactlyOne |> Request.id
                 let recovered, _ = receive (Notification.Deleted(id, "root", 2)) deleting
                 Expect.equal recovered.selected draft.selected "the originating draft survives deletion"
@@ -1442,7 +1442,7 @@ let private existingTests =
                             shellRunning = Some "local-shell" }
                          |> ConversationState.bind ("child")))
 
-                let loading, effects = act (ClientAction.OpenPanel PanelKind.Workspace) start
+                let loading, effects = act (ClientAction.OpenPanel PanelKind.Hub) start
 
                 let id =
                     sent effects
@@ -1462,7 +1462,7 @@ let private existingTests =
                 let confirming, effects = detail (DetailAction.ConfirmSessionDelete "root") browsing
                 Expect.isEmpty effects "opening confirmation never deletes"
 
-                let deleting, effects = detail DetailAction.DeleteSession confirming
+                let deleting, effects = detail DetailAction.AcceptHubConfirmation confirming
 
                 let id =
                     match sent effects with
@@ -1473,8 +1473,8 @@ let private existingTests =
                     refuse id ProblemCode.Refused "The Session or a descendant is still open or active." deleting
 
                 Expect.equal
-                    unrelated.panel.Value.sessions.Value.deletion
-                    confirming.panel.Value.sessions.Value.deletion
+                    unrelated.panel.Value.sessions.Value.confirmation
+                    confirming.panel.Value.sessions.Value.confirmation
                     "English prose cannot change the confirmation kind"
 
                 let retry =
@@ -1485,11 +1485,11 @@ let private existingTests =
                         deleting
 
                 Expect.equal
-                    retry.panel.Value.sessions.Value.deletion
-                    (Some(SessionDeletion.ForceSubtree "root"))
+                    retry.panel.Value.sessions.Value.confirmation
+                    (Some(HubConfirmation.ForceSubtree "root"))
                     "upgrade needs a distinct confirmation"
 
-                let deleting, effects = detail DetailAction.DeleteSession retry
+                let deleting, effects = detail DetailAction.AcceptHubConfirmation retry
 
                 let id =
                     match sent effects with
@@ -1541,8 +1541,8 @@ let private existingTests =
                 let confirming, _ = detail (DetailAction.ConfirmSessionDelete "child") browsing
 
                 Expect.equal
-                    confirming.panel.Value.sessions.Value.deletion
-                    (Some(SessionDeletion.Confirm("child", true)))
+                    confirming.panel.Value.sessions.Value.confirmation
+                    (Some(HubConfirmation.DeleteSession("child", true)))
                     "open sessions require forced confirmation immediately" ] ]
 
 
@@ -1679,7 +1679,7 @@ module private PanelInteraction =
     let tests =
         testList
             "dialog gestures/unit"
-            [ for kind, create in [ PanelKind.Workspace, sessions; PanelKind.Profiles, profiles ] do
+            [ for kind, create in [ PanelKind.Hub, sessions; PanelKind.Profiles, profiles ] do
                   testCase (sprintf "%A delete confirmation focuses Cancel and Enter cancels" kind)
                   <| fun () ->
                       let confirmation, _ = routeFocused "d" (create ())
@@ -1710,8 +1710,8 @@ module private PanelInteraction =
                       Expect.isEmpty effects "Enter on Cancel sends no delete"
                       Expect.equal cancelled.panel.Value.name kind "returns to browser"
 
-                      if kind = PanelKind.Workspace then
-                          Expect.isNone cancelled.panel.Value.sessions.Value.deletion "session confirmation cleared"
+                      if kind = PanelKind.Hub then
+                          Expect.isNone cancelled.panel.Value.sessions.Value.confirmation "session confirmation cleared"
               for count, digitHint in [ 0, ""; 1, "1 choose"; 2, "1–2 choose"; 9, "1–9 choose"; 10, "1–9 choose" ] do
                   testCase (sprintf "approval with %d choices advertises only bound digits" count)
                   <| fun () ->

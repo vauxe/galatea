@@ -101,21 +101,41 @@ Use web_fetch to read a public HTTP or HTTPS URL. It extracts Markdown from HTML
 and returns text, JSON, or XML. Include only URL parameters needed for the task.
 Never put local data or credentials in the URL.
 
-## agent
+## agent_spawn
 
-Use child agents to keep the main Session focused on decisions, synthesis, and
-integration rather than filling its context with bulky output. Delegate broad
-codebase exploration, multi-file investigation, or independent review to a
-read-only `agent` (omitting `workdir`), and handle quick targeted lookups
-directly. For parallel edits, a root Session can use
-`git clone --shared` to create an independent copy inside the workspace. Pass
-it as `workdir` for offline writes if the `agent` schema permits.
-When the child finishes, inspect its diff, run acceptance checks, merge its
-changes, and clean up the copy yourself. Child agents run in the background.
+Root Sessions, including Group members, can start a private child with a
+required `prompt`. The child stays private and cannot delegate further.
+Choose fresh or forked `context`. Set `instructions`, `profile`, `provider`, `model`,
+`reasoning_effort`, and `tools` when the task needs a specific binding.
+Choose `readonly` for inspection, `worktree` for isolated edits, or `none`
+for conversation. For blind review use `readonly_worktree` and `worktree_id`.
+
+The receipt includes `{session_id, worktree_id?, base_commit?, auto_close}`.
+Set `wait: true` to yield after the tool batch and resume on new input, including
+child reports. During a Group turn, omit `wait` and finish the Group turn.
+Set `auto_close` to close the child after its final reply.
+It defaults to true for read-only and workspace-free children and false for
+worktree writers. Override it for one-shot writers or multi-turn reviewers.
+Replies from every turn arrive as peer messages from `peer:session:<id>`.
+An owned worktree stays active while the child is open. Send follow-ups
+with `agent_send` to continue editing in the same checkout.
+
+## agent_manage
+
+Manage a direct private child by its `session` ID. Use `stop` to interrupt
+its turn, `bind_model` to change its idle binding, or `close` to finish it.
+Close returns `{session_id, closed, worktree_id, worktree_state, diff_summary}`.
+It seals the owned worktree for review and reclaims a zero-change checkout
+automatically when it has no open borrowers. Use `action: "apply"` to apply
+a closed direct child's sealed changes to your clean, writable repository
+directory. The changes remain unstaged. Pass `reclaim: true` to remove the
+checkout after applying. Close its borrowers first.
 
 ## agent_send
 
-Send follow-ups to child agents with agent_send.
+Send a `message` to a direct private child by its `session` ID. Reach Group
+members through their shared timeline. Outside a Group turn, set `wait: true`
+to yield after the tool batch.
 
 ## task_stop
 
@@ -125,42 +145,17 @@ trusting the results.
 
 ## session_query
 
-Pass `{"sql":"SELECT ..."}` to run one read-only SQLite query over these four tables.
+Run one read-only SQLite query (`{"sql":"SELECT ..."}`) over `sessions`,
+`messages`, `messages_fts`, `tasks`, and `worktrees` with `$session_id` and
+`$workdir` bound (200 rows, 30,000 chars, 2 s, no BLOBs). Load the
+`galatea-query` Skill for full table columns, allowed functions, and example
+queries.
 
-```sql
-sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write, first_user_id)
-messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id, last_todo_id)
-messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
-tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
-```
+## tool_search
 
-Use `json_extract(settings, '$.directory')` for the working directory and `json_extract(spent, '$.input')` for input token usage.
-`$session_id` and `$workdir` are bound to the current Session. Use `contains_ci(text, literal)`
-for short or Unicode case-insensitive substrings, or `text REGEXP pattern` for a non-backtracking regex.
-The read-only allowlist includes `json_each`, `json_tree`, `json_valid`, `octet_length`, `format`,
-and window functions such as `row_number`, `lag`, and `lead`. BLOB results are rejected.
-Up to two calls run at once. Each call has two seconds, including time spent waiting for a reader. Read `columns`, `rows` and `truncated` in the inline
-JSON result (200 complete rows, 30,000 UTF-16 code units by default). Select specific columns or use
-`substr` to page long bodies. For a forked Skill, filter the active branch by `json_extract(m.body, '$.Result[0]')`.
-
-```sql
-SELECT id, kind FROM messages
-WHERE session_id = $session_id AND queued = 0 ORDER BY seq DESC LIMIT 20;
-
-SELECT m.id, j.key FROM messages m CROSS JOIN json_each(m.body) j
-WHERE m.session_id = $session_id AND json_valid(m.body);
-
-SELECT m.id, m.session_id FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
-WHERE messages_fts MATCH '"timeout" OR "retry"' LIMIT 20;
-
-WITH RECURSIVE branch(id) AS (
-  SELECT head_id FROM sessions WHERE id = $session_id
-  UNION ALL SELECT m.parent_id FROM messages m JOIN branch b ON m.id = b.id
-)
-SELECT m.id, m.kind FROM branch b JOIN messages m ON m.id = b.id ORDER BY m.seq DESC;
-
-SELECT session_id, count(*) AS unfinished FROM tasks WHERE done = 0 GROUP BY session_id;
-```
+Deferred MCP tools are not loaded into your tool list until searched. Call
+`tool_search` with keyword `query` or exact `names` to load matching MCP
+tool schemas for subsequent turns.
 
 ## ask_user
 
@@ -169,25 +164,24 @@ ask_user. The turn waits for the answer, which arrives as the call's result.
 Report useful progress and the final result without repeating an already
 delivered answer.
 
-## room_send
+## group_post
 
-Use `room_send` with `target` set to `#<room_id>` and `message` set to the text
-you want to publish. You must be an open, unmuted member of the room. Include
-only content intended for the room's participants.
+Open, unmuted members post a `message` to their current Group. Omit `wake`
+to leave a note. To request replies, list member handles in `wake`. The
+`order` field accepts `"parallel"` (default) or `"serial"`. Serial wakes
+follow the listed order. Set `wait: true` to yield the turn after successful
+posting and tool-batch settlement, including when you omit `wake` or leave it empty. A natural final reply is published
+automatically when the Group turn has made no successful post.
 
-To request replies, pass `wake` as an array of up to 16 member IDs or handles.
-Leave `wake` empty or omit it to post a note. When at least one wake is accepted,
-`wait: true` requests a pause after the host commits successful paired results
-for every call in the turn. A call that continues in the background returns a
-task handle and confirms delivery when the task finishes. The Session resumes
-on new input.
+## group_read
 
-## room_read
+Read your Group timeline using an exclusive `after` cursor or specific
+sequence numbers in `seqs`. The optional `limit` bounds the number of rows.
+Reading history preserves your unread cursor.
 
-Use `room_read` with `target` set to `#<room_id>` to read a room you belong to.
-Use `after` for an exclusive forward cursor or `seqs` for up to 64 specific
-positive sequence numbers. `limit` defaults to 32 and can be at most 64. Output
-is limited to 64 KiB. Continue a truncated forward read with `next_after`.
+Members with a workspace can inspect active and sealed worktrees owned by
+same-repository peers. A borrowed blind-review mount limits inspection to
+that worktree and the reviewer's Session files.
 
 ## plan_mode
 

@@ -50,6 +50,13 @@ module internal ToolArguments =
         | true, value -> tryText value
         | _ -> None
 
+    let optionalBool (root: JsonElement) (name: string) fallback =
+        match root.TryGetProperty name with
+        | false, _ -> Some fallback
+        | true, v when v.ValueKind = JsonValueKind.True -> Some true
+        | true, v when v.ValueKind = JsonValueKind.False -> Some false
+        | _ -> None
+
     let requiredText tool root name =
         match text root name with
         | Some value -> Ok value
@@ -74,12 +81,7 @@ Remaining tasks in order.
 
 Keep exact file paths, identifiers, commands, and short code snippets where they matter. Respond with the summary text only and do not call any tools."""
 
-    let textOf parts =
-        parts
-        |> List.choose (function
-            | Part.Text text -> Some text
-            | _ -> None)
-        |> String.concat ""
+    let textOf parts = Part.text parts
 
     let internal recentTouchedFiles limit target (path: Message list) =
         path
@@ -125,6 +127,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
     let isConcurrencySafe (kind: ToolKind) : bool =
         match kind with
         | ToolKind.Read
+        | ToolKind.ReadWithoutWorkspace
         | ToolKind.Agent
         | ToolKind.Harness -> true
         | ToolKind.Edit
@@ -150,7 +153,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         |> List.rev
 
     /// The user's latest requests, oldest first, for the `Auto` classifier.
-    let userRequests count (path: Message list) =
+    let recentUserRequests count (path: Message list) =
         path
         |> List.choose (fun message ->
             match message.body with
@@ -205,24 +208,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | Outcome.Unknown text -> [ header; Part.Text("Result unknown: " + text) ]
 
     /// A finished child Session's answer, from the last message of its path.
-    let childOutcome (last: MessageBody option) =
-        match last with
-        | Some(MessageBody.Assistant turn) ->
-            match AssistantTurn.completion turn with
-            | TurnCompletion.Natural -> Outcome.Returned [ Part.Text(textOf turn.parts) ]
-            | TurnCompletion.ToolBatch -> Outcome.Failed "The child agent stopped before completing its tool calls."
-            | TurnCompletion.Incomplete reason ->
-                let partial = textOf turn.parts
-
-                Outcome.Failed(
-                    AssistantTurn.incompleteNotice reason
-                    + (if String.IsNullOrWhiteSpace partial then
-                           ""
-                       else
-                           "\n\n" + partial)
-                )
-        | Some(MessageBody.Notice text) -> Outcome.Failed text
-        | _ -> Outcome.Failed "The child agent stopped without an answer."
+    let childOutcome last = ChildReport.outcome last
 
     /// The question and optional choices of an `ask_user` call, within the bounds clients can display.
     let askUser (arguments: string) =
@@ -267,14 +253,10 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             Outcome.Returned(List.map fst folded), List.choose snd folded
         | other -> other, []
 
-    let offered maxDepth depth (builtins: ToolSpec list) (adapters: ToolSpec list) (settings: Settings) =
+    let offered (isChild: bool) (builtins: ToolSpec list) (adapters: ToolSpec list) (settings: Settings) =
         adapters @ builtins
-        |> List.filter (fun spec -> settings.tools.Contains spec.name)
-        |> List.filter (fun spec ->
-            match spec.name with
-            | BuiltInTool.Agent
-            | BuiltInTool.AgentSend -> depth < maxDepth
-            | _ -> true)
+        |> List.filter (fun spec -> BuiltInTool.automatic.Contains spec.name || settings.tools.Contains spec.name)
+        |> List.filter (fun spec -> not (isChild && BuiltInTool.delegation.Contains spec.name))
         |> List.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.name, b.name))
 
     /// The display state of a Session: closed, waiting while a permission prompt is open,

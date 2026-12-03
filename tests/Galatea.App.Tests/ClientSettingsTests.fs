@@ -2153,7 +2153,9 @@ let private reasoningSummaryConfig =
 
               let settings: Galatea.Agent.Settings =
                   { providerProfile = profile
-                    directory = "/tmp"
+                    workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                    profile = None
+                    rawPrompt = false
                     model = "m"
                     effort = None
                     tools = Set.empty
@@ -2183,7 +2185,9 @@ let private reasoningSummaryConfig =
 
               let settings: Galatea.Agent.Settings =
                   { providerProfile = profile
-                    directory = "/tmp"
+                    workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                    profile = None
+                    rawPrompt = false
                     model = "m"
                     effort = None
                     tools = Set.empty

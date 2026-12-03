@@ -16,6 +16,58 @@ module internal ClientManagementReplies =
             if pending.current then apply pending next else next, []
         | None -> state, []
 
+    let worktreeReply id reply =
+        finish id (fun pending state ->
+            PanelRouter.replyWithFocus
+                pending
+                id
+                (fun panel ->
+                    match reply with
+                    | WorktreeReply.Reclaimed _ ->
+                        HubActions.completed "Worktree reclaimed; Session history kept." panel
+                    | WorktreeReply.Applied(wt, dir, _) ->
+                        HubActions.completed $"Applied worktree %s{wt.id} to %s{dir}." panel
+                    | _ -> panel, PanelOutcome.Stay)
+                state,
+            [])
+
+    let groupPresetReply id reply =
+        finish id (fun pending state ->
+            let apply (panel: ClientPanel) =
+                match panel.state with
+                | PanelPage.GroupEditor(ChannelDetail.Edit editor) ->
+                    let changed, message =
+                        match reply with
+                        | GroupPresetReply.Listed names -> { editor with presets = Some names }, None
+                        | GroupPresetReply.Found preset ->
+                            { editor with
+                                selectedPreset = Some preset },
+                            None
+                        | GroupPresetReply.Saved preset ->
+                            { editor with
+                                presets =
+                                    Some(preset.name :: defaultArg editor.presets [] |> List.distinct |> List.sort)
+                                selectedPreset = Some preset },
+                            Some("Saved preset " + preset.name)
+                        | GroupPresetReply.Deleted name ->
+                            { editor with
+                                presets = editor.presets |> Option.map (List.filter ((<>) name))
+                                selectedPreset = None },
+                            Some("Deleted preset " + name)
+
+                    { panel with
+                        request = None
+                        notice = Option.map PanelNotice.Info message
+                        state =
+                            PanelPage.GroupEditor(
+                                ChannelDetail.Edit
+                                    { changed with
+                                        confirmPresetDelete = false }
+                            ) }
+                | _ -> panel
+
+            PanelRouter.reply pending id apply state, [])
+
     let profileReply id reply =
         finish id (fun pending next ->
             let complete update =
@@ -41,9 +93,10 @@ module internal ClientManagementReplies =
                 complete
                     (fun panel ->
                         match panel.state with
-                        | PanelPage.RoomEditor(ChannelDetail.Edit editor) ->
+                        | PanelPage.GroupEditor(ChannelDetail.Edit editor) ->
                             { panel with
-                                state = PanelPage.RoomEditor(ChannelDetail.Edit { editor with profiles = Some names }) }
+                                state =
+                                    PanelPage.GroupEditor(ChannelDetail.Edit { editor with profiles = Some names }) }
                         | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } ->
                             { panel with
                                 state =
@@ -58,20 +111,20 @@ module internal ClientManagementReplies =
                 []
             | ProfileReply.Found profile when
                 (match pending.context with
-                 | RequestContext.RoomProfile _ -> true
+                 | RequestContext.GroupProfile _ -> true
                  | _ -> false)
                 ->
                 let update (panel: ClientPanel) =
                     match pending.context, panel.state with
-                    | RequestContext.RoomProfile index, PanelPage.RoomEditor(ChannelDetail.Edit editor) when
+                    | RequestContext.GroupProfile index, PanelPage.GroupEditor(ChannelDetail.Edit editor) when
                         List.contains index editor.drafts
                         ->
                         { panel with
                             state =
-                                PanelPage.RoomEditor(
+                                PanelPage.GroupEditor(
                                     ChannelDetail.Edit(
-                                        RoomEditorModel.seed
-                                            (RoomForms.roomProfile index profile)
+                                        GroupEditorModel.seed
+                                            (GroupForms.groupProfile index profile)
                                             { editor with profiles = None }
                                     )
                                 ) }
@@ -191,7 +244,7 @@ module internal ClientManagementReplies =
         let keepSession id = not (ids.Contains id)
         let filter map = Map.filter (fun key _ -> keep key) map
 
-        let panelUpdate = ClientPanel.updateSessions (WorkspaceModel.remove ids)
+        let panelUpdate = ClientPanel.updateSessions (HubModel.remove ids)
 
         let pending, retired =
             state.pending |> Map.partition (fun _ request -> keep request.target)
@@ -208,15 +261,15 @@ module internal ClientManagementReplies =
         let released =
             [ for KeyValue(target, view) in state.conversations do
                   if not (keep target) then
-                      yield! List.map _.path view.attachments
+                      yield! (view.attachments |> List.map _.path)
 
                       for queued in view.queued do
                           yield! queued.message.attachments
 
               for KeyValue(_, draft) in retiredDrafts do
                   match draft with
-                  | PromptDraft.Submitted(_, submitted) -> yield! List.map _.path submitted.attachments
-                  | PromptDraft.Recovered recovered -> yield! List.map _.path recovered.attachments
+                  | PromptDraft.Submitted(_, submitted) -> yield! (submitted.attachments |> List.map _.path)
+                  | PromptDraft.Recovered recovered -> yield! (recovered.attachments |> List.map _.path)
 
               for KeyValue(_, pending) in retired do
                   match pending.request with
@@ -227,7 +280,7 @@ module internal ClientManagementReplies =
         let keepEditor key _ =
             match key with
             | EditorKey.ChannelMessage _
-            | EditorKey.RoomAnswer _ -> true
+            | EditorKey.GroupAnswer _ -> true
             | EditorKey.Message target
             | EditorKey.Shell target
             | EditorKey.PrivateAnswer(target, _, _) -> keep target
@@ -292,7 +345,7 @@ module internal ClientManagementReplies =
         let next =
             if selectedDeleted then
                 let id, next = requestId next
-                let workdir = (conversation state).workdir
+                let workdir = state.workdir
 
                 { next with
                     active =
@@ -337,9 +390,9 @@ module internal ClientManagementReplies =
                 feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback }
 
         match next.panel with
-        | Some { state = PanelPage.Workspace browser
+        | Some { state = PanelPage.Hub browser
                  request = None } when next.connected ->
-            let query = WorkspaceModel.query browser
+            let query = HubModel.query browser
             let id, next = requestId next
 
             let next, refreshed =

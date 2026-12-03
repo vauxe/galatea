@@ -16,18 +16,15 @@ let private existingTests =
           "unit"
           [ testCase "wide conversation uses the full pane and independently activates Session strip chips"
             <| fun () ->
-                let grandchild =
-                    { QueryResponseFixtures.snapshot "grandchild" with
-                        state = SessionRunState.Running
-                        parent = Some "child"
-                        root = "root" }
+                let sessions =
+                    Map.ofList
+                        [ "root", root
+                          "child",
+                          { child with
+                              state = SessionRunState.Running } ]
 
-                let selected =
-                    initial ()
-                    |> apply (ClientAction.SelectSession "child")
-                    |> fun state ->
-                        { state with
-                            sessions = Map.ofList [ "root", root; "child", child; "grandchild", grandchild ] }
+                let state = { initial () with sessions = sessions }
+                let selected = state |> apply (ClientAction.SelectSession "child")
 
                 for width in [ 80; 116; 160 ] do
                     let _, tree = frame width 40 ignore selected
@@ -40,64 +37,68 @@ let private existingTests =
                         "strip sits above the transcript"
 
                     for key, action in
-                        [ "strip.workspace", ClientAction.OpenPanel PanelKind.Workspace
-                          "strip.parent", ClientAction.SelectSession "root"
-                          "strip.child:grandchild", ClientAction.SelectSession "grandchild" ] do
+                        [ "strip.hub", ClientAction.OpenPanel PanelKind.Hub
+                          "strip.parent", ClientAction.SelectSession "root" ] do
                         Expect.equal (clickActions width key selected) [ action ] "strip action"
-            testCase "wide room uses the transcript width and private drill preserves the room return"
+
+                    Expect.equal
+                        (clickActions width "strip.child:child" state)
+                        [ ClientAction.SelectSession "child" ]
+                        "open private helper"
+            testCase "wide group uses the transcript width and private drill preserves the group return"
             <| fun () ->
                 let visible =
-                    { room with
+                    { group with
                         members =
                             [ { worker with
                                   state = Some SessionRunState.Running } ] }
 
                 let state =
                     channelsWith [ visible ]
-                    |> apply (ClientAction.Channel(ChannelAction.Open "room"))
+                    |> apply (ClientAction.Channel(ChannelAction.Open "group"))
                     |> ClientTransition.update
                         0L
-                        (ClientEvent.Received(Notification.Room("runtime", RoomReply.Subscribed(Some visible))))
+                        (ClientEvent.Received(Notification.Group("runtime", GroupReply.Subscribed(Some visible))))
                     |> fst
 
                 let screen, tree = frame 140 40 ignore state
 
-                Expect.equal (find "conversation" tree).Bounds.Width 138 "channel timeline fills the work pane"
+                Expect.equal (find "conversation" tree).Bounds.Width 138 "Group timeline fills the work pane"
 
                 Expect.stringContains screen "● @worker" "member activity is visible"
 
                 Expect.equal
-                    (clickActions 140 ("room:member:" + worker.member_id) state)
+                    (clickActions 140 ("group:member:" + worker.session_id) state)
                     [ ClientAction.OpenChannelSession "worker" ]
                     "member opens the private Session"
 
                 for width in [ 40; 140 ] do
                     Expect.equal
                         (clickActions width "strip.manage" state)
-                        [ ClientAction.Channel(ChannelAction.Manage "room") ]
+                        [ ClientAction.Channel(ChannelAction.Manage "group") ]
                         "Members works at every usable width"
 
                 let detail =
                     state
-                    |> apply (ClientAction.Channel(ChannelAction.Manage "room"))
+                    |> apply (ClientAction.Channel(ChannelAction.Manage "group"))
                     |> ready
-                    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.member_id))
+                    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.session_id))
 
                 let actions =
-                    clickActions 110 (inPanel PanelKind.RoomEditor (("detail:open-member-session:" + "worker"))) detail
+                    clickActions 110 (inPanel PanelKind.GroupEditor (("detail:open-member-session:" + "worker"))) detail
 
                 Expect.equal
                     actions
                     [ ClientAction.OpenChannelSession "worker" ]
-                    "the editor opens the member in the same room"
+                    "the editor opens the member in the same group"
 
                 let memberSession =
                     actions |> List.fold (fun snapshot action -> apply action snapshot) detail
 
                 Expect.equal
                     (memberSession.channelReturn |> Option.map _.channelId)
-                    (Some "room")
-                    "member keeps the channel bookmark"
+                    (Some "group")
+                    "member keeps the Group bookmark"
             testCase "composer chrome scopes model, context, latest, directory, help, hide, send and stop clicks"
             <| fun () ->
                 let state = initial ()
@@ -192,11 +193,11 @@ let private existingTests =
                     "close action"
 
                 Expect.equal
-                    (clickActions 110 "workspace:filter-hint" browser)
-                    [ ClientAction.FocusPanelFilter FormField.WorkspaceQuery ]
+                    (clickActions 110 "hub:filter-hint" browser)
+                    [ ClientAction.FocusPanelFilter FormField.HubQuery ]
                     "filter action"
 
-                let filtered = browser |> set FormField.WorkspaceQuery "root"
+                let filtered = browser |> set FormField.HubQuery "root"
                 let screen, _ = frame 110 40 ignore filtered
                 Expect.stringContains screen "[Esc Clear filter]" "the first Escape clears the filter"
 
@@ -230,7 +231,7 @@ let private existingTests =
                       panelKey "browse-tools" context,
                       panelMessage (PanelMsg.Context ContextMsg.BrowseTools) context,
                       context
-                      inPanel PanelKind.Workspace "detail:delete",
+                      inPanel PanelKind.Hub "detail:delete",
                       ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"),
                       browser
                       panelKey "older" rewind, panelMessage (PanelMsg.Rewind(RewindMsg.Older "older")) rewind, rewind
@@ -259,7 +260,7 @@ let private existingTests =
 
                 let actions = ResizeArray<ClientAction>()
                 let _, tree = frame 110 40 actions.Add browser
-                let list = find (main PanelKind.Workspace) tree
+                let list = find (main PanelKind.Hub) tree
 
                 let row =
                     match list.Element.Node with
@@ -280,9 +281,9 @@ let private existingTests =
                          | ClientAction.OpenBrowserSession _ -> true
                          | _ -> false))
                     "clicking the marker does not open the Session"
-            testCase "channel and path panel buttons use list key and history actions"
+            testCase "Group and path panel buttons use list key and history actions"
             <| fun () ->
-                let memberTarget = worker.member_id
+                let memberTarget = worker.session_id
 
                 let history =
                     picker ()
@@ -301,11 +302,11 @@ let private existingTests =
                         | _ -> panel)
 
                 for kind, button, action, state in
-                    [ PanelKind.RoomEditor,
+                    [ PanelKind.GroupEditor,
                       "member-mute",
                       ClientAction.Channel(ChannelAction.ToggleMuted memberTarget),
                       manage ()
-                      PanelKind.RoomEditor,
+                      PanelKind.GroupEditor,
                       "member-remove",
                       ClientAction.Channel(ChannelAction.RemoveMember memberTarget),
                       manage ()
@@ -319,7 +320,7 @@ let private existingTests =
                       history ] do
                     Expect.equal (clickActions 110 (inPanel kind button) state) [ action ] "panel shortcut action"
             for kind, create, slot, field in
-                [ PanelKind.Workspace, sessions, "", FormField.WorkspaceQuery
+                [ PanelKind.Hub, sessions, "", FormField.HubQuery
                   PanelKind.Tools, tools, "capabilities", FormField.CapabilityQuery
                   PanelKind.PathPicker, picker, "", FormField.PathFilter
                   PanelKind.Profiles, profiles, "", FormField.ProfileFilter ] do
@@ -361,7 +362,7 @@ let private existingTests =
             testCase "inline top-rule editors stay visible at 40x12"
             <| fun () ->
                 for create, field in
-                    [ sessions, FormField.WorkspaceQuery
+                    [ sessions, FormField.HubQuery
                       tools, FormField.CapabilityQuery
                       picker, FormField.PathFilter
                       profiles, FormField.ProfileFilter ] do
@@ -371,7 +372,7 @@ let private existingTests =
                     Expect.isGreaterThan input.Clip.Width 0 "filter has visible input columns"
                     Expect.equal input.Bounds.Height 1 "filter remains a single row"
             for kind, create, field, expected in
-                [ PanelKind.Workspace, sessions, FormField.WorkspaceQuery, ClientAction.SearchSessions None
+                [ PanelKind.Hub, sessions, FormField.HubQuery, ClientAction.SearchSessions None
                   PanelKind.Tools, tools, FormField.CapabilityQuery, ClientAction.SearchCapabilities ] do
                 testCase (sprintf "%A Enter submits inline search and returns to list" kind)
                 <| fun () ->

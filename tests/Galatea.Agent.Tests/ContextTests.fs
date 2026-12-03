@@ -37,7 +37,9 @@ let private settings =
       instructions = None
       model = "m"
       effort = None
-      directory = "/work"
+      profile = None
+      rawPrompt = false
+      workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
       tools = Set.empty
       mode = PermissionMode.Ask }
 
@@ -49,6 +51,8 @@ let private historySession =
       settings = settings
       spent = Usage.zero
       budget = None
+      activatedTools = Set.empty
+      autoClose = false
       closed = false
       createdAt = DateTimeOffset.UnixEpoch }
 
@@ -595,9 +599,15 @@ let tests =
                           message "m2" None spoken
                           message "m3" None (result (TaskReply.Finished(Outcome.Returned [ Part.Text text; saved ])))
                           message "m4" None (result (TaskReply.Started(TaskId "job", FileRef "tasks/job.out")))
-                          message "m5" None (MessageBody.Input(Source.Agent(SessionId "child"), [ Part.Text "report" ]))
+                          message
+                              "m5"
+                              None
+                              (MessageBody.Input(
+                                  Source.Peer(PeerOrigin.Session(SessionId "child")),
+                                  [ Part.Text "report" ]
+                              ))
                           message "m6" None (MessageBody.Input(Source.Task(TaskId "job"), [ Part.Text "finished" ]))
-                          message "m7" None (MessageBody.Input(Source.Harness "hook", [ Part.Text "feedback" ]))
+                          message "m7" None (MessageBody.Input(Source.System "hook", [ Part.Text "feedback" ]))
                           message "m8" None (MessageBody.Summary earlier)
                           message "m9" None (MessageBody.Notice "Interrupted.") ]
 
@@ -617,9 +627,9 @@ let tests =
                           + "\n[saved: results/more.txt]\n"
                           + preview
                           header 4 "tool" + "[tool_result c]\n[started job: tasks/job.out]"
-                          header 5 "agent:child" + "report"
+                          header 5 "session:child" + "report"
                           header 6 "task:job" + "finished"
-                          header 7 "harness:hook" + "feedback"
+                          header 7 "system:hook" + "feedback"
                           header 8 "summary" + "[summary]\n" + earlier
                           header 9 "notice" + "[notice]\nInterrupted." ]
                         |> String.concat "\n\n"
@@ -689,7 +699,7 @@ let tests =
                     Expect.stringStarts transcript "### [1] user (long, " "message header"
                     Expect.stringEnds transcript ("\n" + body) "complete message text"
 
-                testCase "offered tools are sorted by ordinal name after selection and depth checks"
+                testCase "offered tools are sorted by ordinal name after selection and child eligibility checks"
                 <| fun () ->
                     let spec name : ToolSpec =
                         { name = name
@@ -698,13 +708,13 @@ let tests =
 
                     let chosen =
                         { settings with
-                            tools = Set.ofList [ "agent"; "A"; "a"; "z"; "é" ] }
+                            tools = Set.ofList [ "agent_spawn"; "A"; "a"; "z"; "é" ] }
 
-                    let builtins = [ spec "agent"; spec "z" ]
+                    let builtins = [ spec "agent_spawn"; spec "z" ]
                     let adapters = [ spec "é"; spec "a"; spec "omitted"; spec "A" ]
 
                     let names builtins adapters =
-                        Loop.offered 2 2 builtins adapters chosen |> List.map _.name
+                        Loop.offered true builtins adapters chosen |> List.map _.name
 
                     Expect.equal (names builtins adapters) [ "A"; "a"; "z"; "é" ] "ordinal order"
 

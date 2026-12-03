@@ -27,6 +27,11 @@ module CommandRegistry =
         else
             None
 
+    let private openSession (state: ClientSnapshot) =
+        match state.active with
+        | ActiveSurface.Channel _ -> Some "Open a member Session first."
+        | ActiveSurface.Session _ -> None
+
     let private connected (state: ClientSnapshot) =
         if state.connected then None else Some "Reconnect first."
 
@@ -73,11 +78,11 @@ module CommandRegistry =
             state.activeChannel.IsNone
             && (state.channelReturn.IsSome
                 || (ClientState.selectedSession state
-                    |> Option.exists (fun session -> session.parent.IsSome)))
+                    |> Option.exists (fun session -> session.parent.IsSome || session.group_id.IsSome)))
         then
             None
         else
-            Some "There is no source room or parent session."
+            Some "There is no source group or parent session."
 
     let private answer state =
         if ClientState.hasQuestions state then
@@ -129,20 +134,14 @@ module CommandRegistry =
           command Root "Command" "clear" "Start a new chat" (ClientAction.NewSession "") available (fun _ -> available)
           command
               Root
-              "Workspace"
-              "workspace"
-              "Browse rooms and sessions"
-              (ClientAction.OpenPanel PanelKind.Workspace)
+              "Hub"
+              "hub"
+              "Browse groups and sessions"
+              (ClientAction.OpenPanel PanelKind.Hub)
               available
               (fun _ -> connected)
-          command
-              Root
-              "Workspace"
-              "resume"
-              "Resume a previous chat"
-              (ClientAction.OpenWorkspaceSessions)
-              available
-              (fun _ -> connected)
+          command Root "Hub" "resume" "Resume a previous chat" (ClientAction.OpenHubSessions) available (fun _ ->
+              connected)
           command Root "Model" "model" "Switch model & effort" (ClientAction.OpenModelSettings) privateSession (fun _ ->
               connected)
           command
@@ -169,14 +168,8 @@ module CommandRegistry =
               (ClientAction.OpenPanel PanelKind.Profiles)
               available
               (fun _ -> connected)
-          command
-              Root
-              "Workspace"
-              "rooms"
-              "Browse rooms in the workspace"
-              (ClientAction.OpenWorkspaceRooms)
-              available
-              (fun _ -> connected)
+          command Root "Hub" "groups" "Browse groups in the hub" (ClientAction.OpenHubGroups) available (fun _ ->
+              connected)
           command
               Root
               "Command"
@@ -225,7 +218,13 @@ module CommandRegistry =
               "btw"
               "Ask a private side question"
               (ClientAction.AskSideQuestion "")
-              privateSession
+              (fun state ->
+                  privateSession state
+                  |> Option.orElseWith (fun () ->
+                      ClientState.selectedSession state
+                      |> Option.bind (fun session ->
+                          session.group_id
+                          |> Option.map (fun _ -> "This Session belongs to a Group; post in the Group instead."))))
               sideQuestion
           command
               Root
@@ -265,8 +264,8 @@ module CommandRegistry =
               Secondary
               "Command"
               "back"
-              "Return to the source room or parent session"
-              (ClientAction.ReturnToRoomOrParent)
+              "Return to the source group or parent session"
+              (ClientAction.ReturnToGroupOrParent)
               available
               (fun _ -> back)
           command
@@ -300,7 +299,7 @@ module CommandRegistry =
               "close"
               "End this chat"
               (ClientAction.OpenPanel PanelKind.Close)
-              privateSession
+              openSession
               (fun _ -> sessionControl)
           command Secondary "Command" "help" "Show keyboard shortcuts" (ClientAction.OpenShortcuts) available (fun _ ->
               available)

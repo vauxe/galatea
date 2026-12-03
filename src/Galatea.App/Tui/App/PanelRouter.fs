@@ -37,7 +37,7 @@ module internal PanelRouter =
         | PanelKind.Profiles -> Some(PanelPage.Profiles(ProfilesModel.Create []))
         | PanelKind.ModelPicker -> Some(PanelPage.ModelPicker(ModelPickerModel.Create None))
         | PanelKind.Tools -> Some(PanelPage.Tools ToolsModel.Empty)
-        | PanelKind.Workspace -> Some(PanelPage.Workspace WorkspaceModel.Empty)
+        | PanelKind.Hub -> Some(PanelPage.Hub HubModel.Empty)
         | PanelKind.Question -> Some(PanelPage.Question(QuestionModel.Private None))
         | _ -> None
 

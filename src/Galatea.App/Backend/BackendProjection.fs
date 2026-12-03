@@ -28,12 +28,13 @@ type internal FieldText =
 type internal ProjectionContext =
     {
         instance: string
-        profile: SessionId -> string option
+        groupOf: SessionId -> GroupId option
+        worktree: string -> WorktreeRecord option
         /// What a call acts on, for summaries: a path or command extracted by its tool.
         subject: string -> string -> string option
         toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
-        suggest: SessionId * string -> string -> string -> string list option
+        suggest: SessionId * string option -> string -> string -> string list option
         contextWindow: Session -> int64
     }
 
@@ -67,6 +68,14 @@ module internal BackendProjection =
     let sessionText (SessionId id) = id
     let messageText (MessageId id) = id
     let taskText (TaskId id) = id
+
+    let groupWorkspace =
+        function
+        | Workspace.None -> GroupWorkspace.None
+        | Workspace.Dir(_, WorkspaceAccess.ReadOnly) -> GroupWorkspace.DirRo
+        | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> GroupWorkspace.DirRw
+        | Workspace.Worktree(_, WorkspaceAccess.ReadOnly) -> GroupWorkspace.DirRo
+        | Workspace.Worktree(_, WorkspaceAccess.ReadWrite) -> GroupWorkspace.Worktree
 
     let spend (usage: Usage) : ContextSpendSnapshot =
         { input = usage.input
@@ -263,9 +272,10 @@ module internal BackendProjection =
     let private inputSource =
         function
         | Source.User -> InputSource.User
-        | Source.Agent(SessionId id) -> InputSource.Agent id
+        | Source.Peer(PeerOrigin.Session(SessionId id)) -> InputSource.Peer(OriginKind.Session, id)
+        | Source.Peer(PeerOrigin.Group(GroupId id)) -> InputSource.Peer(OriginKind.Group, id)
         | Source.Task(TaskId id) -> InputSource.Task id
-        | Source.Harness name -> InputSource.Harness name
+        | Source.System name -> InputSource.System name
 
     /// A stored message as the protocol carries it, with text members cut at the record text limits.
     let messageRecord (context: ProjectionContext) fileLength (stored: StoredMessage) =
@@ -340,6 +350,10 @@ module internal BackendProjection =
           name = task.name
           arguments = fst (capped argumentBytes task.arguments)
           state = state
+          facts =
+            task.facts
+            |> Option.map (function
+                | TaskFacts.Shell(code, timeout) -> TaskFactsSnapshot.Shell(code, timeout))
           started_at_ms = task.startedAt |> Option.map _.ToUnixTimeMilliseconds()
           summary = summary context task.name task.arguments outcome }
 
@@ -391,7 +405,7 @@ module internal BackendProjection =
                         let prefix, truncated = capped limit value
                         if truncated then prefix + " […]" else prefix
 
-                    let cwd, truncated = capped 4_096L directory
+                    let cwd, truncated = capped 4_096L (defaultArg directory "(none)")
                     let cwd = if truncated then cwd + " […]" else cwd
 
                     String.concat
@@ -410,7 +424,7 @@ module internal BackendProjection =
                         "Authorize "
                         + task.name
                         + "?\nWorking directory: "
-                        + directory
+                        + defaultArg directory "(none)"
                         + "\n"
                         + arguments
                         + (match rules with
@@ -446,22 +460,56 @@ module internal BackendProjection =
             |> Option.map _.provider
           model = settings.model
           reasoning_effort = settings.effort
-          workdir = settings.directory
-          tools = Set.toList settings.tools
+          tools = Set.difference settings.tools Host.AutomaticToolNames |> Set.toList
           permission_mode = PermissionModes.ofCore settings.mode }
+
+    let worktreeState =
+        function
+        | WorktreeState.Creating -> SnapshotWorktreeState.Creating
+        | WorktreeState.Active -> SnapshotWorktreeState.Active
+        | WorktreeState.Sealed -> SnapshotWorktreeState.Sealed
+        | WorktreeState.ReclaimPending -> SnapshotWorktreeState.ReclaimPending
+        | WorktreeState.Reclaimed -> SnapshotWorktreeState.Reclaimed
 
     let snapshotSummary context (state: SessionState) stepping (summary: SessionSummaryRecord) : SessionSnapshot =
         let session = summary.session
 
         { instance = context.instance
           session = sessionText session.id
+          group_id = context.groupOf session.id |> Option.map (fun (GroupId id) -> id)
           selector = session.selector |> Option.defaultValue (sessionText session.id)
           title = session.title
           preview = preview summary.firstUserParts
           parent = session.parent |> Option.map sessionText
           root = sessionText session.root
-          profile = context.profile session.id
-          workspace_write = if session.workspaceWrite then Some true else None
+          profile = session.settings.profile
+          workspace =
+            match session.settings.workspace with
+            | Workspace.None -> WorkspaceSnapshot.None
+            | Workspace.Dir(path, access) ->
+                WorkspaceSnapshot.Dir(
+                    path,
+                    if access = WorkspaceAccess.ReadOnly then
+                        SnapshotAccess.ReadOnly
+                    else
+                        SnapshotAccess.ReadWrite
+                )
+            | Workspace.Worktree(wt, access) ->
+                match context.worktree wt.id with
+                | None -> WorkspaceSnapshot.Dir(wt.path, SnapshotAccess.ReadOnly)
+                | Some record ->
+                    WorkspaceSnapshot.Worktree(
+                        wt.path,
+                        wt.id,
+                        wt.repoRoot,
+                        wt.baseCommit,
+                        worktreeState record.state,
+                        record.diffSummary,
+                        if access = WorkspaceAccess.ReadOnly then
+                            SnapshotAccess.ReadOnly
+                        else
+                            SnapshotAccess.ReadWrite
+                    )
           head = session.head |> Option.map messageText
           state = runState state
           stepping = stepping

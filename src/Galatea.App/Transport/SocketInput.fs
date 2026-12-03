@@ -105,7 +105,7 @@ module internal SocketInput =
                     if session.IsNone || selectedSession = session then
                         if channel.IsSome && selectedChannel.Target = channel then
                             selectedChannel.Publish notification
-                        elif channel.IsNone || NotificationRouting.isRoomDeletion notification then
+                        elif channel.IsNone || NotificationRouting.isGroupDeletion notification then
                             writer.Send line.Value)
 
         let serve (handlers: ClientHandlers) (socket: Socket) cancellation =
@@ -147,14 +147,14 @@ module internal SocketInput =
                     task {
                         try
                             match request with
-                            | Request.Room(_, RoomRequest.Subscribe target) ->
+                            | Request.Group(_, GroupRequest.Subscribe target) ->
                                 lock publicationGate (fun () -> subscription.Start target)
                             | _ -> ()
 
                             let! response = handlers.request request token
 
                             match request, response with
-                            | Request.Room(_, RoomRequest.Subscribe _), _ ->
+                            | Request.Group(_, GroupRequest.Subscribe _), _ ->
                                 lock publicationGate (fun () -> subscription.Complete response)
                             | _, Notification.Subscribed(_, target) ->
                                 lock publicationGate (fun () ->

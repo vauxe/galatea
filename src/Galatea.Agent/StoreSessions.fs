@@ -6,88 +6,68 @@ open Microsoft.Data.Sqlite
 open StoreSql
 
 module internal StoreSessions =
+    let sessionSettings parent (settings: Settings) =
+        if Option.isSome parent then
+            { settings with
+                tools = Set.difference settings.tools BuiltInTool.rootOnly }
+        else
+            settings
+
     let readSession (reader: SqliteDataReader) : Session =
         let id = SessionId(reader.GetString 0)
+        let parent = text reader 1 |> Option.map SessionId
         let root = SessionId(reader.GetString 2)
         let selector = text reader 10
-        let writable = reader.GetInt64 11
+        let origin = text reader 11 |> Option.map MessageId
 
         let lineage =
-            match text reader 1 with
-            | None when root = id && writable = 0L -> SessionLineage.Root selector
-            | Some parent when selector.IsNone && root <> id && (writable = 0L || writable = 1L) ->
-                SessionLineage.Child(SessionId parent, root, writable = 1L)
+            match parent, origin with
+            | None, None when root = id -> SessionLineage.Root selector
+            | Some parent, Some turn when selector.IsNone && root <> id && root = parent ->
+                SessionLineage.Child(parent, turn)
             | _ -> raise (InvalidDataException "Invalid stored Session lineage.")
 
         { id = id
           lineage = lineage
           title = text reader 3
           head = text reader 4 |> Option.map MessageId
-          settings = Json.read<Settings> (reader.GetString 5)
+          settings = Json.read<Settings> (reader.GetString 5) |> sessionSettings parent
           spent = Json.read<Usage> (reader.GetString 6)
           budget = integer reader 7
+          autoClose = reader.GetBoolean 12
+          activatedTools = Json.read<string list> (reader.GetString 13) |> Set.ofList
           closed = reader.GetInt64 8 <> 0L
           createdAt = ofUnix (reader.GetInt64 9) }
 
     let sessionColumns =
-        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, workspace_write"
+        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, origin_turn_id, auto_close, activated_tools"
 
     let sessionIn transaction (SessionId id) =
         query transaction $"SELECT %s{sessionColumns} FROM sessions WHERE id = @id;" [ "@id", box id ] readSession
         |> List.tryHead
 
+    let closeSession tx (SessionId id) now =
+        execute tx "UPDATE sessions SET closed = 1 WHERE id = @id;" [ "@id", box id ]
+        |> ignore
+
+        execute
+            tx
+            "UPDATE worktrees SET state='sealed',updated_at=@now WHERE owner_session_id=@id AND state IN ('active','creating')"
+            [ "@id", box id; "@now", box (toUnix now) ]
+        |> ignore
+
     let sessionsIn transaction =
         query transaction $"SELECT %s{sessionColumns} FROM sessions ORDER BY created_at;" [] readSession
 
-    let sessionDepthIn transaction (session: Session) =
-        match session.parent with
-        | None -> 0
-        | Some(SessionId parent) ->
-            query transaction """WITH RECURSIVE ancestors(id, parent_id) AS (
-                       SELECT id, parent_id FROM sessions WHERE id = @parent
-                       UNION
-                       SELECT s.id, s.parent_id FROM sessions s JOIN ancestors a ON s.id = a.parent_id)
-                   SELECT count(*) FROM ancestors;""" [ "@parent", box parent ] (fun reader -> reader.GetInt32 0)
-            |> List.exactlyOne
-
     let inputPartsPath = "$." + nameof MessageBody.Input + "[1]"
 
-    let private attachedPreviewId head indexed child =
-        $"""coalesce(CASE WHEN %s{child} AND
-                          (%s{indexed} IS NULL OR
-                           EXISTS (SELECT 1 FROM messages WHERE id = %s{indexed} AND parent_id IS NOT NULL))
-                     THEN (WITH RECURSIVE branch(id, parent_id, kind, origin_id, depth) AS (
-                             SELECT id, parent_id, kind, origin_id, 0 FROM messages WHERE id = %s{head}
-                             UNION ALL
-                             SELECT m.id, m.parent_id, m.kind, m.origin_id, b.depth + 1
-                             FROM branch b JOIN messages m ON m.id = b.parent_id)
-                           SELECT id FROM branch WHERE kind = 'user' OR (kind = 'agent' AND origin_id IS NOT NULL)
-                           ORDER BY depth DESC LIMIT 1) END,
-                %s{indexed})"""
-
     let queuedPreviewColumn =
-        """(SELECT id FROM messages WHERE session_id = sessions.id AND queued > 0 AND queued = 1
-                 AND (kind = 'user' OR (sessions.parent_id IS NOT NULL AND kind = 'agent' AND origin_id IS NOT NULL))
-                 ORDER BY seq LIMIT 1)"""
+        """(SELECT id FROM messages WHERE session_id=sessions.id AND queued=1 AND first_user_id=id ORDER BY seq LIMIT 1)"""
 
     let previewColumn =
-        "(SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce("
-        + attachedPreviewId "sessions.head_id" "sessions.first_user_id" "sessions.parent_id IS NOT NULL"
-        + ", "
+        "(SELECT json_extract(body, @parts) FROM messages WHERE id=coalesce(sessions.first_user_id,"
         + queuedPreviewColumn
         + "))"
-
-    let attachedPreviewIdIn transaction (session: Session) indexed =
-        let column = attachedPreviewId "@head" "@indexed" "@child"
-
-        query
-            transaction
-            $"SELECT %s{column};"
-            [ "@head", optional (session.head |> Option.map (fun (MessageId id) -> id))
-              "@indexed", optional (indexed |> Option.map (fun (MessageId id) -> id))
-              "@child", box session.parent.IsSome ]
-            (fun reader -> text reader 0 |> Option.map MessageId)
-        |> List.exactlyOne
 
     let previewPartsIn transaction (MessageId id) =
         query
@@ -117,9 +97,9 @@ module internal StoreSessions =
 
     let readSummaryRow (reader: SqliteDataReader) =
         readSession reader,
-        ofUnix (reader.GetInt64 12),
-        (text reader 13 |> Option.map Json.read<Part list>),
-        (text reader 14 |> readTodos)
+        ofUnix (reader.GetInt64 14),
+        (text reader 15 |> Option.map Json.read<Part list>),
+        (text reader 16 |> readTodos)
 
     let metadata unfinishedTasks (session, lastActivityAt, firstUserParts, todos) : SessionSummaryRecord =
         { session = session
@@ -128,14 +108,40 @@ module internal StoreSessions =
           unfinishedTasks = unfinishedTasks
           todos = todos }
 
-    let createSession transaction settings parent title now chosenId selector workspaceWrite budget =
+    let createSession
+        transaction
+        settings
+        parent
+        title
+        now
+        chosenId
+        selector
+        origin
+        budget
+        (autoClose: bool)
+        activatedTools
+        =
         let root =
             match parent with
+            | None when Option.isSome origin -> Error "A root Session cannot have an origin turn."
             | None -> Ok None
+            | Some _ when Option.isNone origin -> Error "A child Session requires an origin turn."
             | Some _ when Option.isSome selector -> Error "Only a root Session can have a selector."
             | Some parentId ->
+                let (SessionId sid) = parentId
+                let (MessageId turn) = Option.get origin
+
+                let attached =
+                    query
+                        transaction
+                        "SELECT 1 FROM messages WHERE session_id=@session AND id=@id AND queued=0"
+                        [ "@session", box sid; "@id", box turn ]
+                        ignore
+
                 match sessionIn transaction parentId with
-                | Some parentSession -> Ok(Some parentSession.root)
+                | Some parentSession when parentSession.parent.IsSome -> Error "Only a Root Session can create a child."
+                | Some parentSession when not parentSession.closed && not attached.IsEmpty -> Ok(Some parentId)
+                | Some _ -> Error "The child requires an open parent and an attached origin turn."
                 | None -> Error "The parent Session does not exist."
 
         let chosen =
@@ -152,23 +158,30 @@ module internal StoreSessions =
                 Error "A Session with that ID already exists."
             | Some(SessionId chosen) -> Ok chosen
 
-        root
+        StoreWorktrees.checkDirectory transaction settings.workspace
+        |> Result.bind (fun () -> root)
         |> Result.bind (fun root -> chosen |> Result.map (fun id -> root, id))
         |> Result.map (fun (root, id) ->
 
             execute
                 transaction
-                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, budget, created_at, last_activity_at, workspace_write) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @budget, @at, @at, @workspaceWrite);"
+                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, budget, created_at, last_activity_at, origin_turn_id, auto_close, activated_tools) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @budget, @at, @at, @origin, @autoClose, @activated);"
                 [ "@id", box id
                   "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
                   "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
                   "@title", optional title
                   "@selector", optional selector
-                  "@settings", box (Json.write settings)
+                  "@settings", box (Json.write (sessionSettings parent settings))
                   "@spent", box (Json.write Usage.zero)
                   "@budget", optional budget
-                  "@workspaceWrite", box (if workspaceWrite then 1L else 0L)
+                  "@activated", box (Json.write (Set.toList activatedTools))
+                  "@autoClose", box autoClose
+                  "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                   "@at", box (toUnix now) ]
             |> ignore
 
             sessionIn transaction (SessionId id) |> Option.get)
+        |> Result.bind (fun child ->
+            match Workspace.ownedWorktree child.settings.workspace with
+            | Some wt -> StoreWorktrees.claim transaction child.id wt now |> Result.map (fun () -> child)
+            | None -> Ok child)

@@ -70,6 +70,7 @@ let task session id callId name state : TaskSnapshot =
       name = name
       arguments = "{}"
       state = state
+      facts = None
       started_at_ms = Some 0L
       summary =
         { action = name
@@ -163,8 +164,9 @@ and private recordsOfItem session (item: JsonElement) =
 
         match kind with
         | "notice" -> [ notice session messageId None sequence text ], []
-        | "message" -> [ input session messageId None sequence (InputSource.Agent "child") text ], []
-        | "context" -> [ input session messageId None sequence (InputSource.Harness "context") text ], []
+        | "message" ->
+            [ input session messageId None sequence (InputSource.Peer(OriginKind.Session, "child")) text ], []
+        | "context" -> [ input session messageId None sequence (InputSource.System "context") text ], []
         | _ -> [ user session messageId None sequence text ], []
     elif id.StartsWith "stream:" && id.EndsWith ":reasoning" then
         let after =

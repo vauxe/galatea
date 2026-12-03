@@ -109,13 +109,13 @@ let private handlers instance request =
       snapshots = fun () -> [ greeting instance ] }
 
 let private subscriptionHandoff socket =
-    withDirectory "channel-handoff-" (fun directory ->
+    withDirectory "Group-handoff-" (fun directory ->
         task {
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-            let snapshot channel : RoomSnapshot =
-                { room_id = channel
-                  mode = RoomMode.Mention
+            let snapshot channel : GroupSnapshot =
+                { group_id = channel
+
                   title = channel
                   archived = false
                   created_at = 0L
@@ -124,18 +124,18 @@ let private subscriptionHandoff socket =
                   members = [] }
 
             let posted channel =
-                let message: RoomMessage =
-                    { room_id = channel
+                let message: GroupMessage =
+                    { group_id = channel
                       seq = 1L
                       id = "post"
-                      sender_kind = RoomActorKind.User
-                      member_id = None
+                      sender_kind = Galatea.Protocol.GroupActorKind.User
+
                       session_id = None
                       handle = "user"
                       content = "during handoff"
                       created_at = 0L }
 
-                Notification.RoomMessage(channel, None, "user", message)
+                Notification.GroupMessage(channel, None, "user", message)
 
             let connection =
                 TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -154,7 +154,7 @@ let private subscriptionHandoff socket =
             let handle request cancellation =
                 task {
                     match request with
-                    | Request.Room(id, RoomRequest.Subscribe(Some channel)) when channel <> "missing" ->
+                    | Request.Group(id, GroupRequest.Subscribe(Some channel)) when channel <> "missing" ->
                         let captured = snapshot channel
 
                         do!
@@ -163,26 +163,26 @@ let private subscriptionHandoff socket =
                                     transport.Publish(posted channel)
 
                                     transport.Publish(
-                                        Notification.RoomUpdated
+                                        Notification.GroupUpdated
                                             { captured with
                                                 title = "updated"
                                                 latest_seq = 1L }
                                     )
 
-                                    transport.Publish(Notification.RoomDeleted channel)),
+                                    transport.Publish(Notification.GroupDeleted channel)),
                                 cancellation
                             )
 
-                        return Notification.Room(id, RoomReply.Subscribed(Some captured))
-                    | Request.Room(id, RoomRequest.Subscribe None) ->
-                        return Notification.Room(id, RoomReply.Subscribed None)
+                        return Notification.Group(id, GroupReply.Subscribed(Some captured))
+                    | Request.Group(id, GroupRequest.Subscribe None) ->
+                        return Notification.Group(id, GroupReply.Subscribed None)
                     | _ ->
                         return
                             Notification.Problem
                                 { id = Some(Request.id request)
                                   session = None
                                   code = ProblemCode.Refused
-                                  text = "missing channel" }
+                                  text = "missing Group" }
                 }
 
             let running = transport.Run(handlers transport.Instance handle, stop.Token)
@@ -214,17 +214,17 @@ let private subscriptionHandoff socket =
                     }
 
                 for channel in [ "first"; "second" ] do
-                    let! sent = client.Send(Request.Room("sub", RoomRequest.Subscribe(Some channel)), stop.Token)
+                    let! sent = client.Send(Request.Group("sub", GroupRequest.Subscribe(Some channel)), stop.Token)
                     sent |> ok
 
                     for expected in
-                        [ Notification.Room("sub", RoomReply.Subscribed(Some(snapshot channel)))
+                        [ Notification.Group("sub", GroupReply.Subscribed(Some(snapshot channel)))
                           posted channel
-                          Notification.RoomUpdated
+                          Notification.GroupUpdated
                               { snapshot channel with
                                   title = "updated"
                                   latest_seq = 1L }
-                          Notification.RoomDeleted channel ] do
+                          Notification.GroupDeleted channel ] do
                         let mutable actual = None
 
                         while actual.IsNone do
@@ -240,20 +240,20 @@ let private subscriptionHandoff socket =
                             "snapshot precedes every handoff event in publication order"
 
                 for target in [ Some "missing"; None ] do
-                    let! sent = client.Send(Request.Room("clear", RoomRequest.Subscribe target), stop.Token)
+                    let! sent = client.Send(Request.Group("clear", GroupRequest.Subscribe target), stop.Token)
                     sent |> ok
                     do! reply "clear"
 
                     for channel in [ "first"; "second"; "missing" ] do
                         transport.Publish(posted channel)
 
-                    transport.Publish(Notification.RoomDeleted "cached-room")
+                    transport.Publish(Notification.GroupDeleted "cached-group")
                     let! deleted = read ()
 
                     Expect.equal
                         deleted
-                        (Notification.RoomDeleted "cached-room")
-                        "unsubscribed workspaces invalidate deleted rooms"
+                        (Notification.GroupDeleted "cached-group")
+                        "unsubscribed workspaces invalidate deleted groups"
 
 
                 do! client.Close()
@@ -269,10 +269,10 @@ let private integration =
     testList
         "socket input/integration"
         [ testCaseTask
-              "socket channel posts during snapshot handoff are delivered without holding the publication lock"
+              "socket Group posts during snapshot handoff are delivered without holding the publication lock"
               (fun () -> subscriptionHandoff true)
           testCaseTask
-              "in-process channel posts during snapshot handoff are delivered without holding the publication lock"
+              "in-process Group posts during snapshot handoff are delivered without holding the publication lock"
               (fun () -> subscriptionHandoff false)
           testCaseTask "socket publication atomically replaces a stale path with a private listener" (fun () ->
               withDirectory "socket-publication-" (fun directory ->
@@ -432,7 +432,10 @@ let private integration =
                             instructions = None
                             model = "fake"
                             effort = None
-                            directory = directory
+                            workspace =
+                              Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                            profile = None
+                            rawPrompt = false
                             tools = Set.empty
                             mode = PermissionMode.Ask }
 
@@ -444,11 +447,7 @@ let private integration =
                       let services: Services =
                           { model = fun _ _ -> failtest "Rename never invokes the model."
                             availableModels = fun _ _ -> Task.FromResult(Ok [])
-                            toolSnapshot =
-                              { tools = []
-                                planTools = []
-                                childTools = []
-                                writableChildTools = [] }
+                            toolSnapshot = { adapters = []; shell = None }
                             stop = fun _ _ _ -> Task.FromResult(Ok())
                             liveTools = None
                             fileTracker = FileTracker()
@@ -456,7 +455,7 @@ let private integration =
                             close = fun () -> Task.CompletedTask }
 
                       use service =
-                          AgentService.Open(directory, configuration, store, transport, services, ignore)
+                          AgentService.Open(directory, configuration, store, transport, services)
 
                       let renaming =
                           TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1153,7 +1152,9 @@ let private integration =
                                 instructions = None
                                 model = "fixture"
                                 effort = None
-                                directory = root
+                                workspace = Galatea.Agent.Workspace.Dir(root, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                profile = None
+                                rawPrompt = false
                                 tools = Set.empty
                                 mode = PermissionMode.Ask }
 

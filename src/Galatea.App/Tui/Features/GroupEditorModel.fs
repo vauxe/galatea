@@ -4,29 +4,33 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
-type RoomEditorMode =
+type GroupEditorMode =
     | Create
-    | Manage of RoomSnapshot
+    | Manage of GroupSnapshot
 
 [<RequireQualifiedAccess>]
-type RoomEditorSelection =
+type GroupEditorSelection =
     | Inline of int
     | Member of string
     | ExistingSessions
 
-type RoomEditorModel =
-    { fields: Map<RoomField, TextEditor>
-      mode: RoomEditorMode
-      selection: RoomEditorSelection option
+type GroupEditorModel =
+    { fields: Map<GroupField, TextEditor>
+      mode: GroupEditorMode
+      selection: GroupEditorSelection option
       drafts: int list
       nextDraft: int
       existing: string list
-      members: Map<string, RoomMemberEdit>
+      coordinatorChange: string option option
+      members: Map<string, GroupMemberEdit>
+      presets: string list option
+      selectedPreset: GroupPreset option
+      confirmPresetDelete: bool
       profiles: string list option
       candidatesLoaded: bool
       candidates: SessionListEntry list
       nextSession: string option
-      pendingWorkdirDraft: (PanelId * int) option }
+      pendingDirectory: (PanelId * GroupField) option }
 
     static member Empty mode =
         { fields = Map.empty
@@ -35,24 +39,34 @@ type RoomEditorModel =
           drafts = []
           nextDraft = 0
           existing = []
+          coordinatorChange = None
           members = Map.empty
+          presets = None
+          selectedPreset = None
+          confirmPresetDelete = false
           profiles = None
           candidatesLoaded = false
           candidates = []
           nextSession = None
-          pendingWorkdirDraft = None }
+          pendingDirectory = None }
 
 [<RequireQualifiedAccess>]
 type ChannelDetail =
-    | Edit of RoomEditorModel
-    | Loading of roomId: string
-    | ConfirmDelete of roomId: string * title: string
+    | Edit of GroupEditorModel
+    | Loading of groupId: string
+    | ConfirmDelete of groupId: string * title: string
 
 [<RequireQualifiedAccess>]
 type ChannelAction =
     | Open of string
     | Manage of string
-    | CreateTemplate of RoomTemplate
+    | CreateGroup
+    | ListPresets
+    | GetPreset of string
+    | SavePreset
+    | DeletePreset
+    | ChooseTargetDirectory
+    | UsePreset
     | Add
     | SelectInline of int
     | ChooseDirectory of int
@@ -65,11 +79,12 @@ type ChannelAction =
     | Save
     | ConfirmDelete
     | RemoveMember of string
+    | ToggleCoordinator of string
     | ToggleMuted of string
 
 
-module RoomEditorModel =
-    let seed values (model: RoomEditorModel) =
+module GroupEditorModel =
+    let seed values (model: GroupEditorModel) =
         let fields =
             (model.fields, values)
             ||> List.fold (fun fields (id, text) ->
@@ -82,7 +97,7 @@ module RoomEditorModel =
 
         { model with fields = fields }
 
-    let supportsWorkdir index (model: RoomEditorModel) =
+    let supportsWorkdir index (model: GroupEditorModel) =
         List.contains index model.drafts
-        && (model.fields.TryFind(RoomField.Member(index, ChannelMemberField.ChatOnly))
-            |> Option.forall (fun editor -> editor.Text <> "true"))
+        && (model.fields.TryFind(GroupField.Member(index, ChannelMemberField.Workspace))
+            |> Option.forall (fun editor -> editor.Text <> "none"))

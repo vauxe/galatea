@@ -297,10 +297,10 @@ let child =
 
 let sessions () =
     initial ()
-    |> openPanel PanelKind.Workspace
+    |> openPanel PanelKind.Hub
     |> panelState (
-        PanelPage.Workspace
-            { WorkspaceModel.Empty with
+        PanelPage.Hub
+            { HubModel.Empty with
                 page =
                     Some(
                         "",
@@ -342,10 +342,11 @@ let profiles () =
     |> openPanel PanelKind.Profiles
     |> panelState (PanelPage.Profiles(ProfilesModel.Create [ "reviewer" ]))
 
-let worker: RoomMember =
-    { member_id = "worker" + "-member"
-      session_id = "worker"
-      chat_only = false
+let worker: GroupMember =
+    { session_id = "worker"
+      workspace = GroupWorkspace.DirRw
+      is_coordinator = false
+      worktree_id = None
       pending_wakes = 0
       turn_active = None
       handle = "worker"
@@ -353,10 +354,10 @@ let worker: RoomMember =
       state = Some SessionRunState.Idle
       question = None }
 
-let room: RoomSnapshot =
-    { room_id = "room"
+let group: GroupSnapshot =
+    { group_id = "group"
       title = "Review"
-      mode = RoomMode.Mention
+
       archived = false
       created_at = 0L
       updated_at = 0L
@@ -364,30 +365,34 @@ let room: RoomSnapshot =
       members = [ worker ] }
 
 let channelsWith snapshots =
-    let state, effects = initial () |> act (ClientAction.OpenWorkspaceRooms)
+    let state, effects = initial () |> act (ClientAction.OpenHubGroups)
 
     let id =
         effects
         |> List.pick (function
-            | ClientEffect.Send(Request.Room(id, RoomRequest.List)) -> Some id
+            | ClientEffect.Send(Request.Group(id, GroupRequest.List None)) -> Some id
             | _ -> None)
 
     ClientTransition.update
         0L
-        (ClientEvent.Received(Notification.Room(id, RoomReply.Listed(List.map RoomSummary.ofSnapshot snapshots))))
+        (ClientEvent.Received(
+            Notification.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None))
+        ))
         state
     |> fst
 
-let channels () = channelsWith [ room ]
+let channels () = channelsWith [ group ]
 
 let manage () =
     channels ()
-    |> apply (ClientAction.Channel(ChannelAction.Open "room"))
-    |> ClientTransition.update 0L (ClientEvent.Received(Notification.Room("runtime", RoomReply.Subscribed(Some room))))
+    |> apply (ClientAction.Channel(ChannelAction.Open "group"))
+    |> ClientTransition.update
+        0L
+        (ClientEvent.Received(Notification.Group("runtime", GroupReply.Subscribed(Some group))))
     |> fst
     |> ready
-    |> apply (ClientAction.Channel(ChannelAction.Manage "room"))
-    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.member_id))
+    |> apply (ClientAction.Channel(ChannelAction.Manage "group"))
+    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.session_id))
 
 let picker () =
     let state, effects =

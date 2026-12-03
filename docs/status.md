@@ -4,7 +4,7 @@ This page records compatibility baselines, known limits, and verification bounda
 
 ## Compatibility
 
-- `agent.sqlite` uses SQLite `user_version` 2 (v1 Session stores migrate automatically at startup) and `channels.sqlite` uses `user_version` 3 (v1 and v2 channel tables are reset when creating v3 room tables while preserving `session_profiles`; run `galatea backup` beforehand if you need an offline copy); unknown future versions are rejected.
+- `galatea.sqlite` uses SQLite `user_version` 1 as the unified single-database store (combining Sessions, messages, tasks with structured facts, managed worktrees, and Groups). Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh. Unknown future schema versions are rejected.
 - Legacy inline provider configurations must be converted to named `providers` entries.
 - The unpublished client protocol is unversioned; host and terminal client ship together and decode JSON strictly.
 
@@ -27,8 +27,9 @@ This page records compatibility baselines, known limits, and verification bounda
 
 TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets, the four-step setup wizard (`galatea setup` and `/setup`) with the 3×3 silhouette companion roster and `key_file` support, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI, Config wiring, and pinned `companions-v1` GitHub Release downloads (verified end-to-end against the public release in a tmux PTY). [Terminal client](terminal-client.md) defines the interaction contract. Real desktop terminal OAuth/resize runs and hardware GPU acceptance of the unified director and companion wiring remain pending.
 
-- Pending room deliveries check `agent.sqlite` attachment on startup recovery without automatically replaying turns that may have external side effects; startup also discards unattached isolated input.
-- Session snapshots include the profile name but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
+- Attached Group wakes settle as interrupted on startup recovery (cancelling any remaining serial suffix with an idempotent recovery notice) without automatically replaying turns that may have external side effects, while unstarted pending wakes resume cleanly. Open private children interrupted across a restart settle symmetrically through `RecoverPrivateChildren` (delivering unreported saved replies or one idempotent interruption report to their open on-branch parent via `parent_reported_id`). Startup also seals restored worktrees whose path falls outside the active host's managed worktree root, completes missing diff summaries on sealed local checkouts, and seals or auto-reclaims ownerless active checkouts; deleting a restored owner Session removes its local store record without touching the foreign checkout on disk.
+- `Group.List` paginates summaries under the 1 MiB wire frame budget; subscribing to or saving a single Group with an oversized roster (>1 MiB serialized `GroupSnapshot`) still fits in one frame and returns `too_large` past that wire limit.
+- Session snapshots include the profile name and workspace state but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
 - The HTTP transport and Web UI are not yet implemented, and `@path` completion assumes the client runs on the same machine as the host.
 - Local `!` shell output sharing is capped at 64 KiB below the capture limit; oversized output stays local with a refusal notice.
 - Cross-machine OSC 52 delivery over SSH and Mosh still needs verification with real receiving clipboards, both directly and through tmux and GNU screen. Automated checks can observe the bytes and client feedback.
@@ -46,7 +47,8 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 ## Deployment limits
 
 - Project `.galatea/config.json` sets Session model defaults only; parent-directory discovery, trust registries, and project hooks are intentionally absent.
-- Writable child directories are caller-managed; concurrent writers need independent copies without hardlinks across workspaces.
+- Managed Git worktrees require a Git repository and run under a sibling directory outside `GALATEA_HOME` so the OS sandbox masks `GALATEA_HOME` and `<worktreeRoot>` selectively; non-Git directories reject `worktree` requests cleanly. Dirty or foreign-root worktrees are sealed and preserved on startup recovery rather than deleted automatically. Host Git filter sanitization clears static repository-local `filter.*` entries before checkout, diff inspection, and controlled apply (which applies non-ignored changes up to 16 MiB as unstaged edits into clean same-repository roots while refusing managed worktree targets and submodule gitlink changes); concurrent untrusted modification of `.git/config` during worktree creation falls outside the single-user host threat model.
+- Path authorization on macOS uses case-insensitive comparisons to match default APFS volumes; case-sensitive macOS volumes are not separately probed.
 - Linux offline commands run in a private network namespace and deny `AF_UNIX` `socket` calls via seccomp, so commands that need local pathname Unix sockets require online mode or macOS.
 - macOS Seatbelt permits the host loopback interface, which sandboxed commands share with loopback services.
 - On Linux, the shell sandbox overlays existing `.git/hooks` read-only while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).

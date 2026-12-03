@@ -44,6 +44,24 @@ module internal RequestChecks =
         | Some length when length <= 256 && not (isBlank value) -> Ok value
         | _ -> Error(path + " must be nonempty and at most 256 UTF-8 bytes.")
 
+    let worktreeId path (id: string) =
+        let invalid c =
+            Char.IsWhiteSpace c || Char.IsControl c || c = '/' || c = '\\'
+
+        if
+            String.IsNullOrEmpty id
+            || id = "."
+            || id = ".."
+            || Seq.exists invalid id
+            || not (utf8Length id |> Option.exists (fun length -> length <= 128))
+        then
+            Error(
+                path
+                + " must be a worktree identifier of at most 128 UTF-8 bytes without whitespace, controls or path separators."
+            )
+        else
+            Ok id
+
     let profileNamePattern = @"^[a-z0-9][a-z0-9_-]{0,63}(?![\s\S])"
 
     let private profileIdentifier =

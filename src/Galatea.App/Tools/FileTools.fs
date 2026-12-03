@@ -185,7 +185,7 @@ module FileTools =
 
     let private diff (context: ToolContext) failureNote path before after =
         let displayPath =
-            Path.GetRelativePath(context.directory, path).Replace(Path.DirectorySeparatorChar, '/')
+            Path.GetRelativePath(context.directory.Value, path).Replace(Path.DirectorySeparatorChar, '/')
 
         let patch = UnifiedDiff.create displayPath before after
         let bytes = Encoding.UTF8.GetBytes patch
@@ -221,8 +221,14 @@ module FileTools =
             fun context arguments cancellation ->
                 task {
                     cancellation.ThrowIfCancellationRequested()
-                    let! result = run context arguments cancellation
-                    return outcome result
+
+                    match context.settings.workspace, kind with
+                    | Workspace.None, _ -> return ToolResult.ofOutcome (Outcome.Denied "This Session has no workspace.")
+                    | (Workspace.Dir(_, WorkspaceAccess.ReadOnly) | Workspace.Worktree(_, WorkspaceAccess.ReadOnly)),
+                      ToolKind.Edit -> return ToolResult.ofOutcome (Outcome.Denied "The workspace is read-only.")
+                    | _ ->
+                        let! result = run context arguments cancellation
+                        return ToolResult.ofOutcome (outcome result)
                 } }
 
     // ---- read ----
@@ -416,7 +422,7 @@ module FileTools =
 
                 let! path =
                     ToolPaths.resolve context.directory request.path
-                    |> Result.bind (ToolPaths.confirm context)
+                    |> Result.bind (ToolPaths.writable context)
 
                 let edit () =
                     result {
@@ -501,7 +507,7 @@ module FileTools =
 
                 let! path =
                     ToolPaths.resolve context.directory request.path
-                    |> Result.bind (ToolPaths.confirm context)
+                    |> Result.bind (ToolPaths.writable context)
 
                 let write () =
                     result {

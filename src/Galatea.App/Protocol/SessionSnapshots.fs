@@ -15,7 +15,6 @@ type BindingSnapshot =
     { provider: string option
       model: string
       reasoning_effort: string option
-      workdir: string
       tools: string list
       permission_mode: SessionPermissionMode }
 
@@ -28,19 +27,14 @@ type QuestionKind =
     | Prompt
     | Approval
 
-    member this.key =
-        match this with
-        | QuestionKind.Prompt -> "prompt"
-        | QuestionKind.Approval -> "approval"
+    member this.key = WireValues.key this
 
     interface IWireValue<QuestionKind> with
         member this.key = this.key
 
         static member parse value =
-            match value with
-            | "prompt" -> Ok QuestionKind.Prompt
-            | "approval" -> Ok QuestionKind.Approval
-            | _ -> Error "is not a known QuestionKind."
+            WireValues.tryParse<QuestionKind> value
+            |> ResultWorkflow.ofOption "is not a known QuestionKind."
 
 type QuestionSnapshot =
     { id: string
@@ -91,19 +85,71 @@ module internal TodoItemSnapshot =
 
             (if failed > 0 then "✗" else "–"), counts, None
 
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type SnapshotAccess =
+    | ReadOnly
+    | ReadWrite
+
+    member this.key = WireValues.key this
+
+    interface IWireValue<SnapshotAccess> with
+        member this.key = this.key
+
+        static member parse value =
+            WireValues.tryParse<SnapshotAccess> value
+            |> ResultWorkflow.ofOption "Unknown SnapshotAccess."
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type SnapshotWorktreeState =
+    | Creating
+    | Active
+    | Sealed
+    | ReclaimPending
+    | Reclaimed
+
+    member this.key = WireValues.key this
+
+    interface IWireValue<SnapshotWorktreeState> with
+        member this.key = this.key
+
+        static member parse value =
+            WireValues.tryParse<SnapshotWorktreeState> value
+            |> ResultWorkflow.ofOption "Unknown SnapshotWorktreeState."
+
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.
+[<RequireQualifiedAccess>]
+type WorkspaceSnapshot =
+    | None
+    | Dir of path: string * access: SnapshotAccess
+    | Worktree of
+        path: string *
+        worktree_id: string *
+        repo_root: string *
+        base_commit: string *
+        state: SnapshotWorktreeState *
+        diff_summary: string option *
+        access: SnapshotAccess
+
+module WorkspaceSnapshot =
+    let directory =
+        function
+        | WorkspaceSnapshot.None -> None
+        | WorkspaceSnapshot.Dir(path, _)
+        | WorkspaceSnapshot.Worktree(path, _, _, _, _, _, _) -> Some path
+
 type SessionSnapshot =
     {
         instance: string
         session: string
+        group_id: string option
         selector: string
         title: string option
         preview: string
         parent: string option
         root: string
         profile: string option
-        workspace_write: bool option
+        workspace: WorkspaceSnapshot
         /// The newest message on the active path; a rewind moves it to an earlier message.
         head: string option
         state: SessionRunState
@@ -122,7 +168,7 @@ module SessionSnapshot =
           snapshot.preview
           snapshot.session
           snapshot.selector
-          snapshot.binding.workdir ]
+          yield! WorkspaceSnapshot.directory snapshot.workspace |> Option.toList ]
         |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))
 
 /// The accepted list ordering remains stable while later Session snapshots update its display.

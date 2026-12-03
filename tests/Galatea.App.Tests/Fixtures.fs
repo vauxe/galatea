@@ -16,6 +16,25 @@ open Galatea.App.Backend
 open Galatea.Agent
 open Expecto
 
+let originFor (store: Store) parent =
+    parent
+    |> Option.map (fun id ->
+        (store.Session id).Value.head
+        |> Option.defaultWith (fun () ->
+            (store.Append(
+                id,
+                MessageBody.Assistant
+                    { model = "fixture"
+                      parts = []
+                      calls = []
+                      stop = StopReason.Natural
+                      usage = Usage.zero
+                      reasoning = None
+                      native = None },
+                DateTimeOffset.UtcNow
+            ))
+                .message.id))
+
 let listenHttp () =
     let addressInUse =
         SocketException(int SocketError.AddressAlreadyInUse).NativeErrorCode

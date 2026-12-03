@@ -33,22 +33,24 @@ type ModelAdapter =
 type ToolScope =
     {
         /// The Session working directory.
-        directory: string
+        directory: string option
         /// The Session's storage directory, where task outputs and saved files live.
         sessionDirectory: string
     }
 
 type ToolContext =
     {
+        isChild: bool
         session: SessionId
         turn: MessageId
         settings: Settings
         /// The Session working directory; relative paths resolve against it.
-        directory: string
+        directory: string option
         /// The Session's storage directory, where task outputs and saved files live.
         sessionDirectory: string
         /// The resolved path from the permission decision, when the host admitted a path target.
         reviewedPath: string option
+        worktreeReads: unit -> Result<string option * string list, string>
         /// Publishes adapter state while the Session and issuing turn are active.
         commitObservation: (unit -> unit) -> unit
         /// Requests a pause after this turn if every tool call returns successfully.
@@ -86,6 +88,19 @@ type ToolSource =
         | ToolSource.Local _ -> None
         | ToolSource.External(group, _) -> Some group
 
+type ToolResult =
+    { outcome: Outcome
+      facts: TaskFacts option }
+
+module ToolResult =
+    let ofOutcome outcome = { outcome = outcome; facts = None }
+
+    let fromTask (result: Task<Outcome>) =
+        task {
+            let! outcome = result
+            return ofOutcome outcome
+        }
+
 type ToolAdapter =
     {
         spec: ToolSpec
@@ -95,7 +110,7 @@ type ToolAdapter =
         inlineWait: string -> TimeSpan
         /// What the call acts on, for permission decisions.
         target: ToolScope -> string -> Result<Target, string>
-        run: ToolContext -> string -> CancellationToken -> Task<Outcome>
+        run: ToolContext -> string -> CancellationToken -> Task<ToolResult>
     }
 
 [<RequireQualifiedAccess>]
@@ -122,20 +137,59 @@ type Event =
     | SessionChanged of SessionId
     | TurnFinished of SessionId * input: MessageId
 
+    | GroupUpdated of GroupId
+    | GroupMessage of GroupMessageRecord
+    | GroupDelta of GroupId * SessionId * handle: string * text: string
+    | GroupDeleted of GroupId
+
+type SessionCapabilities =
+    { isChild: bool
+      mode: PermissionMode
+      workspace: Workspace
+      allowUnsandboxed: bool }
+
 type ToolSnapshot =
-    { tools: ToolAdapter list
-      planTools: ToolAdapter list
-      childTools: ToolAdapter list
-      writableChildTools: ToolAdapter list }
+    { adapters: ToolAdapter list
+      shell: (SessionCapabilities -> ToolAdapter) option }
 
 module ToolSnapshot =
-    let defaults tools =
-        let readers = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
+    let defaults tools = { adapters = tools; shell = None }
 
-        { tools = tools
-          planTools = readers
-          childTools = readers
-          writableChildTools = [] }
+type ModelBindingRequest =
+    { provider: string option
+      model: string option
+      effort: string option }
+
+[<RequireQualifiedAccess>]
+type SpawnWorkspace =
+    | ReadOnly
+    | Worktree
+    | None
+    | ReadOnlyWorktree of id: string
+
+module SpawnWorkspace =
+    let tryParse workspace worktreeId =
+        match workspace, worktreeId with
+        | None, None
+        | Some "readonly", None -> Some SpawnWorkspace.ReadOnly
+        | Some "worktree", None -> Some SpawnWorkspace.Worktree
+        | Some "none", None -> Some SpawnWorkspace.None
+        | Some "readonly_worktree", Some id -> Some(SpawnWorkspace.ReadOnlyWorktree id)
+        | _ -> None
+
+type SpawnRequest =
+    { parent: Settings
+      prompt: string
+      instructions: string option
+      effort: string option
+      context: SpawnContext
+      wait: bool
+      autoClose: bool
+      workspace: SpawnWorkspace
+      provider: string option
+      model: string option
+      profile: string option
+      tools: Set<string> option }
 
 type HostConfig =
     {
@@ -143,10 +197,21 @@ type HostConfig =
         retainedResult: ToolCall -> string option
         retentionHeading: string
         toolSnapshot: unit -> ToolSnapshot
-        childDirectory: string -> string -> Result<string, string>
+        resolveBindModel: Settings -> ModelBindingRequest -> Result<Settings, string>
+        resolveSpawn: SpawnRequest -> Result<Settings, string>
+        /// Register the unowned Creating row and activate it after creating the directory. Store claims it with the child.
+        acquireWorktree: SessionId -> string -> CancellationToken -> Task<Result<WorktreeRef, string>>
+        /// Apply cleanly into the target directory and return a stat summary. Refusals must leave the target intact.
+        applyWorktree: WorktreeRef -> string -> CancellationToken -> Task<Result<string, string>>
+        canReadWorktree: Session -> WorktreeRecord -> bool
+        discardWorktree: WorktreeRef -> Result<unit, string>
+        /// Capture the diff after writers stop. Set clean only when the checkout has no changes relative to its base.
+        sealWorktree: WorktreeRef -> CancellationToken -> Task<Result<WorktreeSeal, string>>
+        /// Remove the physical worktree. A retry can follow an interrupted removal. The host owns the audit row.
+        reclaimWorktree: WorktreeRef -> CancellationToken -> Task<Result<unit, string>>
         instructions: Session -> Set<string> -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
-        permissionScope: Scope -> Result<Scope, string>
+        permissionScope: Session -> Scope -> Result<Scope, string>
         allowUnsandboxed: unit -> bool
         rules: unit -> Rules
         classifier: Classifier option
@@ -154,8 +219,9 @@ type HostConfig =
         reservedOutput: Settings -> int64
         /// Concurrent leaf tool tasks in this host; further leaf tasks wait as Pending.
         maxTasks: int
-        /// Child agent depth below a root Session.
-        maxDepth: int
+        deferredMcpThreshold: int option
+        maxActiveWorktrees: int option
+        maxGroupAutoHops: int option
         /// Inline result size; larger text is saved with a preview.
         inlineChars: int
         retryDelays: TimeSpan list
@@ -168,24 +234,43 @@ type HostConfig =
     }
 
 module HostConfig =
-    let defaults model tools =
+    let worktreeReader (store: Store) sameRepository = store.CanReadWorktree sameRepository
+
+    let defaults (store: Store) model tools =
         let snapshot = ToolSnapshot.defaults tools
 
         { model = model
           retainedResult = fun _ -> None
           retentionHeading = "Pinned tool results:"
           toolSnapshot = fun () -> snapshot
-          childDirectory = fun _ _ -> Error "Writable child Sessions are unavailable."
+          resolveSpawn =
+            fun request ->
+                Ok
+                    { request.parent with
+                        instructions = Option.orElse request.parent.instructions request.instructions
+                        effort = Option.orElse request.parent.effort request.effort
+                        providerProfile = Option.orElse request.parent.providerProfile request.provider
+                        model = defaultArg request.model request.parent.model
+                        profile = Option.orElse request.parent.profile request.profile }
+          acquireWorktree = fun _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
+          applyWorktree = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
+          canReadWorktree = store.CanReadWorktree(fun _ _ -> true)
+          discardWorktree = fun _ -> Ok()
+          sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
+          reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
           instructions = fun _ _ -> ""
           stop = fun _ _ _ -> Task.FromResult(Ok())
-          permissionScope = Ok
+          permissionScope = fun _ -> Ok
+          resolveBindModel = fun s _ -> Ok s
           allowUnsandboxed = fun () -> true
           rules = fun () -> Permissions.empty
           classifier = None
           contextWindow = fun _ -> 200_000L
           reservedOutput = fun _ -> 32_000L
           maxTasks = 16
-          maxDepth = 1
+          deferredMcpThreshold = Some 10
+          maxActiveWorktrees = Some 16
+          maxGroupAutoHops = Some 24
           inlineChars = 30_000
           retryDelays = [ 1.; 2.; 4.; 8.; 16. ] |> List.map TimeSpan.FromSeconds
           classifierTimeout = TimeSpan.FromSeconds 30.

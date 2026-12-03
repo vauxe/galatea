@@ -5,7 +5,8 @@ open System.Text.Json.Nodes
 open Galatea.Protocol
 
 let snapshot session : SessionSnapshot =
-    { instance = "fixture"
+    { group_id = None
+      instance = "fixture"
       session = session
       selector = session
       title = None
@@ -17,14 +18,13 @@ let snapshot session : SessionSnapshot =
         { provider = None
           model = "test"
           reasoning_effort = None
-          workdir = TestPaths.absolutePath "/project"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = session
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir(TestPaths.absolutePath "/project", SnapshotAccess.ReadWrite)
       head = None
       budget_limit = None
       tokens_charged = 0L

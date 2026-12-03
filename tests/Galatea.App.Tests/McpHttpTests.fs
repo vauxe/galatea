@@ -24,18 +24,22 @@ let private mountOptions transport =
       transport = transport }
 
 let private context: ToolContext =
-    { session = SessionId "test"
+    { isChild = false
+      session = SessionId "test"
       turn = MessageId "turn"
       settings =
         { providerProfile = None
           instructions = None
           model = ""
           effort = None
-          directory = Path.GetTempPath()
+          workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
+          profile = None
+          rawPrompt = false
           tools = Set.empty
           mode = PermissionMode.Auto }
-      directory = "/"
+      directory = Some "/"
       sessionDirectory = "/"
+      worktreeReads = fun () -> Ok(None, [])
       reviewedPath = None
       commitObservation = fun commit -> commit ()
       yieldTurn = ignore
@@ -221,10 +225,10 @@ let private stdioCases =
                   tool.run context arguments CancellationToken.None
 
               let! echoed = run "{}"
-              Expect.equal echoed (Outcome.Returned [ Part.Text "echoed" ]) "stdio invocation"
+              Expect.equal echoed.outcome (Outcome.Returned [ Part.Text "echoed" ]) "stdio invocation"
               let! dropped = run """{"disconnect":true}"""
 
-              match dropped with
+              match dropped.outcome with
               | Outcome.Failed _ -> ()
               | other -> failtestf "Expected a connection failure but received %A." other
 
@@ -232,7 +236,7 @@ let private stdioCases =
               Expect.equal reconnected echoed "the next call reconnects"
               let! oversized = run """{"oversized":true}"""
 
-              match oversized with
+              match oversized.outcome with
               | Outcome.Failed reason -> Expect.stringContains reason "4194304-byte limit" "stdio bounds each message"
               | other -> failtestf "Expected an oversized response failure but received %A." other
           }
@@ -401,11 +405,11 @@ let private streamableHttp withholdDelete =
                             stop.Token
 
                     let! first = run ()
-                    Expect.equal first (Outcome.Returned [ Part.Text "echoed" ]) "SSE tool response"
+                    Expect.equal first.outcome (Outcome.Returned [ Part.Text "echoed" ]) "SSE tool response"
                     let! expired = run ()
 
                     Expect.equal
-                        expired
+                        expired.outcome
                         (Outcome.Failed "MCP HTTP request failed with status 404.")
                         "the second call received the expiry response"
 

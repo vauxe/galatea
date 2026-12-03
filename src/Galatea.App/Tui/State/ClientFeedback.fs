@@ -19,6 +19,7 @@ type ClientOperation =
     | ChannelPost
     | ChannelSubscription
     | ChannelAnswer
+    | Worktrees
     | DeleteSession
     | History
     | Context
@@ -68,13 +69,15 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
+        | Request.GroupPreset _ -> ClientOperation.ChannelManagement
         | Request.Profile _ -> ClientOperation.Profiles
         | Request.HostStatus _ -> ClientOperation.HostStatus
+        | Request.Worktree _ -> ClientOperation.Worktrees
         | Request.DeleteSession _ -> ClientOperation.DeleteSession
-        | Request.Room(_, RoomRequest.List) -> ClientOperation.ChannelList
-        | Request.Room(_, RoomRequest.History _) -> ClientOperation.ChannelHistory
-        | Request.Room(_, RoomRequest.Post _) -> ClientOperation.ChannelPost
-        | Request.Room _ -> ClientOperation.ChannelManagement
+        | Request.Group(_, GroupRequest.List _) -> ClientOperation.ChannelList
+        | Request.Group(_, GroupRequest.History _) -> ClientOperation.ChannelHistory
+        | Request.Group(_, GroupRequest.Post _) -> ClientOperation.ChannelPost
+        | Request.Group _ -> ClientOperation.ChannelManagement
         | Request.Subscribe _
         | Request.QuitAgent _ -> ClientOperation.Control
 

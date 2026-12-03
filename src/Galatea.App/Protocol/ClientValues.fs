@@ -62,7 +62,7 @@ module ClientLimits =
 
     let maxObjectUtf8Bytes = 1_048_576
 
-    /// Reply payload budget, leaving room within `maxObjectUtf8Bytes` for the notification envelope.
+    /// Reply payload budget, leaving group within `maxObjectUtf8Bytes` for the notification envelope.
     let maxReplyUtf8Bytes = 900_000
 
     let internal maxToolNames = 4096

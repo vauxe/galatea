@@ -75,7 +75,7 @@ let tests =
                 testCase "replaying a transition emits identical request IDs and bodies"
                 <| fun _ ->
                     let state = ClientState.create (TestPaths.absolutePath "/project") "draft"
-                    let action = ClientAction.OpenPanel PanelKind.Workspace
+                    let action = ClientAction.OpenPanel PanelKind.Hub
                     let first, firstEffects = apply action state
                     let second, secondEffects = apply action state
                     Expect.equal first.requestSequence second.requestSequence "allocation is a state transition"
@@ -109,7 +109,7 @@ let tests =
                 <| fun _ ->
                     let run () =
                         ClientState.create (TestPaths.absolutePath "/project") "draft"
-                        |> apply (ClientAction.OpenPanel PanelKind.Workspace)
+                        |> apply (ClientAction.OpenPanel PanelKind.Hub)
                         |> snd
                         |> requests
                         |> List.pick (function

@@ -15,6 +15,12 @@ let tests =
                     let expected = Path.Combine(home, ".galatea")
                     Expect.equal (AgentDirectory.resolvePath home None) expected "unset GALATEA_HOME"
                     Expect.equal (AgentDirectory.resolvePath home (Some "")) expected "empty GALATEA_HOME")
+                testCase "legacy stores stop initialization before installing a default configuration" (fun () ->
+                    Fixtures.withDirectorySync "legacy-init-" (fun data ->
+                        let agent = Directory.CreateDirectory(Path.Combine(data, "agent"))
+                        File.WriteAllText(Path.Combine(agent.FullName, "channels.sqlite"), "legacy")
+                        Expect.throwsT<InvalidDataException> (fun () -> AgentDirectory.initialize data) "refused"
+                        Expect.isFalse (File.Exists(Path.Combine(data, "config.json"))) "defaults were not installed"))
                 testCase "uses an absolute GALATEA_HOME override" (fun () ->
                     let overridePath = Path.Combine(Path.GetTempPath(), "galatea-directory-override")
 

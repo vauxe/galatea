@@ -14,7 +14,8 @@ open Galatea.App.ClientPresentationFixture
 open Galatea.App.TerminalInteractionTests
 
 let private session id parent =
-    { session = id
+    { group_id = None
+      session = id
       selector = id
       title = Some "Report"
       preview = ""
@@ -25,14 +26,13 @@ let private session id parent =
         { provider = None
           model = "fixture"
           reasoning_effort = None
-          workdir = "/report"
           tools = [ "file.read" ]
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = "root"
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite)
       head = None
       budget_limit = Some 1000L
       instance = "fixture"
@@ -52,7 +52,7 @@ let private initial panelName =
             created.conversations.Add(
                 "draft",
                 ({ created.conversations["draft"] with
-                    workdir = selected.binding.workdir }
+                    workdir = (WorkspaceSnapshot.directory selected.workspace |> Option.get) }
                  |> ConversationState.bind (selected.session))
             )
         panel =
@@ -659,7 +659,7 @@ let private existingTests =
                 let child =
                     { session "child" (Some "root") with
                         profile = Some "reviewer"
-                        workspace_write = Some true }
+                        workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite) }
 
                 let arguments = """{"path":"retained-arguments.txt"}"""
 
@@ -734,7 +734,7 @@ let private existingTests =
                     task {
                         for text in
                             [ "reviewer"
-                              "read-write"
+                              "dir rw"
                               "14087"
                               "32s"
                               "120.6 KiB"
@@ -750,10 +750,15 @@ let private existingTests =
                         let offline =
                             { state with
                                 connected = false
-                                sessions = state.sessions.Add("child", { child with workspace_write = None }) }
+                                sessions =
+                                    state.sessions.Add(
+                                        "child",
+                                        { child with
+                                            workspace = WorkspaceSnapshot.None }
+                                    ) }
 
                         do! replace offline
-                        do! shown presentation token "read-only"
+                        do! shown presentation token "none"
                         do! shown presentation token "reviewer"
                         do! absent presentation token "14087"
 
@@ -1379,9 +1384,9 @@ let private existingTests =
                                priority = 0
                                activity = "Needs resolution: check"
                                last_activity = 1
-                               binding = {| workdir = "/report" |} |}
+                               workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite) |}
 
-                    let state = initial PanelKind.Workspace
+                    let state = initial PanelKind.Hub
 
                     let state =
                         { state with
@@ -1390,9 +1395,9 @@ let private existingTests =
                                 Some
                                     { state.panel.Value with
                                         state =
-                                            PanelPage.Workspace
-                                                { WorkspaceModel.Empty with
-                                                    focusedRow = Some(WorkspaceRowId.Session "root")
+                                            PanelPage.Hub
+                                                { HubModel.Empty with
+                                                    focusedRow = Some(HubRowId.Session "root")
                                                     page =
                                                         Some(
                                                             "",
@@ -1405,7 +1410,7 @@ let private existingTests =
                             task {
                                 return!
                                     task {
-                                        do! presentation.TabToMetric("workspace:list", token)
+                                        do! presentation.TabToMetric("hub:list", token)
                                         presentation.Push "a"
 
                                         do! shown presentation token "Session details are loading"

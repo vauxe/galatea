@@ -23,6 +23,7 @@ module internal HistoryQuery =
             [ "sessions"
               "messages"
               "tasks"
+              "worktrees"
               "messages_fts"
               "json_each"
               "json_tree"
@@ -327,7 +328,11 @@ module internal HistoryQuery =
             for i in 1 .. raw.sqlite3_bind_parameter_count statement do
                 match raw.sqlite3_bind_parameter_name(statement, i).utf8_to_string () with
                 | "$session_id" -> raw.sqlite3_bind_text (statement, i, id) |> check handle
-                | "$workdir" -> raw.sqlite3_bind_text (statement, i, current.settings.directory) |> check handle
+                | "$workdir" ->
+                    (match current.settings.directory with
+                     | Some path -> raw.sqlite3_bind_text (statement, i, path)
+                     | None -> raw.sqlite3_bind_null (statement, i))
+                    |> check handle
                 | _ -> valid <- false
 
             if valid then

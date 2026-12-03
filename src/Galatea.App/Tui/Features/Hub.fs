@@ -14,7 +14,7 @@ type SessionListRow =
 
     override this.ToString() = this.label
 
-module WorkspaceRows =
+module HubRows =
     let rows (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =
         let latestItems =
             state.conversations
@@ -142,7 +142,6 @@ module WorkspaceRows =
             let id = item.snapshot.session
             let parent = item.snapshot.parent |> Option.defaultValue ""
 
-            let binding = item.snapshot.binding
 
             let childCount = children id |> List.length
 
@@ -180,11 +179,23 @@ module WorkspaceRows =
                 + " · "
                 + item.activity
                 + " · "
-                + ClientChrome.directory 32 binding.workdir
+                + (match item.snapshot.workspace with
+                   | WorkspaceSnapshot.Worktree(_, _, _, _, state, diff, access) ->
+                       "Worktree · "
+                       + access.key
+                       + " · "
+                       + state.key
+                       + (diff
+                          |> Option.map (fun value -> " · " + ClientChrome.abbreviate 40 (value.Replace('\n', ' ')))
+                          |> Option.defaultValue "")
+                   | other ->
+                       WorkspaceSnapshot.directory other
+                       |> Option.map (ClientChrome.directory 32)
+                       |> Option.defaultValue "no workspace")
                 + excerpt
               hasChildren = childCount > 0 })
 
-module internal Workspace =
+module internal Hub =
     let private attentionDestination (state: ClientSnapshot) (sessionRows: SessionListEntry list) id =
         let snapshot = state.sessions.TryFind id
         let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
@@ -203,61 +214,53 @@ module internal Workspace =
         else
             None
 
-    let private roomLabel (room: RoomSummary) =
-        let mode =
-            if room.mode = RoomMode.Banter then
-                "Banter"
-            else
-                "Roundtable"
-
-        let label = sprintf "%s · %s · %d members" room.title mode room.handles.Length
-        if room.archived then label + " · Archived" else label
+    let private groupLabel (group: GroupSummary) =
+        let label = sprintf "%s · %d members" group.title group.handles.Length
+        if group.archived then label + " · Archived" else label
 
     let private sessionEntries query state (panel: ClientPanel) =
         panel.sessionPage
         |> Option.map _.entries
         |> Option.defaultValue []
-        |> List.filter (fun entry -> WorkspaceActions.sessionSearchMatches query entry state)
+        |> List.filter (fun entry -> HubActions.sessionSearchMatches query entry state)
 
-    let private view (frame: PanelRenderFrame) (browser: WorkspaceModel) =
+    let private view (frame: PanelRenderFrame) (browser: HubModel) =
         let state = frame.state
         let panel = frame.panel
         let dispatch = renderDispatch frame
         let query = browser.filter.Text.Trim()
-        let canAct = browser.deletion.IsNone
-        let rooms = state.roomSummaries
-        let matching = ClientChannels.matchingRooms query rooms
+        let canAct = browser.confirmation.IsNone
+        let groups = state.groupSummaries
+        let matching = ClientChannels.matchingGroups query groups
 
-        let newRoom template label =
-            Some(WorkspaceRowId.NewRoom template), label
+        let newGroup label = Some(HubRowId.NewGroup), label
 
-        let cursor = WorkspaceModel.cursor panel.request.IsSome browser
+        let cursor = HubModel.cursor panel.request.IsSome browser
 
         let sessionRows = sessionEntries query state panel
-        let values = WorkspaceRows.rows state sessionRows browser.expandedSessions
+        let values = HubRows.rows state sessionRows browser.expandedSessions
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
-        let roomRows =
-            if rooms.IsEmpty && ClientChannels.roomListPending state then
-                [ None, "Loading rooms…" ]
-            elif rooms.IsEmpty && not state.connected then
-                [ None, "Reconnect to load rooms" ]
-            elif rooms.IsEmpty && state.roomListError.IsSome then
-                [ None, "Room search failed · " + state.roomListError.Value ]
-            elif rooms.IsEmpty && query = "" then
-                [ newRoom RoomTemplate.Roleplay "+ New: Roleplay Lounge (Banter)"
-                  newRoom RoomTemplate.Roundtable "+ New: Tech Roundtable (Mention)"
-                  newRoom RoomTemplate.Blank "+ Custom room…" ]
+        let groupRows =
+            if groups.IsEmpty && ClientChannels.groupListPending state then
+                [ None, "Loading groups…" ]
+            elif groups.IsEmpty && not state.connected then
+                [ None, "Reconnect to load groups" ]
+            elif groups.IsEmpty && state.groupListError.IsSome then
+                [ None, "Group search failed · " + state.groupListError.Value ]
+            elif groups.IsEmpty && query = "" then
+                [ newGroup "+ New group…"; Some HubRowId.Presets, "Create from preset…" ]
             else
-                [ for room in matching do
-                      Some(WorkspaceRowId.Room room.room_id), roomLabel room
+                [ for group in matching do
+                      Some(HubRowId.Group group.group_id), groupLabel group
                   if matching.IsEmpty then
-                      None, "No matching rooms."
-                  newRoom RoomTemplate.Blank "+ New room…" ]
+                      None, "No matching groups."
+                  newGroup "+ New group…"
+                  Some HubRowId.Presets, "Create from preset…" ]
 
         let sessionItems =
             [ for row in values do
-                  yield Some(WorkspaceRowId.Session row.id), row.label
+                  yield Some(HubRowId.Session row.id), row.label
               if values.IsEmpty then
                   yield
                       None,
@@ -266,37 +269,37 @@ module internal Workspace =
                        elif panel.notice.IsSome then "Session search failed."
                        else "No matching sessions.")
               for token in Option.toList cursor do
-                  yield Some(WorkspaceRowId.MoreSessions token), "More sessions…" ]
+                  yield Some(HubRowId.MoreSessions token), "More sessions…" ]
 
-        let initialRoom = roomRows |> List.tryPick fst
+        let initialGroup = groupRows |> List.tryPick fst
 
         let initialSession =
             ClientState.selectedSession state
             |> Option.filter (fun session -> sessions.ContainsKey session.session)
-            |> Option.map (fun session -> WorkspaceRowId.Session session.session)
+            |> Option.map (fun session -> HubRowId.Session session.session)
             |> Option.orElseWith (fun () -> sessionItems |> List.tryPick fst)
 
         let initialRow =
-            match browser.workspaceStart with
-            | WorkspaceStart.Rooms -> initialRoom
-            | WorkspaceStart.Sessions -> initialSession
-            | WorkspaceStart.Relevant when browser.attentionOnly -> initialSession
-            | WorkspaceStart.Relevant -> initialSession |> Option.orElse initialRoom
+            match browser.hubStart with
+            | HubStart.Groups -> initialGroup
+            | HubStart.Sessions -> initialSession
+            | HubStart.Relevant when browser.attentionOnly -> initialSession
+            | HubStart.Relevant -> initialSession |> Option.orElse initialGroup
 
-        let roomSection =
+        let groupSection =
             if browser.attentionOnly then
                 []
             else
-                (None, "Rooms") :: roomRows
+                (None, "Groups") :: groupRows
 
-        let rows = roomSection @ ((None, "Sessions") :: sessionItems)
-        let firstSession = roomSection.Length + 1
+        let rows = groupSection @ ((None, "Sessions") :: sessionItems)
+        let firstSession = groupSection.Length + 1
 
         let headings =
             if browser.attentionOnly then
                 Set.singleton 0
             else
-                set [ 0; roomSection.Length ]
+                set [ 0; groupSection.Length ]
 
         let find row =
             rows |> List.tryFindIndex (fst >> (=) (Some row))
@@ -313,16 +316,16 @@ module internal Workspace =
 
         let rows, selected =
             match focused with
-            | Some(WorkspaceRowId.MoreSessions token) when loadingMore = Some token ->
+            | Some(HubRowId.MoreSessions token) when loadingMore = Some token ->
                 rows @ [ None, "Loading more sessions…" ], rows.Length
-            | Some((WorkspaceRowId.Session _ | WorkspaceRowId.MoreSessions _) as id) when (find id).IsNone ->
+            | Some((HubRowId.Session _ | HubRowId.MoreSessions _) as id) when (find id).IsNone ->
                 let unavailable =
                     None, "Selected Session is unavailable. Move to a session to continue."
 
                 List.insertAt firstSession unavailable rows, firstSession
             | _ ->
                 let fallback =
-                    if browser.workspaceStart = WorkspaceStart.Sessions then
+                    if browser.hubStart = HubStart.Sessions then
                         firstSession
                     else
                         1
@@ -339,14 +342,17 @@ module internal Workspace =
 
         let activate =
             function
-            | WorkspaceRowId.Room id -> ClientAction.Channel(ChannelAction.Open id)
-            | WorkspaceRowId.Session id -> ClientAction.OpenBrowserSession id
-            | WorkspaceRowId.NewRoom template -> ClientAction.Channel(ChannelAction.CreateTemplate template)
-            | WorkspaceRowId.MoreSessions token -> ClientAction.SearchSessions(Some token)
+            | HubRowId.Presets -> ClientAction.Channel ChannelAction.ListPresets
+            | HubRowId.Group id -> ClientAction.Channel(ChannelAction.Open id)
+            | HubRowId.Session id -> ClientAction.OpenBrowserSession id
+            | HubRowId.NewGroup -> ClientAction.Channel(ChannelAction.CreateGroup)
+            | HubRowId.MoreSessions token -> ClientAction.SearchSessions(Some token)
+
+        let confirm make id = dispatch (ClientAction.Detail(make id))
 
         let delete =
             function
-            | WorkspaceRowId.Session id -> dispatch (ClientAction.Detail(DetailAction.ConfirmSessionDelete id))
+            | HubRowId.Session id -> dispatch (ClientAction.Detail(DetailAction.ConfirmSessionDelete id))
             | _ -> ()
 
         let attention id =
@@ -375,7 +381,7 @@ module internal Workspace =
 
         let follow =
             function
-            | Some(WorkspaceRowId.Session id) -> followUp id |> Option.orElse fallbackFollow
+            | Some(HubRowId.Session id) -> followUp id |> Option.orElse fallbackFollow
             | None -> fallbackFollow
             | _ -> None
 
@@ -387,10 +393,23 @@ module internal Workspace =
                 frame
                 [ if canAct then
                       match rowAt selected with
-                      | Some(WorkspaceRowId.Session id) ->
-                          yield
-                              renderButton frame "detail:delete" "Delete…" (fun () ->
-                                  delete (WorkspaceRowId.Session id))
+                      | Some(HubRowId.Session id) ->
+                          yield renderButton frame "detail:delete" "Delete…" (fun () -> delete (HubRowId.Session id))
+
+                          if HubActions.canClose id panel state then
+                              yield
+                                  renderButton frame "detail:close" "Close…" (fun () ->
+                                      confirm DetailAction.ConfirmSessionClose id)
+
+                          if (HubActions.applyTarget id panel state).IsSome then
+                              yield
+                                  renderButton frame "detail:apply" "Apply to repo…" (fun () ->
+                                      confirm DetailAction.ConfirmWorktreeApply id)
+
+                          if (HubActions.reclaimable id panel state).IsSome then
+                              yield
+                                  renderButton frame "detail:reclaim" "Reclaim worktree…" (fun () ->
+                                      dispatch (ClientAction.Detail(DetailAction.ConfirmWorktreeReclaim id)))
 
                           if (attentionDestination state sessionRows id).IsSome then
                               yield renderButton frame "visit-attention" "Inspect attention" (fun () -> attention id)
@@ -401,16 +420,26 @@ module internal Workspace =
                           yield renderButton frame "follow-up" "Follow up" action ]
 
         let confirmation =
-            [ for deletion in Option.toList browser.deletion do
+            [ for deletion in Option.toList browser.confirmation do
                   let id, label, warning =
                       match deletion with
-                      | SessionDeletion.Confirm(id, false) ->
+                      | HubConfirmation.CloseSession id ->
+                          id,
+                          "Close session",
+                          "Close this session and any open descendants, stopping active work and sealing or reclaiming owned worktrees? History is kept."
+                      | HubConfirmation.ApplyWorktree(id, _, dir) ->
+                          id, "Apply to repo", $"Apply sealed worktree changes to %s{dir}? Target repo must be clean."
+                      | HubConfirmation.ReclaimWorktree(id, _) ->
+                          id,
+                          "Reclaim worktree",
+                          "Remove the managed worktree checkout from disk? Session history is kept."
+                      | HubConfirmation.DeleteSession(id, false) ->
                           id, "Delete session", "Permanently delete this session, its history, and its descendants?"
-                      | SessionDeletion.Confirm(id, true) ->
+                      | HubConfirmation.DeleteSession(id, true) ->
                           id,
                           "Force delete",
                           "Stop this open session and permanently delete it, its history, and its descendants?"
-                      | SessionDeletion.ForceSubtree id ->
+                      | HubConfirmation.ForceSubtree id ->
                           id,
                           "Force delete subtree",
                           "Stop the active descendants and permanently delete this entire subtree?"
@@ -424,14 +453,22 @@ module internal Workspace =
                   yield mutedNote frame (name + " · " + warning)
 
                   if panel.request.IsSome then
-                      yield mutedNote frame "Deleting session…"
+                      let progress =
+                          match deletion with
+                          | HubConfirmation.CloseSession _ -> "Closing session…"
+                          | HubConfirmation.ApplyWorktree _ -> "Applying worktree…"
+                          | HubConfirmation.ReclaimWorktree _ -> "Reclaiming worktree…"
+                          | HubConfirmation.DeleteSession _
+                          | HubConfirmation.ForceSubtree _ -> "Deleting session…"
+
+                      yield mutedNote frame progress
                   else
                       yield
                           buttons
                               [ renderButton frame "detail:confirm-delete" label (fun () ->
-                                    dispatch (ClientAction.Detail DetailAction.DeleteSession))
+                                    dispatch (ClientAction.Detail DetailAction.AcceptHubConfirmation))
                                 renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
-                                    dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
+                                    dispatch (ClientAction.Detail DetailAction.CancelHubConfirmation)) ] ]
 
         let listHeight =
             max
@@ -450,7 +487,7 @@ module internal Workspace =
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey "")
                       Selected = selected
-                      OnFocus = fun index -> renderChangePage frame (PanelAction.SetWorkspaceRow(rowAt index))
+                      OnFocus = fun index -> renderChangePage frame (PanelAction.SetHubRow(rowAt index))
                       OnActivate =
                         fun index ->
                             if canAct then
@@ -467,7 +504,7 @@ module internal Workspace =
 
                     let session action =
                         withRow (function
-                            | WorkspaceRowId.Session id -> action id
+                            | HubRowId.Session id -> action id
                             | _ -> ())
 
                     let children expanded =
@@ -485,7 +522,7 @@ module internal Workspace =
                     bindings.ListClick <-
                         Some(fun index args ->
                             match rowAt index with
-                            | Some(WorkspaceRowId.Session id) when canAct && sessions[id].hasChildren ->
+                            | Some(HubRowId.Session id) when canAct && sessions[id].hasChildren ->
                                 let label = sessions[id].label
                                 let marker = label.IndexOfAny([| '▾'; '▸' |])
 
@@ -502,10 +539,17 @@ module internal Workspace =
                             if canAct then
                                 match bindings.SelectedListIndex() with
                                 | Some index when index < firstSession ->
-                                    dispatch (ClientAction.Channel(ChannelAction.CreateTemplate RoomTemplate.Blank))
+                                    dispatch (ClientAction.Channel(ChannelAction.CreateGroup))
                                 | _ -> dispatch (ClientAction.NewSession "")
                     )
 
+                    bindings.Bind(
+                        "R",
+                        session (fun id -> dispatch (ClientAction.Detail(DetailAction.ConfirmWorktreeReclaim id)))
+                    )
+
+                    bindings.Bind("C", session (confirm DetailAction.ConfirmSessionClose))
+                    bindings.Bind("M", session (confirm DetailAction.ConfirmWorktreeApply))
                     bindings.Bind("D", withRow delete)
                     bindings.Bind("A", session attention)
 
@@ -522,7 +566,7 @@ module internal Workspace =
                     let up = bindings.TryFind(KeyPress.Of Key.Up)
 
                     let filter () =
-                        dispatch (ClientAction.FocusPanelFilter FormField.WorkspaceQuery)
+                        dispatch (ClientAction.FocusPanelFilter FormField.HubQuery)
 
                     bindings.Bind("/", filter)
 
@@ -549,9 +593,9 @@ module internal Workspace =
             yield
                 renderMenuHint
                     frame
-                    (if browser.deletion.IsSome && panel.request.IsSome then
+                    (if browser.confirmation.IsSome && panel.request.IsSome then
                          ""
-                     elif browser.deletion.IsSome then
+                     elif browser.confirmation.IsSome then
                          "Tab switch · Enter confirm focused · Esc cancel"
                      else
                          "↑↓ select · Enter open · ←→ children · n new · d delete · / search")
@@ -566,13 +610,13 @@ module internal Workspace =
         let header =
             renderFilterHeading
                 { frame with width = width }
-                "Workspace"
+                "Hub"
                 (if frame.panel.request.IsSome then
                      None
                  else
                      Some(sprintf "%d items" count))
                 None
-                FormField.WorkspaceQuery
+                FormField.HubQuery
                 "/ search"
                 (fun () ->
                     renderDispatchMany frame [ ClientAction.SearchSessions None; ClientAction.FocusPanelList "" ])

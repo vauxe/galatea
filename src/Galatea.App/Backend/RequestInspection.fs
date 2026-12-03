@@ -22,8 +22,8 @@ let private builtins =
       "shell"
       "skill"
       "web_fetch"
-      "room_send"
-      "room_read" ]
+      "group_post"
+      "group_read" ]
     @ (Host.BuiltInTools |> List.map _.name)
     |> Set.ofList
 
@@ -49,9 +49,10 @@ let private message fileLength cleared (value: Galatea.Agent.Message) =
             let role =
                 match source with
                 | Source.User -> "user"
-                | Source.Agent _ -> "agent"
+                | Source.Peer(PeerOrigin.Session _) -> "peer:session"
+                | Source.Peer(PeerOrigin.Group _) -> "peer:group"
                 | Source.Task _ -> "task"
-                | Source.Harness _ -> "harness"
+                | Source.System _ -> "system"
 
             role, parts, 0L
         | MessageBody.Assistant turn ->

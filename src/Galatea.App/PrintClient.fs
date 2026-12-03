@@ -110,8 +110,10 @@ module internal PrintClient =
     let private continueSession send workdir =
         let eligible (entry: SessionListEntry) =
             entry.snapshot.parent.IsNone
+            && entry.snapshot.group_id.IsNone
             && entry.snapshot.state <> SessionRunState.Closed
-            && (HostFilePath.resolveRealPath entry.snapshot.binding.workdir = Ok workdir)
+            && (WorkspaceSnapshot.directory entry.snapshot.workspace
+                |> Option.exists (fun path -> HostFilePath.resolveRealPath path = Ok workdir))
 
         let newer (entry: SessionListEntry) current =
             match current with
@@ -597,6 +599,8 @@ module internal PrintClient =
         task {
             match! resolve connection cancellation options.selection with
             | Error reason -> return Error reason
+            | Ok(Some { group_id = Some _ }) ->
+                return Error "This Session belongs to a Group. Post in the Group instead."
             | Ok(Some { state = SessionRunState.Running }) ->
                 return
                     Error "Session is currently running; wait for it to finish or stop it before running -p against it."

@@ -85,7 +85,7 @@ let private listSessions () =
                             session.selector
                             session.state.key
                             (SessionDisplay.snapshot session)
-                            session.binding.workdir
+                            (WorkspaceSnapshot.directory session.workspace |> Option.defaultValue "(none)")
 
                     cursor <- page.cursor
 
@@ -339,6 +339,106 @@ let private status watch json =
         with :? OperationCanceledException when cancellation.IsCancellationRequested ->
             0)
 
+let private listWorktrees send cursor pageSize json =
+    task {
+        let jsonRows = ResizeArray<WorktreeSnapshot>()
+        let mutable cursor = cursor
+        let mutable first = true
+        let mutable sealedRows = false
+        let mutable outcome = None
+
+        while outcome.IsNone do
+            match! send (WorktreeRequest.List(cursor, pageSize)) with
+            | Ok(Notification.Worktree(_, WorktreeReply.Listed(rows, next))) ->
+                if json then
+                    jsonRows.AddRange rows
+                else
+                    if first then
+                        if rows.IsEmpty then
+                            printfn "No managed worktrees."
+                        else
+                            printfn "id\tstate\tstatus\towner\tborrowers\tpath"
+
+                    for row in rows do
+                        printfn
+                            "%s\t%s\t%s\t%s\t%d\t%s"
+                            row.id
+                            row.state.key
+                            row.status.key
+                            (defaultArg row.owner_session "-")
+                            row.borrowers
+                            row.path
+
+                    sealedRows <-
+                        sealedRows
+                        || (rows |> List.exists (fun row -> row.state = SnapshotWorktreeState.Sealed))
+
+                first <- false
+                cursor <- next
+
+                if next.IsNone then
+                    if json then
+                        printfn "%s" (Protocol.encodeWorktreeReply (WorktreeReply.Listed(List.ofSeq jsonRows, None)))
+                    elif sealedRows then
+                        printfn "Use galatea worktrees prune to reclaim eligible sealed checkouts."
+
+                    outcome <- Some(Ok())
+            | Ok other -> outcome <- Some(Error $"Unexpected reply: %A{other}")
+            | Error reason -> outcome <- Some(Error reason)
+
+        return outcome.Value
+    }
+
+let private worktrees request json =
+    withHost true CancellationToken.None (fun connection ->
+        let send request =
+            CliRequest.send connection CancellationToken.None (Request.Worktree(Guid.NewGuid().ToString("N"), request))
+
+        match request with
+        | WorktreeRequest.List(cursor, size) -> listWorktrees send cursor size json
+        | _ ->
+            task {
+                match! send request with
+                | Ok(Notification.Worktree(_, reply)) when json ->
+                    printfn "%s" (Protocol.encodeWorktreeReply reply)
+                    return Ok()
+                | Ok(Notification.Worktree(_, WorktreeReply.Applied(wt, target, stat))) ->
+                    printfn "Applied worktree %s to %s." wt.id target
+                    printfn "%s" stat
+
+                    if wt.state = SnapshotWorktreeState.Reclaimed then
+                        printfn "(worktree reclaimed; Session history kept)"
+                    else
+                        printfn
+                            "Inspect changes with git status/diff; reclaim later with 'galatea worktrees prune --id %s'."
+                            wt.id
+
+                    return Ok()
+                | Ok(Notification.Worktree(_, WorktreeReply.Reclaimed wt)) ->
+                    printfn "Reclaimed worktree %s (Session history kept)." wt.id
+                    return Ok()
+                | Ok(Notification.Worktree(_, WorktreeReply.Pruned(reclaimed, skipped, failed))) ->
+                    printfn "Reclaimed %d worktree(s). %s" reclaimed.Length (String.concat " " reclaimed)
+
+                    if not skipped.IsEmpty then
+                        printfn "Skipped: %s" (String.concat " " skipped)
+
+                        printfn
+                            "Inspect with galatea worktrees list. Close open borrowers first. Use prune --id <id> for one checkout or --all-sealed to include dirty and unmerged changes."
+
+                    for failure in failed do
+                        eprintfn "Failed %s: %s" failure.worktree_id failure.reason
+
+                    return
+                        if failed.IsEmpty then
+                            Ok()
+                        else
+                            Error "Worktree pruning failed."
+                | Ok other -> return Error $"Unexpected reply: %A{other}"
+                | Error reason -> return Error reason
+            })
+    |> finish
+
 let private deleteSession selector force =
     withHost true CancellationToken.None (fun connection ->
         task {
@@ -403,6 +503,12 @@ let private usage (output: TextWriter) =
     output.WriteLine "    --permission-mode auto|ask|plan|bypass  --max-budget <tokens>"
     output.WriteLine "  galatea debug request <session> [--json]  Preview the request at the current head."
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
+    output.WriteLine "  galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json]  Apply a sealed checkout."
+    output.WriteLine "  galatea worktrees [list] [--json]  Inspect managed checkouts."
+
+    output.WriteLine
+        "  galatea worktrees prune [--id <id>] [--all-sealed] [--json]  Reclaim checkouts and keep Session history."
+
     output.WriteLine "  galatea status [--watch] [--json]  Inspect the running host and its open Sessions."
 
     output.WriteLine
@@ -508,6 +614,10 @@ let private run arguments =
             withShutdown (fun cancellation ->
                 withHost false cancellation (DebugRequest.run session json Console.Out cancellation)
                 |> finish)
+    | args when Array.tryHead args = Some "worktrees" ->
+        match CliArgs.worktrees args with
+        | Ok(request, json) -> worktrees request json
+        | Error reason -> complete (Error reason)
     | [| "status" |] -> status false false
     | [| "status"; "--watch" |] -> status true false
     | [| "status"; "--json" |] -> status false true

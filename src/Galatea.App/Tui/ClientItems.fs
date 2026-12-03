@@ -583,6 +583,7 @@ type CallSnapshot =
         result: string option
         problem: string option
         summary: ToolSummary option
+        facts: TaskFactsSnapshot option
         /// The task waits for the user's permission answer; this says nothing about whether it ran.
         awaitingApproval: bool
     }

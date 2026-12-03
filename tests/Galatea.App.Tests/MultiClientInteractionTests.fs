@@ -192,7 +192,8 @@ let tests =
 
 
                                 let snapshot =
-                                    { session = "shared-session"
+                                    { group_id = None
+                                      session = "shared-session"
                                       selector = "shared"
                                       title = None
                                       preview = "shared"
@@ -203,14 +204,13 @@ let tests =
                                         { provider = None
                                           model = "echo"
                                           reasoning_effort = None
-                                          workdir = Path.GetTempPath()
                                           tools = []
                                           permission_mode = SessionPermissionMode.Ask }
                                       todos = None
                                       question = None
                                       root = "shared-session"
                                       profile = None
-                                      workspace_write = None
+                                      workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                       head = None
                                       budget_limit = None
                                       instance = "fixture"

@@ -200,12 +200,12 @@ let private bridgeTests =
           for panel in
               [ PanelPage.Close
                 PanelPage.Leave
-                PanelPage.Workspace
-                    { WorkspaceModel.Empty with
-                        deletion = Some(SessionDeletion.Confirm("main", false)) }
+                PanelPage.Hub
+                    { HubModel.Empty with
+                        confirmation = Some(HubConfirmation.DeleteSession("main", false)) }
 
                 PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "p"))
-                PanelPage.RoomEditor(ChannelDetail.ConfirmDelete("c", "Channel")) ] do
+                PanelPage.GroupEditor(ChannelDetail.ConfirmDelete("c", "Channel")) ] do
               testCase (sprintf "destructive %A" panel.kind)
               <| fun () ->
                   let input, _ =
@@ -358,9 +358,10 @@ let private bridgeTests =
               let snapshot = state false
 
               let member_ =
-                  { member_id = "claude" + "-member"
-                    session_id = "claude"
-                    chat_only = false
+                  { session_id = "claude"
+                    workspace = GroupWorkspace.DirRw
+                    is_coordinator = false
+                    worktree_id = None
                     pending_wakes = 0
                     turn_active = Some true
                     handle = "c"
@@ -369,8 +370,8 @@ let private bridgeTests =
                     question = None }
 
               let channel =
-                  { room_id = "channel"
-                    mode = RoomMode.Mention
+                  { group_id = "channel"
+
                     title = "Team"
                     archived = false
                     created_at = 0L
@@ -379,7 +380,9 @@ let private bridgeTests =
                     members = [ member_ ] }
 
               let view =
-                  { snapshot = channel
+                  { order = GroupOrder.Parallel
+                    note = false
+                    snapshot = channel
                     messages = Map.empty
                     streams = Map.empty
                     syncedThrough = 0L
@@ -585,9 +588,10 @@ let private outcomeTests =
           testCase "posting to the active Channel clears the member's cache age"
           <| fun () ->
               let member_ =
-                  { member_id = "main" + "-member"
-                    session_id = "main"
-                    chat_only = false
+                  { session_id = "main"
+                    workspace = GroupWorkspace.DirRw
+                    is_coordinator = false
+                    worktree_id = None
                     pending_wakes = 0
                     turn_active = Some true
                     handle = "agent"
@@ -596,9 +600,11 @@ let private outcomeTests =
                     question = None }
 
               let view =
-                  { snapshot =
-                      { room_id = "channel"
-                        mode = RoomMode.Mention
+                  { order = GroupOrder.Parallel
+                    note = false
+                    snapshot =
+                      { group_id = "channel"
+
                         title = "Team"
                         archived = false
                         created_at = 0L
@@ -640,7 +646,7 @@ let private outcomeTests =
 
               let id =
                   match sending.pending |> Map.toList |> List.map (snd >> _.request) with
-                  | [ Request.Room(id, RoomRequest.Post("channel", "hello", _)) ] -> id
+                  | [ Request.Group(id, GroupRequest.Post("channel", "hello", _)) ] -> id
                   | requests -> failtestf "Expected one post to the active Channel, got %A" requests
 
               let admission, tracker = observe 242. sending tracker
@@ -649,14 +655,14 @@ let private outcomeTests =
               let acknowledged =
                   sending
                   |> receive (
-                      Notification.Room(
+                      Notification.Group(
                           id,
-                          RoomReply.Posted
-                              { room_id = "channel"
+                          GroupReply.Posted
+                              { group_id = "channel"
                                 seq = 1L
                                 id = "post"
-                                sender_kind = RoomActorKind.User
-                                member_id = None
+                                sender_kind = GroupActorKind.User
+
                                 session_id = None
                                 handle = "You"
                                 content = "hello"

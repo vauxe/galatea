@@ -61,13 +61,15 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
     member _.Start
         (
             record: TaskRecord,
+            turnCancellation: CancellationToken,
             tryStart: CancellationToken -> bool,
-            run: (string -> unit) -> CancellationToken -> Task<Outcome>,
-            settle: Outcome -> bool,
+            run: (string -> unit) -> CancellationToken -> Task<ToolResult>,
+            settle: ToolResult -> bool,
             finished,
             report
         ) =
-        let cancellation = CancellationTokenSource.CreateLinkedTokenSource shutdown
+        let cancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(shutdown, turnCancellation)
 
         let completion =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -110,27 +112,30 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                                     if record.name = SessionQuery.spec.name then
                                         return result
                                     else
-                                        let outcome, files = Loop.saveLarge config.inlineChars record.id result
+                                        let outcome, files = Loop.saveLarge config.inlineChars record.id result.outcome
                                         HostTools.writeSaved directory files
-                                        return outcome
+                                        return { result with outcome = outcome }
                                 else
-                                    return Outcome.Cancelled
+                                    return ToolResult.ofOutcome Outcome.Cancelled
                             finally
                                 if leaf then
                                     Interlocked.Decrement(&leafRunning) |> ignore
                                     slots.Release() |> ignore
                         with
-                        | :? OperationCanceledException when not started -> return Outcome.Cancelled
+                        | :? OperationCanceledException when not started ->
+                            return ToolResult.ofOutcome Outcome.Cancelled
                         | :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                            return Outcome.Unknown(Recovery.interruptionFor record)
-                        | :? OperationCanceledException -> return Outcome.Unknown "Stopped before it finished."
+                            return ToolResult.ofOutcome (Outcome.Unknown Recovery.interrupted)
+                        | :? OperationCanceledException ->
+                            return ToolResult.ofOutcome (Outcome.Unknown "Stopped before it finished.")
                         // boundary: A tool fault becomes that task's failure; the host keeps serving other work.
-                        | failure -> return Outcome.Failed failure.Message
+                        | failure -> return ToolResult.ofOutcome (Outcome.Failed failure.Message)
                     }
 
                 let outcome =
                     if record.name = SessionQuery.spec.name then
-                        SessionQuery.boundOutcome config.inlineChars outcome
+                        { outcome with
+                            outcome = SessionQuery.boundOutcome config.inlineChars outcome.outcome }
                     else
                         outcome
 
@@ -143,7 +148,8 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                         publishTask record.id
                 finally
                     try
-                        decision <- finished outcome (fun () -> lock gate (fun () -> tokens.Remove record.id |> ignore))
+                        decision <-
+                            finished outcome.outcome (fun () -> lock gate (fun () -> tokens.Remove record.id |> ignore))
                     finally
                         cancellation.Dispose()
                         completion.TrySetResult() |> ignore

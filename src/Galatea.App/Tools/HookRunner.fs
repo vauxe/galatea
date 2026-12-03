@@ -22,9 +22,9 @@ type HooksConfiguration =
 
 [<RequireQualifiedAccess>]
 type internal HookEvent =
-    | PreToolUse of session: SessionId * workdir: string * call: ToolCall
-    | PostToolUse of session: SessionId * workdir: string * call: ToolCall * outcome: Outcome
-    | Stop of session: SessionId * workdir: string * text: string
+    | PreToolUse of session: SessionId * workdir: string option * call: ToolCall
+    | PostToolUse of session: SessionId * workdir: string option * call: ToolCall * outcome: Outcome
+    | Stop of session: SessionId * workdir: string option * text: string
 
 [<RequireQualifiedAccess>]
 type internal HookOutcome =
@@ -148,7 +148,7 @@ module internal HookRunner =
                     ShellProcess.launch
                         { program = "/bin/sh"
                           arguments = [ "-c"; hook.command ]
-                          hostWorkingDirectory = workdir
+                          hostWorkingDirectory = defaultArg workdir "/"
                           keepEnvironment = None
                           additionalEnvironment = []
                           processGroup = false
@@ -254,11 +254,21 @@ module internal HookRunner =
                         let run event = create config event cancellation
 
                         match! run (HookEvent.PreToolUse(context.session, context.directory, call)) with
-                        | HookOutcome.Block reason -> return Outcome.Denied reason
+                        | HookOutcome.Block reason ->
+                            return
+                                { outcome = Outcome.Denied reason
+                                  facts =
+                                    if adapter.kind = ToolKind.Shell then
+                                        Some(TaskFacts.Shell(None, false))
+                                    else
+                                        None }
                         | HookOutcome.Continue _ ->
                             cancellation.ThrowIfCancellationRequested()
                             let! outcome = adapter.run context arguments cancellation
-                            let! post = run (HookEvent.PostToolUse(context.session, context.directory, call, outcome))
+
+                            let! post =
+                                run (HookEvent.PostToolUse(context.session, context.directory, call, outcome.outcome))
+
                             cancellation.ThrowIfCancellationRequested()
 
                             let text =
@@ -267,10 +277,12 @@ module internal HookRunner =
                                 | HookOutcome.Block reason -> Some reason
 
                             return
-                                match text, outcome with
+                                match text, outcome.outcome with
                                 | Some text, Outcome.Returned parts ->
-                                    Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ])
+                                    { outcome with
+                                        outcome = Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ]) }
                                 | Some text, Outcome.Failed reason ->
-                                    Outcome.Failed(reason + "\n[Hook feedback]\n" + text)
+                                    { outcome with
+                                        outcome = Outcome.Failed(reason + "\n[Hook feedback]\n" + text) }
                                 | _ -> outcome
                     } }

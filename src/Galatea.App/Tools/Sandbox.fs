@@ -15,6 +15,7 @@ type NetworkAccess =
 [<RequireQualifiedAccess>]
 type ShellAccess =
     | ReadOnly
+    | ReviewWorktree
     | Workspace of NetworkAccess
     | ChildWorkspace
 
@@ -22,6 +23,8 @@ type SandboxPolicy =
     { workdir: string
       tempDirectory: string
       dataDirectory: string
+      worktreeRoot: string option
+      allowedReadWorktrees: string list
       readOnlyPaths: string list
       access: ShellAccess }
 
@@ -35,16 +38,19 @@ module Sandbox =
         access <> ShellAccess.Workspace NetworkAccess.Online
 
     let internal protectedPaths dataDirectory workdir =
-        traverse HostFilePath.resolveRealPath [ dataDirectory; Path.Combine(workdir, ".git", "hooks") ]
+        let git = Path.Combine(workdir, ".git")
+        let protectedGit = if File.Exists git then git else Path.Combine(git, "hooks")
+
+        traverse HostFilePath.resolveRealPath [ dataDirectory; protectedGit ]
         |> Result.map List.distinct
 
-    let internal policy access dataDirectory workdir tempDirectory =
+    let internal policy access dataDirectory workdir tempDirectory (worktreeRoot, allowedReadWorktrees) =
         result {
             let requested = workdir
             let! workdir = HostFilePath.resolveRealPath requested
             let! dataDirectory = HostFilePath.resolveRealPath dataDirectory
             let! tempDirectory = HostFilePath.resolveRealPath tempDirectory
-            let! hooks = HostFilePath.resolveRealPath (Path.Combine(workdir, ".git", "hooks"))
+            let! protectedRoots = protectedPaths dataDirectory workdir
 
             do!
                 check
@@ -56,14 +62,17 @@ module Sandbox =
 
             do!
                 check
-                    (access <> ShellAccess.ChildWorkspace || HostFilePath.samePath requested workdir)
-                    "The writable child workdir no longer resolves to its bound path."
+                    ((access <> ShellAccess.ChildWorkspace && access <> ShellAccess.ReviewWorktree)
+                     || HostFilePath.samePath requested workdir)
+                    "The confined workdir no longer resolves to its bound path."
 
             return
                 { workdir = workdir
                   tempDirectory = tempDirectory
                   dataDirectory = dataDirectory
-                  readOnlyPaths = [ hooks ]
+                  worktreeRoot = worktreeRoot
+                  allowedReadWorktrees = allowedReadWorktrees
+                  readOnlyPaths = List.filter ((<>) dataDirectory) protectedRoots
                   access = access }
         }
 
@@ -82,30 +91,54 @@ module Sandbox =
                 parent :: ancestors parent
             | _ -> []
 
-        policy.dataDirectory :: policy.readOnlyPaths
+        policy.dataDirectory
+        :: (Option.toList policy.worktreeRoot @ policy.readOnlyPaths)
         |> List.collect ancestors
         |> List.distinct
         |> List.sort
 
     let internal bubblewrapArguments (policy: SandboxPolicy) invocation =
-        [ "--ro-bind"
-          "/"
-          "/"
-          match policy.access with
-          | ShellAccess.ReadOnly -> ()
-          | ShellAccess.Workspace _
-          | ShellAccess.ChildWorkspace ->
-              yield!
-                  [ "--bind"
-                    policy.workdir
-                    policy.workdir
-                    "--bind"
-                    policy.tempDirectory
-                    policy.tempDirectory ]
+        let root = policy.worktreeRoot |> Option.filter Directory.Exists
 
-              // A mount point cannot be renamed from inside the namespace.
+        let managed =
+            root |> Option.exists (fun path -> HostFilePath.within path policy.workdir)
+
+        let writable =
+            match policy.access with
+            | ShellAccess.ChildWorkspace
+            | ShellAccess.Workspace _ -> true
+            | _ -> false
+
+        [ if policy.access = ShellAccess.ReviewWorktree then
+              for path in [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64" ] do
+                  yield! [ "--ro-bind-try"; path; path ]
+
+              if not managed then
+                  yield! [ "--ro-bind"; policy.workdir; policy.workdir ]
+          else
+              yield! [ "--ro-bind"; "/"; "/" ]
+
+          if writable then
+              if not managed then
+                  yield! [ "--bind"; policy.workdir; policy.workdir ]
+
+              yield! [ "--bind"; policy.tempDirectory; policy.tempDirectory ]
+
               for path in protectedAncestors policy do
                   yield! [ "--bind"; path; path ]
+
+          match root with
+          | Some root ->
+              yield! [ "--tmpfs"; root ]
+
+              for path in policy.allowedReadWorktrees do
+                  if managed && writable && HostFilePath.samePath path policy.workdir then
+                      yield! [ "--bind"; path; path ]
+                  else
+                      yield! [ "--ro-bind-try"; path; path ]
+
+              yield! [ "--remount-ro"; root ]
+          | None -> ()
 
           yield! [ "--dev"; "/dev"; "--proc"; "/proc" ]
 
@@ -116,6 +149,9 @@ module Sandbox =
         @ [ "--tmpfs"; policy.dataDirectory; "--remount-ro"; policy.dataDirectory ]
         @ [ if hidesRun policy then
                 yield! [ "--tmpfs"; "/run"; "--remount-ro"; "/run" ]
+
+            if policy.access = ShellAccess.ReviewWorktree then
+                yield! [ "--remount-ro"; "/" ]
 
             yield!
                 [ "--chdir"
@@ -232,6 +268,13 @@ module Sandbox =
         [ "(version 1)"
           "(allow default)"
           "(deny file-write*)"
+          if policy.access = ShellAccess.ReviewWorktree then
+              "(deny file-read*)"
+
+              for path in [ "/System"; "/usr"; "/bin"; "/sbin"; "/Library/Apple"; "/dev"; policy.workdir ] do
+                  $"(allow file-read* %s{subpath path})"
+
+              "(allow file-read-metadata (literal \"/\"))"
           if offline policy.access then
               "(deny network*)"
               """(allow network-bind (local ip "localhost:*"))"""
@@ -241,10 +284,22 @@ module Sandbox =
               $"(allow network-bind (local unix-socket %s{temp}))"
               $"(allow network-outbound (remote unix-socket %s{temp}))"
           match policy.access with
-          | ShellAccess.ReadOnly -> ()
+          | ShellAccess.ReadOnly
+          | ShellAccess.ReviewWorktree -> ()
           | ShellAccess.Workspace _
           | ShellAccess.ChildWorkspace ->
               $"""(allow file-write* %s{subpath policy.workdir} %s{temp} (literal "/dev/null"))"""
+          match policy.worktreeRoot |> Option.filter Directory.Exists with
+          | Some root ->
+              $"(deny file-read* file-write* %s{subpath root})"
+
+              for path in policy.allowedReadWorktrees do
+                  match policy.access with
+                  | ShellAccess.ChildWorkspace
+                  | ShellAccess.Workspace _ when HostFilePath.samePath path policy.workdir ->
+                      $"(allow file-read* file-write* %s{subpath path})"
+                  | _ -> $"(allow file-read* %s{subpath path})"
+          | None -> ()
           for path in policy.readOnlyPaths do
               $"(deny file-write* %s{subpath path})"
           $"(deny file-read* file-write* %s{data})"
@@ -297,11 +352,11 @@ module Sandbox =
         | :? IOException
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-    let internal command sandbox access workdir tempDirectory invocation =
+    let internal command sandbox access workdir tempDirectory worktrees invocation =
         match sandbox with
         | Bubblewrap(program, dataDirectory) ->
             result {
-                let! policy = policy access dataDirectory workdir tempDirectory
+                let! policy = policy access dataDirectory workdir tempDirectory worktrees
 
                 let! filter =
                     if offline access then
@@ -322,6 +377,6 @@ module Sandbox =
                 return program, bubblewrapArguments policy invocation, policy.workdir, filter
             }
         | Seatbelt dataDirectory ->
-            policy access dataDirectory workdir tempDirectory
+            policy access dataDirectory workdir tempDirectory worktrees
             |> Result.map (fun policy ->
                 "/usr/bin/sandbox-exec", [ "-p"; seatbeltProfile policy ] @ invocation, policy.workdir, None)

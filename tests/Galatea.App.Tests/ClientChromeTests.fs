@@ -12,7 +12,8 @@ let private statusText state =
     |> String.concat "\n"
 
 let private session id title =
-    { session = id
+    { group_id = None
+      session = id
       selector = id
       title = Some title
       preview = ""
@@ -23,14 +24,13 @@ let private session id title =
         { provider = None
           model = "fixture"
           reasoning_effort = None
-          workdir = "/project"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = id
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir("/project", SnapshotAccess.ReadWrite)
       head = None
       budget_limit = None
       instance = "fixture"
@@ -99,6 +99,46 @@ let private existingTests =
                             missing.conversations.Add("main", ConversationState.unbind missing.conversations["main"]) }
 
                 Expect.equal (ClientChrome.execution draft) "Shell running" "new draft has no backend work"
+
+            testCase "Status shows the selected Worktree and the latest host facts for each tool"
+            <| fun () ->
+                let initial = state ()
+                let current = initial.sessions["abcd-one"]
+
+                let session =
+                    { current with
+                        workspace =
+                            WorkspaceSnapshot.Worktree(
+                                "/candidate",
+                                "wt-a",
+                                "/repo",
+                                "commit",
+                                SnapshotWorktreeState.Sealed,
+                                Some "A candidate.fs",
+                                SnapshotAccess.ReadWrite
+                            ) }
+
+                let task id name facts =
+                    { HistoryResponseFixtures.task session.session id id name TaskRunState.Running with
+                        facts = Some facts }
+
+                let records =
+                    SessionRecords.addTasks
+                        [ task "verify" "shell" (TaskFactsSnapshot.Shell(Some 1, false)) ]
+                        SessionRecords.empty
+
+                let text =
+                    statusText
+                        { initial with
+                            sessions = initial.sessions.Add(session.session, session)
+                            records = Map.ofList [ session.session, records ] }
+
+                for row in
+                    [ "Workspace: Worktree · read_write · sealed"
+                      "Diff summary: A candidate.fs"
+                      "shell · exit_code: 1"
+                      "shell · timed_out: false" ] do
+                    Expect.stringContains text row "host data visible"
 
             testCase "host mode stays out of Status and the horizon"
             <| fun () ->
@@ -600,7 +640,7 @@ let private existingTests =
                     Expect.equal
                         (line.Contains "Active project")
                         (title = Some "Active project")
-                        "custom identity appears when telemetry leaves room"
+                        "custom identity appears when telemetry leaves group"
 
                     if title = Some "Active project" then
                         Expect.stringContains

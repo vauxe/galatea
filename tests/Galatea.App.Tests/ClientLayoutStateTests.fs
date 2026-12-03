@@ -48,7 +48,8 @@ let private withSession sessionState runningCalls blockedCalls =
     let initial = ClientState.create (absolutePath "/project") "first"
 
     let session =
-        { session = "session-1"
+        { group_id = None
+          session = "session-1"
           selector = "first"
           title = None
           preview = ""
@@ -59,14 +60,13 @@ let private withSession sessionState runningCalls blockedCalls =
             { provider = None
               model = "fixture"
               reasoning_effort = None
-              workdir = (absolutePath "/project")
               tools = []
               permission_mode = SessionPermissionMode.Ask }
           todos = None
           question = None
           root = "session-1"
           profile = None
-          workspace_write = None
+          workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
           head = None
           budget_limit = None
           instance = "fixture"
@@ -82,6 +82,7 @@ let private withSession sessionState runningCalls blockedCalls =
           name = "file.read"
           arguments = "{}"
           state = taskState
+          facts = None
           started_at_ms = None
           summary =
             { action = "Read"
@@ -413,15 +414,15 @@ let tests =
 
                     let settingsId = settings.panel.Value.scope
 
-                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Workspace) settings
-                    Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Workspace) "picker covers settings"
+                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Hub) settings
+                    Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Hub) "picker covers settings"
 
                     let receivedWhileCovered =
                         reply "settings" requestId (json {| version = "1" |}) picker
 
                     Expect.equal
                         (receivedWhileCovered.panel |> Option.map _.name)
-                        (Some PanelKind.Workspace)
+                        (Some PanelKind.Hub)
                         "late response does not steal active panel"
 
                     let restored, _ = act ClientAction.ClosePanel receivedWhileCovered

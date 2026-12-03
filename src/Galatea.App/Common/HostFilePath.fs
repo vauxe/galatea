@@ -95,20 +95,10 @@ module internal HostFilePath =
         fullPathFrom (Directory.GetCurrentDirectory()) path
 
     let internal samePath left right =
-        String.Equals(left, right, StringComparison.Ordinal)
+        String.Equals(left, right, Galatea.HostPaths.comparison)
 
-    /// Whether the full path `candidate` is `parent` or lies beneath it.
     let internal within parent candidate =
-        if samePath parent candidate then
-            true
-        else
-            let prefix =
-                if Path.EndsInDirectorySeparator parent then
-                    parent
-                else
-                    parent + Path.DirectorySeparatorChar.ToString()
-
-            candidate.StartsWith(prefix, StringComparison.Ordinal)
+        Galatea.HostPaths.within Galatea.HostPaths.comparison parent candidate
 
     let internal isLink (path: string) =
         try
@@ -147,54 +137,3 @@ module internal HostFilePath =
         with
         | :? IOException
         | :? UnauthorizedAccessException as failure -> Error failure.Message
-
-    let childDirectory dataDirectory parent supplied =
-        let openDirectory (path: string) =
-            if Directory.Exists path then
-                Ok path
-            else
-                Error "agent workdir must be an existing directory."
-
-        let directory =
-            fullPath parent
-            |> Result.bind (fun parentPath ->
-                resolveRealPath parentPath
-                |> Result.bind (fun realParent ->
-                    fullPathFrom parentPath supplied
-                    |> Result.map (fun path ->
-                        let path = Path.TrimEndingDirectorySeparator path
-
-                        let candidate =
-                            if within parentPath path then
-                                Path.GetFullPath(Path.GetRelativePath(parentPath, path), realParent)
-                                |> Path.TrimEndingDirectorySeparator
-                            else
-                                path
-
-                        realParent, candidate)))
-
-        directory
-        |> Result.bind (fun (parent, path) ->
-            if samePath parent path || not (within parent path) then
-                Error "agent workdir must be strictly inside the parent Session's directory."
-            else
-                openDirectory path
-                |> Result.bind resolveRealPath
-                |> Result.bind (fun realPath ->
-                    if not (samePath path realPath) then
-                        Error "agent workdir must not traverse symbolic links."
-                    else
-                        let components =
-                            Path.GetRelativePath(parent, path).Split Path.DirectorySeparatorChar
-
-                        resolveRealPath dataDirectory
-                        |> Result.bind (fun data ->
-                            if
-                                within data path
-                                || Array.exists
-                                    (fun part -> String.Equals(part, ".git", StringComparison.OrdinalIgnoreCase))
-                                    components
-                            then
-                                Error "agent workdir must be outside Galatea data and Git metadata."
-                            else
-                                Ok path)))

@@ -148,6 +148,47 @@ module internal CliArgs =
         | prompt :: rest when parsed.prompt.IsNone -> collect seen { parsed with prompt = Some prompt } rest
         | _ -> Error "Supply at most one positional prompt."
 
+    let validateWorktreeId = RequestChecks.worktreeId
+
+    let worktrees arguments =
+        let usage =
+            "Usage: galatea worktrees [list] [--json] or galatea worktrees apply <id> [--workdir <dir>] [--reclaim] [--json] or galatea worktrees prune [--id <id> | --all-sealed] [--json]"
+
+        let rec prune request json =
+            function
+            | [] -> Ok(request, json)
+            | "--json" :: rest when not json -> prune request true rest
+            | "--all-sealed" :: rest when request = WorktreeRequest.Prune false ->
+                prune (WorktreeRequest.Prune true) json rest
+            | "--id" :: rest when request = WorktreeRequest.Prune false ->
+                value "--id" (validateWorktreeId "--id") rest
+                |> Result.bind (fun (id, rest) -> prune (WorktreeRequest.Reclaim id) json rest)
+            | _ -> Error usage
+
+        let rec apply id workdir reclaim json =
+            function
+            | [] ->
+                WorktreeRequest.Apply(id, defaultArg workdir (Directory.GetCurrentDirectory()), reclaim)
+                |> WorktreeRequest.validate
+                |> Result.map (fun request -> request, json)
+            | "--workdir" :: rest when workdir.IsNone ->
+                value "--workdir" (RequestChecks.nonBlank "--workdir" >> Result.bind HostFilePath.fullPath) rest
+                |> Result.bind (fun (dir, rest) -> apply id (Some dir) reclaim json rest)
+            | "--json" :: rest when not json -> apply id workdir reclaim true rest
+            | "--reclaim" :: rest when not reclaim -> apply id workdir true json rest
+            | _ -> Error usage
+
+        match Array.toList arguments with
+        | "worktrees" :: "apply" :: rest ->
+            value "apply" (validateWorktreeId "id") rest
+            |> Result.bind (fun (id, rest) -> apply id None false false rest)
+        | [ "worktrees" ]
+        | [ "worktrees"; "list" ] -> Ok(WorktreeRequest.List(None, None), false)
+        | [ "worktrees"; "--json" ]
+        | [ "worktrees"; "list"; "--json" ] -> Ok(WorktreeRequest.List(None, None), true)
+        | "worktrees" :: "prune" :: rest -> prune (WorktreeRequest.Prune false) false rest
+        | _ -> Error usage
+
     let debugRequest =
         function
         | [| "debug"; "request"; session |]

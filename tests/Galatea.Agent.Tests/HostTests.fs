@@ -18,15 +18,18 @@ let private settings mode =
       instructions = None
       model = "fake"
       effort = None
-      directory = "/work"
+      profile = None
+      rawPrompt = false
+      workspace = Workspace.Dir("/work", WorkspaceAccess.ReadWrite)
       tools =
         Set.ofList
             [ "probe"
               "slow"
               "run"
               "big"
-              "agent"
+              "agent_spawn"
               "agent_send"
+              "agent_manage"
               "task_stop"
               "ask_user"
               "session_query" ]
@@ -122,7 +125,7 @@ let private tool name kind inlineWait (run: string -> CancellationToken -> Task<
       run =
         fun context arguments cancellation ->
             context.write "output line\n"
-            run arguments cancellation }
+            run arguments cancellation |> ToolResult.fromTask }
 
 let private returned text =
     Task.FromResult(Outcome.Returned [ Part.Text text ])
@@ -148,7 +151,7 @@ type private Fixture =
             if Directory.Exists this.directory then
                 Directory.Delete(this.directory, true)
 
-let private fixture (change: HostConfig -> HostConfig) =
+let private fixtureWithStore (change: Store -> HostConfig -> HostConfig) =
     let directory =
         Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
 
@@ -176,10 +179,10 @@ let private fixture (change: HostConfig -> HostConfig) =
           tool "big" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun _ _ -> returned (String('x', 50_000))) ]
 
     let config =
-        { HostConfig.defaults (fun _ -> model.Adapter) tools with
+        { HostConfig.defaults store (fun _ -> model.Adapter) tools with
             retryDelays = [ TimeSpan.FromMilliseconds 10.; TimeSpan.FromMilliseconds 10. ]
             publish = events.Enqueue }
-        |> change
+        |> change store
 
     { directory = directory
       store = store
@@ -189,13 +192,41 @@ let private fixture (change: HostConfig -> HostConfig) =
       events = events
       release = release }
 
+let private fixture change = fixtureWithStore (fun _ -> change)
+
+let private acquireWorktree (store: Store) (SessionId child) repo _ =
+    let now = DateTimeOffset.UtcNow
+
+    let wt: WorktreeRef =
+        { id = child
+          repoRoot = repo
+          path = Path.Combine(store.Directory + "-worktrees", child)
+          baseCommit = "base" }
+
+    store.RegisterWorktree(wt, None, now)
+    |> Result.bind (fun () -> store.ActivateWorktree(wt.id, now))
+    |> Result.map (fun () -> wt)
+    |> Task.FromResult
+
 let private createdIn (f: Fixture) settings =
     match f.host.CreateSession settings with
     | Ok session -> session
     | Error message -> failtest message
 
 let private childOf (f: Fixture) (parent: Session) =
-    f.store.CreateSession(parent.settings, Some parent.id, None, DateTimeOffset.UtcNow)
+    let origin =
+        (f.store.Session parent.id).Value.head
+        |> Option.defaultWith (fun () ->
+            f.store.Append(parent.id, MessageBody.Notice "delegate", DateTimeOffset.UtcNow).message.id)
+
+    f.store.CreateSession(
+        { parent.settings with
+            workspace = Workspace.Dir("/work", WorkspaceAccess.ReadOnly) },
+        Some parent.id,
+        None,
+        DateTimeOffset.UtcNow,
+        origin = origin
+    )
     |> Result.defaultWith failtest
 
 let private settle (f: Fixture) =
@@ -224,7 +255,7 @@ let private send (f: Fixture) session text =
     | Error message -> failtest message
 
 let private withUnreadableBody (f: Fixture) (message: Message) action =
-    let db = Path.Combine(f.directory, "agent.sqlite")
+    let db = Path.Combine(f.directory, "galatea.sqlite")
     use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
     connection.Open()
     use command = connection.CreateCommand()
@@ -273,16 +304,19 @@ let runCrashHost directory =
                 return Outcome.Cancelled
             })
 
-    model.Reply(fun _ -> turn "delegating" [ call "spawn" "agent" """{"prompt":"make progress"}""" ])
+    model.Reply(fun _ -> turn "delegating" [ call "spawn" "agent_spawn" """{"prompt":"make progress"}""" ])
 
     let respond (request: ModelRequest) =
         match (List.last request.messages).body with
-        | MessageBody.Input(Source.Agent _, _) -> turn "child checkpoint" [ call "effect" "probe" "{}" ]
+        | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _) ->
+            turn "child checkpoint" [ call "effect" "probe" "{}" ]
         | _ -> turn "waiting for child" []
 
     model.Reply respond
     model.Reply respond
-    use host = new Host(store, HostConfig.defaults (fun _ -> model.Adapter) [ probe ])
+
+    use host =
+        new Host(store, HostConfig.defaults store (fun _ -> model.Adapter) [ probe ])
 
     let parent =
         host.CreateSession(settings PermissionMode.Bypass, id = SessionId "parent")
@@ -336,7 +370,7 @@ let private batchCase name batches =
                         toolSnapshot =
                             fun () ->
                                 { config.toolSnapshot () with
-                                    tools = tools } })
+                                    adapters = tools } })
 
             let settings =
                 { settings PermissionMode.Bypass with
@@ -491,7 +525,7 @@ let private crashRecoveryTest =
                     store.Tasks id
                     |> List.tryFind (fun task -> task.name = name && task.state = TaskState.Running)
 
-                let! child, parentTask, childTask =
+                let! child, childTask =
                     task {
                         try
                             do!
@@ -500,11 +534,12 @@ let private crashRecoveryTest =
                                         store.DirectChildren parentId
                                         |> List.exists (fun child ->
                                             (findRunning child.id "probe").IsSome
-                                            && (findRunning parentId "agent").IsSome
+                                            && (store.UnfinishedTasks parentId).IsEmpty
+                                            && (store.RecoveryCandidates() |> List.map _.id) = [ child.id ]
                                             && hasResult
                                                 "spawn"
                                                 (function
-                                                | TaskReply.Started _ -> true
+                                                | TaskReply.Finished(Outcome.Returned _) -> true
                                                 | _ -> false)
                                                 (store.Path parentId |> List.map _.body)))
                                     "both effects started and the parent received its handle"
@@ -513,10 +548,10 @@ let private crashRecoveryTest =
 
                             Expect.equal
                                 (store.RecoveryCandidates() |> List.map _.id |> Set.ofList)
-                                (Set.ofList [ parentId; child.id ])
+                                (Set.singleton child.id)
                                 "only the interrupted Sessions are flagged before the kill"
 
-                            return child, (findRunning parentId "agent").Value, (findRunning child.id "probe").Value
+                            return child, (findRunning child.id "probe").Value
                         finally
                             if not crashHost.HasExited then
                                 crashHost.Kill(entireProcessTree = true)
@@ -532,7 +567,7 @@ let private crashRecoveryTest =
                             request.messages
                             |> List.exists (fun message ->
                                 match message.body with
-                                | MessageBody.Input(Source.Agent source, _) -> source = parentId
+                                | MessageBody.Input(Source.Peer(PeerOrigin.Session source), _) -> source = parentId
                                 | _ -> false)
                         then
                             childModel
@@ -545,15 +580,13 @@ let private crashRecoveryTest =
                     tool "probe" ToolKind.Read within (fun _ _ -> failtest "the interrupted effect was replayed")
 
                 use host =
-                    new Host(store, HostConfig.defaults (fun _ -> { stream = adapter }) [ effect ])
+                    new Host(store, HostConfig.defaults store (fun _ -> { stream = adapter }) [ effect ])
+
+                Expect.isTrue child.autoClose "the interrupted researcher was one-shot"
+                Expect.isFalse (store.Session child.id).Value.closed "startup leaves the researcher available for retry"
 
                 let guidance =
-                    "The host stopped before this child agent finished. Its final answer is unknown. Use session_query to query messages and tasks by the child session_id, then either resume it with agent_send or start a new agent."
-
-                Expect.equal
-                    (store.Task parentTask.id).Value.state
-                    (TaskState.Done(Outcome.Unknown guidance))
-                    "the interrupted agent task has child-introspection guidance"
+                    $"The host stopped before child Session %s{sessionText child.id} finished. Its final answer is unknown. Use session_query to inspect its messages and tasks, then resume with agent_send or close it with agent_manage."
 
                 Expect.equal
                     (store.Task childTask.id).Value.state
@@ -563,9 +596,20 @@ let private crashRecoveryTest =
                 let parentPath () = store.Path parentId |> List.map _.body
 
                 Expect.contains
-                    (notifications (parentPath ()))
-                    (parentTask.id, [ Part.Text guidance ])
+                    (parentPath ())
+                    (MessageBody.Input(Source.Peer(PeerOrigin.Session child.id), [ Part.Text guidance ]))
                     "the parent sees the recovery notification"
+
+                let recoveredLogs = store.Log parentId, store.Log child.id
+
+                do
+                    use again =
+                        new Host(store, HostConfig.defaults store (fun _ -> { stream = adapter }) [ effect ])
+
+                    Expect.equal
+                        (store.Log parentId, store.Log child.id)
+                        recoveredLogs
+                        "second restart is idempotent after tool recovery"
 
                 Expect.equal (store.Log clean.id) cleanLog "startup leaves clean Sessions untouched"
                 Expect.isEmpty (store.RecoveryCandidates()) "startup clears both repaired Sessions"
@@ -617,13 +661,19 @@ let private crashRecoveryTest =
                 childModel.Reply(fun request ->
                     Expect.equal
                         (List.last request.messages).body
-                        (MessageBody.Input(Source.Agent parentId, [ Part.Text "finish from your checkpoint" ]))
+                        (MessageBody.Input(
+                            Source.Peer(PeerOrigin.Session parentId),
+                            [ Part.Text "finish from your checkpoint" ]
+                        ))
                         "the child receives the follow-up"
 
                     turn "child completed after restart" [])
 
                 let childReport =
-                    MessageBody.Input(Source.Agent child.id, [ Part.Text "child completed after restart" ])
+                    MessageBody.Input(
+                        Source.Peer(PeerOrigin.Session child.id),
+                        [ Part.Text "child completed after restart" ]
+                    )
 
                 let respond (request: ModelRequest) =
                     if request.messages |> List.exists (fun message -> message.body = childReport) then
@@ -879,7 +929,7 @@ let private compactionTests =
                   createdIn
                       f
                       { settings PermissionMode.Ask with
-                          directory = "/reader" }
+                          workspace = Workspace.Dir("/reader", WorkspaceAccess.ReadWrite) }
 
               let! results = historyCalls f reader.id [ sqlCall $"SELECT body FROM messages WHERE id='%s{oldId}'" ]
               let rows = results |> List.exactlyOne |> historyText |> historyRows
@@ -934,7 +984,7 @@ let private compactionTests =
                   let current, path = (f.store.ActivePath s.id).Value
 
                   let tools =
-                      (f.config.toolSnapshot ()).tools
+                      (f.config.toolSnapshot ()).adapters
                       |> List.map _.spec
                       |> List.filter (fun spec -> current.settings.tools.Contains spec.name)
 
@@ -956,7 +1006,10 @@ let private compactionTests =
                             providerProfile = Some "other" }
                     "model", fun s -> { s with model = "other" }
                     "effort", fun s -> { s with effort = Some "high" }
-                    "directory", fun s -> { s with directory = "/elsewhere" }
+                    "directory",
+                    fun s ->
+                        { s with
+                            workspace = Workspace.Dir("/elsewhere", WorkspaceAccess.ReadWrite) }
                     "tools", fun s -> { s with tools = Set.singleton "probe" }
                     "mode", fun s -> { s with mode = PermissionMode.Bypass }
                     "instructions",
@@ -1170,7 +1223,7 @@ let private compactionTests =
                           instructions =
                               fun current _ ->
                                   reads <- reads + 1
-                                  prefix + " " + current.settings.directory })
+                                  prefix + " " + current.settings.directory.Value })
 
               let s = createdIn f (settings PermissionMode.Ask)
               let other = createdIn f s.settings
@@ -1227,7 +1280,18 @@ let private compactionTests =
               Expect.equal rewound (prefix + " /work") "rewind refreshes the prefix"
 
               prefix <- "after bind"
-              Expect.equal (f.host.Bind(s.id, fun s -> Ok { s with directory = "/elsewhere" })) (Ok()) "workdir changes"
+
+              Expect.equal
+                  (f.host.Bind(
+                      s.id,
+                      fun s ->
+                          Ok
+                              { s with
+                                  workspace = Workspace.Dir("/elsewhere", WorkspaceAccess.ReadWrite) }
+                  ))
+                  (Ok())
+                  "workdir changes"
+
               let! bound = reply s.id
               Expect.equal bound (prefix + " /elsewhere") "new workdir refreshes the prefix"
           } ]
@@ -1489,7 +1553,7 @@ let private compactionFallbackTests =
 
               Expect.equal
                   prompt.body
-                  (MessageBody.Input(Source.Harness "compaction", [ Part.Text Loop.compactionInstructions ]))
+                  (MessageBody.Input(Source.System "compaction", [ Part.Text Loop.compactionInstructions ]))
                   "structured summary prompt"
 
               Expect.stringContains Loop.compactionInstructions "summary text only" "requires a text response"
@@ -1527,7 +1591,7 @@ let private compactionFallbackTests =
 
               let prompt =
                   { path.Head with
-                      body = MessageBody.Input(Source.Harness "compaction", [ Part.Text Loop.compactionInstructions ]) }
+                      body = MessageBody.Input(Source.System "compaction", [ Part.Text Loop.compactionInstructions ]) }
 
               let estimate = Context.estimate (f.store.Session s.id).Value.head
 
@@ -1991,7 +2055,7 @@ let private compactionFallbackTests =
                   createdIn
                       f
                       { settings PermissionMode.Ask with
-                          directory = "/reader" }
+                          workspace = Workspace.Dir("/reader", WorkspaceAccess.ReadWrite) }
 
               let sql =
                   "SELECT m.id, m.body FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid WHERE messages_fts MATCH 'work' AND m.kind = 'result'"
@@ -2087,7 +2151,7 @@ let private hookTests =
               let reasons =
                   f.Bodies s.id
                   |> List.choose (function
-                      | MessageBody.Input(Source.Harness "hook:stop", [ Part.Text text ]) -> Some text
+                      | MessageBody.Input(Source.System "hook:stop", [ Part.Text text ]) -> Some text
                       | _ -> None)
 
               Expect.equal
@@ -2273,6 +2337,7 @@ let private inlineDeadlineTest =
                       name = "probe"
                       arguments = "{}"
                       state = TaskState.Running
+                      facts = None
                       output = FileRef "tasks/inline.out"
                       startedAt = None
                       finishedAt = None }
@@ -2336,8 +2401,8 @@ let private lifecycleRegressions =
                           toolSnapshot =
                               fun () ->
                                   { snapshot with
-                                      tools =
-                                          snapshot.tools
+                                      adapters =
+                                          snapshot.adapters
                                           |> List.map (fun item -> if item.spec.name = "probe" then probe else item) }
                           stop =
                               fun _ text token ->
@@ -2382,7 +2447,7 @@ let private lifecycleRegressions =
               let doneEvent = Event.TurnFinished(session.id, admitted.message.id)
               Expect.isFalse admitted.queued "the receipt starts attached"
               Expect.isTrue (f.store.HasAttachedInput(session.id, admitted.message.id)) "durable attachment"
-              Expect.isNone (f.host.IsolatedInput session.id) "Room sees no owner"
+              Expect.isFalse (f.host.IsGroupTurnActive session.id) "client receipt is private"
 
               do! toolEntered.Task.WaitAsync within
               let retry = sendWhenIdle f session.id "isolated prompt"
@@ -2405,7 +2470,7 @@ let private lifecycleRegressions =
                   "the turn is parked"
 
               Expect.isFalse (f.events |> Seq.contains doneEvent) "Waiting retains the receipt"
-              Expect.equal (f.host.IsolatedAdmission session.id) (Error IsolatedSendError.Busy) "Room cannot enter"
+              Expect.isFalse (f.host.IsGroupTurnActive session.id) "waiting client receipt stays private"
 
               let question =
                   f.store.UnfinishedTasks session.id
@@ -2492,7 +2557,7 @@ let private lifecycleRegressions =
               let reasons =
                   f.Bodies session.id
                   |> List.choose (function
-                      | MessageBody.Input(Source.Harness "hook:stop", [ Part.Text text ]) -> Some text
+                      | MessageBody.Input(Source.System "hook:stop", [ Part.Text text ]) -> Some text
                       | _ -> None)
 
               Expect.equal reasons [ "1"; "2"; "3"; "5"; "6"; "7" ] "each turn can block three times"
@@ -2828,240 +2893,6 @@ let private lifecycleRegressions =
               Expect.contains (f.Bodies s.id) (MessageBody.Notice "Interrupted.") "the interrupt is recorded"
           }
 
-      testCaseTask "an interrupted unmounted channel input is discarded while ordinary input drains before retry"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let s = createdIn f (settings PermissionMode.Ask)
-
-              let isolated text =
-                  f.host.SendIsolated(s.id, [ Part.Text text ])
-
-              f.host.Bind(
-                  s.id,
-                  fun settings ->
-                      Expect.isOk (isolated "cancelled channel input") "scheduled while holding the host gate"
-                      send f s.id "ordinary input"
-                      f.host.Interrupt s.id
-                      Ok settings
-              )
-              |> Result.defaultWith failtest
-
-              do! settle f
-              Expect.isEmpty f.model.Requests "the cancelled worker never entered the model"
-              Expect.isNone (f.host.IsolatedInput s.id) "released the cancelled scope"
-              Expect.hasLength (f.store.Log s.id |> List.filter _.queued) 1 "only ordinary input stays queued"
-              f.model.Reply(fun _ -> turn "ordinary response" [])
-
-              Expect.equal
-                  (isolated "retry this wake")
-                  (Error IsolatedSendError.OrdinaryQueued)
-                  "ordinary work starts first"
-
-              do! settle f
-              f.model.Reply(fun _ -> turn "channel response" [])
-              Expect.isOk (isolated "next channel input") "the channel can wake the Session again"
-              do! settle f
-
-              let observed =
-                  f.model.Requests
-                  |> List.map (fun request -> request.messages |> List.last |> _.body)
-
-              Expect.equal
-                  observed
-                  [ MessageBody.Input(Source.User, [ Part.Text "ordinary input" ])
-                    MessageBody.Input(Source.User, [ Part.Text "next channel input" ]) ]
-                  "cancelled input never attaches"
-          }
-
-      testCaseTask "ordinary input admitted before attachment takes priority over an isolated receipt"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let s = createdIn f (settings PermissionMode.Ask)
-              let receipt = MessageId "stable-room-input"
-              Expect.equal (f.host.IsolatedAdmission s.id) (Ok()) "idle open Session is ready"
-              f.model.Reply(fun _ -> turn "ordinary response" [])
-
-              f.host.Bind(
-                  s.id,
-                  fun settings ->
-                      let input =
-                          f.host.SendIsolated(s.id, [ Part.Text "room context" ], receipt = receipt)
-                          |> Result.defaultWith (sprintf "%A" >> failtest)
-
-                      Expect.equal input.message.id receipt "the caller chose the stable receipt"
-
-                      Expect.equal
-                          (f.host.IsolatedAdmission s.id)
-                          (Error IsolatedSendError.Busy)
-                          "accepted input owns the slot"
-
-                      send f s.id "ordinary text"
-                      Ok settings
-              )
-              |> Result.defaultWith failtest
-
-              do! settle f
-              Expect.isFalse (f.store.HasAttachedInput(s.id, receipt)) "the unstarted receipt can be retried"
-
-              Expect.equal
-                  (f.model.Requests.Head.messages |> List.last |> _.body)
-                  (MessageBody.Input(Source.User, [ Part.Text "ordinary text" ]))
-                  "user text runs first"
-
-              f.model.Reply(fun _ -> turn "room response" [])
-
-              Expect.isOk
-                  (f.host.SendIsolated(s.id, [ Part.Text "room context" ], receipt = receipt))
-                  "same receipt works on retry"
-
-              do! settle f
-              Expect.isTrue (f.store.HasAttachedInput(s.id, receipt)) "attached stable input is queryable"
-          }
-
-      testCaseTask "a background tool can report Running while isolated admission is ready"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let s = createdIn f (settings PermissionMode.Ask)
-              f.model.Reply(fun _ -> turn "starting" [ call "slow" "slow" "" ])
-              f.model.Reply(fun _ -> turn "ordinary finished" [])
-              f.model.Reply(fun _ -> turn "isolated finished" [])
-              f.model.Reply(fun _ -> turn "background finished" [])
-              send f s.id "start a background tool"
-
-              try
-                  let! stepsIdle = f.host.WhenStepsIdle within
-                  Expect.isTrue stepsIdle "ordinary model work drains"
-
-                  Expect.equal
-                      (f.host.State s.id)
-                      (Some SessionState.Running)
-                      "the detached background tool is still running"
-
-                  Expect.equal (f.host.IsolatedAdmission s.id) (Ok()) "the display state does not control admission"
-
-                  Expect.isOk
-                      (f.host.SendIsolated(s.id, [ Part.Text "another room turn" ]))
-                      "shared predicate permits dispatch"
-
-                  let! stepsIdle = f.host.WhenStepsIdle within
-                  Expect.isTrue stepsIdle "isolated model work finishes while the tool runs"
-                  Expect.hasLength f.model.Requests 3 "third step is the isolated input"
-              finally
-                  f.release.TrySetResult() |> ignore
-
-              do! settle f
-          }
-
-      testCaseTask "the isolated completion event reaches subscribers before the private rerun"
-      <| fun () ->
-          task {
-              let finalPublished =
-                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-              let releasePublication =
-                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-              let releaseModel =
-                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-              use f =
-                  fixture (fun config ->
-                      { config with
-                          publish =
-                              fun event ->
-                                  config.publish event
-
-                                  match event with
-                                  | Event.SessionChanged _ when releaseModel.Task.IsCompleted ->
-                                      if finalPublished.TrySetResult() then
-                                          releasePublication.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                  | _ -> () })
-
-              let s = createdIn f (settings PermissionMode.Ask)
-
-              f.model.ReplyAsync(fun _ token ->
-                  task {
-                      do! releaseModel.Task.WaitAsync token
-                      return turn "public response" []
-                  })
-
-              f.model.Reply(fun _ -> turn "private response" [])
-              Expect.isOk (f.host.SendIsolated(s.id, [ Part.Text "channel input" ])) "starts an isolated turn"
-              do! eventually (fun () -> f.model.Requests.Length = 1) "public model entered"
-              send f s.id "private input"
-              releaseModel.SetResult()
-
-              try
-                  do! finalPublished.Task.WaitAsync within
-                  Expect.isNone (f.host.IsolatedInput s.id) "receipt is released before completion publication"
-                  Expect.hasLength f.model.Requests 1 "the next model request waits for the event"
-                  let! stepsIdle = f.host.WhenStepsIdle TimeSpan.Zero
-                  Expect.isFalse stepsIdle "publication is still in progress"
-                  Expect.isTrue (f.host.Busy()) "idle shutdown counts completion callbacks"
-              finally
-                  releasePublication.SetResult()
-
-              do! settle f
-              let events = List.ofSeq f.events
-
-              let completed =
-                  events
-                  |> List.findIndex (function
-                      | Event.SessionChanged id when id = s.id -> true
-                      | _ -> false)
-
-              let attached =
-                  events
-                  |> List.findIndex (function
-                      | Event.MessageAppended stored ->
-                          stored.message.body = MessageBody.Input(Source.User, [ Part.Text "private input" ])
-                      | _ -> false)
-
-              Expect.isLessThan completed attached "completion precedes private attachment"
-          }
-
-      testCaseTask "startup discards only unmounted channel receipts and closes them without replay"
-      <| fun () ->
-          task {
-              use f = fixture id
-              let s = createdIn f (settings PermissionMode.Ask)
-              let now = DateTimeOffset.UnixEpoch
-
-              let channel =
-                  f.store.QueueIsolated(s.id, [ Part.Text "abandoned channel input" ], now)
-
-              let ordinary =
-                  f.store.Queue(s.id, MessageBody.Input(Source.User, [ Part.Text "ordinary input" ]), now)
-                  |> Result.defaultWith failtest
-
-              use reopened = Store.Open f.directory
-              use recovered = new Host(reopened, f.config)
-              Expect.isFalse (recovered.Busy()) "recovery leaves the Session idle"
-              Expect.equal (reopened.Log s.id) [ ordinary ] "crash cleanup removes the isolated receipt"
-              Expect.isEmpty f.model.Requests "startup does not replay either input"
-
-              let closed = createdIn f (settings PermissionMode.Ask)
-
-              f.host.Bind(
-                  s.id,
-                  fun settings ->
-                      Expect.isOk
-                          (f.host.SendIsolated(closed.id, [ Part.Text "closed channel input" ]))
-                          "scheduled under gate"
-
-                      f.host.Close closed.id
-                      Ok settings
-              )
-              |> Result.defaultWith failtest
-
-              do! settle f
-              Expect.isFalse (reopened.Log closed.id |> List.exists _.queued) "closing drops the unmounted receipt"
-              Expect.isFalse (reopened.Log s.id |> List.contains channel) "no persisted abandoned receipt"
-          }
-
       testCaseTask "interrupting a parked turn pairs its question and leaves queued input alone"
       <| fun () ->
           task {
@@ -3071,7 +2902,7 @@ let private lifecycleRegressions =
               send f s.id "ask"
               do! settle f
 
-              f.host.SendContext(s.id, Source.Harness "user-shell", [ Part.Text "queued context" ])
+              f.host.SendContext(s.id, Source.System "user-shell", [ Part.Text "queued context" ])
               |> Result.defaultWith failtest
               |> ignore
 
@@ -3114,7 +2945,7 @@ let private lifecycleRegressions =
                           toolSnapshot =
                               fun () ->
                                   { c.toolSnapshot () with
-                                      tools = [ adapter ] } })
+                                      adapters = [ adapter ] } })
 
               let s = createdIn f (settings PermissionMode.Ask)
 
@@ -3155,7 +2986,7 @@ let private lifecycleRegressions =
                               toolSnapshot =
                                   fun () ->
                                       { c.toolSnapshot () with
-                                          tools =
+                                          adapters =
                                               [ { probe with
                                                     target =
                                                         fun scope args ->
@@ -3170,7 +3001,7 @@ let private lifecycleRegressions =
 
                                                             probe.inlineWait args } ] }
                               permissionScope =
-                                  fun scope ->
+                                  fun _ scope ->
                                       if boundary = "scope" && Interlocked.Increment(&scopes) = 2 then
                                           fail boundary
 
@@ -3253,7 +3084,7 @@ let private lifecycleRegressions =
                           toolSnapshot =
                               fun () ->
                                   { c.toolSnapshot () with
-                                      tools = [ adapter ] } })
+                                      adapters = [ adapter ] } })
 
               let s = createdIn f (settings PermissionMode.Ask)
 
@@ -3298,7 +3129,7 @@ let private lifecycleRegressions =
                           toolSnapshot =
                               fun () ->
                                   { c.toolSnapshot () with
-                                      tools = [ adapter ] }
+                                      adapters = [ adapter ] }
                           publish =
                               fun event ->
                                   match event with
@@ -3361,7 +3192,7 @@ let private lifecycleRegressions =
               let reports =
                   f.Bodies parent.id
                   |> List.choose (function
-                      | MessageBody.Input(Source.Agent id, _) -> Some id
+                      | MessageBody.Input(Source.Peer(PeerOrigin.Session id), _) -> Some id
                       | _ -> None)
 
               Expect.equal reports [ child.id ] "the completed child reports only once"
@@ -3428,6 +3259,7 @@ let private lifecycleRegressions =
                                       Outcome.Returned(
                                           files |> Array.map (fun file -> Part.Image(file, "image/png")) |> List.ofArray
                                       )
+                                      |> ToolResult.ofOutcome
                               } }
 
               use f =
@@ -3436,7 +3268,7 @@ let private lifecycleRegressions =
                           toolSnapshot =
                               fun () ->
                                   { c.toolSnapshot () with
-                                      tools = [ adapter ] } })
+                                      adapters = [ adapter ] } })
 
               let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "" [ call "images" "probe" "{}" ])
@@ -3484,7 +3316,7 @@ let private lifecycleRegressions =
                           toolSnapshot =
                               fun () ->
                                   { c.toolSnapshot () with
-                                      tools = [ adapter ] } })
+                                      adapters = [ adapter ] } })
 
               let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "" [ call "closing" "probe" "{}" ])
@@ -3512,7 +3344,7 @@ let private lifecycleRegressions =
                   "the paired result is published"
 
               Expect.isError
-                  (f.host.SendContext(s.id, Source.Harness "user-shell", [ Part.Text "late" ]))
+                  (f.host.SendContext(s.id, Source.System "user-shell", [ Part.Text "late" ]))
                   "a closed Session rejects context-only input"
           }
 
@@ -3543,7 +3375,7 @@ let private lifecycleRegressions =
               try
                   let accepted =
                       Task.Run(fun () ->
-                          f.host.SendContext(other.id, Source.Harness "user-shell", [ Part.Text "other context" ]))
+                          f.host.SendContext(other.id, Source.System "user-shell", [ Part.Text "other context" ]))
 
                   let! result = accepted.WaitAsync(TimeSpan.FromSeconds 2.)
                   Expect.isOk result "admission is independent of instruction I/O"
@@ -3559,7 +3391,7 @@ let private yieldTests =
             run =
                 fun context _ _ ->
                     context.yieldTurn ()
-                    returned "posted" }
+                    returned "posted" |> ToolResult.fromTask }
 
     let failed =
         tool "slow" ToolKind.Read within (fun _ _ -> Task.FromResult(Outcome.Failed "sibling failed"))
@@ -3577,7 +3409,7 @@ let private yieldTests =
                               toolSnapshot =
                                   fun () ->
                                       { c.toolSnapshot () with
-                                          tools = [ park ] } })
+                                          adapters = [ park ] } })
 
                   let s = createdIn f (settings PermissionMode.Ask)
 
@@ -3585,14 +3417,12 @@ let private yieldTests =
                       { turn "" [ call "park" "probe" "{}" ] with
                           parts = [] })
 
-                  match f.host.SendIsolated(s.id, [ Part.Text "coordinate" ]) with
-                  | Ok _ -> ()
-                  | Error error -> failtestf "Could not send isolated input: %A" error
+                  send f s.id "coordinate"
 
                   do! settle f
                   Expect.hasLength f.model.Requests 1 "yield does not call the model again"
                   Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the Session is idle"
-                  Expect.isNone (f.host.IsolatedInput s.id) "the isolated turn released its scope"
+
 
                   let result =
                       MessageBody.Result("park", TaskReply.Finished(Outcome.Returned [ Part.Text "posted" ]))
@@ -3635,7 +3465,7 @@ let private yieldTests =
                               toolSnapshot =
                                   fun () ->
                                       { c.toolSnapshot () with
-                                          tools = [ park ] } })
+                                          adapters = [ park ] } })
 
                   let s = createdIn f (settings PermissionMode.Ask)
                   f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
@@ -3674,7 +3504,7 @@ let private yieldTests =
                               toolSnapshot =
                                   fun () ->
                                       { c.toolSnapshot () with
-                                          tools = [ read; park ] } })
+                                          adapters = [ read; park ] } })
 
                   let s = createdIn f (settings PermissionMode.Ask)
 
@@ -3720,7 +3550,7 @@ let private yieldTests =
                                       context.yieldTurn ()
                                       yielding.SetResult()
                                       do! release.Task.WaitAsync token
-                                      return Outcome.Returned [ Part.Text "posted" ]
+                                      return ToolResult.ofOutcome (Outcome.Returned [ Part.Text "posted" ])
                                   } }
 
                   use f =
@@ -3729,7 +3559,7 @@ let private yieldTests =
                               toolSnapshot =
                                   fun () ->
                                       { c.toolSnapshot () with
-                                          tools = [ park ] } })
+                                          adapters = [ park ] } })
 
                   let s = createdIn f (settings PermissionMode.Ask)
                   f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
@@ -3764,7 +3594,7 @@ let private yieldTests =
                                   toolSnapshot =
                                       fun () ->
                                           { c.toolSnapshot () with
-                                              tools = [ park; failed ] }
+                                              adapters = [ park; failed ] }
                                   rules = fun () -> { Permissions.empty with deny = deny } })
 
                       let s = createdIn f (settings PermissionMode.Ask)
@@ -3798,7 +3628,7 @@ let private yieldTests =
                                   toolSnapshot =
                                       fun () ->
                                           { c.toolSnapshot () with
-                                              tools = [ park; run ] } })
+                                              adapters = [ park; run ] } })
 
                       let s = createdIn f (settings PermissionMode.Ask)
 
@@ -3810,9 +3640,7 @@ let private yieldTests =
 
                       f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; blocking ])
 
-                      f.host.SendIsolated(s.id, [ Part.Text "coordinate" ])
-                      |> Result.defaultWith (fun error -> failtestf "Could not send isolated input: %A" error)
-                      |> ignore
+                      send f s.id "coordinate"
 
                       do! settle f
                       Expect.hasLength f.model.Requests 1 "the sibling suspends the tool turn"
@@ -3820,7 +3648,11 @@ let private yieldTests =
                       let waiting = f.store.Tasks s.id |> List.find (fun t -> t.callId = "sibling")
 
                       if permission then
-                          Expect.equal waiting.state (TaskState.WaitingForPermission "/work") "approval is pending"
+                          Expect.equal
+                              waiting.state
+                              (TaskState.WaitingForPermission(Some "/work"))
+                              "approval is pending"
+
                           f.host.Answer(waiting.id, true) |> Result.defaultWith failtest
                       else
                           Expect.equal waiting.state TaskState.WaitingForAnswer "the question is pending"
@@ -3829,7 +3661,7 @@ let private yieldTests =
                       do! settle f
                       Expect.hasLength f.model.Requests 1 "settlement yields without a second model request"
                       Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the Session becomes idle"
-                      Expect.isNone (f.host.IsolatedInput s.id) "isolated input is released"
+
 
                       let bodies = f.Bodies s.id
 
@@ -3873,11 +3705,7 @@ let private retirementTests =
                           }) with
                         source = ToolSource.External("fixture", "MCP (fixture)") }
 
-                let mutable catalog =
-                    { tools = [ adapter ]
-                      planTools = []
-                      childTools = []
-                      writableChildTools = [] }
+                let mutable catalog = ToolSnapshot.defaults [ adapter ]
 
                 use f =
                     fixture (fun config ->
@@ -3913,7 +3741,7 @@ let private retirementTests =
                     Expect.isTrue idle "the tool no longer has an active model step"
 
                 let drained =
-                    f.host.ReplaceToolSnapshot([ adapter.spec ], fun () -> catalog <- { catalog with tools = [] })
+                    f.host.ReplaceToolSnapshot([ adapter.spec ], fun () -> catalog <- { catalog with adapters = [] })
 
                 Expect.isFalse drained.IsCompleted "the retired mount stays live"
 
@@ -4178,7 +4006,12 @@ let private todoTests =
                   send f s.id "review"
                   do! waitSteps f
                   let pending = f.store.Tasks s.id |> List.exactlyOne
-                  Expect.equal pending.state (TaskState.WaitingForPermission "/work") "explicit ask parks the task"
+
+                  Expect.equal
+                      pending.state
+                      (TaskState.WaitingForPermission(Some "/work"))
+                      "explicit ask parks the task"
+
                   Expect.isNone (active f s.id) "list stays empty until approval"
                   f.model.Reply(fun _ -> turn "finished" [])
                   Expect.isOk (f.host.Answer(pending.id, true)) "approve"
@@ -4214,7 +4047,7 @@ let private todoTests =
               do! waitSteps f
 
               let pending = f.store.Tasks s.id |> List.exactlyOne
-              Expect.equal pending.state (TaskState.WaitingForPermission "/work") "explicit ask parks the task"
+              Expect.equal pending.state (TaskState.WaitingForPermission(Some "/work")) "explicit ask parks the task"
               f.model.Reply(fun _ -> turn "finished" [])
               Expect.isOk (f.host.Answer(pending.id, true)) "approve"
               do! settle f
@@ -4252,7 +4085,7 @@ let private todoTests =
                           toolSnapshot =
                               fun () ->
                                   { config.toolSnapshot () with
-                                      tools = [ busy ] } })
+                                      adapters = [ busy ] } })
 
               let s = createdIn f (selected PermissionMode.Ask)
               let list = [ item "Keep" TodoStatus.InProgress ]
@@ -4388,14 +4221,15 @@ let private todoTests =
                           ""
                           [ call
                                 "delegate"
-                                "agent"
+                                "agent_spawn"
                                 (Json.write
                                     {| prompt = "delegated"
                                        tools = tools |}) ])
 
                   let reply (request: ModelRequest) =
                       match request.messages.Head.body, (List.last request.messages).body with
-                      | MessageBody.Input(Source.Agent _, _), MessageBody.Input(Source.Agent _, _) ->
+                      | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _),
+                        MessageBody.Input(Source.Peer(PeerOrigin.Session _), _) ->
                           let child = f.store.DirectChildren root.id |> List.exactlyOne
                           Expect.isNone (active f child.id) "child does not inherit the parent's checklist"
 
@@ -4465,15 +4299,13 @@ let private delegationPolicyTests =
                           let classified = ConcurrentQueue<Target>()
 
                           use f =
-                              fixture (fun config ->
+                              fixtureWithStore (fun store config ->
                                   { config with
-                                      childDirectory = fun _ _ -> Ok "/work/child"
+                                      acquireWorktree = acquireWorktree store
                                       toolSnapshot =
                                           fun () ->
                                               { config.toolSnapshot () with
-                                                  tools = [ web ]
-                                                  childTools = [ web ]
-                                                  writableChildTools = [ web ] }
+                                                  adapters = [ web ] }
                                       rules = fun () -> rules
                                       classifier =
                                           Some(fun request _ ->
@@ -4494,17 +4326,17 @@ let private delegationPolicyTests =
                           let parameters =
                               [ yield "prompt", box "fetch page"
                                 if writable then
-                                    yield "workdir", box "child"
+                                    yield "workspace", box "worktree"
                                 for names in Option.toList filter do
                                     yield "tools", box names ]
                               |> dict
                               |> Json.write
 
-                          f.model.Reply(fun _ -> turn "" [ call "spawn" "agent" parameters ])
+                          f.model.Reply(fun _ -> turn "" [ call "spawn" "agent_spawn" parameters ])
 
                           let isFetchRequest (request: ModelRequest) =
                               match (List.last request.messages).body with
-                              | MessageBody.Input(Source.Agent _, [ Part.Text "fetch page" ]) -> true
+                              | MessageBody.Input(Source.Peer(PeerOrigin.Session _), [ Part.Text "fetch page" ]) -> true
                               | _ -> false
 
                           for _ in 1..5 do
@@ -4533,9 +4365,13 @@ let private delegationPolicyTests =
 
                           let child = f.store.DirectChildren root.id |> List.exactlyOne
                           let request = f.model.Requests |> List.find isFetchRequest
-                          Expect.equal child.workspaceWrite writable "the intended child scope is used"
 
-                          for name in [ "agent"; "agent_send" ] do
+                          Expect.equal
+                              (Workspace.isWritable child.settings.workspace)
+                              writable
+                              "the intended child scope is used"
+
+                          for name in [ "agent_spawn"; "agent_send"; "agent_manage" ] do
                               Expect.isFalse (child.settings.tools.Contains name) "new children omit delegation tools"
 
                           for selected in
@@ -4578,7 +4414,7 @@ let private delegationPolicyTests =
                               "the permission outcome is returned"
               }
 
-          testCaseTask "the depth limit blocks both delegation calls on existing children"
+          testCaseTask "children cannot select or call private delegation tools"
           <| fun () ->
               task {
                   use f = fixture id
@@ -4586,7 +4422,8 @@ let private delegationPolicyTests =
                   let child = childOf f root
 
                   let calls =
-                      [ call "spawn" "agent" """{"prompt":"work"}"""
+                      [ call "spawn" "agent_spawn" """{"prompt":"work"}"""
+                        call "manage" "agent_manage" """{"session":"unused","action":"close"}"""
                         call "send" "agent_send" """{"session":"unused","message":"work"}""" ]
 
                   f.model.Reply(fun _ -> turn "" calls)
@@ -4595,9 +4432,9 @@ let private delegationPolicyTests =
                   do! settle f
 
                   for attempt in calls do
-                      Expect.isTrue
-                          (child.settings.tools.Contains attempt.name)
-                          "the existing settings still select this tool"
+                      Expect.contains (f.host.UnavailableBuiltInTools(child)) attempt.name "unavailable to a child"
+
+                      Expect.isFalse (child.settings.tools.Contains attempt.name) "child settings exclude delegation"
 
                       Expect.isFalse
                           (f.model.Requests.Head.tools
@@ -4609,36 +4446,10 @@ let private delegationPolicyTests =
 
                       Expect.equal
                           record.state
-                          (TaskState.Done(Outcome.Denied "The child agent depth limit has been reached."))
-                          "a direct call is denied at the depth limit"
+                          (TaskState.Done(Outcome.Denied "Only a Root Session can delegate to children."))
+                          "a direct call is denied to a child"
 
                   Expect.isEmpty (f.store.DirectChildren child.id) "no grandchild was created"
-              }
-
-          testCaseTask "a custom depth still permits delegation below its limit"
-          <| fun () ->
-              task {
-                  use f = fixture (fun config -> { config with maxDepth = 2 })
-                  let root = createdIn f (settings PermissionMode.Ask)
-                  let child = childOf f root
-                  f.model.Reply(fun _ -> turn "" [ call "spawn" "agent" """{"prompt":"work"}""" ])
-
-                  for _ in 1..4 do
-                      f.model.Reply(fun _ -> turn "finished" [])
-
-                  send f child.id "delegate"
-                  do! settle f
-
-                  let nested = f.store.DirectChildren child.id |> List.exactlyOne
-
-                  for name in [ "agent"; "agent_send" ] do
-                      Expect.isTrue
-                          (f.model.Requests.Head.tools |> List.exists (fun spec -> spec.name = name))
-                          "tools are offered below the limit"
-
-                      Expect.isFalse
-                          (nested.settings.tools.Contains name)
-                          "the new Session drops delegation tools at the limit"
               } ]
 
 let private observationTests =
@@ -4756,7 +4567,7 @@ let private observationTests =
                   f.store.Append(s.id, MessageBody.Assistant(turn "working" [ issued ]), now).message
 
               let queuedBody =
-                  MessageBody.Input(Source.Harness "fixture", [ Part.Text "queued input" ])
+                  MessageBody.Input(Source.System "fixture", [ Part.Text "queued input" ])
 
               let queued =
                   (f.store.Queue(s.id, queuedBody, now) |> Result.defaultWith failtest).message
@@ -4766,7 +4577,7 @@ let private observationTests =
               withUnreadableBody f input (fun () ->
                   withUnreadableBody f queued (fun () ->
                       let pending =
-                          f.store.CreateTask(s.id, issued, TaskState.WaitingForPermission "/work", prefix.id)
+                          f.store.CreateTask(s.id, issued, TaskState.WaitingForPermission(Some "/work"), prefix.id)
 
                       let sameHead = f.host.ObserveSession(s.id).Value
                       Expect.equal sameHead.summary.session.head (Some prefix.id) "the committed head stays put"
@@ -4807,10 +4618,6 @@ let private observationTests =
 
               let baseline = expectObservation f s.id "cold start"
 
-              let isolated = f.store.QueueIsolated(s.id, [ Part.Text "room input" ], now)
-
-              Expect.equal (expectObservation f s.id "queued room input is private") baseline "queued=2 has no cost"
-
               for text in [ "ordinary 1"; "ordinary 2" ] do
                   f.store.Queue(s.id, input text, now) |> Result.defaultWith failtest |> ignore
 
@@ -4820,10 +4627,14 @@ let private observationTests =
               Expect.equal (expectObservation f s.id "ordinary batch attached") withQueue "inputs count once"
 
               let attached =
-                  f.store.AttachQueued(s.id, isolated = isolated.message.id) |> List.exactlyOne
+                  f.store.Append(
+                      s.id,
+                      MessageBody.Input(Source.Peer(PeerOrigin.Group(GroupId "group")), [ Part.Text "group input" ]),
+                      now
+                  )
 
-              let withRoom = expectObservation f s.id "room receipt attached"
-              Expect.equal withRoom (withQueue + Context.messageTokens attached.message) "room input counts once"
+              let withGroup = expectObservation f s.id "group receipt attached"
+              Expect.equal withGroup (withQueue + Context.messageTokens attached.message) "group input counts once"
 
               f.store.AppendSummary(s.id, Some attached.message.id, "condensed", [ attached.message ], now)
               |> ignore
@@ -4831,7 +4642,7 @@ let private observationTests =
               let compacted =
                   expectObservation f s.id "summary and trailing copy replace the cached prefix"
 
-              Expect.isLessThan compacted withRoom "Summary stops the token walk even after the cached head"
+              Expect.isLessThan compacted withGroup "Summary stops the token walk even after the cached head"
 
               Expect.isOk (f.host.Rewind(s.id, Some first.id)) "rewind to the earlier input"
               expectObservation f s.id "rewind clears the cached prefix" |> ignore
@@ -4844,7 +4655,7 @@ let private observationTests =
                   baseline
                   "the abandoned suffix contributes no cost"
 
-          testCase "observations retain a legacy child preview through appends and rewinds"
+          testCase "observations retain a child preview through appends and rewinds"
           <| fun () ->
               use f = fixture id
               let root = createdIn f (settings PermissionMode.Ask)
@@ -4852,20 +4663,17 @@ let private observationTests =
               let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
 
               let child =
-                  f.store.CreateAgentSession(root.settings, root.id, origin, "original request", now, false)
+                  f.store.CreateAgentSession(
+                      root.settings,
+                      root.id,
+                      origin,
+                      "original request",
+                      now,
+                      SpawnContext.Fresh
+                  )
                   |> Result.defaultWith failtest
 
               let prompt = f.store.AttachQueued child.id |> List.exactlyOne
-              let db = Path.Combine(f.directory, "agent.sqlite")
-              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
-              connection.Open()
-              use command = connection.CreateCommand()
-
-              command.CommandText <-
-                  "UPDATE sessions SET first_user_id = NULL WHERE parent_id IS NOT NULL;
-                   UPDATE messages SET first_user_id = NULL WHERE kind = 'agent';"
-
-              command.ExecuteNonQuery() |> ignore
               let expected = Some [ Part.Text "original request" ]
 
               Expect.equal
@@ -4877,12 +4685,12 @@ let private observationTests =
               |> ignore
 
               f.store.AttachQueued child.id |> ignore
-              let legacy = (f.store.ObserveActive child.id).Value |> fst
+              let fullSummary = (f.store.ObserveActive child.id).Value |> fst
 
               Expect.equal
                   (f.host.ObserveSession(child.id).Value.summary)
-                  legacy
-                  "a newer indexed pointer cannot supersede the original delegation"
+                  fullSummary
+                  "follow-up input retains the original delegation"
 
               Expect.isOk (f.host.Rewind(child.id, Some prompt.message.id)) "rewind the child"
 
@@ -4944,7 +4752,7 @@ let private observationTests =
                   do! replyWith 1L
                   prefix <- "fresh prefix for the next binding"
                   let beforeReload = expectObservation f s.id "the prefix stays frozen"
-                  let previous = List.exactlyOne tools.tools
+                  let previous = List.exactlyOne tools.adapters
 
                   let replacement =
                       { previous with
@@ -4973,7 +4781,13 @@ let private observationTests =
                   do! replyWith 10_000L
 
                   Expect.isOk
-                      (f.host.Bind(s.id, fun current -> Ok { current with directory = "/other" }))
+                      (f.host.Bind(
+                          s.id,
+                          fun current ->
+                              Ok
+                                  { current with
+                                      workspace = Workspace.Dir("/other", WorkspaceAccess.ReadWrite) }
+                      ))
                       "rebind workdir"
 
                   expectObservation f s.id "directory rebind invalidates the anchor and frozen prefix"
@@ -5033,10 +4847,3824 @@ let private observationTests =
                   Expect.equal f.host.CachedObservationCount 254 "discard purges its estimate"
               } ]
 
+let private commandModel onRequest =
+    { stream =
+        fun request _ _ ->
+            onRequest request
+
+            let calls =
+                match (List.last request.messages).body with
+                | MessageBody.Input(Source.User, [ Part.Text command ]) -> Json.read<ToolCall list> command
+                | _ -> []
+
+            Task.FromResult(Ok(turn "handled" calls)) }
+
+let private invoke (f: Fixture) (parent: Session) calls = send f parent.id (Json.write calls)
+
+let private outcomeOf (f: Fixture) (parent: Session) id =
+    f.Bodies parent.id
+    |> List.pick (function
+        | MessageBody.Result(callId, TaskReply.Finished outcome) when id = callId -> Some outcome
+        | _ -> None)
+
+let private signal () =
+    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+let private discoveryTests =
+    let adapter server name description =
+        let tool =
+            tool name ToolKind.External Timeout.InfiniteTimeSpan (fun _ _ -> returned name)
+
+        { tool with
+            source = ToolSource.External(server, server)
+            target = fun _ _ -> Ok Target.Nothing
+            spec =
+                { tool.spec with
+                    description = description
+                    schema = """{"type":"object","properties":{"path":{"type":"string"}}}""" } }
+
+    let catalog =
+        [ adapter "github" "issue" "lookup ticket"
+          adapter "github" "issue_labels" "list labels"
+          adapter "github" "describe" "issue lookup"
+          adapter "slack" "excluded" "issue lookup" ]
+        @ [ for i in 1..9 -> adapter "slack" $"channel_%02d{i}" "chat" ]
+
+    let selected =
+        catalog |> List.map _.spec.name |> Set.ofList |> Set.remove "excluded"
+
+    let rule name = { tool = name; pattern = None }
+    let search id args = call id BuiltInTool.ToolSearch args
+
+    [ testCase "discovery rejects malformed arguments and bounds exact names"
+      <| fun () ->
+          for invalid in
+              [ "{}"
+                "[]"
+                """{"query":"  "}"""
+                """{"names":[]}"""
+                """{"query":1}"""
+                """{"query":"ok","names":null}"""
+                """{"names":["a",5]}"""
+                """{"names":"a"}"""
+                """{"query":"a","query":"b"}"""
+                """{"query":"ok","extra":false}"""
+                Json.write {| names = List.replicate 21 "x" |} ]
+              @ [ for limit in [ "0"; "21"; "2.5"; "null"; "\"3\"" ] -> """{"query":"ok","limit":""" + limit + "}" ] do
+              Expect.isError (ToolSearch.parse invalid) invalid
+
+          Expect.isOk
+              (ToolSearch.parse (
+                  Json.write
+                      {| names = List.replicate 20 "x"
+                         limit = 20 |}
+              ))
+              "both upper bounds"
+
+      testCase "discovery bounds UTF-8 bytes and ranks at most sixteen distinct case-insensitive terms"
+      <| fun () ->
+          let parse q =
+              ToolSearch.parse (Json.write {| query = q |})
+
+          Expect.isOk (parse (String('é', 256))) "512 encoded bytes"
+
+          Expect.equal
+              (parse (String('é', 256) + "a"))
+              (Error "tool_search query exceeds 512 UTF-8 bytes.")
+              "513 encoded bytes"
+
+          let terms, _, _ =
+              parse ("issue ISSUE " + ([ 1..20 ] |> List.map string |> String.concat " "))
+              |> Result.defaultWith failtest
+
+          Expect.equal
+              (Array.toList terms)
+              ("issue" :: ([ 1..15 ] |> List.map string))
+              "duplicates do not consume distinct term budget"
+
+      testCaseTask "another scheduler operation can rewind the branch while tool_search ranks its candidates"
+      <| fun () ->
+          task {
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot = fun () -> ToolSnapshot.defaults catalog })
+
+              let runtime = HostRuntime()
+
+              let root =
+                  createdIn
+                      f
+                      { settings PermissionMode.Bypass with
+                          tools = selected }
+
+              let append text =
+                  (f.store.Append(root.id, MessageBody.Notice text, f.config.clock ())).message.id
+
+              let before, origin = append "before", append "tool turn"
+              let ranking = signal ()
+              use release = new ManualResetEventSlim(false)
+              let mutable checks = 0
+
+              let checkpoint () =
+                  // The second checkpoint is inside candidate scoring, after parse and snapshot.
+                  if Interlocked.Increment(&checks) = 2 then
+                      ranking.SetResult()
+
+                      if not (release.Wait(within)) then
+                          failtest "ranker never released the scheduling gate"
+
+              let search =
+                  Task.Run(fun () ->
+                      HostBuiltIns.search
+                          runtime
+                          f.store
+                          (ToolCatalog(f.config))
+                          (Some 0)
+                          root.id
+                          origin
+                          """{"query":"issue"}"""
+                          checkpoint)
+
+              try
+                  do! ranking.Task.WaitAsync within
+
+                  let rewind =
+                      Task.Run(fun () -> runtime.Run(fun () -> f.store.MoveHead(root.id, Some before) |> ignore))
+
+                  do! rewind.WaitAsync within
+              finally
+                  release.Set()
+
+              let! result = search
+              Expect.equal result Outcome.Cancelled "commit rechecks the issuing branch after ranking"
+              Expect.isEmpty (f.store.Session root.id).Value.activatedTools "no stale activation"
+          }
+
+      testCaseTask "disabled, below and exactly at threshold expose schemas and refuse discovery"
+      <| fun () ->
+          task {
+              for threshold, count in [ None, 12; Some 10, 9; Some 10, 10 ] do
+                  let tools = catalog |> List.take count
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              deferredMcpThreshold = threshold
+                              toolSnapshot = fun () -> ToolSnapshot.defaults tools })
+
+                  let names = tools |> List.map _.spec.name |> Set.ofList
+
+                  let s =
+                      createdIn
+                          f
+                          { settings PermissionMode.Bypass with
+                              tools = names.Add BuiltInTool.ToolSearch }
+
+                  f.model.Reply(fun _ -> turn "" [ search "refused" """{"query":"issue"}""" ])
+                  f.model.Reply(fun _ -> turn "done" [])
+                  send f s.id "discover"
+                  do! settle f
+
+                  Expect.equal
+                      (f.model.Requests.Head.tools |> List.map _.name |> Set.ofList)
+                      names
+                      "all selected schemas offered directly"
+
+                  Expect.equal
+                      (outcomeOf f s "refused")
+                      (Outcome.Denied ToolSearch.unavailable)
+                      "availability checked independently of settings"
+          }
+
+      testCaseTask "deferred MCP schemas follow activation across requests, compaction, restart and catalog reload"
+      <| fun () ->
+          task {
+              let mutable adapters = catalog
+              let mutable prefix = "original"
+              let local = tool "local" ToolKind.Read TimeSpan.Zero (fun _ _ -> returned "local")
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot = fun () -> ToolSnapshot.defaults (local :: adapters)
+                          instructions =
+                              fun _ tools ->
+                                  if tools.Contains BuiltInTool.ToolSearch then
+                                      prefix + " search"
+                                  else
+                                      prefix
+                          rules =
+                              fun () ->
+                                  { Permissions.empty with
+                                      deny = [ rule "channel_09" ] } })
+
+              let s =
+                  createdIn
+                      f
+                      { settings PermissionMode.Bypass with
+                          tools = selected.Add "local" }
+
+              let preview () = f.host.PreviewRequest(s.id).Value
+
+              let specs (request: ModelRequest) =
+                  request.tools |> List.map (fun spec -> spec.name, spec) |> Map.ofList
+
+              let first = preview ()
+              let discovery = (specs first.request)[BuiltInTool.ToolSearch]
+
+              Expect.equal
+                  (first.request.tools |> List.map _.name)
+                  [ "local"; BuiltInTool.ToolSearch ]
+                  "initial disclosure"
+
+              Expect.equal
+                  discovery.description
+                  (ToolSearch.spec.description + " Deferred MCP servers: github (3), slack (9).")
+                  "stable server inventory"
+
+              Expect.equal (f.host.ContextBreakdown(s.id).Value.mcpToolsTokens) 0L "no external schemas charged"
+
+              Expect.contains
+                  (f.host.UnavailableBuiltInTools s)
+                  BuiltInTool.ToolSearch
+                  "internal discovery stays out of the checklist"
+
+              f.model.Reply(fun _ ->
+                  prefix <- "changed"
+
+                  turn
+                      ""
+                      [ call "permitted" "channel_03" "{}"
+                        call "denied" "channel_09" "{}"
+                        search "keyword" """{"query":"  GiTHub\tISSUE ","limit":2}""" ])
+
+              f.model.Reply(fun _ ->
+                  turn
+                      ""
+                      [ search
+                            "named"
+                            """{"names":["describe","excluded","absent","issue","describe"],"query":"channel","limit":3}"""
+                        search "parallel" """{"names":["channel_05"]}""" ])
+
+              f.model.Reply(fun _ -> turn "done" [])
+              send f s.id "discover"
+              do! settle f
+
+              Expect.equal
+                  (outcomeOf f s "permitted")
+                  (Outcome.Returned [ Part.Text "channel_03" ])
+                  "permitted direct call"
+
+              Expect.equal
+                  (outcomeOf f s "denied")
+                  (Outcome.Denied "A deny rule blocks channel_09.")
+                  "direct call still checks policy"
+
+              let result id =
+                  match outcomeOf f s id with
+                  | Outcome.Returned [ Part.Text json ] -> Json.read<System.Text.Json.JsonElement> json
+                  | other -> failtestf "Expected an inline discovery result for %s, got %A" id other
+
+              let loaded (result: System.Text.Json.JsonElement) =
+                  [ for row in result.GetProperty("loaded").EnumerateArray() ->
+                        row.GetProperty("name").GetString() |> nonNull, row.GetProperty("already_loaded").GetBoolean() ]
+
+              let keyword = result "keyword"
+
+              Expect.equal
+                  (loaded keyword)
+                  [ "issue", false; "issue_labels", false ]
+                  "name matches precede description-only hits"
+
+              Expect.equal
+                  (keyword.GetProperty("total_matches").GetInt32())
+                  3
+                  "all tokens match across server, name and description"
+
+              Expect.isTrue (keyword.GetProperty("truncated").GetBoolean()) "limit applied after counting"
+
+              Expect.equal
+                  (keyword.GetProperty("loaded").[0].GetProperty("server").GetString() |> nonNull)
+                  "github"
+                  "server returned"
+
+              Expect.equal
+                  (keyword.GetProperty("loaded").[0].GetProperty("description").GetString()
+                   |> nonNull)
+                  "lookup ticket"
+                  "description returned"
+
+              let named = result "named"
+
+              Expect.equal
+                  (loaded named)
+                  [ "describe", false; "issue", true; "channel_01", false ]
+                  "exact names first, then ordinal keyword results"
+
+              Expect.equal (named.GetProperty("total_matches").GetInt32()) 11 "unique matches"
+
+              Expect.equal
+                  (Json.read<string list> (named.GetProperty("not_found").GetRawText()))
+                  [ "excluded"; "absent" ]
+                  "only selected tools searchable"
+
+              let second = specs f.model.Requests[1]
+              Expect.equal second["issue"] catalog.Head.spec "full schema available on the next model step"
+              Expect.equal second[BuiltInTool.ToolSearch] discovery "discovery schema and description stay stable"
+
+              let activated =
+                  set [ "describe"; "issue"; "issue_labels"; "channel_01"; "channel_05" ]
+
+              let expected =
+                  catalog
+                  |> List.filter (fun a -> activated.Contains a.spec.name)
+                  |> List.map _.spec
+
+              let offered = preview ()
+              Expect.equal (f.store.Session s.id).Value.activatedTools activated "parallel search union is durable"
+              Expect.isTrue offered.frozen "prefix stays frozen"
+
+              Expect.allEqual
+                  (f.model.Requests |> List.map _.instructions)
+                  first.request.instructions
+                  "original prefix across activation"
+
+              let chars =
+                  expected
+                  |> List.sumBy (fun spec -> spec.name.Length + spec.description.Length + spec.schema.Length)
+
+              Expect.equal
+                  (f.host.ContextBreakdown(s.id).Value.mcpToolsTokens)
+                  (int64 ((chars + 3) / 4))
+                  "exact loaded schema estimate"
+
+              f.model.Reply(fun _ -> turn "summary" [])
+              Expect.isOk (f.host.Compact s.id) "compact"
+              do! settle f
+
+              Expect.isTrue
+                  (f.Bodies s.id
+                   |> List.exists (function
+                       | MessageBody.Summary _ -> true
+                       | _ -> false))
+                  "compaction committed"
+
+              Expect.equal (preview ()).request.tools offered.request.tools "compaction preserves disclosure"
+
+              let child = childOf f s
+              Expect.isEmpty child.activatedTools "children start undisclosed"
+
+              Expect.equal
+                  (f.host.PreviewRequest(child.id).Value.request.tools |> List.map _.name)
+                  [ "local" ]
+                  "children receive no MCP or search"
+
+              (f.host :> IDisposable).Dispose()
+              use reopened = Store.Open f.directory
+              use host = new Host(reopened, f.config)
+              let preview () = host.PreviewRequest(s.id).Value
+              Expect.equal (preview ()).request.tools offered.request.tools "host restart preserves the loaded schemas"
+
+              let retire names =
+                  let removed, remaining =
+                      adapters |> List.partition (fun a -> Set.contains a.spec.name names)
+
+                  host.ReplaceToolSnapshot(removed |> List.map _.spec, fun () -> adapters <- remaining)
+
+              f.model.Reply(fun _ -> turn "ready" [])
+              host.Send(s.id, [ Part.Text "resume" ]) |> Result.defaultWith failtest |> ignore
+              let! idle = host.WhenIdle within
+              Expect.isTrue (idle && (preview ()).frozen) "restarted host froze the discovery prefix"
+              do! retire (set [ "issue"; "channel_08" ])
+              let direct = preview ()
+              Expect.isFalse ((specs direct.request).ContainsKey "issue") "retired schema disappears"
+
+              Expect.isFalse
+                  ((specs direct.request).ContainsKey BuiltInTool.ToolSearch)
+                  "catalog reload crossed the threshold"
+
+              Expect.isFalse direct.frozen "crossing the threshold invalidates the discovery prefix"
+              Expect.isTrue (host.SyncTools(s.id, Set.remove "issue_labels")) "deselect another loaded tool"
+              Expect.isFalse ((specs (preview ()).request).ContainsKey "issue_labels") "deselection removes schema"
+              Expect.equal direct.request.instructions "changed" "discovery instructions removed"
+
+              Expect.equal
+                  (reopened.Session s.id).Value.activatedTools
+                  activated
+                  "reload and deselection preserve monotonic activations"
+          }
+
+      testCaseTask "discovery honors explicit ask and deny even in bypass mode"
+      <| fun () ->
+          task {
+              let mutable rules =
+                  { Permissions.empty with
+                      ask = [ rule BuiltInTool.ToolSearch ] }
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot = (fun () -> ToolSnapshot.defaults catalog)
+                          rules = fun () -> rules })
+
+              let s =
+                  createdIn
+                      f
+                      { settings PermissionMode.Bypass with
+                          tools = selected }
+
+              f.model.Reply(fun _ -> turn "" [ search "ask" """{"names":["issue"]}""" ])
+              send f s.id "approval"
+
+              do!
+                  eventually
+                      (fun () ->
+                          f.events
+                          |> Seq.exists (function
+                              | Event.PermissionRequested _ -> true
+                              | _ -> false))
+                      "discovery awaits approval"
+
+              Expect.isEmpty (f.store.Session s.id).Value.activatedTools "approval precedes activation"
+              let pending = f.store.Tasks s.id |> List.exactlyOne
+              f.model.Reply(fun _ -> turn "done" [])
+              Expect.isOk (f.host.Answer(pending.id, true)) "approve"
+              do! settle f
+
+              rules <-
+                  { Permissions.empty with
+                      deny = [ rule BuiltInTool.ToolSearch ] }
+
+              f.model.Reply(fun _ -> turn "" [ search "deny" """{"names":["describe"]}""" ])
+              f.model.Reply(fun _ -> turn "done" [])
+              send f s.id "policy changed"
+              do! settle f
+              Expect.equal (outcomeOf f s "deny") (Outcome.Denied "A deny rule blocks tool_search.") "explicit deny"
+
+              Expect.equal
+                  (f.store.Session s.id).Value.activatedTools
+                  (Set.singleton "issue")
+                  "only approved search activated tools"
+          } ]
+
+let private privateChildTests =
+    [ testCaseTask "a private writer edits the same checkout across turns and its parent manages its lifetime"
+      <| fun () ->
+          task {
+              let worker = FakeModel()
+              let seals = ConcurrentQueue<string>()
+
+              let parentModel = commandModel ignore
+
+              use f =
+                  fixtureWithStore (fun store cfg ->
+                      let writer =
+                          { tool "write" ToolKind.Edit Timeout.InfiniteTimeSpan (fun _ _ -> returned "written") with
+                              target = fun _ _ -> Ok Target.Nothing
+                              run =
+                                  fun ctx args _ ->
+                                      File.AppendAllText(Path.Combine(ctx.settings.directory.Value, "edits"), args)
+                                      Task.FromResult(ToolResult.ofOutcome (Outcome.Returned [ Part.Text "written" ])) }
+
+                      { cfg with
+                          model = fun s -> if s.model = "parent" then parentModel else worker.Adapter
+                          resolveSpawn = fun req -> Ok { req.parent with model = "worker" }
+                          resolveBindModel =
+                              fun s req ->
+                                  Ok
+                                      { s with
+                                          model = defaultArg req.model s.model
+                                          providerProfile = req.provider
+                                          effort = req.effort }
+                          acquireWorktree =
+                              fun (SessionId id) repo _ ->
+                                  let wt: WorktreeRef =
+                                      { id = id
+                                        repoRoot = repo
+                                        path = Path.Combine(store.Directory, id)
+                                        baseCommit = "base" }
+
+                                  Directory.CreateDirectory wt.path |> ignore
+
+                                  store.RegisterWorktree(wt, None, cfg.clock ())
+                                  |> Result.bind (fun () -> store.ActivateWorktree(id, cfg.clock ()))
+                                  |> Result.map (fun () -> wt)
+                                  |> Task.FromResult
+                          toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
+                          sealWorktree =
+                              fun wt _ ->
+                                  seals.Enqueue wt.id
+
+                                  Task.FromResult(
+                                      Ok
+                                          { diffSummary = Some "modified edits"
+                                            clean = false }
+                                  ) })
+
+              let parent =
+                  createdIn
+                      f
+                      { settings PermissionMode.Bypass with
+                          model = "parent"
+                          tools = Set.add "write" (settings PermissionMode.Bypass).tools }
+
+              let invoke calls = send f parent.id (Json.write calls)
+
+              let result id =
+                  f.Bodies parent.id
+                  |> List.pick (function
+                      | MessageBody.Result(callId, TaskReply.Finished outcome) when id = callId -> Some outcome
+                      | _ -> None)
+
+              let receipt id =
+                  result id |> historyText |> Json.read<System.Text.Json.JsonElement>
+
+              let finished id =
+                  eventually
+                      (fun () ->
+                          hasResult
+                              id
+                              (function
+                              | TaskReply.Finished _ -> true
+                              | _ -> false)
+                              (f.Bodies parent.id))
+                      "inline tool result"
+
+              let first =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              worker.ReplyAsync(fun _ ct ->
+                  task {
+                      do! first.Task.WaitAsync(ct)
+                      return turn "" [ call "edit1" "write" "one" ]
+                  })
+
+              let replying =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let finishReply =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              worker.ReplyAsync(fun _ ct ->
+                  task {
+                      replying.SetResult()
+                      do! finishReply.Task.WaitAsync(ct)
+                      return turn "first reply" []
+                  })
+
+              invoke [ call "spawn" "agent_spawn" """{"workspace":"worktree","prompt":"edit"}""" ]
+
+              try
+                  do! finished "spawn"
+                  Expect.isEmpty (f.store.UnfinishedTasks parent.id) "parent is free while the child is blocked"
+              finally
+                  first.TrySetResult() |> ignore
+
+              do! replying.Task.WaitAsync within
+              let child = f.store.DirectChildren parent.id |> List.exactlyOne
+              let sid = sessionText child.id
+              let wt = Workspace.ownedWorktree child.settings.workspace |> Option.get
+              let spawn = receipt "spawn"
+
+              for key, expected in [ "session_id", sid; "worktree_id", wt.id; "base_commit", wt.baseCommit ] do
+                  Expect.equal (spawn.GetProperty(key: string).GetString()) expected key
+
+              let follow text =
+                  Json.write {| session = sid; message = text |}
+
+              let manage id action =
+                  call id "agent_manage" (Json.write {| session = sid; action = action |})
+
+              worker.Reply(fun _ -> turn "" [ call "edit2" "write" "two" ])
+              worker.Reply(fun _ -> turn "second reply" [])
+
+              try
+                  invoke [ call "round2" "agent_send" (follow "edit again") ]
+                  do! finished "round2"
+                  Expect.isTrue (f.store.HasQueued child.id) "second round queued during the first answer"
+              finally
+                  finishReply.TrySetResult() |> ignore
+
+              do! settle f
+
+              Expect.equal
+                  (File.ReadAllText(Path.Combine(wt.path, "edits")))
+                  "onetwo"
+                  "both writes reached the same checkout"
+
+              let peerReports () =
+                  f.Bodies parent.id
+                  |> List.choose (function
+                      | MessageBody.Input(Source.Peer(PeerOrigin.Session id), parts) when id = child.id -> Some parts
+                      | _ -> None)
+
+              Expect.equal
+                  (peerReports ())
+                  [ [ Part.Text "first reply" ]; [ Part.Text "second reply" ] ]
+                  "identical peer delivery"
+
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Active "writer is active"
+
+              let binding =
+                  Json.write
+                      {| session = sid
+                         action = "bind_model"
+                         model = "worker2"
+                         provider = "provider"
+                         reasoning_effort = "high" |}
+
+              worker.Block()
+              invoke [ call "work" "agent_send" (follow "wait") ]
+              do! eventually (fun () -> worker.Requests.Length = 5) "child is stepping"
+              invoke [ call "busy" "agent_manage" binding; manage "stop" "stop" ]
+              do! settle f
+
+              match result "busy" with
+              | Outcome.Failed text -> Expect.stringContains text "idle" "busy binding refused"
+              | other -> failtestf "unexpected binding %A" other
+
+              Expect.isTrue ((receipt "stop").GetProperty("stopped").GetBoolean()) "stop returned"
+              Expect.isFalse (f.store.Session child.id).Value.closed "stopping preserves child"
+              Expect.isEmpty seals "stopping preserves worktree"
+
+              let invalidArgs =
+                  [ for action in [ "stop"; "bind_model"; "close" ] do
+                        Json.write
+                            {| action = action
+                               session = sid
+                               reclaim = true |}
+                    Json.write
+                        {| action = "apply"
+                           session = sid
+                           reclaim = "true" |}
+                    Json.write
+                        {| action = "stop"
+                           session = sid
+                           provider = "extra" |}
+                    Json.write
+                        {| action = "close"
+                           session = sid
+                           model = "extra" |}
+                    Json.write
+                        {| action = "bind_model"
+                           session = sid |}
+                    Json.write
+                        {| action = "bind_model"
+                           session = sid
+                           model = " " |}
+                    Json.write
+                        {| action = "bind_model"
+                           session = sid
+                           provider = 1 |} ]
+
+              invoke (invalidArgs |> List.mapi (fun i args -> call (string i) "agent_manage" args))
+              do! settle f
+
+              for i in 0 .. invalidArgs.Length - 1 do
+                  Expect.equal (result (string i)) (Outcome.Failed "Invalid agent_manage arguments.") "strict arguments"
+
+              invoke [ call "bind" "agent_manage" binding ]
+              do! settle f
+
+              Expect.equal
+                  (result "bind" |> historyText)
+                  (Json.write
+                      {| session_id = sid
+                         provider = "provider"
+                         model = "worker2"
+                         reasoning_effort = "high" |})
+                  "resolved binding"
+
+              let bound = (f.store.Session child.id).Value.settings
+
+              Expect.equal
+                  (bound.providerProfile, bound.model, bound.effort)
+                  (Some "provider", "worker2", Some "high")
+                  "stored binding"
+
+              let sibling = childOf f parent
+              invoke [ manage "close" "close"; call "too-late" "agent_send" (follow "late") ]
+              do! settle f
+
+              Expect.equal
+                  (result "close" |> historyText)
+                  (Json.write
+                      {| session_id = sid
+                         closed = true
+                         worktree_id = wt.id
+                         worktree_state = "sealed"
+                         diff_summary = "modified edits" |})
+                  "settled close receipt"
+
+              Expect.equal
+                  (result "too-late")
+                  (Outcome.Failed "No open child Session has that ID.")
+                  "same-turn calls execute in order"
+
+              Expect.isFalse (f.store.Session sibling.id).Value.closed "closing one child leaves its sibling open"
+              Expect.equal (List.ofSeq seals) [ wt.id ] "sealed exactly once"
+          }
+
+      for workspace, keepOpen in [ "none", false; "readonly", false; "readonly", true ] do
+          testCaseTask $"private wait and auto-close across two rounds (%s{workspace}, keep open=%b{keepOpen})"
+          <| fun () ->
+              task {
+                  let parentRequests = ConcurrentQueue<ModelRequest>()
+                  let worker = FakeModel()
+                  let parentModel = commandModel parentRequests.Enqueue
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              model = fun s -> if s.model = "worker" then worker.Adapter else parentModel })
+
+                  let parent = createdIn f (settings PermissionMode.Bypass)
+                  let first, second = signal (), signal ()
+
+                  for gate, text in [ first, "first report"; second, "second report" ] do
+                      worker.ReplyAsync(fun _ ct ->
+                          task {
+                              do! gate.Task.WaitAsync(ct)
+                              return turn text []
+                          })
+
+                  let args =
+                      if keepOpen then
+                          Json.write
+                              {| prompt = "work"
+                                 model = "worker"
+                                 workspace = workspace
+                                 wait = true
+                                 auto_close = false |}
+                      else
+                          Json.write
+                              {| prompt = "work"
+                                 model = "worker"
+                                 workspace = workspace
+                                 wait = true |}
+
+                  invoke f parent [ call "spawn" "agent_spawn" args ]
+
+                  try
+                      do!
+                          eventually
+                              (fun () -> worker.Requests.Length = 1 && not (f.host.IsStepping parent.id))
+                              "parent yielded on spawn"
+
+                      Expect.equal parentRequests.Count 1 "no empty step after spawn"
+                      let child = f.store.DirectChildren parent.id |> List.exactlyOne
+                      Expect.equal child.autoClose (not keepOpen) "stored option"
+
+                      let receipt =
+                          outcomeOf f parent "spawn"
+                          |> historyText
+                          |> Json.read<System.Text.Json.JsonElement>
+
+                      Expect.equal
+                          (receipt.GetProperty("auto_close").GetBoolean())
+                          child.autoClose
+                          "receipt agrees with store"
+
+                      if keepOpen then
+                          first.SetResult()
+                          do! settle f
+                          Expect.isFalse (f.store.Session child.id).Value.closed "explicit opt-out keeps reviewer open"
+
+                      let before = parentRequests.Count
+
+                      invoke
+                          f
+                          parent
+                          [ call
+                                "send"
+                                "agent_send"
+                                (Json.write
+                                    {| session = sessionText child.id
+                                       message = "follow up"
+                                       wait = true |}) ]
+
+                      do!
+                          eventually
+                              (fun () ->
+                                  (f.store.Tasks parent.id |> List.exists (fun t -> t.callId = "send"))
+                                  && not (f.host.IsStepping parent.id))
+                              "parent yielded on send"
+
+                      Expect.equal parentRequests.Count (before + 1) "no empty step after send"
+
+                      if not keepOpen then
+                          Expect.isTrue (f.store.HasQueued(child.id, requiringStep = true)) "accepted overlapping send"
+                          first.SetResult()
+
+                      do! eventually (fun () -> worker.Requests.Length = 2) "child handles second message"
+                      Expect.isFalse (f.store.Session child.id).Value.closed "open through the follow-up"
+                      second.SetResult()
+                      do! settle f
+
+                      let reports =
+                          f.Bodies parent.id
+                          |> List.choose (function
+                              | MessageBody.Input(Source.Peer(PeerOrigin.Session id), parts) when id = child.id ->
+                                  Some(Part.text parts)
+                              | _ -> None)
+
+                      Expect.equal reports [ "first report"; "second report" ] "both reports delivered once"
+                      Expect.equal (f.store.Session child.id).Value.closed (not keepOpen) "close after draining queue"
+                  finally
+                      first.TrySetResult() |> ignore
+                      second.TrySetResult() |> ignore
+              }
+
+      testCaseTask "rewind discards an agent_send report while its auto-closing writer is sealing"
+      <| fun () ->
+          task {
+              let finishFirst, sealing, releaseSeal = signal (), signal (), signal ()
+              let worker = FakeModel()
+              let parentModel = commandModel ignore
+              let seals = ConcurrentQueue<string>()
+
+              use f =
+                  fixtureWithStore (fun store c ->
+                      { c with
+                          model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
+                          acquireWorktree = acquireWorktree store
+                          sealWorktree =
+                              fun wt _ ->
+                                  task {
+                                      seals.Enqueue wt.id
+                                      sealing.TrySetResult() |> ignore
+                                      do! releaseSeal.Task
+                                      return Ok { clean = false; diffSummary = None }
+                                  } })
+
+              let parent = createdIn f (settings PermissionMode.Bypass)
+
+              worker.ReplyAsync(fun _ ct ->
+                  task {
+                      do! finishFirst.Task.WaitAsync ct
+                      return turn "first report" []
+                  })
+
+              worker.Reply(fun _ -> turn "discarded report" [])
+
+              let discardedReports () =
+                  f.store.Log parent.id
+                  |> List.filter (fun row ->
+                      match row.message.body with
+                      | MessageBody.Input(Source.Peer _, [ Part.Text "discarded report" ]) -> true
+                      | _ -> false)
+
+              try
+                  invoke
+                      f
+                      parent
+                      [ call
+                            "spawn"
+                            "agent_spawn"
+                            """{"prompt":"work","model":"worker","workspace":"worktree","auto_close":true,"wait":true}""" ]
+
+                  do!
+                      eventually
+                          (fun () -> worker.Requests.Length = 1 && not (f.host.IsStepping parent.id))
+                          "spawn settled"
+
+                  let child = f.store.DirectChildren parent.id |> List.exactlyOne
+                  let kept = (f.store.Session parent.id).Value.head
+
+                  invoke
+                      f
+                      parent
+                      [ call
+                            "send"
+                            "agent_send"
+                            (Json.write
+                                {| session = sessionText child.id
+                                   message = "follow up"
+                                   wait = true |}) ]
+
+                  do!
+                      eventually
+                          (fun () ->
+                              f.store.HasQueued(child.id, requiringStep = true)
+                              && not (f.host.IsStepping parent.id))
+                          "follow-up queued"
+
+                  finishFirst.SetResult()
+                  do! sealing.Task.WaitAsync within
+                  do! eventually (fun () -> not (f.host.IsStepping parent.id)) "first report settled"
+                  Expect.isTrue (f.store.Session child.id).Value.closed "auto-close preceded rewind"
+                  f.host.Rewind(parent.id, kept) |> Result.defaultWith failtest
+                  f.store.RecoverPrivateChildren(f.config.clock ())
+                  Expect.isEmpty (discardedReports ()) "startup recovery skips the abandoned answer"
+              finally
+                  finishFirst.TrySetResult() |> ignore
+                  releaseSeal.TrySetResult() |> ignore
+
+              do! settle f
+              Expect.hasLength seals 1 "rewind did not restart the seal"
+              Expect.isEmpty (discardedReports ()) "post-seal delivery skips the abandoned answer"
+          }
+
+      for sealFails in [ false; true ] do
+          testCaseTask $"a sibling cannot expose an auto-closing writer's report during seal (failure=%b{sealFails})"
+          <| fun () ->
+              task {
+                  let sealing, releaseSeal, releaseReader = signal (), signal (), signal ()
+                  let writer, reader, parentModel = FakeModel(), FakeModel(), FakeModel()
+
+                  use f =
+                      fixtureWithStore (fun store c ->
+                          { c with
+                              model =
+                                  fun s ->
+                                      match s.model with
+                                      | "writer" -> writer.Adapter
+                                      | "reader" -> reader.Adapter
+                                      | _ -> parentModel.Adapter
+                              acquireWorktree = acquireWorktree store
+                              sealWorktree =
+                                  fun _ _ ->
+                                      task {
+                                          sealing.TrySetResult() |> ignore
+                                          do! releaseSeal.Task
+
+                                          return
+                                              if sealFails then
+                                                  Error "seal failed"
+                                              else
+                                                  Ok
+                                                      { clean = false
+                                                        diffSummary = Some "changed" }
+                                      }
+                              applyWorktree = fun _ _ _ -> Task.FromResult(Ok "applied") })
+
+                  let parent = createdIn f (settings PermissionMode.Bypass)
+
+                  parentModel.Reply(fun _ ->
+                      turn
+                          ""
+                          [ call
+                                "a"
+                                "agent_spawn"
+                                """{"prompt":"A","model":"writer","workspace":"worktree","auto_close":true,"wait":true}"""
+                            call
+                                "b"
+                                "agent_spawn"
+                                """{"prompt":"B","model":"reader","workspace":"readonly","wait":true}""" ])
+
+                  let reports (messages: Message list) =
+                      messages
+                      |> List.choose (fun m ->
+                          match m.body with
+                          | MessageBody.Input(Source.Peer(PeerOrigin.Session sid), parts) -> Some(sid, Part.text parts)
+                          | _ -> None)
+
+                  parentModel.Reply(fun _ -> turn "read B" [])
+
+                  parentModel.Reply(fun req ->
+                      let writerId =
+                          reports req.messages
+                          |> List.pick (fun (sid, text) -> if text = "A done" then Some(sessionText sid) else None)
+
+                      if sealFails then
+                          turn "read A" []
+                      else
+                          turn
+                              ""
+                              [ call
+                                    "apply"
+                                    "agent_manage"
+                                    (Json.write
+                                        {| session = writerId
+                                           action = "apply" |}) ])
+
+                  parentModel.Reply(fun _ -> turn "applied A" [])
+                  writer.Reply(fun _ -> turn "A done" [])
+
+                  reader.ReplyAsync(fun _ ct ->
+                      task {
+                          do! releaseReader.Task.WaitAsync ct
+                          return turn "B done" []
+                      })
+
+                  try
+                      send f parent.id "delegate"
+                      do! sealing.Task.WaitAsync within
+                      releaseReader.SetResult()
+
+                      do!
+                          eventually
+                              (fun () -> parentModel.Requests.Length >= 2 && not (f.host.IsStepping parent.id))
+                              "B woke the parent"
+
+                      Expect.equal
+                          (reports parentModel.Requests[1].messages |> List.map snd)
+                          [ "B done" ]
+                          "only the reader report is visible"
+                  finally
+                      releaseReader.TrySetResult() |> ignore
+                      releaseSeal.TrySetResult() |> ignore
+
+                  do! settle f
+
+                  Expect.equal
+                      (reports (f.store.Path parent.id) |> List.map snd)
+                      [ "B done"; "A done" ]
+                      "saved writer reply arrives once even on seal failure"
+
+                  if not sealFails then
+                      Expect.stringContains
+                          (outcomeOf f parent "apply" |> historyText)
+                          "applied"
+                          "apply admitted immediately"
+              }
+
+      for name in [ "agent_spawn"; "agent_send" ] do
+          testCaseTask $"an isolated receipt publishes a visible reply before finishing after %s{name}(wait=true)"
+          <| fun () ->
+              task {
+                  let worker = FakeModel()
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              model = fun s -> if s.model = "worker" then worker.Adapter else c.model s })
+
+                  let parent = createdIn f (settings PermissionMode.Bypass)
+
+                  let args =
+                      if name = "agent_spawn" then
+                          """{"prompt":"wait","model":"worker","wait":true}"""
+                      else
+                          let child =
+                              childOf
+                                  f
+                                  { parent with
+                                      settings =
+                                          { parent.settings with
+                                              model = "worker" } }
+
+                          Json.write
+                              {| session = sessionText child.id
+                                 message = "wait"
+                                 wait = true |}
+
+                  let release = signal ()
+
+                  worker.ReplyAsync(fun _ ct ->
+                      task {
+                          do! release.Task.WaitAsync ct
+                          return turn "child done" []
+                      })
+
+                  f.model.Reply(fun _ -> turn "" [ call "delegate" name args ])
+                  f.model.Reply(fun _ -> turn "visible print answer" [])
+                  f.model.Reply(fun _ -> turn "later" [])
+
+                  try
+                      let receipt = sendWhenIdle f parent.id "print"
+                      let finished = Event.TurnFinished(parent.id, receipt.message.id)
+
+                      do!
+                          eventually
+                              (fun () -> f.events |> Seq.contains finished)
+                              "isolated receipt completed while worker is gated"
+
+                      let before = f.events |> Seq.takeWhile ((<>) finished)
+
+                      Expect.isTrue
+                          (before
+                           |> Seq.exists (function
+                               | Event.MessageAppended { message = { session = sid
+                                                                     body = MessageBody.Assistant answer } } ->
+                                   sid = parent.id
+                                   && answer.calls.IsEmpty
+                                   && Part.text answer.parts = "visible print answer"
+                               | _ -> false))
+                          "print has a visible final assistant message before receipt release"
+                  finally
+                      release.TrySetResult() |> ignore
+
+                  do! settle f
+              }
+
+      for closed in [ false; true ] do
+          testCase $"restart closes a finished auto-close writer and reports once (already closed=%b{closed})"
+          <| fun () ->
+              use f = fixture id
+              let root = createdIn f (settings PermissionMode.Bypass)
+              let now = f.config.clock ()
+
+              let origin =
+                  (f.store.Append(root.id, MessageBody.Notice "delegate", now)).message.id
+
+              let wt =
+                  { id = "saved-work"
+                    repoRoot = f.directory
+                    path = f.directory + "-worktree"
+                    baseCommit = "base" }
+
+              f.store.RegisterWorktree(wt, None, now) |> Result.defaultWith failtest
+              f.store.ActivateWorktree(wt.id, now) |> Result.defaultWith failtest
+
+              let child =
+                  f.store.SpawnChildSession(
+                      { root.settings with
+                          workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) },
+                      root.id,
+                      origin,
+                      "work",
+                      true,
+                      now,
+                      SpawnContext.Fresh,
+                      SessionId "auto"
+                  )
+                  |> Result.defaultWith failtest
+
+              f.store.AttachQueued child.id |> ignore
+
+              f.store.Append(child.id, MessageBody.Assistant(turn "saved answer" []), now)
+              |> ignore
+
+              if closed then
+                  f.store.CloseSessions([ child.id ], now) |> ignore
+
+              let reports () =
+                  f.Bodies root.id
+                  |> List.filter (function
+                      | MessageBody.Input(Source.Peer _, _) -> true
+                      | _ -> false)
+
+              Expect.isEmpty (reports ()) "saved answer awaits delivery"
+
+              for _ in 1..2 do
+                  use restarted = new Host(f.store, f.config)
+
+                  Expect.equal
+                      (reports ())
+                      [ MessageBody.Input(Source.Peer(PeerOrigin.Session child.id), [ Part.Text "saved answer" ]) ]
+                      "one durable report"
+
+                  Expect.isTrue (f.store.Session child.id).Value.closed "recovered writer closed"
+                  Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Sealed "candidate ready to apply"
+                  Expect.isFalse (restarted.Busy()) "no replay"
+
+      testCaseTask "a failed sibling prevents private wait from yielding"
+      <| fun () ->
+          task {
+              let parent, worker = FakeModel(), FakeModel()
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          model =
+                              fun s ->
+                                  if s.model = "worker" then
+                                      worker.Adapter
+                                  else
+                                      parent.Adapter })
+
+              let root = createdIn f (settings PermissionMode.Bypass)
+              let release = signal ()
+
+              parent.Reply(fun _ ->
+                  turn
+                      ""
+                      [ call "spawn" "agent_spawn" """{"prompt":"work","model":"worker","wait":true}"""
+                        call "bad" "agent_send" """{"session":"missing","message":"work"}""" ])
+
+              parent.Reply(fun _ -> turn "handled failure" [])
+              parent.Reply(fun _ -> turn "received report" [])
+
+              worker.ReplyAsync(fun _ ct ->
+                  task {
+                      do! release.Task.WaitAsync(ct)
+                      return turn "child report" []
+                  })
+
+              send f root.id "delegate"
+
+              try
+                  do! eventually (fun () -> parent.Requests.Length = 2) "parent sees error while child is blocked"
+
+                  Expect.isTrue
+                      (hasResult
+                          "bad"
+                          (function
+                          | TaskReply.Finished(Outcome.Failed _) -> true
+                          | _ -> false)
+                          (parent.Requests[1].messages |> List.map _.body))
+                      "failure in next request"
+              finally
+                  release.TrySetResult() |> ignore
+
+              do! settle f
+          }
+
+      testCaseTask "one-shot child drains a settled background task whose notification is still in flight"
+      <| fun () ->
+          task {
+              let publishing = signal ()
+              use release = new ManualResetEventSlim()
+              let worker = FakeModel()
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          model =
+                              fun s ->
+                                  if s.model = "worker" then
+                                      worker.Adapter
+                                  else
+                                      commandModel ignore
+                          publish =
+                              fun event ->
+                                  c.publish event
+
+                                  match event with
+                                  | Event.TaskChanged { name = "slow"
+                                                        state = TaskState.Done _ } ->
+                                      publishing.TrySetResult() |> ignore
+
+                                      if not (release.Wait within) then
+                                          failtest "task publication timed out"
+                                  | _ -> () })
+
+              let parent = createdIn f (settings PermissionMode.Bypass)
+              worker.Reply(fun _ -> turn "" [ call "slow" "slow" "{}" ])
+
+              worker.ReplyAsync(fun _ ct ->
+                  task {
+                      f.release.SetResult()
+                      do! publishing.Task.WaitAsync(ct)
+                      return turn "started background work" []
+                  })
+
+              worker.Reply(fun _ -> turn "used background result" [])
+              invoke f parent [ call "spawn" "agent_spawn" """{"prompt":"work","model":"worker","wait":true}""" ]
+
+              try
+                  do! publishing.Task.WaitAsync within
+                  let child = f.store.DirectChildren parent.id |> List.exactlyOne
+                  do! eventually (fun () -> not (f.host.IsStepping child.id)) "first answer finished"
+                  Expect.isFalse (f.store.Session child.id).Value.closed "the pending notification keeps the child open"
+              finally
+                  release.Set()
+
+              do! settle f
+              let child = f.store.DirectChildren parent.id |> List.exactlyOne
+              Expect.isTrue child.closed "closed after consuming the notification"
+
+              Expect.contains
+                  (f.Bodies parent.id)
+                  (MessageBody.Input(Source.Peer(PeerOrigin.Session child.id), [ Part.Text "used background result" ]))
+                  "final report delivered"
+          }
+
+      for clean in [ true; false ] do
+          testCaseTask $"one-shot writer finishes sealing before its parent wakes (clean=%b{clean})"
+          <| fun () ->
+              task {
+                  let sealing, release = signal (), signal ()
+                  let observed = ConcurrentQueue<bool * WorktreeState * string option>()
+                  let worker = FakeModel()
+                  worker.Reply(fun _ -> turn "finished" [])
+                  let summary = if clean then None else Some "changed file"
+
+                  use f =
+                      fixtureWithStore (fun store c ->
+                          let parentModel =
+                              commandModel (fun req ->
+                                  match (List.last req.messages).body with
+                                  | MessageBody.Input(Source.Peer(PeerOrigin.Session child), _) ->
+                                      let row = store.ListWorktrees() |> List.exactlyOne
+                                      observed.Enqueue((store.Session child).Value.closed, row.state, row.diffSummary)
+                                  | _ -> ())
+
+                          { c with
+                              model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
+                              acquireWorktree = acquireWorktree store
+                              sealWorktree =
+                                  fun _ ct ->
+                                      task {
+                                          sealing.SetResult()
+                                          do! release.Task.WaitAsync(ct)
+                                          return Ok { clean = clean; diffSummary = summary }
+                                      } })
+
+                  let parent = createdIn f (settings PermissionMode.Bypass)
+
+                  invoke
+                      f
+                      parent
+                      [ call
+                            "spawn"
+                            "agent_spawn"
+                            """{"prompt":"work","model":"worker","workspace":"worktree","auto_close":true,"wait":true}""" ]
+
+                  try
+                      do! sealing.Task.WaitAsync within
+                      Expect.isFalse (f.store.HasQueued(parent.id, requiringStep = true)) "no report queued before seal"
+                      Expect.isEmpty observed "parent still waiting"
+                      Expect.isTrue (f.host.Busy()) "seal continuation is busy"
+                      let! idle = f.host.WhenIdle(TimeSpan.Zero)
+                      Expect.isFalse idle "idle includes continuation"
+                  finally
+                      release.TrySetResult() |> ignore
+
+                  do! settle f
+
+                  let expected =
+                      if clean then
+                          WorktreeState.Reclaimed
+                      else
+                          WorktreeState.Sealed
+
+                  Expect.equal (List.ofSeq observed) [ true, expected, summary ] "state observed by resumed parent"
+              }
+
+      testCaseTask "agent_send waits behind a permission-blocked close and close can retry a failed seal"
+      <| fun () ->
+          task {
+              let mutable attempts = 0
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          rules =
+                              fun () ->
+                                  { Permissions.empty with
+                                      ask =
+                                          [ { tool = "agent_manage"
+                                              pattern = None } ]
+                                      allow = [ { tool = "agent_send"; pattern = None } ] }
+                          sealWorktree =
+                              fun _ _ ->
+                                  attempts <- attempts + 1
+
+                                  Task.FromResult(
+                                      if attempts = 1 then
+                                          Error "inspection failed"
+                                      else
+                                          Ok
+                                              { clean = false
+                                                diffSummary = Some "saved" }
+                                  ) })
+
+              let root = createdIn f (settings PermissionMode.Ask)
+
+              let wt =
+                  acquireWorktree f.store (SessionId "writer") "/repo" CancellationToken.None
+                  |> _.Result
+                  |> Result.defaultWith failtest
+
+              let origin =
+                  f.store.Append(root.id, MessageBody.Notice "delegate", f.config.clock ()).message.id
+
+              let child =
+                  f.store.CreateSession(
+                      { root.settings with
+                          workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) },
+                      Some root.id,
+                      None,
+                      f.config.clock (),
+                      origin = origin
+                  )
+                  |> Result.defaultWith failtest
+
+              let close id =
+                  call
+                      id
+                      "agent_manage"
+                      (Json.write
+                          {| action = "close"
+                             session = sessionText child.id |})
+
+              let follow =
+                  call
+                      "late"
+                      "agent_send"
+                      (Json.write
+                          {| session = sessionText child.id
+                             message = "late" |})
+
+              let approve () =
+                  task {
+                      do! settle f
+
+                      let prompt =
+                          f.store.UnfinishedTasks root.id
+                          |> List.find (fun t -> TaskState.isWaiting t.state)
+
+                      f.host.Answer(prompt.id, true) |> Result.defaultWith failtest
+                      do! settle f
+                  }
+
+              f.model.Reply(fun _ -> turn "" [ close "close"; follow ])
+              f.model.Reply(fun _ -> turn "done" [])
+              send f root.id "close"
+              do! settle f
+
+              let deferred =
+                  f.store.UnfinishedTasks root.id |> List.find (fun t -> t.name = "agent_send")
+
+              Expect.equal deferred.state TaskState.Approved "authorized send deferred"
+              Expect.isEmpty (f.store.Log child.id) "send has not run"
+              do! approve ()
+              Expect.isTrue (f.store.Session child.id).Value.closed "close committed"
+
+              Expect.contains
+                  (f.Bodies root.id)
+                  (MessageBody.Result(
+                      "close",
+                      TaskReply.Finished(
+                          Outcome.Failed "The child Session was closed, but worktree sealing failed: inspection failed"
+                      )
+                  ))
+                  "partial success reported"
+
+              Expect.contains
+                  (f.Bodies root.id)
+                  (MessageBody.Result("late", TaskReply.Finished(Outcome.Failed "No open child Session has that ID.")))
+                  "send ran after close"
+
+              f.model.Reply(fun _ -> turn "" [ close "retry" ])
+              f.model.Reply(fun _ -> turn "done" [])
+              send f root.id "retry"
+              do! approve ()
+
+              let receipt =
+                  f.Bodies root.id
+                  |> List.pick (function
+                      | MessageBody.Result("retry", TaskReply.Finished(Outcome.Returned [ Part.Text text ])) ->
+                          Some(Json.read<System.Text.Json.JsonElement> text)
+                      | _ -> None)
+
+              Expect.equal
+                  (receipt.GetProperty("worktree_state").GetString(), receipt.GetProperty("diff_summary").GetString())
+                  ("sealed", "saved")
+                  "settled retry receipt"
+          }
+
+      testCase "startup settles an attached follow-up queued before the previous child answer"
+      <| fun () ->
+          use f = fixture id
+          let root = createdIn f (settings PermissionMode.Bypass)
+          let now = f.config.clock ()
+          let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
+
+          let child =
+              f.store.CreateAgentSession(root.settings, root.id, origin, "round 1", now, SpawnContext.Fresh)
+              |> Result.defaultWith failtest
+
+          f.store.AttachQueued child.id |> List.exactlyOne |> ignore
+          let follow = f.store.QueueFromAgent(child.id, origin, root.id, "round 2", now)
+
+          let answer =
+              f.store.Append(child.id, MessageBody.Assistant(turn "answer-1" []), now)
+
+          Expect.equal (follow.sequence, answer.sequence) (3L, 4L) "follow-up inserted before the answer"
+          Expect.equal (f.store.DeliverChildReport(child.id, now)) (Some root.id) "first answer reported"
+          f.store.AttachQueued root.id |> List.exactlyOne |> ignore
+          let attached = f.store.AttachQueued child.id |> List.exactlyOne
+
+          Expect.equal
+              (attached.message.id, attached.message.parent)
+              (follow.message.id, Some answer.message.id)
+              "follow-up attached after the answer"
+
+          let restart () =
+              use store = Store.Open f.directory
+              use host = new Host(store, f.config)
+              let head = (store.Head child.id).Value
+              Expect.equal head.parent (Some follow.message.id) "settled the attached follow-up"
+
+              Expect.equal
+                  head.body
+                  (MessageBody.Notice "The host stopped before this child turn finished.")
+                  "child interruption"
+
+              let reports =
+                  store.Path root.id
+                  |> List.choose (fun message ->
+                      match message.body with
+                      | MessageBody.Input(Source.Peer(PeerOrigin.Session id), parts) when id = child.id ->
+                          Some(Part.text parts)
+                      | _ -> None)
+
+              match reports with
+              | [ "answer-1"; interruption ] ->
+                  Expect.stringContains interruption "final answer is unknown" "parent interruption"
+              | other -> failtestf "Expected the answer and one interruption report, got %A" other
+
+              store.Log root.id, store.Log child.id
+
+          let recovered = restart ()
+          Expect.equal (restart ()) recovered "second startup adds no messages"
+
+      testCase "startup delivers saved sibling answers and interruptions exactly once"
+      <| fun () ->
+          for reported, saved in
+              [ false, MessageBody.Assistant(turn "saved" [])
+                false, MessageBody.Notice "saved"
+                true, MessageBody.Assistant(turn "saved" []) ] do
+              use f = fixture id
+              let root = createdIn f (settings PermissionMode.Bypass)
+              let parent = childOf f root
+              let child = childOf f root
+              let now = f.config.clock ()
+              f.store.Append(parent.id, saved, now) |> ignore
+
+              if reported then
+                  Expect.equal (f.store.DeliverChildReport(parent.id, now)) (Some root.id) "already delivered"
+                  f.store.AttachQueued root.id |> ignore
+
+              f.store.Queue(child.id, MessageBody.Input(Source.User, [ Part.Text "unfinished" ]), now)
+              |> ignore
+
+              let restart () =
+                  use restarted = new Host(f.store, f.config)
+                  Expect.isFalse (restarted.Busy()) "no model replay"
+
+              restart ()
+
+              let reports id =
+                  f.Bodies id
+                  |> List.choose (function
+                      | MessageBody.Input(Source.Peer(PeerOrigin.Session id), parts) -> Some(id, parts)
+                      | _ -> None)
+
+              Expect.equal
+                  (reports root.id |> List.filter (fst >> (=) parent.id))
+                  [ parent.id, [ Part.Text "saved" ] ]
+                  "original terminal head reported exactly"
+
+              let _, parts =
+                  reports root.id |> List.filter (fst >> (=) child.id) |> List.exactlyOne
+
+              Expect.stringContains (Loop.textOf parts) "final answer is unknown" "interruption report"
+
+              let logs () =
+                  [ root.id; parent.id; child.id ] |> List.map f.store.Log
+
+              let before = logs ()
+              restart ()
+              Expect.equal (logs ()) before "no second-restart messages"
+
+      testCase "startup settles private turns once and skips detached parent branches"
+      <| fun () ->
+          use f = fixture id
+          let root = createdIn f (settings PermissionMode.Bypass)
+
+          let branch =
+              f.store.Append(root.id, MessageBody.Notice "origin", f.config.clock ()).message.id
+
+          let child = childOf f root
+
+          let interrupted parent origin prompt =
+              f.store.CreateAgentSession(child.settings, parent, origin, prompt, f.config.clock (), SpawnContext.Fresh)
+              |> Result.defaultWith failtest
+
+          f.store.Queue(
+              child.id,
+              MessageBody.Input(Source.User, [ Part.Text "unfinished parent work" ]),
+              f.config.clock ()
+          )
+          |> ignore
+
+          let sibling = interrupted root.id branch "queued first prompt"
+          let follow = interrupted root.id branch "first turn"
+          f.store.AttachQueued follow.id |> ignore
+
+          f.store.Append(follow.id, MessageBody.Assistant(turn "first answer" []), f.config.clock ())
+          |> ignore
+
+          f.store.QueueFromAgent(follow.id, branch, root.id, "attached second prompt", f.config.clock ())
+          |> ignore
+
+          f.store.AttachQueued follow.id |> ignore
+
+          let abandonedOrigin =
+              f.store.Append(root.id, MessageBody.Notice "abandoned", f.config.clock ()).message.id
+
+          let stale = interrupted root.id abandonedOrigin "stale first turn"
+          f.store.MoveHead(root.id, Some branch) |> ignore
+          let ids = [ root.id; child.id; sibling.id; follow.id; stale.id ]
+          let snapshot () = ids |> List.map f.store.Log
+
+          let restart () =
+              use host = new Host(f.store, f.config)
+              Expect.isFalse (host.Busy()) "no private model turn starts"
+
+          restart ()
+
+          for id in ids.Tail do
+              Expect.equal
+                  (f.store.Head id).Value.body
+                  (MessageBody.Notice "The host stopped before this child turn finished.")
+                  "settled child head"
+
+              Expect.isFalse (f.store.HasQueued id) "empty queue"
+
+          let reports id =
+              f.Bodies id
+              |> List.choose (function
+                  | MessageBody.Input(Source.Peer(PeerOrigin.Session source), _) -> Some source
+                  | _ -> None)
+
+          Expect.equal
+              (reports root.id |> List.sort)
+              (List.sort [ child.id; sibling.id; follow.id ])
+              "one report each from the active branch"
+
+          Expect.contains
+              (f.Bodies sibling.id)
+              (MessageBody.Input(Source.Peer(PeerOrigin.Session root.id), [ Part.Text "queued first prompt" ]))
+              "queued input preserved"
+
+          let before = snapshot ()
+          restart ()
+          Expect.equal (snapshot ()) before "no additional messages or notices" ]
+
+let private worktreeReclamationTests =
+    let owned (f: Fixture) =
+        let wt =
+            acquireWorktree f.store (SessionId "writer") "/repo" CancellationToken.None
+            |> _.Result
+            |> Result.defaultWith failtest
+
+        wt,
+        createdIn
+            f
+            { settings PermissionMode.Bypass with
+                workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) }
+
+    [ testCaseTask "apply admits only sealed trees and checks reclaim eligibility before the adapter"
+      <| fun () ->
+          task {
+              let calls = ConcurrentQueue<string>()
+              let gate, release = signal (), signal ()
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          applyWorktree =
+                              fun wt target ct ->
+                                  task {
+                                      calls.Enqueue wt.id
+                                      gate.TrySetResult() |> ignore
+                                      do! release.Task.WaitAsync(ct)
+                                      return Ok target
+                                  }
+                          reclaimWorktree = fun _ _ -> Task.FromResult(Error "cannot remove checkout") })
+
+              let wt, owner = owned f
+
+              let apply reclaim =
+                  f.host.ApplyWorktree(wt.id, "/target", reclaim, CancellationToken.None)
+
+              let! active = apply false
+              Expect.equal active (Error "A sealed managed worktree is required.") "active refusal"
+              Expect.isOk (f.store.SealWorktree(wt.id, Some "dirty", f.config.clock ())) "sealed with owner open"
+              let! openOwner = apply true
+
+              Expect.equal
+                  openOwner
+                  (Error "Cannot reclaim a worktree while its owner Session is open.")
+                  "owner preflight"
+
+              let borrower =
+                  createdIn
+                      f
+                      { owner.settings with
+                          workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) }
+
+              f.host.Close owner.id
+              do! settle f
+              let! borrowed = apply true
+
+              Expect.equal
+                  borrowed
+                  (Error "Cannot reclaim a worktree while an open Session mounts it.")
+                  "borrower preflight"
+
+              Expect.isEmpty calls "no apply before authorization"
+              let applying = apply false
+
+              try
+                  do! gate.Task.WaitAsync within
+                  let! duplicate = apply false
+                  let! reclaim = f.host.ReclaimWorktree(wt.id, CancellationToken.None)
+                  let! seal = f.host.AwaitClosedWorktree owner.id
+                  Expect.equal duplicate (Error "The worktree is busy.") "apply shares admission"
+                  Expect.equal reclaim (Error "The worktree is busy.") "reclaim shares admission"
+                  Expect.equal seal (Error "The worktree is busy.") "seal shares admission"
+                  Expect.isTrue (f.host.Busy()) "hook tracked"
+              finally
+                  release.TrySetResult() |> ignore
+
+              let! result = applying
+
+              Expect.equal
+                  (result |> Result.map (fun (row, stat) -> row.state, stat))
+                  (Ok(WorktreeState.Sealed, "/target"))
+                  "applied without reclaim"
+
+              f.host.Close borrower.id
+              let! partial = apply true
+
+              Expect.equal
+                  partial
+                  (Error "Changes were applied to /target, but reclaiming the worktree failed: cannot remove checkout")
+                  "honest partial success"
+
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.ReclaimPending "retryable reclaim"
+              let! pending = apply false
+              Expect.equal pending (Error "A sealed managed worktree is required.") "cannot reapply pending tree"
+              Expect.hasLength calls 2 "only accepted applies touched the target"
+          }
+
+      testCaseTask "agent_manage apply honors edit permissions, ownership and the reclaim option"
+      <| fun () ->
+          task {
+              let applied = ConcurrentQueue<string * string>()
+              let mutable rules = Permissions.empty
+              let mutable conflict = false
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          rules = fun () -> rules
+                          model = fun _ -> commandModel ignore
+                          applyWorktree =
+                              fun wt path _ ->
+                                  applied.Enqueue(wt.id, path)
+                                  Task.FromResult(if conflict then Error "conflict" else Ok "one file") })
+
+              let parent = createdIn f (settings PermissionMode.Bypass)
+              let! acquired = acquireWorktree f.store (SessionId "patch") "/work" CancellationToken.None
+              let wt = acquired |> Result.defaultWith failtest
+
+              let origin =
+                  f.store.Append(parent.id, MessageBody.Notice "delegate", f.config.clock ())
+
+              let child =
+                  f.store.CreateSession(
+                      { parent.settings with
+                          workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) },
+                      Some parent.id,
+                      None,
+                      f.config.clock (),
+                      origin = origin.message.id
+                  )
+                  |> Result.defaultWith failtest
+
+              let sid = sessionText child.id
+
+              let apply caller id reclaim =
+                  let args =
+                      match reclaim with
+                      | None -> Json.write {| session = sid; action = "apply" |}
+                      | Some value ->
+                          Json.write
+                              {| session = sid
+                                 action = "apply"
+                                 reclaim = value |}
+
+                  invoke f caller [ call id "agent_manage" args ]
+
+              let refused caller id =
+                  match outcomeOf f caller id with
+                  | Outcome.Denied _ -> ()
+                  | other -> failtestf "Expected permission denial, got %A" other
+
+              apply parent "open" None
+              do! settle f
+
+              Expect.equal
+                  (outcomeOf f parent "open")
+                  (Outcome.Failed "A closed owned private child is required.")
+                  "open child"
+
+              f.host.Close child.id
+              do! settle f
+              let stranger = createdIn f parent.settings
+              apply stranger "foreign" None
+              do! settle f
+
+              Expect.equal
+                  (outcomeOf f stranger "foreign")
+                  (Outcome.Failed "A closed owned private child is required.")
+                  "foreign child"
+
+              for id, mode, workspace in
+                  [ "plan", PermissionMode.Plan, parent.settings.workspace
+                    "readonly", PermissionMode.Bypass, Workspace.Dir("/work", WorkspaceAccess.ReadOnly)
+                    "none", PermissionMode.Bypass, Workspace.None ] do
+                  f.host.Bind(
+                      parent.id,
+                      fun s ->
+                          Ok
+                              { s with
+                                  mode = mode
+                                  workspace = workspace }
+                  )
+                  |> Result.defaultWith failtest
+
+                  apply parent id None
+                  do! settle f
+                  refused parent id
+
+              f.host.Bind(parent.id, fun _ -> Ok parent.settings)
+              |> Result.defaultWith failtest
+
+              let rule =
+                  { tool = "agent_manage"
+                    pattern = Some "//work" }
+
+              rules <-
+                  { Permissions.empty with
+                      deny = [ rule ] }
+
+              apply parent "denied" None
+              do! settle f
+              refused parent "denied"
+              Expect.isEmpty applied "denied calls never reached the adapter"
+
+              rules <-
+                  { Permissions.empty with
+                      ask = [ rule ] }
+
+              f.host.Bind(parent.id, fun s -> Ok { s with mode = PermissionMode.Ask })
+              |> Result.defaultWith failtest
+
+              apply parent "keep" None
+
+              do!
+                  eventually
+                      (fun () ->
+                          f.store.UnfinishedTasks parent.id
+                          |> List.exists (fun t -> TaskState.isWaiting t.state))
+                      "edit approval requested"
+
+              Expect.isEmpty applied "no edit before approval"
+              let pending = f.store.UnfinishedTasks parent.id |> List.exactlyOne
+              f.host.Answer(pending.id, true) |> Result.defaultWith failtest
+              do! settle f
+
+              let check id state =
+                  Expect.equal
+                      (outcomeOf f parent id |> historyText)
+                      (Json.write
+                          {| session_id = sid
+                             worktree_id = wt.id
+                             applied = true
+                             target_dir = "/work"
+                             worktree_state = state
+                             stat = "one file" |})
+                      "apply receipt"
+
+              check "keep" "sealed"
+              rules <- Permissions.empty
+              conflict <- true
+              apply parent "conflict" (Some true)
+              do! settle f
+              Expect.equal (outcomeOf f parent "conflict") (Outcome.Failed "conflict") "adapter refusal"
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Sealed "conflict leaves tree sealed"
+              conflict <- false
+
+              let changed () =
+                  f.events |> Seq.filter ((=) (Event.SessionChanged child.id)) |> Seq.length
+
+              let before = changed ()
+              apply parent "reclaim" (Some true)
+              do! settle f
+              check "reclaim" "reclaimed"
+              Expect.equal (changed ()) (before + 1) "reclaim publishes owner change"
+              let! already = f.host.ApplyWorktree(wt.id, "/work", false, CancellationToken.None)
+              Expect.equal already (Error "A sealed managed worktree is required.") "reclaimed refusal"
+              Expect.equal (List.ofSeq applied) (List.replicate 3 (wt.id, "/work")) "applied to caller's directory"
+          }
+
+      testCaseTask "host admission limits concurrent spawns through an uncapped custom reservation hook"
+      <| fun () ->
+          task {
+              let entered, release = signal (), signal ()
+              let mutable calls = 0
+
+              use f =
+                  fixtureWithStore (fun store c ->
+                      { c with
+                          maxActiveWorktrees = Some 1
+                          model = fun _ -> commandModel ignore
+                          acquireWorktree =
+                              fun (SessionId id) repo ct ->
+                                  task {
+                                      Interlocked.Increment(&calls) |> ignore
+                                      entered.TrySetResult() |> ignore
+                                      do! release.Task.WaitAsync(ct)
+
+                                      let wt: WorktreeRef =
+                                          { id = id
+                                            repoRoot = repo
+                                            path = "/trees/" + id
+                                            baseCommit = "base" }
+
+                                      return
+                                          store.ReserveWorktree(wt, c.clock ())
+                                          |> Result.bind (fun () -> store.ActivateWorktree(id, c.clock ()))
+                                          |> Result.map (fun () -> wt)
+                                  } })
+
+              let a, b =
+                  createdIn f (settings PermissionMode.Bypass), createdIn f (settings PermissionMode.Bypass)
+
+              let spawn parent =
+                  invoke f parent [ call "acquire" "agent_spawn" """{"prompt":"work","workspace":"worktree"}""" ]
+
+              try
+                  spawn a
+                  do! entered.Task.WaitAsync within
+                  spawn b
+
+                  do!
+                      eventually
+                          (fun () -> hasResult "acquire" (fun _ -> true) (f.Bodies b.id))
+                          "second admission settled during acquisition"
+
+                  Expect.equal
+                      (outcomeOf f b "acquire")
+                      (Outcome.Failed(StoreWorktrees.activeLimitError 1))
+                      "second hook refused"
+              finally
+                  release.TrySetResult() |> ignore
+
+              do! settle f
+              Expect.equal (calls, f.store.ActiveWorktreeCount()) (1, 1) "only one uncapped hook registered a tree"
+          }
+
+      testCaseTask "worktree creation limit covers concurrent reservations and releases capacity on close"
+      <| fun () ->
+          task {
+              let acquisitions = ConcurrentQueue<SessionId>()
+              let worker = FakeModel()
+              let parentModel = commandModel ignore
+
+              use f =
+                  fixtureWithStore (fun store c ->
+                      { c with
+                          maxActiveWorktrees = Some 1
+                          model = fun s -> if s.model = "worker" then worker.Adapter else parentModel
+                          acquireWorktree =
+                              fun id dir ct ->
+                                  acquisitions.Enqueue id
+                                  acquireWorktree store id dir ct
+                          sealWorktree = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None }) })
+
+              let reserve n =
+                  let id = string n
+
+                  let wt: WorktreeRef =
+                      { id = id
+                        baseCommit = "base"
+                        repoRoot = "/work"
+                        path = "/trees/" + id }
+
+                  f.store.ReserveWorktree(wt, f.config.clock (), maxActive = 1)
+                  |> Result.map (fun () -> wt)
+
+              let! attempts = [| for i in 1..12 -> Task.Run(fun () -> reserve i) |] |> Task.WhenAll
+              let wt = attempts |> Array.choose Result.toOption |> Array.exactlyOne
+              Expect.equal (f.store.ActiveWorktreeCount()) 1 "single reservation won"
+              let parent = createdIn f (settings PermissionMode.Bypass)
+
+              let spawn id =
+                  invoke
+                      f
+                      parent
+                      [ call
+                            id
+                            "agent_spawn"
+                            """{"prompt":"work","workspace":"worktree","model":"worker","wait":true}""" ]
+
+              spawn "full"
+              do! settle f
+
+              Expect.equal
+                  (outcomeOf f parent "full")
+                  (Outcome.Failed(StoreWorktrees.activeLimitError 1))
+                  "creating counts towards capacity"
+
+              Expect.isEmpty acquisitions "fast refusal before acquiring"
+
+              f.store.ActivateWorktree(wt.id, f.config.clock ())
+              |> Result.defaultWith failtest
+
+              let owner =
+                  createdIn
+                      f
+                      { parent.settings with
+                          workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) }
+
+              f.host.Close owner.id
+              do! settle f
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Reclaimed "clean close reclaimed"
+              worker.Reply(fun _ -> turn "done" [])
+              spawn "next"
+              do! settle f
+              Expect.hasLength acquisitions 1 "new worker admitted"
+              let child = f.store.DirectChildren parent.id |> List.exactlyOne
+              Expect.isFalse (child.closed || child.autoClose) "writable worker stays open by default"
+              Expect.equal (f.store.ActiveWorktreeCount()) 1 "replacement active"
+          }
+
+      testCaseTask "directory-mounted Group member blocks auto reclaim, explicit reclaim and delete"
+      <| fun () ->
+          task {
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          sealWorktree = fun _ _ -> Task.FromResult(Ok { clean = true; diffSummary = None }) })
+
+              let wt, owner = owned f
+
+              let borrower =
+                  { settings PermissionMode.Bypass with
+                      workspace = Workspace.Dir(Path.Combine(wt.path, "subdir"), WorkspaceAccess.ReadOnly) }
+
+              f.host.CreateGroup(
+                  GroupId "mounted",
+                  "team",
+                  [ GroupMemberEdit.Add(GroupMemberSession.Create(SessionId "borrower", borrower), "review", true) ]
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              Expect.equal (f.host.OpenWorktreeBorrowerCount wt.id) 1 "overlapping directory borrower"
+              f.host.Close owner.id
+              do! settle f
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Sealed "auto reclaim blocked"
+              let! reclaim = f.host.ReclaimWorktree(wt.id, CancellationToken.None)
+              Expect.isError reclaim "explicit reclaim blocked"
+              let! deleted = f.host.Delete(owner.id, true)
+              Expect.isError deleted "delete blocked"
+          }
+
+      for apply in [ false; true ] do
+          testCaseTask $"reclaim remains busy until SessionChanged publication completes (apply=%b{apply})"
+          <| fun () ->
+              task {
+                  let entered =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  use release = new ManualResetEventSlim()
+                  let mutable block = false
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              sealWorktree =
+                                  fun _ _ ->
+                                      Task.FromResult(
+                                          Ok
+                                              { clean = false
+                                                diffSummary = Some "edit" }
+                                      )
+                              applyWorktree = fun _ _ _ -> Task.FromResult(Ok "applied")
+                              reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
+                              publish =
+                                  fun e ->
+                                      match e with
+                                      | Event.SessionChanged _ when block ->
+                                          entered.TrySetResult() |> ignore
+
+                                          if not (release.Wait within) then
+                                              failtest "publication timed out"
+                                      | _ -> () })
+
+                  let wt, owner = owned f
+                  f.host.Close owner.id
+                  do! settle f
+                  block <- true
+
+                  let reclaim =
+                      if apply then
+                          task {
+                              let! result = f.host.ApplyWorktree(wt.id, "/repo", true, CancellationToken.None)
+                              return Result.map fst result
+                          }
+                      else
+                          f.host.ReclaimWorktree(wt.id, CancellationToken.None)
+
+                  try
+                      do! entered.Task.WaitAsync within
+                      Expect.isTrue (f.host.Busy()) "publication keeps the host alive"
+                      let! idle = f.host.WhenIdle(TimeSpan.FromMilliseconds 25.)
+                      Expect.isFalse idle "idle waits for publication"
+                  finally
+                      release.Set()
+
+                  let! row = reclaim
+                  Expect.isOk row "reclaim completes"
+                  do! settle f
+              }
+
+      for clean, borrowed in [ true, false; true, true; false, false ] do
+          testCaseTask $"closing and reclaiming a worktree (clean=%b{clean}, borrowed=%b{borrowed})"
+          <| fun () ->
+              task {
+                  let removals = ConcurrentQueue<string>()
+                  let summary = if clean then None else Some "one new commit"
+
+                  use f =
+                      fixture (fun cfg ->
+                          { cfg with
+                              sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = summary; clean = clean })
+                              reclaimWorktree =
+                                  fun wt _ ->
+                                      removals.Enqueue wt.id
+                                      Task.FromResult(Ok()) })
+
+                  let wt, owner = owned f
+
+                  let row () =
+                      f.host.ListWorktrees() |> List.exactlyOne
+
+                  let reclaim () =
+                      f.host.ReclaimWorktree(wt.id, CancellationToken.None)
+
+                  let! active = reclaim ()
+
+                  Expect.equal
+                      active
+                      (Error "Cannot reclaim an active worktree. Close its Session first.")
+                      "active writer refused"
+
+                  let reviewer =
+                      if borrowed then
+                          Some(
+                              createdIn
+                                  f
+                                  { settings PermissionMode.Bypass with
+                                      workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) }
+                          )
+                      else
+                          None
+
+                  Expect.equal
+                      (f.host.OpenWorktreeBorrowerCount wt.id)
+                      (if borrowed then 1 else 0)
+                      "counts open blind reviewers"
+
+                  f.store.Append(owner.id, MessageBody.Notice "retained history", f.config.clock ())
+                  |> ignore
+
+                  let history = f.store.Log owner.id
+
+                  if borrowed then
+                      let! refused = f.host.Delete(owner.id, true)
+
+                      Expect.equal
+                          refused
+                          (Error(
+                              DeleteSessionError.StorageFailure
+                                  "Cannot delete while an open Session borrows this worktree."
+                          ))
+                          "forced deletion refuses before stopping the owner"
+
+                      Expect.isFalse
+                          (f.store.Session owner.id).Value.closed
+                          "borrower refusal preserves the active owner"
+
+                  if not clean then
+                      f.store.SealWorktree(wt.id, None, f.config.clock ())
+                      |> Result.defaultWith failtest
+
+                      let! openOwner = reclaim ()
+
+                      Expect.equal
+                          openOwner
+                          (Error "Cannot reclaim a worktree while its owner Session is open.")
+                          "sealed open owner refused"
+
+                  f.host.Close owner.id
+                  do! settle f
+                  let auto = clean && not borrowed
+
+                  Expect.equal
+                      (row ()).state
+                      (if auto then
+                           WorktreeState.Reclaimed
+                       else
+                           WorktreeState.Sealed)
+                      "safe automatic reclaim"
+
+                  Expect.equal removals.Count (if auto then 1 else 0) "physical removal follows state"
+                  Expect.contains (List.ofSeq f.events) (Event.SessionChanged owner.id) "owner refresh"
+
+                  match reviewer with
+                  | None -> ()
+                  | Some reviewer ->
+                      let! refused = reclaim ()
+
+                      Expect.equal
+                          refused
+                          (Error "Cannot reclaim a worktree while an open Session mounts it.")
+                          "explicit borrower protection"
+
+                      let! deletion = f.host.Delete(owner.id, false)
+
+                      Expect.equal
+                          deletion
+                          (Error(
+                              DeleteSessionError.StorageFailure
+                                  "Cannot delete while an open Session borrows this worktree."
+                          ))
+                          "delete borrower protection"
+
+                      Expect.equal (row ()).state WorktreeState.Sealed "refusals leave tree mountable"
+                      Expect.isEmpty removals "no physical removal"
+                      f.host.Close reviewer.id
+
+                  if not auto then
+                      f.events.Clear()
+                      let! reclaimed = reclaim ()
+                      Expect.equal reclaimed (Ok(row ())) "explicit reclaim returns the refreshed audit row"
+
+                      Expect.contains
+                          (List.ofSeq f.events)
+                          (Event.SessionChanged owner.id)
+                          "explicit reclaim publishes owner change"
+
+                  let audit = row ()
+
+                  Expect.equal
+                      (audit.state, audit.ownerSession, audit.diffSummary)
+                      (WorktreeState.Reclaimed, Some owner.id, summary)
+                      "audit survives"
+
+                  Expect.isTrue (f.store.Session owner.id).Value.closed "owner retained"
+                  Expect.equal (f.store.Log owner.id) history "history unchanged"
+                  let! repeated = reclaim ()
+                  Expect.equal repeated (Error "The worktree has already been reclaimed.") "terminal state"
+                  let! reseal = f.host.AwaitClosedWorktree owner.id
+                  Expect.equal reseal (Ok(Some audit)) "await after reclamation is idempotent"
+                  Expect.isError (f.store.SealWorktree(wt.id, None, f.config.clock ())) "cannot revive a reclaimed row"
+                  let reuse = { wt with id = "replacement" }
+                  Expect.isOk (f.store.ReserveWorktree(reuse, f.config.clock ())) "reclaimed history allows path reuse"
+                  let! deleted = f.host.Delete(owner.id, false)
+                  Expect.isOk deleted "delete removes the owner and audit row"
+                  Expect.isNone (f.store.GetWorktree wt.id) "old registration deleted"
+                  Expect.isSome (f.store.GetWorktree reuse.id) "new registration preserved"
+                  Expect.equal (List.ofSeq removals) [ wt.id ] "physical removal happened once"
+              }
+
+      testCaseTask "auto-reclaim failure is retryable and concurrent removals never enter the hook"
+      <| fun () ->
+          task {
+              let gate () =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let entered, release, retrying, finish = gate (), gate (), gate (), gate ()
+              let mutable calls = 0
+
+              use f =
+                  fixture (fun cfg ->
+                      { cfg with
+                          sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = true })
+                          reclaimWorktree =
+                              fun _ _ ->
+                                  task {
+                                      if Interlocked.Increment(&calls) = 1 then
+                                          entered.SetResult()
+                                          do! release.Task
+                                          return Error "remove failed"
+                                      else
+                                          retrying.SetResult()
+                                          do! finish.Task
+                                          return Ok()
+                                  } })
+
+              let wt, owner = owned f
+
+              let reclaim () =
+                  f.host.ReclaimWorktree(wt.id, CancellationToken.None)
+
+              f.host.Close owner.id
+
+              try
+                  do! entered.Task.WaitAsync within
+                  let! busy = reclaim ()
+                  Expect.equal busy (Error "The worktree is busy.") "seal owns physical cleanup"
+              finally
+                  release.TrySetResult() |> ignore
+
+              do! settle f
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.ReclaimPending "durable retry marker"
+
+              Expect.contains
+                  (f.Bodies owner.id)
+                  (MessageBody.Notice "Worktree seal failed: remove failed")
+                  "failed close reported"
+
+              let retry = reclaim ()
+
+              try
+                  do! retrying.Task.WaitAsync within
+                  let! idle = f.host.WhenIdle TimeSpan.Zero
+                  Expect.isFalse idle "explicit removal participates in idle drain"
+                  let! busy = reclaim ()
+                  Expect.equal busy (Error "The worktree is busy.") "second explicit reclaim refused"
+                  let! deletion = f.host.Delete(owner.id, false)
+
+                  Expect.equal
+                      deletion
+                      (Error(DeleteSessionError.StorageFailure "The worktree is busy."))
+                      "delete cannot race physical removal"
+              finally
+                  finish.TrySetResult() |> ignore
+
+              let! completed = retry
+              Expect.equal (completed |> Result.map _.state) (Ok WorktreeState.Reclaimed) "retry succeeds"
+              Expect.equal calls 2 "exactly one attempt and one retry"
+          } ]
+
+let private unifiedHostTests =
+    [ testCaseTask "Group input, task settlements and system notices stay outside Auto classifier context"
+      <| fun () ->
+          task {
+              let observed = ConcurrentQueue<string list>()
+
+              use f =
+                  fixture (fun config ->
+                      { config with
+                          classifier =
+                              Some(fun request _ ->
+                                  observed.Enqueue request.userMessages
+                                  Task.FromResult(Ok(Verdict.Allow, Usage.zero))) })
+
+              let s = createdIn f (settings PermissionMode.Auto)
+              let group = GroupId "trusted-boundary-test"
+
+              for source, text in
+                  [ Source.System "notice", "system"
+                    Source.Peer(PeerOrigin.Session(SessionId "child")), "child"
+                    Source.Task(TaskId "background"), "result"
+                    Source.User, "direct request" ] do
+                  f.store.Append(s.id, MessageBody.Input(source, [ Part.Text text ]), DateTimeOffset.UtcNow)
+                  |> ignore
+
+              f.model.Reply(fun _ -> turn "tool" [ call "one" "run" "{}" ])
+              f.model.Reply(fun _ -> turn "finished" [])
+
+              f.host.CreateGroup(
+                  group,
+                  "Team",
+                  [ GroupMemberEdit.Add(GroupMemberSession.Existing s.id, "agent", false) ]
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              f.host.PostGroupMessage(group, "group request", GroupDispatch.All GroupOrder.Parallel)
+              |> Result.defaultWith failtest
+              |> ignore
+
+              do! settle f
+
+              let receipt =
+                  f.store.Log s.id
+                  |> List.find (fun m ->
+                      match m.message.body with
+                      | MessageBody.Input(Source.Peer(PeerOrigin.Group g), _) -> g = group
+                      | _ -> false)
+
+              Expect.equal
+                  (List.ofSeq observed)
+                  [ [ "direct request" ] ]
+                  "only direct human requests reach the classifier"
+
+              Expect.isTrue (f.store.HasAttachedInput(s.id, receipt.message.id)) "peer receipt attached"
+
+              use reopened = Store.Open f.directory
+              use recovered = new Host(reopened, f.config)
+              Expect.isTrue (reopened.HasAttachedInput(s.id, receipt.message.id)) "Peer receipt survives restart"
+              Expect.isFalse (recovered.Busy()) "startup does not reschedule the attached Peer input"
+          }
+
+      testCaseTask "adapter facts persist with a failed task and reach the terminal TaskChanged event"
+      <| fun () ->
+          task {
+              let facts = TaskFacts.Shell(Some 17, false)
+
+              let adapter =
+                  { tool "probe" ToolKind.Read within (fun _ _ -> failtest "unused") with
+                      run =
+                          fun _ _ _ ->
+                              Task.FromResult
+                                  { outcome = Outcome.Failed "exit 17"
+                                    facts = Some facts } }
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          toolSnapshot = fun () -> ToolSnapshot.defaults [ adapter ] })
+
+              let parent = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "shell" [ call "a" "probe" "{}" ])
+              f.model.Reply(fun _ -> turn "finished" [])
+              send f parent.id "check"
+              do! settle f
+              use reopened = Store.Open f.directory
+              let row = reopened.Tasks parent.id |> List.exactlyOne
+              Expect.equal row.facts (Some facts) "typed facts survive reopening"
+              Expect.equal row.state (TaskState.Done(Outcome.Failed "exit 17")) "terminal failure persisted"
+
+              Expect.isTrue
+                  (f.events |> Seq.contains (Event.TaskChanged row))
+                  "the terminal event has the same complete record"
+
+              let json =
+                  reopened.QueryHistory(
+                      parent,
+                      "SELECT facts->>'kind',facts->>'exitCode',facts->>'timedOut' FROM tasks",
+                      2000,
+                      CancellationToken.None
+                  )
+                  |> Result.defaultWith failtest
+
+              Expect.stringContains json """["shell",17,0]""" "facts are queryable by field"
+          }
+
+      testCaseTask "worktree spawn freezes resolved settings and keeps the writer active until close"
+      <| fun () ->
+          task {
+              let calls = ConcurrentQueue<string>()
+
+              use f =
+                  fixtureWithStore (fun store config ->
+                      { config with
+                          resolveSpawn =
+                              fun request ->
+                                  Ok
+                                      { request.parent with
+                                          providerProfile = request.provider
+                                          model = defaultArg request.model request.parent.model
+                                          profile = request.profile
+                                          rawPrompt = true
+                                          mode = PermissionMode.Bypass }
+                          acquireWorktree =
+                              fun (SessionId id) repo _ ->
+                                  let wt: WorktreeRef =
+                                      { id = id
+                                        repoRoot = repo
+                                        path = Path.Combine(store.Directory, "managed")
+                                        baseCommit = "abc" }
+
+                                  let now = config.clock ()
+
+                                  store.RegisterWorktree(wt, None, now)
+                                  |> Result.bind (fun () ->
+                                      Directory.CreateDirectory wt.path |> ignore
+                                      File.WriteAllText(Path.Combine(wt.path, "change"), "persist")
+                                      store.ActivateWorktree(wt.id, now))
+                                  |> Result.map (fun () -> wt)
+                                  |> Task.FromResult
+                          sealWorktree =
+                              fun wt _ ->
+                                  calls.Enqueue("seal " + wt.id)
+
+                                  Task.FromResult(
+                                      Ok
+                                          { diffSummary = Some "1 file changed"
+                                            clean = false }
+                                  )
+                          reclaimWorktree =
+                              fun wt _ ->
+                                  calls.Enqueue("reclaim " + wt.id)
+                                  Directory.Delete(wt.path, true)
+                                  Task.FromResult(Ok()) })
+
+              let parent = createdIn f (settings PermissionMode.Ask)
+
+              f.model.Reply(fun _ ->
+                  turn
+                      ""
+                      [ call
+                            "spawn"
+                            "agent_spawn"
+                            """{"prompt":"write","context":"fork","workspace":"worktree","provider":"second","model":"small","profile":"worker","tools":["probe","not_selected"]}""" ])
+
+              for _ in 1..4 do
+                  f.model.Reply(fun _ -> turn "done" [])
+
+              send f parent.id "delegate"
+              do! settle f
+              let child = f.store.DirectChildren parent.id |> List.exactlyOne
+              let wt = Workspace.worktreeRef child.settings.workspace |> Option.get
+
+              Expect.equal
+                  (child.settings.model,
+                   child.settings.providerProfile,
+                   child.settings.profile,
+                   child.settings.rawPrompt)
+                  ("small", Some "second", Some "worker", true)
+                  "resolver output frozen"
+
+              Expect.equal
+                  (child.settings.mode, child.settings.tools)
+                  (PermissionMode.Ask, Set.singleton "probe")
+                  "resolver cannot escalate mode or tools"
+
+              let record = f.store.Tasks parent.id |> List.exactlyOne
+
+              Expect.isNone record.facts "spawn has no task-specific facts"
+
+              let receipt =
+                  Json.write
+                      {| session_id = sessionText child.id
+                         worktree_id = wt.id
+                         auto_close = false
+                         base_commit = "abc" |}
+
+              Expect.equal record.state (TaskState.Done(Outcome.Returned [ Part.Text receipt ])) "inline spawn receipt"
+
+              Expect.contains
+                  (f.Bodies parent.id)
+                  (MessageBody.Input(Source.Peer(PeerOrigin.Session child.id), [ Part.Text "done" ]))
+                  "first turn reports to the parent"
+
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Active "open writer remains active"
+              Expect.isOk (f.host.Rewind(parent.id, None)) "abandon spawn"
+              do! settle f
+              Expect.isTrue (f.store.Session child.id).Value.closed "rewind closes the abandoned child"
+              f.host.Close parent.id
+              do! settle f
+              Expect.equal (List.ofSeq calls) [ "seal " + wt.id ] "close and rewind retain a sealed tree"
+              Expect.isTrue (File.Exists(Path.Combine(wt.path, "change"))) "dirty file is preserved"
+              let! deleted = f.host.Delete(parent.id, false)
+              Expect.isOk deleted "explicit delete succeeds"
+              Expect.equal (List.ofSeq calls) [ "seal " + wt.id; "reclaim " + wt.id ] "explicit delete reclaims once"
+              Expect.isFalse (Directory.Exists wt.path) "simulated Git cleanup removed the directory"
+              Expect.isNone (f.store.GetWorktree wt.id) "registration removed"
+          }
+
+      testCaseTask "readonly_worktree accepts active and sealed trees and rejects creating and reclaiming trees"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let parent = createdIn f (settings PermissionMode.Bypass)
+              let now = f.config.clock ()
+
+              let wt: WorktreeRef =
+                  { id = "review"
+                    path = "/review"
+                    repoRoot = "/repo"
+                    baseCommit = "abc" }
+
+              Expect.isOk (f.store.RegisterWorktree(wt, None, now)) "register creating"
+
+              let attempt expected =
+                  task {
+                      let before = (f.store.DirectChildren parent.id).Length
+
+                      f.model.Reply(fun _ ->
+                          turn
+                              ""
+                              [ call
+                                    "spawn"
+                                    "agent_spawn"
+                                    """{"prompt":"inspect","workspace":"readonly_worktree","worktree_id":"review"}""" ])
+
+                      let replies = if expected then 2 else 1
+
+                      for _ in 1..replies do
+                          f.model.Reply(fun _ -> turn "done" [])
+
+                      send f parent.id "review"
+                      do! settle f
+                      let children = f.store.DirectChildren parent.id
+                      Expect.equal children.Length (before + (if expected then 1 else 0)) "mount admission"
+
+                      for child in
+                          children
+                          |> List.filter (fun c ->
+                              c.settings.workspace <> Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)) do
+                          Expect.isTrue (child.autoClose && child.closed) "blind reviewers close after their report"
+
+                          Expect.equal
+                              child.settings.workspace
+                              (Workspace.Worktree(wt, WorkspaceAccess.ReadOnly))
+                              "read-only mount"
+                  }
+
+              do! attempt false
+              Expect.isOk (f.store.ActivateWorktree(wt.id, now)) "activate"
+              do! attempt false
+              let origin = f.store.Append(parent.id, MessageBody.Notice "writer assignment", now)
+
+              f.store.CreateSession(
+                  { parent.settings with
+                      workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) },
+                  Some parent.id,
+                  None,
+                  now,
+                  origin = origin.message.id
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              do! attempt true
+              Expect.isOk (f.store.SealWorktree(wt.id, None, now)) "seal"
+              do! attempt true
+
+              for child in f.store.DirectChildren parent.id do
+                  f.host.Close child.id
+
+              do! settle f
+              Expect.isOk (f.store.BeginWorktreeReclaim(wt.id, now)) "reclaim pending"
+              do! attempt false
+          }
+
+      testCaseTask "Close and Rewind seal after a writer stops and failed reclamation can be retried"
+      <| fun () ->
+          task {
+              for rewind in [ false; true ] do
+                  let entered =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let release =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let stopped =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let seals = ConcurrentQueue<string>()
+                  let mutable attempts = 0
+                  let mutable onCleared = ignore
+
+                  let writer =
+                      tool "writer" ToolKind.Edit TimeSpan.Zero (fun _ token ->
+                          task {
+                              use _cancel = token.Register(fun () -> stopped.TrySetResult() |> ignore)
+                              entered.SetResult()
+                              do! release.Task
+                              return Outcome.Returned [ Part.Text "last write" ]
+                          })
+
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              onSessionCleared = fun id -> onCleared id
+                              toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
+                              sealWorktree =
+                                  fun wt _ ->
+                                      seals.Enqueue wt.id
+
+                                      Task.FromResult(
+                                          Ok
+                                              { diffSummary = Some "captured"
+                                                clean = false }
+                                      )
+                              reclaimWorktree =
+                                  fun _ _ ->
+                                      attempts <- attempts + 1
+                                      Task.FromResult(if attempts = 1 then Error "busy mount" else Ok()) })
+
+                  let wt: WorktreeRef =
+                      { id = "tree"
+                        repoRoot = "/repo"
+                        path = Path.Combine(f.directory, "tree")
+                        baseCommit = "abc" }
+
+                  let now = f.config.clock ()
+                  Expect.isOk (f.store.RegisterWorktree(wt, None, now)) "register"
+                  Expect.isOk (f.store.ActivateWorktree(wt.id, now)) "activate"
+
+                  let s =
+                      createdIn
+                          f
+                          { settings PermissionMode.Bypass with
+                              workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
+                              tools = Set.singleton "writer" }
+
+                  Expect.equal
+                      (f.store.GetWorktree wt.id).Value.ownerSession
+                      (Some s.id)
+                      "owner claimed in Session transaction"
+
+                  let mutable reentrantReclaim = None
+
+                  onCleared <-
+                      fun id ->
+                          if id = s.id then
+                              reentrantReclaim <-
+                                  Some(f.host.ReclaimWorktree(wt.id, CancellationToken.None).GetAwaiter().GetResult())
+
+                  f.model.Reply(fun _ -> turn "" [ call "write" "writer" "{}" ])
+                  f.model.Reply(fun _ -> turn "wait" [])
+                  send f s.id "start"
+
+                  try
+                      do! entered.Task.WaitAsync within
+                      do! eventually (fun () -> not (f.host.IsStepping s.id)) "parent step ended"
+
+                      if rewind then
+                          Expect.isOk (f.host.Rewind(s.id, None)) "rewind while background writer runs"
+                      else
+                          f.host.Close s.id
+
+                      do! stopped.Task.WaitAsync within
+
+                      Expect.equal
+                          reentrantReclaim
+                          (Some(
+                              Error(
+                                  if rewind then
+                                      "Cannot reclaim an active worktree. Close its Session first."
+                                  else
+                                      "The worktree is busy."
+                              )
+                          ))
+                          "open writer or pending seal blocks reentrant reclaim"
+
+                      Expect.isEmpty seals "writer must exit before capturing diff"
+                      onCleared <- ignore
+                      // Snapshot exactly the committed crash window, without letting the old worker finish.
+                      let copy = Directory.CreateDirectory(Path.Combine(f.directory, "restart")).FullName
+
+                      do
+                          use source =
+                              new SqliteConnection(
+                                  "Data Source=" + Path.Combine(f.directory, "galatea.sqlite") + ";Pooling=False"
+                              )
+
+                          use target =
+                              new SqliteConnection(
+                                  "Data Source=" + Path.Combine(copy, "galatea.sqlite") + ";Pooling=False"
+                              )
+
+                          source.Open()
+                          target.Open()
+                          source.BackupDatabase target
+
+                      use reopened = Store.Open copy
+                      use restarted = new Host(reopened, f.config)
+                      let row = (reopened.GetWorktree wt.id).Value
+
+                      Expect.equal
+                          (row.state, row.diffSummary)
+                          ((if rewind then
+                                WorktreeState.Active
+                            else
+                                WorktreeState.Sealed),
+                           None)
+                          "durable before capture"
+
+                      Expect.equal
+                          (HostWorktrees(reopened, f.config).CanWrite wt)
+                          rewind
+                          "only the open writer survives restart"
+
+                      let available = restarted.SessionAdapters((reopened.Session s.id).Value)
+
+                      Expect.equal
+                          (available |> List.exists (fun tool -> tool.spec.name = "writer"))
+                          rewind
+                          "writer availability after restart"
+                  finally
+                      release.TrySetResult() |> ignore
+
+                  do! settle f
+                  Expect.equal (Seq.toList seals) (if rewind then [] else [ wt.id ]) "seal only closed Sessions"
+
+                  Expect.equal
+                      (f.store.GetWorktree wt.id).Value.state
+                      (if rewind then
+                           WorktreeState.Active
+                       else
+                           WorktreeState.Sealed)
+                      "writer lifecycle"
+
+                  if rewind then
+                      f.host.Close s.id
+
+                  do! settle f
+                  let! first = f.host.Delete(s.id, false)
+                  Expect.equal first (Error(DeleteSessionError.StorageFailure "busy mount")) "reclaim failure reported"
+
+                  Expect.equal
+                      (f.store.GetWorktree wt.id).Value.state
+                      WorktreeState.ReclaimPending
+                      "retry marker remains"
+
+                  Expect.isSome (f.store.Session s.id) "owner remains for retry"
+                  let! retry = f.host.Delete(s.id, false)
+                  Expect.isOk retry "second explicit delete completes"
+                  Expect.isNone (f.store.GetWorktree wt.id) "row removed after successful hook"
+          }
+
+      testCaseTask "a blocked seal failure subscriber lets a concurrent Send enter the runtime"
+      <| fun () ->
+          task {
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              use release = new ManualResetEventSlim()
+
+              use f =
+                  fixture (fun cfg ->
+                      { cfg with
+                          sealWorktree = fun _ _ -> Task.FromResult(Error "capture failed")
+                          publish =
+                              fun event ->
+                                  cfg.publish event
+
+                                  match event with
+                                  | Event.MessageAppended { message = { body = MessageBody.Notice text } } when
+                                      text.Contains "capture failed"
+                                      ->
+                                      entered.TrySetResult() |> ignore
+                                      release.Wait(within) |> ignore
+                                  | _ -> () })
+
+              let wt =
+                  acquireWorktree f.store (SessionId "failed-tree") "/repo" CancellationToken.None
+                  |> _.Result
+                  |> Result.defaultWith failtest
+
+              let owner =
+                  createdIn
+                      f
+                      { settings PermissionMode.Bypass with
+                          workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) }
+
+              let peer =
+                  createdIn
+                      f
+                      { settings PermissionMode.Bypass with
+                          workspace = Workspace.None }
+
+              f.model.Reply(fun _ -> turn "ok" [])
+              f.host.Close owner.id
+
+              try
+                  do! entered.Task.WaitAsync within
+
+                  let! sent =
+                      Task
+                          .Run(fun () -> f.host.Send(peer.id, [ Part.Text "concurrent" ]))
+                          .WaitAsync(TimeSpan.FromSeconds 3.)
+
+                  Expect.isOk sent "input accepted before the notice callback returns"
+                  Expect.isFalse (HostWorktrees(f.store, f.config).CanWrite wt) "failed capture remains sealed"
+              finally
+                  release.Set()
+
+              do! settle f
+          }
+
+      testCaseTask "a read-only, workspace-free or Plan parent cannot acquire a writable child"
+      <| fun () ->
+          task {
+              for workspace, mode in
+                  [ Workspace.None, PermissionMode.Bypass
+                    Workspace.Dir("/repo", WorkspaceAccess.ReadOnly), PermissionMode.Ask
+                    Workspace.Dir("/repo", WorkspaceAccess.ReadWrite), PermissionMode.Plan ] do
+                  let calls = ConcurrentQueue<SessionId>()
+
+                  use f =
+                      fixture (fun config ->
+                          { config with
+                              acquireWorktree =
+                                  fun id _ _ ->
+                                      calls.Enqueue id
+                                      Task.FromResult(Error "unexpected acquisition") })
+
+                  let parent =
+                      createdIn
+                          f
+                          { settings mode with
+                              workspace = workspace }
+
+                  f.model.Reply(fun _ ->
+                      turn "" [ call "spawn" "agent_spawn" """{"prompt":"write","workspace":"worktree"}""" ])
+
+                  for _ in 1..2 do
+                      f.model.Reply(fun _ -> turn "done" [])
+
+                  send f parent.id "delegate"
+                  do! settle f
+                  Expect.isEmpty calls "refusal precedes the external side effect"
+                  Expect.isEmpty (f.store.DirectChildren parent.id) "no writable child"
+
+                  match (f.store.Tasks parent.id).Head.state with
+                  | TaskState.Done(Outcome.Failed _) -> ()
+                  | state -> failtestf "Unexpected spawn result %A" state
+          }
+
+      testCase "workspace-free Sessions expose only workspace-independent adapters"
+      <| fun () ->
+          use f = fixture id
+
+          let adapters =
+              [ for kind in
+                    [ ToolKind.Read
+                      ToolKind.ReadWithoutWorkspace
+                      ToolKind.Shell
+                      ToolKind.Edit
+                      ToolKind.Harness ] -> tool (string kind) kind within (fun _ _ -> returned "ok") ]
+
+          let catalog =
+              ToolCatalog(
+                  { f.config with
+                      toolSnapshot = fun () -> ToolSnapshot.defaults adapters }
+              )
+
+          let root =
+              createdIn
+                  f
+                  { settings PermissionMode.Bypass with
+                      workspace = Workspace.None }
+
+          Expect.equal
+              (catalog.Adapters root |> Map.keys |> Set.ofSeq)
+              (set [ "ReadWithoutWorkspace"; "Harness" ])
+              "no file or shell adapter"
+
+          Expect.equal f.config.maxActiveWorktrees (Some 16) "default worktree capacity"
+          Expect.equal f.config.maxGroupAutoHops (Some 24) "default relay limit" ]
+
+let private groupTests =
+    let id = GroupId "team"
+    let sid = SessionId
+
+    let memberSettings =
+        { settings PermissionMode.Bypass with
+            tools = Host.BuiltInTools |> List.map _.name |> Set.ofList }
+
+    let create (f: Fixture) entries =
+        f.host.CreateGroup(
+            id,
+            "Team",
+            entries
+            |> List.map (fun (handle, lead) ->
+                GroupMemberEdit.Add(GroupMemberSession.Create(sid handle, memberSettings), handle, lead))
+        )
+        |> Result.defaultWith failtest
+
+    let edit changes =
+        { title = None
+          archived = None
+          clearCoordinator = false
+          members = changes }
+
+    let post (f: Fixture) message dispatch =
+        f.host.PostGroupMessage(id, message, dispatch) |> Result.defaultWith failtest
+
+    let history (f: Fixture) = f.host.GroupHistory(id, 0L, 100)
+
+    let gate () =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let serial names =
+        GroupDispatch.Handles(names, GroupOrder.Serial)
+
+    let one name =
+        GroupDispatch.Handles([ name ], GroupOrder.Parallel)
+
+    [ testCaseTask "bounded agent relay preserves posts and resets on human posts and Continue"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> { c with maxGroupAutoHops = Some 1 })
+              create f [ "lead", true; "peer", false ] |> ignore
+
+              let notice =
+                  "Automatic Group relay paused after 1 consecutive agent hops. Post a message or use Continue to resume."
+
+              for round in 1..3 do
+                  let before = (history f).Length
+
+                  let relay id text targets wait =
+                      call
+                          id
+                          "group_post"
+                          (Json.write
+                              {| message = text
+                                 wake = targets
+                                 wait = wait |})
+
+                  f.model.Reply(fun _ ->
+                      turn
+                          ""
+                          [ relay "note" "note before relay" [] false
+                            relay "forward" "first hop" [ "peer" ] true ])
+
+                  f.model.Reply(fun _ ->
+                      turn
+                          ""
+                          [ relay "blocked" "finished peer work" [ "lead" ] false
+                            relay "done" "note after limit" [] true ])
+
+                  let human =
+                      if round = 3 then
+                          f.host.ContinueGroup id |> Result.defaultWith failtest
+                          []
+                      else
+                          post f "human" GroupDispatch.Coordinator |> ignore
+                          [ "human" ]
+
+                  do! settle f
+                  let rows = history f |> List.skip before
+
+                  Expect.equal
+                      (rows |> List.map _.content)
+                      (human
+                       @ [ "note before relay"
+                           "first hop"
+                           "finished peer work"
+                           notice
+                           "note after limit" ])
+                      "limit suppresses only the requested wakes"
+
+                  let pause = rows |> List.find (fun row -> row.content = notice)
+                  Expect.equal pause.senderKind GroupActorKind.System "system notice"
+
+                  Expect.equal
+                      (f.events
+                       |> Seq.choose (function
+                           | Event.GroupMessage row -> Some row
+                           | _ -> None)
+                       |> Seq.skip before
+                       |> Seq.toList)
+                      rows
+                      "published both messages in order"
+
+                  Expect.isEmpty (f.host.GroupPendingWakes id) "no residual peer wake"
+                  Expect.equal f.model.Requests.Length (round * 2) "one hop until next human intervention"
+          }
+
+      testCaseTask "a serial Group turn refuses both private waits and delivers the remaining chain"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              create f [ "lead", true; "peer", false ] |> ignore
+              let lead = (f.store.Session(sid "lead")).Value
+              let child = childOf f lead
+
+              f.model.Reply(fun _ ->
+                  turn
+                      ""
+                      [ call "spawn" "agent_spawn" """{"prompt":"private","wait":true}"""
+                        call
+                            "send"
+                            "agent_send"
+                            (Json.write
+                                {| session = sessionText child.id
+                                   message = "private"
+                                   wait = true |}) ])
+
+              f.model.Reply(fun _ -> turn "lead finished" [])
+              f.model.Reply(fun _ -> turn "peer finished" [])
+              post f "start" (serial [ "lead"; "peer" ]) |> ignore
+              do! settle f
+
+              for callId in [ "spawn"; "send" ] do
+                  Expect.equal
+                      (outcomeOf f lead callId)
+                      (Outcome.Failed
+                          "wait=true on agent_spawn or agent_send is unavailable during a Group turn; finish the Group turn or call group_post(wait=true).")
+                      "clear refusal"
+
+              Expect.equal (f.store.DirectChildren lead.id |> List.map _.id) [ child.id ] "no extra spawn"
+              Expect.isEmpty (f.store.Log child.id) "no private send"
+
+              Expect.equal
+                  (history f
+                   |> List.filter (fun m -> m.senderKind = GroupActorKind.Agent)
+                   |> List.map _.content)
+                  [ "lead finished"; "peer finished" ]
+                  "serial successor answered"
+          }
+
+      testCase "Group roster management has no built-in tool"
+      <| fun () ->
+          Expect.isFalse (Host.BuiltInTools |> List.exists (fun spec -> spec.name = "group_manage")) "removed tool"
+
+      testCaseTask "Group membership controls offered tools, execution and frozen instructions for an empty profile"
+      <| fun () ->
+          task {
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          instructions = fun _ names -> String.concat "," names })
+
+              let root =
+                  createdIn
+                      f
+                      { memberSettings with
+                          tools = Set.empty }
+
+              let tools sid expected frozen =
+                  let preview = f.host.PreviewRequest(sid).Value
+                  Expect.equal (preview.request.tools |> List.map _.name |> Set.ofList) (Set.ofList expected) "schema"
+                  Expect.equal preview.request.instructions (expected |> List.sort |> String.concat ",") "system prompt"
+                  Expect.equal preview.frozen frozen "rendered prefix cache"
+
+                  Expect.equal (f.host.ContextBreakdown(sid).Value.anchoredToReported) frozen "/context provider anchor"
+
+              let freeze dispatch =
+                  task {
+                      f.model.Reply(fun _ -> turn "ok" [])
+                      dispatch ()
+                      do! settle f
+                  }
+
+              let attach =
+                  GroupMemberEdit.Add(GroupMemberSession.Existing root.id, "member", false)
+
+              let peerTools = [ "group_post"; "group_read" ]
+              do! freeze (fun () -> send f root.id "before")
+              tools root.id [] true
+
+              let peer = createdIn f root.settings
+
+              let attachPeer =
+                  GroupMemberEdit.Add(GroupMemberSession.Existing peer.id, "peer", false)
+
+              f.host.CreateGroup(id, "Team", [ attach; attachPeer ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              tools root.id peerTools false
+              f.model.Reply(fun _ -> turn "" [ call "read" "group_read" "{}" ])
+              do! freeze (fun () -> post f "read" (one "member") |> ignore)
+
+              match (f.store.Tasks root.id |> List.find (fun t -> t.callId = "read")).state with
+              | TaskState.Done(Outcome.Returned _) -> ()
+              | other -> failtestf "membership must authorize group_read: %A" other
+
+              tools root.id peerTools true
+
+              let change edit =
+                  f.host.EditGroup(id, edit) |> Result.defaultWith failtest |> ignore
+
+              do! freeze (fun () -> post f "peer turn" (one "peer") |> ignore)
+              tools peer.id peerTools true
+
+              change (
+                  edit
+                      [ GroupMemberEdit.SetCoordinator root.id
+                        GroupMemberEdit.SetMuted(peer.id, true) ]
+              )
+
+              tools peer.id [] false
+              tools root.id peerTools true
+              do! freeze (fun () -> post f "lead" (one "member") |> ignore)
+              let child = childOf f root
+
+              for disable, enable in
+                  [ edit [ GroupMemberEdit.SetMuted(root.id, true) ], edit [ GroupMemberEdit.SetMuted(root.id, false) ]
+                    { edit [] with archived = Some true }, { edit [] with archived = Some false } ] do
+                  change disable
+                  tools root.id [] false
+                  f.model.Reply(fun _ -> turn "private report" [])
+                  do! freeze (fun () -> send f child.id "report")
+                  tools root.id [] true
+                  change enable
+                  tools root.id peerTools false
+                  do! freeze (fun () -> post f "lead again" (one "member") |> ignore)
+
+              change { edit [] with clearCoordinator = true }
+              tools root.id peerTools true
+              do! freeze (fun () -> post f "peer" (one "member") |> ignore)
+              change (edit [ GroupMemberEdit.Remove root.id ])
+              tools root.id [] false
+              do! freeze (fun () -> send f root.id "private")
+              change (edit [ attach ])
+              tools root.id peerTools false
+              do! freeze (fun () -> post f "again" (one "member") |> ignore)
+              f.host.DeleteGroup id |> Result.defaultWith failtest
+              tools root.id [] false
+          }
+      testCaseTask "membership requires a quiescent Root and excludes all private input until detached"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              let root = createdIn f memberSettings
+              let child = childOf f root
+
+              let attach target =
+                  f.host.CreateGroup(
+                      id,
+                      "Team",
+                      [ GroupMemberEdit.Add(GroupMemberSession.Existing target, "lead", true) ]
+                  )
+
+              Expect.isError (attach child.id) "children cannot be attached"
+
+              let outstanding =
+                  f.store.CreateTask(
+                      root.id,
+                      call "pending" "probe" "{}",
+                      TaskState.Running,
+                      (f.store.Session root.id).Value.head.Value
+                  )
+
+              Expect.isError (attach root.id) "unfinished background task on a non-stepping root"
+
+              f.store.SetTaskState(outstanding.id, TaskState.Done Outcome.Cancelled, f.config.clock ())
+              |> ignore
+
+              f.host.SendContext(root.id, Source.System "queued", [ Part.Text "pending" ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              Expect.isError (attach root.id) "pending context"
+              f.store.AttachQueued root.id |> ignore
+              let entered, release = gate (), gate ()
+
+              f.model.ReplyAsync(fun _ _ ->
+                  task {
+                      entered.SetResult()
+                      do! release.Task
+                      return turn "ok" []
+                  })
+
+              send f root.id "run"
+              do! entered.Task.WaitAsync within
+              Expect.isError (attach root.id) "stepping"
+              release.SetResult()
+              do! settle f
+              f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"Ready?"}""" ])
+              send f root.id "ask"
+              do! settle f
+              Expect.isError (attach root.id) "suspended"
+              let ask = f.store.UnfinishedTasks root.id |> List.exactlyOne
+              f.model.Reply(fun _ -> turn "ok" [])
+              f.host.Respond(ask.id, "yes") |> Result.defaultWith failtest
+              do! settle f
+              attach root.id |> Result.defaultWith failtest |> ignore
+
+              Expect.isError
+                  (f.host.CreateGroup(
+                      GroupId "other",
+                      "Other",
+                      [ GroupMemberEdit.Add(GroupMemberSession.Existing root.id, "again", false) ]
+                  ))
+                  "one Group"
+
+              let error = Error "This Session belongs to a Group; post in the Group instead."
+              let! side = f.host.SideQuestion(root.id, "private?", CancellationToken.None)
+              Expect.equal side error "private side question"
+              Expect.equal (f.host.Send(root.id, [ Part.Text "private" ])) error "Send"
+              Expect.equal (f.host.SendContext(root.id, Source.System "private", [])) error "context"
+
+              Expect.equal
+                  (f.host.SendWhenIdle(root.id, Source.User, [], { id = "p"; digest = "p" }, None, None))
+                  error
+                  "print"
+
+              f.host.EditGroup(id, edit [ GroupMemberEdit.Remove root.id ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              f.model.Reply(fun _ -> turn "private" [])
+              send f root.id "standalone"
+              do! settle f
+          }
+      testCaseTask
+          "flat or coordinated dispatch preserves target order, refuses unavailable targets and rotates Continue"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              create f [ "b", false; "a", true; "c", false ] |> ignore
+
+              f.model.Reply(fun req ->
+                  Expect.stringContains
+                      (Loop.textOf (
+                          match (List.last req.messages).body with
+                          | MessageBody.Input(_, p) -> p
+                          | _ -> []
+                      ))
+                      "Continue the conversation."
+                      "empty board cue"
+
+                  turn "first" [])
+
+              f.host.ContinueGroup id |> Result.defaultWith failtest
+              do! settle f
+              f.model.Reply(fun _ -> turn "second" [])
+              f.host.ContinueGroup id |> Result.defaultWith failtest
+              do! settle f
+              f.model.Reply(fun _ -> turn "third" [])
+              f.host.ContinueGroup id |> Result.defaultWith failtest
+              do! settle f
+              f.model.Reply(fun _ -> turn "wrap" [])
+              f.host.ContinueGroup id |> Result.defaultWith failtest
+              do! settle f
+              Expect.equal (history f |> List.map _.handle) [ "b"; "a"; "c"; "b" ] "position order wraps"
+
+              f.host.EditGroup(id, edit [ GroupMemberEdit.SetMuted(sid "a", true) ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              Expect.isError (f.host.PostGroupMessage(id, "@lead", GroupDispatch.Coordinator)) "muted coordinator"
+              Expect.isError (f.host.PostGroupMessage(id, "named", serial [ "c"; "A" ])) "muted named member"
+
+              f.host.EditGroup(id, edit [ GroupMemberEdit.SetMuted(sid "a", false) ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              f.host.Close(sid "a")
+              Expect.isError (f.host.PostGroupMessage(id, "@lead", GroupDispatch.Coordinator)) "closed coordinator"
+
+              f.host.EditGroup(id, { edit [] with clearCoordinator = true })
+              |> Result.defaultWith failtest
+              |> ignore
+
+              Expect.isError (f.host.PostGroupMessage(id, "missing", GroupDispatch.Coordinator)) "flat group"
+              let client = "retry"
+              f.model.Reply(fun _ -> turn "c" [])
+              f.model.Reply(fun _ -> turn "b" [])
+
+              let dispatch names =
+                  f.host.PostGroupMessage(id, "ordered", serial names, client)
+
+              let first = dispatch [ "@C"; "b"; "c" ]
+              Expect.isOk first "handles"
+              Expect.equal (dispatch [ "c"; "@B" ]) first "normalized replay"
+              Expect.isError (dispatch [ "b"; "c" ]) "serial order changes the digest"
+              do! settle f
+              Expect.equal (history f |> List.skip 4 |> List.map _.handle) [ "You"; "c"; "b" ] "serial order"
+
+              for _ in 1..2 do
+                  f.model.Reply(fun _ -> turn "parallel" [])
+
+              post f "all" (GroupDispatch.All GroupOrder.Parallel) |> ignore
+              do! settle f
+
+              Expect.equal
+                  (history f
+                   |> List.filter (fun r -> r.content = "parallel")
+                   |> List.map _.handle
+                   |> Set.ofList)
+                  (set [ "c"; "b" ])
+                  "all eligible"
+
+              post f "note" GroupDispatch.NoteOnly |> ignore
+              Expect.isEmpty (f.host.GroupPendingWakes id) "note only"
+          }
+      testCase "invalid handles cannot be added to a Group"
+      <| fun () ->
+          use f = fixture (fun c -> c)
+          create f [ "lead", true ] |> ignore
+
+          for handle in [ "aLl"; "bad.name"; "ends\n" ] do
+              Expect.isError
+                  (f.store.EditGroup(
+                      id,
+                      edit [ GroupMemberEdit.Add(GroupMemberSession.Create(sid "bad", memberSettings), handle, false) ],
+                      f.config.clock ()
+                  ))
+                  "store rejects invalid handle"
+      for order in [ GroupOrder.Parallel; GroupOrder.Serial ] do
+          testCaseTask $"target #65 reaches the model after 64 silent notes (%A{order})"
+          <| fun () ->
+              task {
+                  use f = fixture (fun c -> c)
+                  create f [ "reader", false ] |> ignore
+
+                  for i in 1..64 do
+                      post f (string i) GroupDispatch.NoteOnly |> ignore
+
+                  f.model.Reply(fun _ -> turn "seen" [])
+                  post f "targeted" (GroupDispatch.Handles([ "reader" ], order)) |> ignore
+                  do! settle f
+                  let request = List.exactlyOne f.model.Requests
+
+                  match (List.last request.messages).body with
+                  | MessageBody.Input(_, [ Part.Text text ]) ->
+                      Expect.stringContains text "[#65] @You: targeted" "the model saw its triggering post"
+
+                      Expect.stringContains
+                          text
+                          "[Unread messages #1..#1 omitted; use group_read(after=0) to inspect.]"
+                          "omission cursor"
+                  | other -> failtestf "Unexpected input %A" other
+
+                  Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
+                  Expect.isEmpty (f.host.GroupPendingWakes id) "completed wake"
+              }
+      testCaseTask "a note-only terminal yield survives restart at tool-result commit"
+      <| fun () ->
+          task {
+              let restartDir storeDir = Path.Combine(storeDir, "restart")
+
+              use f =
+                  fixtureWithStore (fun store c ->
+                      { c with
+                          publish =
+                              fun event ->
+                                  c.publish event
+
+                                  match event with
+                                  | Event.MessageAppended { message = { body = MessageBody.Result("yield", _) } } ->
+                                      let copy = Directory.CreateDirectory(restartDir store.Directory)
+
+                                      use source =
+                                          new SqliteConnection(
+                                              "Data Source="
+                                              + Path.Combine(store.Directory, "galatea.sqlite")
+                                              + ";Pooling=False"
+                                          )
+
+                                      use target =
+                                          new SqliteConnection(
+                                              "Data Source="
+                                              + Path.Combine(copy.FullName, "galatea.sqlite")
+                                              + ";Pooling=False"
+                                          )
+
+                                      source.Open()
+                                      target.Open()
+                                      source.BackupDatabase target
+                                  | _ -> () })
+
+              create f [ "first", false; "next", false ] |> ignore
+              f.model.Reply(fun _ -> turn "" [ call "yield" "group_post" """{"message":"handoff","wait":true}""" ])
+              f.model.Reply(fun _ -> turn "next reply" [])
+              post f "start" (serial [ "first"; "next" ]) |> ignore
+              do! settle f
+              Expect.hasLength f.model.Requests 2 "note-only wait yields immediately"
+              use store = Store.Open(restartDir f.directory)
+              let pending = store.GroupPendingWakes id |> List.exactlyOne
+
+              Expect.equal
+                  (pending.sessionId, pending.triggerSeq, pending.attachedSeq)
+                  (sid "next", 2L, None)
+                  "atomic handoff"
+
+              let model = FakeModel()
+              model.Reply(fun _ -> turn "recovered reply" [])
+
+              use restarted =
+                  new Host(store, HostConfig.defaults store (fun _ -> model.Adapter) [])
+
+              let! idle = restarted.WhenIdle within
+              Expect.isTrue idle "successor finished"
+
+              Expect.equal
+                  (store.GroupHistory(id, 0L, 10) |> List.map _.content)
+                  [ "start"; "handoff"; "recovered reply" ]
+                  "no replay or recovery cancellation"
+          }
+      testCaseTask "queued task work alternates with group wakes and cannot publish or settle a serial turn"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              create f [ "a", false; "b", false ] |> ignore
+              let entered, release = gate (), gate ()
+
+              f.model.ReplyAsync(fun _ _ ->
+                  task {
+                      entered.SetResult()
+                      do! release.Task
+                      return turn "first" []
+                  })
+
+              post f "first wake" (one "a") |> ignore
+              do! entered.Task.WaitAsync within
+
+              f.store.Queue(
+                  sid "a",
+                  MessageBody.Input(Source.Task(TaskId "task"), [ Part.Text "private report" ]),
+                  f.config.clock ()
+              )
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let inspect privateTurn (req: ModelRequest) =
+                  let live = f.host.GroupPendingWakes id
+                  Expect.equal (f.host.IsGroupTurnActive(sid "a")) (not privateTurn) "destination"
+
+                  if privateTurn then
+                      Expect.equal live.Length 2 "private turn leaves serial rows pending"
+
+                      Expect.equal
+                          (List.last req.messages).body
+                          (MessageBody.Input(Source.Task(TaskId "task"), [ Part.Text "private report" ]))
+                          "ordinary work is served first"
+
+              f.model.Reply(fun req ->
+                  inspect true req
+                  turn "private reply" [])
+
+              f.model.Reply(fun req ->
+                  inspect false req
+                  turn "serial a" [])
+
+              f.model.Reply(fun _ -> turn "serial b" [])
+              post f "later" (serial [ "a"; "b" ]) |> ignore
+              release.SetResult()
+              do! settle f
+
+              Expect.equal
+                  (history f
+                   |> List.filter (fun m -> m.senderKind = GroupActorKind.Agent)
+                   |> List.map _.content)
+                  [ "first"; "serial a"; "serial b" ]
+                  "only wake owners publish"
+
+              Expect.hasLength f.model.Requests 4 "new wake arriving during the first turn survived"
+          }
+      testCaseTask
+          "a failed post leaves natural auto-post enabled and a successful post suppresses later deltas and final"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              create f [ "a", false ] |> ignore
+              f.model.Reply(fun _ -> turn "" [ call "bad" "group_post" """{"message":"bad","wake":["missing"]}""" ])
+              f.model.Reply(fun _ -> turn "fallback" [])
+              post f "one" (one "a") |> ignore
+              do! settle f
+              f.model.Reply(fun _ -> turn "" [ call "good" "group_post" """{"message":"explicit"}""" ])
+              f.model.Reply(fun _ -> turn "private final" [])
+              post f "two" (one "a") |> ignore
+              do! settle f
+
+              Expect.equal
+                  (history f |> List.map _.content)
+                  [ "one"; "fallback"; "two"; "explicit" ]
+                  "only successful explicit posts suppress final"
+
+              Expect.equal
+                  (f.events
+                   |> Seq.filter (function
+                       | Event.GroupDelta _ -> true
+                       | _ -> false)
+                   |> Seq.length)
+                  3
+                  "deltas stop after success"
+          }
+      for reason in [ "incomplete"; "interrupt"; "mute"; "remove"; "close"; "budget"; "failure" ] do
+          testCaseTask $"%s{reason} cancels serial suffix while an independent parallel wake still runs"
+          <| fun () ->
+              task {
+                  use f = fixture (fun c -> c)
+                  create f [ "a", true; "b", false; "c", false ] |> ignore
+                  let entered, release = gate (), gate ()
+
+                  if reason = "budget" then
+                      f.host.SetBudget(sid "a", Some 0L)
+                  elif reason = "failure" then
+                      f.model.Fail
+                          { kind = ProviderErrorKind.Other
+                            message = "failed"
+                            started = true
+                            retryAfter = None }
+                  else
+                      f.model.ReplyAsync(fun _ token ->
+                          task {
+                              entered.SetResult()
+                              do! release.Task.WaitAsync token
+
+                              return
+                                  { turn "unfinished" [] with
+                                      stop = StopReason.OutputLimit }
+                          })
+
+                  post f "serial" (serial [ "a"; "b" ]) |> ignore
+
+                  if reason <> "budget" && reason <> "failure" then
+                      do! entered.Task.WaitAsync within
+                      let ran = gate ()
+
+                      f.model.Reply(fun _ ->
+                          ran.SetResult()
+                          turn "independent" [])
+
+                      post f "parallel" (one "c") |> ignore
+                      do! ran.Task.WaitAsync within
+
+                      match reason with
+                      | "interrupt" -> f.host.Interrupt(sid "a") |> ignore
+                      | "mute" ->
+                          f.host.EditGroup(id, edit [ GroupMemberEdit.SetMuted(sid "a", true) ])
+                          |> Result.defaultWith failtest
+                          |> ignore
+                      | "remove" ->
+                          f.host.EditGroup(id, edit [ GroupMemberEdit.Remove(sid "a") ])
+                          |> Result.defaultWith failtest
+                          |> ignore
+                      | "close" -> f.host.Close(sid "a")
+                      | _ -> ()
+
+                      release.SetResult()
+
+                  do! settle f
+                  Expect.isEmpty (f.host.GroupPendingWakes id) "entire chain cancelled"
+                  Expect.isEmpty (f.store.Log(sid "b")) "second step never started"
+
+                  Expect.hasLength
+                      (history f |> List.filter (fun row -> row.senderKind = GroupActorKind.System))
+                      1
+                      "single notice"
+              }
+      testCaseTask "restart cancels an attached turn and its suffix once and runs unattached work"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              create f [ "a", true; "b", false; "c", false ] |> ignore
+
+              let enqueue dispatch =
+                  f.store.PostGroupMessage(id, None, "request", dispatch, f.config.clock ())
+                  |> Result.defaultWith failtest
+                  |> ignore
+
+              enqueue (serial [ "a"; "b" ])
+              f.store.ClaimGroupWake(sid "a", f.config.clock ()) |> Option.get |> ignore
+              enqueue (one "c")
+              f.model.Reply(fun _ -> turn "recovered" [])
+              use recovered = new Host(f.store, f.config)
+              let! idle = recovered.WhenIdle within
+              Expect.isTrue idle "pending work ran on startup"
+              use again = new Host(f.store, f.config)
+              Expect.isFalse (again.Busy()) "second restart is idle"
+
+              Expect.equal
+                  (history f
+                   |> List.filter (fun m -> m.senderKind = GroupActorKind.System)
+                   |> List.map _.content)
+                  [ "An agent turn may have been interrupted before the host restarted." ]
+                  "idempotent recovery"
+
+              Expect.equal
+                  (history f
+                   |> List.filter (fun m -> m.senderKind = GroupActorKind.Agent)
+                   |> List.map _.handle)
+                  [ "c" ]
+                  "only pending work ran"
+          }
+      testCaseTask "continue follows a removed speaker and explicit group_read leaves the delivery cursor alone"
+      <| fun () ->
+          task {
+              use f = fixture (fun c -> c)
+              create f [ "a", false; "b", false; "c", false ] |> ignore
+              f.model.Reply(fun _ -> turn "speaker" [])
+              post f "speak" (one "b") |> ignore
+              do! settle f
+
+              f.host.EditGroup(id, edit [ GroupMemberEdit.Remove(sid "b") ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let entered, release = gate (), gate ()
+
+              f.model.ReplyAsync(fun _ _ ->
+                  task {
+                      entered.SetResult()
+                      do! release.Task
+                      return turn "" [ call "read" "group_read" """{"after":0,"limit":4}""" ]
+                  })
+
+              f.model.Reply(fun req ->
+                  match (List.last req.messages).body with
+                  | MessageBody.Result(_, TaskReply.Finished(Outcome.Returned [ Part.Text text ])) ->
+                      Expect.stringContains text "note after claim" "read newest note"
+                  | other -> failtestf "Expected history, got %A" other
+
+                  turn "next speaker" [])
+
+              f.host.ContinueGroup id |> Result.defaultWith failtest
+              do! entered.Task.WaitAsync within
+
+              let cursor () =
+                  (f.store.GroupMember(sid "c")).Value.deliveredSeq
+
+              let before = cursor ()
+              post f "note after claim" GroupDispatch.NoteOnly |> ignore
+              release.SetResult()
+              do! settle f
+              Expect.equal (List.last (history f)).handle "c" "position after removed speaker"
+              Expect.equal (cursor ()) before "tool read never acknowledges unseen messages"
+          }
+      for operation in [ "archive"; "rewind"; "delete" ] do
+          testCaseTask $"%s{operation} cancels an unattached serial chain before its successor becomes eligible"
+          <| fun () ->
+              task {
+                  use f = fixture (fun c -> c)
+                  create f [ "first", true; "next", false ] |> ignore
+
+                  f.store.PostGroupMessage(id, None, "pending", GroupDispatch.All GroupOrder.Serial, f.config.clock ())
+                  |> Result.defaultWith failtest
+                  |> ignore
+
+                  Expect.isTrue (f.host.Busy()) "durable pending wake keeps the host busy"
+
+                  match operation with
+                  | "archive" ->
+                      f.host.EditGroup(id, { edit [] with archived = Some true })
+                      |> Result.defaultWith failtest
+                      |> ignore
+                  | "rewind" -> f.host.Rewind(sid "first", None) |> Result.defaultWith failtest
+                  | _ -> f.host.DeleteGroup id |> Result.defaultWith failtest
+
+                  do! settle f
+                  Expect.isEmpty (f.host.GroupPendingWakes id) "no remaining suffix"
+                  Expect.isEmpty f.model.Requests "no successor turn"
+
+                  if operation <> "delete" then
+                      Expect.hasLength
+                          (history f |> List.filter (fun m -> m.senderKind = GroupActorKind.System))
+                          1
+                          "stopped-chain notice"
+              }
+      testCaseTask "Bypass root cannot edit managed trees and a borrowed tree survives close and deletion"
+      <| fun () ->
+          task {
+              let sealedIds, reclaimed = ConcurrentQueue<string>(), ConcurrentQueue<string>()
+              let writes = ConcurrentQueue<string>()
+
+              let writer =
+                  { tool "edit" ToolKind.Edit within (fun path _ ->
+                        writes.Enqueue path
+                        returned "ok") with
+                      target = fun _ path -> Ok(Target.Path path) }
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          permissionScope =
+                              fun _ scope ->
+                                  Ok
+                                      { scope with
+                                          worktreeRoot = Some "/managed"
+                                          readablePaths = [ "/managed/owned"; "/data/memory/project" ]
+                                          protectedPaths = [ "/data" ] }
+                          toolSnapshot = fun () -> ToolSnapshot.defaults [ writer ]
+                          sealWorktree =
+                              fun wt _ ->
+                                  sealedIds.Enqueue wt.id
+                                  Task.FromResult(Ok { diffSummary = None; clean = true })
+                          reclaimWorktree =
+                              fun wt _ ->
+                                  reclaimed.Enqueue wt.id
+                                  Task.FromResult(Ok()) })
+
+              let wt: WorktreeRef =
+                  { id = "owner"
+                    repoRoot = "/repo"
+                    path = "/managed/owned"
+                    baseCommit = "base" }
+
+              let now = f.config.clock ()
+              f.store.RegisterWorktree(wt, None, now) |> Result.defaultWith failtest
+              f.store.ActivateWorktree(wt.id, now) |> Result.defaultWith failtest
+
+              let make workspace =
+                  createdIn
+                      f
+                      { memberSettings with
+                          workspace = workspace
+                          tools = Set.singleton "edit" }
+
+              let owner = make (Workspace.Worktree(wt, WorkspaceAccess.ReadWrite))
+              let reviewer = make (Workspace.Worktree(wt, WorkspaceAccess.ReadOnly))
+              let root = make (Workspace.Dir("/repo", WorkspaceAccess.ReadWrite))
+
+              for s, path in
+                  [ root, "/data/memory/project/MEMORY.md"
+                    root, "/managed/owned/a"
+                    owner, "/managed/other/a"
+                    owner, "/managed/owned/a" ] do
+                  f.model.Reply(fun _ -> turn "" [ call "edit" "edit" path ])
+                  f.model.Reply(fun _ -> turn "finished" [])
+                  send f s.id "edit"
+                  do! settle f
+
+              Expect.equal
+                  (List.ofSeq writes)
+                  [ "/data/memory/project/MEMORY.md"; "/managed/owned/a" ]
+                  "Bypass can edit project memory and the active owner can edit its tree"
+
+              f.host.Close reviewer.id
+              let! deleted = f.host.Delete(reviewer.id, false)
+              Expect.isOk deleted "reviewer deleted"
+              Expect.isEmpty sealedIds "borrowed tree was never sealed"
+              Expect.isEmpty reclaimed "borrowed tree was never reclaimed"
+              Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Active "owner remains active"
+          } ]
+
 let tests =
     testList
         "host"
-        [ testList "todo/unit" todoTests
+        [ testList "worktree reclamation/integration" worktreeReclamationTests
+          testList "private children/integration" privateChildTests
+          testList "group scheduling/integration" groupTests
+          testList "unified host/integration" unifiedHostTests
+          testList "tool discovery/e2e" discoveryTests
+          testList "todo/unit" todoTests
           delegationPolicyTests
           testList "shared root budget/unit" rootBudgetTests
           testList "cache and hooks/unit" (compactionTests @ hookTests)
@@ -5153,7 +8781,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { config.toolSnapshot () with
-                                                tools = (config.toolSnapshot ()).tools @ [ broken ] } })
+                                                adapters = (config.toolSnapshot ()).adapters @ [ broken ] } })
 
                         let selected = settings PermissionMode.Ask
 
@@ -5248,7 +8876,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { config.toolSnapshot () with
-                                                tools = [ shell; follow ] } })
+                                                adapters = [ shell; follow ] } })
 
                         let session =
                             createdIn
@@ -5328,7 +8956,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { config.toolSnapshot () with
-                                                tools = edit :: (config.toolSnapshot ()).tools } })
+                                                adapters = edit :: (config.toolSnapshot ()).adapters } })
 
                         let s =
                             createdIn
@@ -5610,7 +9238,7 @@ let tests =
                                 { current with
                                     settings =
                                         { current.settings with
-                                            directory = "/other" } }
+                                            workspace = Workspace.Dir("/other", WorkspaceAccess.ReadWrite) } }
                         )
                         |> ignore
 
@@ -5948,11 +9576,11 @@ let tests =
                         use f = fixture id
                         let root = createdIn f (settings PermissionMode.Ask)
                         let child = childOf f root
-                        let grandchild = childOf f child
-                        let tree = [ root; child; grandchild ]
+                        let sibling = childOf f root
+                        let tree = [ root; child; sibling ]
 
                         let prompts =
-                            [ for session in [ root; grandchild ] do
+                            [ for session in [ root; sibling ] do
                                   let question = call "q" "ask_user" """{"question":"Ready?"}"""
                                   let now = DateTimeOffset.UtcNow
 
@@ -6029,81 +9657,87 @@ let tests =
                                 "closed Sessions refuse input"
                     }
 
-                testCaseTask "task_stop accepts only tasks of the calling Session and its descendants"
-                <| fun () ->
-                    task {
-                        use f = fixture id
-                        let root = createdIn f (settings PermissionMode.Ask)
-                        let caller = childOf f root
-                        let descendant = childOf f caller
-                        let sibling = childOf f root
-                        let anotherRoot = createdIn f root.settings
+                for asChild in [ false; true ] do
+                    testCaseTask
+                        $"task_stop only controls the caller and its private children (child caller=%b{asChild})"
+                    <| fun () ->
+                        task {
+                            use f = fixture id
+                            let root = createdIn f (settings PermissionMode.Ask)
+                            let caller = if asChild then childOf f root else root
+                            let sibling = childOf f root
+                            let anotherRoot = createdIn f root.settings
 
-                        let foreign =
-                            f.store.CreateSession(root.settings, None, None, DateTimeOffset.UtcNow)
-                            |> Result.defaultWith failtest
+                            let foreign =
+                                f.store.CreateSession(root.settings, None, None, DateTimeOffset.UtcNow)
+                                |> Result.defaultWith failtest
 
-                        let waiting (owner: Session) =
-                            let toolCall = call "waiting" "run" "blocked"
+                            let waiting (owner: Session) =
+                                let toolCall = call "waiting" "run" "blocked"
 
-                            let issued =
-                                f.store.Append(
-                                    owner.id,
-                                    MessageBody.Assistant(turn "waiting" [ toolCall ]),
-                                    DateTimeOffset.UtcNow
-                                )
+                                let issued =
+                                    f.store.Append(
+                                        owner.id,
+                                        MessageBody.Assistant(turn "waiting" [ toolCall ]),
+                                        DateTimeOffset.UtcNow
+                                    )
 
-                            f.store
-                                .CreateTask(
-                                    owner.id,
-                                    toolCall,
-                                    TaskState.WaitingForPermission owner.settings.directory,
-                                    issued.message.id
-                                )
-                                .id
+                                f.store
+                                    .CreateTask(
+                                        owner.id,
+                                        toolCall,
+                                        TaskState.WaitingForPermission owner.settings.directory,
+                                        issued.message.id
+                                    )
+                                    .id
 
-                        let authorized = [ waiting caller; waiting descendant ]
+                            let owned = if asChild then [ caller ] else [ caller; sibling ]
+                            let authorized = List.map waiting owned
 
-                        let unauthorized =
-                            [ waiting root; waiting sibling; waiting anotherRoot; waiting foreign ]
+                            let unauthorized =
+                                [ if asChild then
+                                      waiting root
+                                      waiting sibling
+                                  waiting anotherRoot
+                                  waiting foreign ]
 
-                        let missing = TaskId "missing"
+                            let missing = TaskId "missing"
 
-                        let cases =
-                            List.map (fun id -> id, true) authorized
-                            @ List.map (fun id -> id, false) (missing :: unauthorized)
+                            let cases =
+                                List.map (fun id -> id, true) authorized
+                                @ List.map (fun id -> id, false) (missing :: unauthorized)
 
-                        let calls =
-                            cases
-                            |> List.mapi (fun index (TaskId target, _) ->
-                                call (string index) "task_stop" $"""{{"task":"{target}"}}""")
+                            let calls =
+                                cases
+                                |> List.mapi (fun index (TaskId target, _) ->
+                                    call (string index) "task_stop" $"""{{"task":"{target}"}}""")
 
-                        f.model.Reply(fun _ -> turn "stop" calls)
-                        f.model.Reply(fun _ -> turn "done" [])
-                        send f caller.id "stop a task"
-                        do! settle f
+                            f.model.Reply(fun _ -> turn "stop" calls)
+                            f.model.Reply(fun _ -> turn "done" [])
+                            send f caller.id "stop a task"
+                            do! settle f
 
-                        for action, (_, allowed) in List.zip calls cases do
-                            Expect.isTrue
-                                (f.Bodies caller.id
-                                 |> hasResult action.id (function
-                                     | TaskReply.Finished(Outcome.Returned _) -> allowed
-                                     | TaskReply.Finished(Outcome.Failed _) -> not allowed
-                                     | _ -> false))
-                                action.arguments
+                            for action, (_, allowed) in List.zip calls cases do
+                                Expect.isTrue
+                                    (f.Bodies caller.id
+                                     |> hasResult action.id (function
+                                         | TaskReply.Finished(Outcome.Returned _) -> allowed
+                                         | TaskReply.Finished(Outcome.Failed _) -> not allowed
+                                         | _ -> false))
+                                    action.arguments
 
-                        for id in authorized do
-                            Expect.equal
-                                (f.store.Task id).Value.state
-                                (TaskState.Done Outcome.Cancelled)
-                                "owned task stopped"
+                            for id in authorized do
+                                Expect.equal
+                                    (f.store.Task id).Value.state
+                                    (TaskState.Done Outcome.Cancelled)
+                                    "owned task stopped"
 
-                        for id in unauthorized do
-                            Expect.equal
-                                (f.store.Task id).Value.state
-                                (TaskState.WaitingForPermission root.settings.directory)
-                                "unrelated task untouched"
-                    }
+                            for id in unauthorized do
+                                Expect.equal
+                                    (f.store.Task id).Value.state
+                                    (TaskState.WaitingForPermission root.settings.directory)
+                                    "unrelated task untouched"
+                        }
 
                 testCaseTask "settings updated during streaming govern the returned tool calls"
                 <| fun () ->
@@ -6293,7 +9927,7 @@ let tests =
                                             try
                                                 entered.SetResult()
                                                 do! Task.Delay(Timeout.Infinite, cancellation)
-                                                return Outcome.Cancelled
+                                                return ToolResult.ofOutcome Outcome.Cancelled
                                             finally
                                                 context.write "final output during cancellation"
                                                 ended.SetResult()
@@ -6305,8 +9939,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { config.toolSnapshot () with
-                                                tools = [ adapter ]
-                                                childTools = [ adapter ] }
+                                                adapters = [ adapter ] }
                                     onSessionCleared = cleared.Enqueue })
 
                         let root = createdIn f (settings PermissionMode.Ask)
@@ -6352,31 +9985,14 @@ let tests =
                 <| fun () ->
                     use f = fixture id
 
-                    let expected =
-                        (f.config.toolSnapshot ()).tools
-                        |> List.filter (fun tool -> tool.kind = ToolKind.Read)
-                        |> List.map _.spec.name
-
-                    Expect.equal
-                        ((f.config.toolSnapshot ()).planTools |> List.map _.spec.name)
-                        expected
-                        "defaults select only Read tools"
-
-                    let catalog =
-                        ToolCatalog(
-                            { f.config with
-                                toolSnapshot =
-                                    fun () ->
-                                        { f.config.toolSnapshot () with
-                                            planTools = (f.config.toolSnapshot ()).tools } }
-                        )
+                    let catalog = ToolCatalog(f.config)
 
                     let root = createdIn f (settings PermissionMode.Plan)
                     let names = catalog.Adapters root |> Map.keys |> Seq.toList
                     Expect.isFalse (List.contains "fixture_edit" names) "Plan filters explicit Edit adapters"
                     Expect.contains names "run" "hosts can expose approval-gated tools explicitly"
 
-                testCaseTask "background delegation rechecks Plan mode after resolving the workdir"
+                testCaseTask "interrupting inline delegation discards an acquired worktree"
                 <| fun () ->
                     task {
                         let preparing =
@@ -6386,18 +10002,27 @@ let tests =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         use f =
-                            fixture (fun config ->
+                            fixtureWithStore (fun store config ->
                                 { config with
-                                    childDirectory =
-                                        fun _ _ ->
+                                    discardWorktree =
+                                        fun wt ->
+                                            store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
+                                            |> Result.map (fun () ->
+                                                Expect.isTrue
+                                                    (store.RemoveReclaimedWorktree wt.id)
+                                                    "registration reclaimed")
+                                    acquireWorktree =
+                                        fun child repo token ->
                                             preparing.SetResult()
                                             release.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                            Ok "/work/child" })
+                                            acquireWorktree store child repo token })
 
                         let root = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Reply(fun _ ->
-                            turn "delegating" [ call "spawn" "agent" """{"prompt":"work","workdir":"child"}""" ])
+                            turn
+                                "delegating"
+                                [ call "spawn" "agent_spawn" """{"prompt":"work","workspace":"worktree"}""" ])
 
                         f.model.Reply(fun _ -> turn "delegate in the background" [])
                         f.model.Reply(fun _ -> turn "delegation refused" [])
@@ -6405,18 +10030,8 @@ let tests =
 
                         try
                             do! preparing.Task.WaitAsync within
-                            let! stepsIdle = f.host.WhenStepsIdle within
-                            Expect.isTrue stepsIdle "the parent model steps are idle while delegation resolves the path"
-
-                            Expect.isOk
-                                (f.host.Bind(
-                                    root.id,
-                                    fun value ->
-                                        Ok
-                                            { value with
-                                                mode = PermissionMode.Plan }
-                                ))
-                                "concurrent Plan bind succeeds"
+                            Expect.isTrue (f.host.IsStepping root.id) "the spawn is inline"
+                            f.host.Interrupt root.id
                         finally
                             release.TrySetResult() |> ignore
 
@@ -6424,12 +10039,12 @@ let tests =
                         Expect.isEmpty (f.store.Descendants root.id) "the stale writable delegation creates no child"
                         let attempt = f.store.Tasks root.id |> List.exactlyOne
 
-                        Expect.equal
-                            attempt.state
-                            (TaskState.Done(
-                                Outcome.Failed "Plan mode is read-only and cannot spawn writable child Sessions."
-                            ))
-                            "reports the latest Plan restriction"
+                        match attempt.state with
+                        | TaskState.Done(Outcome.Failed reason) ->
+                            Expect.stringContains reason "cancelled" "reports cancellation"
+
+                            Expect.isEmpty (f.store.ListWorktrees()) "stale delegation releases its new worktree"
+                        | state -> failtestf "Unexpected spawn state %A" state
                     }
 
                 testCase "rewind refuses an outdated active head"
@@ -6456,25 +10071,34 @@ let tests =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         use f =
-                            fixture (fun config ->
+                            fixtureWithStore (fun store config ->
                                 { config with
-                                    childDirectory =
-                                        fun _ _ ->
+                                    discardWorktree =
+                                        fun wt ->
+                                            store.MarkUnclaimedWorktreeForReclaim(wt.id, config.clock ())
+                                            |> Result.map (fun () ->
+                                                Expect.isTrue
+                                                    (store.RemoveReclaimedWorktree wt.id)
+                                                    "registration reclaimed")
+                                    acquireWorktree =
+                                        fun child repo token ->
                                             preparing.SetResult()
                                             release.Task.WaitAsync(within).GetAwaiter().GetResult()
-                                            Ok "/work/child" })
+                                            acquireWorktree store child repo token })
 
                         let root = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Reply(fun _ ->
-                            turn "delegating" [ call "spawn" "agent" """{"prompt":"work","workdir":"child"}""" ])
+                            turn
+                                "delegating"
+                                [ call "spawn" "agent_spawn" """{"prompt":"work","workspace":"worktree"}""" ])
 
                         send f root.id "delegate"
 
                         try
                             do! preparing.Task.WaitAsync within
                             // Pause between marking the parent closed and delivering close cancellation.
-                            f.store.CloseSessions [ root.id ]
+                            f.store.CloseSessions([ root.id ], DateTimeOffset.UtcNow) |> ignore
                         finally
                             release.TrySetResult() |> ignore
 
@@ -6482,10 +10106,10 @@ let tests =
                         Expect.isEmpty (f.store.Descendants root.id) "no child was created under a closed parent"
                         let task = f.store.Tasks root.id |> List.exactlyOne
 
-                        Expect.equal
-                            task.state
-                            (TaskState.Done(Outcome.Failed "The Session is closed."))
-                            "closed refusal"
+                        match task.state with
+                        | TaskState.Done(Outcome.Failed reason) ->
+                            Expect.stringContains reason "The Session is closed." "closed refusal"
+                        | state -> failtestf "Unexpected spawn state %A" state
                     }
 
                 testCaseTask "final deletion rechecks the subtree after the initial idle wait"
@@ -6501,6 +10125,9 @@ let tests =
                                 false,
                                 finalizeDeletion =
                                     (fun _ remove ->
+                                        f.store.UpdateSession(root.id, fun old -> { old with closed = false })
+                                        |> ignore
+
                                         childOf f root |> ignore
                                         remove ())
                             )
@@ -6524,7 +10151,8 @@ let tests =
                                 })
 
                         let delegated =
-                            [ for index in 1..4 -> call (string index) "agent" """{"prompt":"run the leaf tool"}""" ]
+                            [ for index in 1..4 ->
+                                  call (string index) "agent_spawn" """{"prompt":"run the leaf tool"}""" ]
 
                         let model =
                             { stream =
@@ -6533,9 +10161,10 @@ let tests =
                                         match request.messages.Head.body, (List.last request.messages).body with
                                         | MessageBody.Input(Source.User, _), MessageBody.Input(Source.User, _) ->
                                             turn "delegating" delegated
-                                        | MessageBody.Input(Source.Agent _, _), MessageBody.Input(Source.Agent _, _) ->
+                                        | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _),
+                                          MessageBody.Input(Source.Peer(PeerOrigin.Session _), _) ->
                                             turn "working" [ call "leaf" "probe" "{}" ]
-                                        | MessageBody.Input(Source.Agent _, _),
+                                        | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _),
                                           MessageBody.Result("leaf", TaskReply.Finished(Outcome.Returned _)) ->
                                             turn "child completed" []
                                         | _ -> turn "parent waiting" []
@@ -6550,8 +10179,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { config.toolSnapshot () with
-                                                tools = [ leaf ]
-                                                childTools = [ leaf ] } })
+                                                adapters = [ leaf ] } })
 
                         let root = createdIn f (settings PermissionMode.Ask)
                         let startedAt, _, _, capacity = f.host.RuntimeMetrics()
@@ -6569,10 +10197,10 @@ let tests =
                             for child in f.store.DirectChildren root.id do
                                 Expect.equal (f.host.SessionMetrics child.id) (1, 0) "each active child took one step"
 
-                            Expect.equal
-                                (f.store.Tasks root.id |> List.map _.state)
-                                (List.replicate 4 TaskState.Running)
-                                "all coordinators can wait for their children concurrently"
+                            do!
+                                eventually
+                                    (fun () -> (f.store.UnfinishedTasks root.id).IsEmpty)
+                                    "all spawn calls return while leaf workers are blocked"
                         finally
                             release.SetResult()
 
@@ -6593,14 +10221,14 @@ let tests =
                                 (Some "child completed")
                                 "child finished"
 
-                        for task in f.store.Tasks root.id do
-                            match task.state with
-                            | TaskState.Done(Outcome.Returned parts) ->
-                                Expect.stringContains
-                                    (partsText parts)
-                                    "child completed"
-                                    "the parent received the answer"
-                            | state -> failtestf "Expected a returned child answer, got %A" state
+                        for child in children do
+                            Expect.contains
+                                (f.Bodies root.id)
+                                (MessageBody.Input(
+                                    Source.Peer(PeerOrigin.Session child.id),
+                                    [ Part.Text "child completed" ]
+                                ))
+                                "the child reports its answer"
 
                         Expect.equal (f.host.RuntimeMetrics()) (startedAt, 0, 0, 2) "all leaf slots are released"
                     }
@@ -6613,37 +10241,29 @@ let tests =
 
                         f.model.Reply(fun request ->
                             if request.messages.Length = 1 then
-                                turn "delegating" [ call "c1" "agent" """{"prompt":"find it"}""" ]
+                                turn "delegating" [ call "c1" "agent_spawn" """{"prompt":"find it"}""" ]
                             else
                                 failtest "unexpected request")
 
-                        f.model.Reply(fun request ->
-                            match request.messages |> List.last |> _.body with
-                            | MessageBody.Result _ -> turn "waiting for child" []
-                            | MessageBody.Input(Source.Agent _, _) -> turn "found it in child" []
-                            | other -> failtestf "unexpected %A" other)
+                        for _ in 1..3 do
+                            f.model.Reply(fun request ->
+                                if request.messages.Head.session = s.id then
+                                    turn "parent got it" []
+                                else
+                                    turn "found it in child" [])
 
-                        f.model.Reply(fun request ->
-                            match request.messages |> List.last |> _.body with
-                            | MessageBody.Input(Source.Agent _, _) -> turn "found it in child" []
-                            | _ -> turn "waiting for child" [])
-
-                        f.model.Reply(fun _ -> turn "parent got it" [])
                         send f s.id "delegate"
-
-                        do!
-                            eventually
-                                (fun () -> lastText (List.rev (f.Bodies s.id)) = Some "parent got it")
-                                "parent notified"
-
                         do! settle f
 
                         let child = f.store.Sessions() |> List.find (fun x -> x.parent = Some s.id)
                         Expect.equal child.root s.id "child belongs to the root"
 
-                        Expect.stringContains
-                            (partsText (snd (notifications (f.Bodies s.id)).Head))
-                            "found it in child"
+                        Expect.contains
+                            (f.Bodies s.id)
+                            (MessageBody.Input(
+                                Source.Peer(PeerOrigin.Session child.id),
+                                [ Part.Text "found it in child" ]
+                            ))
                             "child answer"
                     }
 
@@ -6728,7 +10348,7 @@ let tests =
                                 | Some child ->
                                     let (SessionId target) = child.id
                                     call "branch" "agent_send" $"""{{"session":"{target}","message":"work"}}"""
-                                | None -> call "branch" "agent" """{"prompt":"work"}"""
+                                | None -> call "branch" "agent_spawn" """{"prompt":"work"}"""
 
                             let entered =
                                 TaskCompletionSource<CancellationToken>(
@@ -6743,7 +10363,7 @@ let tests =
                             let respond (request: ModelRequest) cancellation =
                                 task {
                                     match (List.last request.messages).body with
-                                    | MessageBody.Input(Source.Agent parent, _) when parent = root.id ->
+                                    | MessageBody.Input(Source.Peer(PeerOrigin.Session parent), _) when parent = root.id ->
                                         entered.TrySetResult cancellation |> ignore
                                         do! finish.Task.WaitAsync within
                                         return turn "late child result" []
@@ -6762,7 +10382,10 @@ let tests =
 
                             f.store.Queue(
                                 root.id,
-                                MessageBody.Input(Source.Agent abandoned.id, [ Part.Text "queued child result" ]),
+                                MessageBody.Input(
+                                    Source.Peer(PeerOrigin.Session abandoned.id),
+                                    [ Part.Text "queued child result" ]
+                                ),
                                 now
                             )
                             |> ignore
@@ -6943,7 +10566,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { c.toolSnapshot () with
-                                                tools = [ observed ] } })
+                                                adapters = [ observed ] } })
 
                         let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "running" [ call "first" "probe" "hold slot" ])
@@ -7047,7 +10670,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { config.toolSnapshot () with
-                                                tools = [ shell ] }
+                                                adapters = [ shell ] }
                                     allowUnsandboxed = fun () -> enabled })
 
                         let root = createdIn f (settings PermissionMode.Ask)
@@ -7090,9 +10713,9 @@ let tests =
                                     (Some classifier)
                                     (fun _ -> failtest "no charge expected")
                                     ignore
-                                    (fun () -> 0)
                                     current
                                     (call "new" "run" "pwd")
+                                    Map.empty
                                     (Some(ToolKind.Shell, Some shell))
                                     CancellationToken.None
 
@@ -7124,8 +10747,17 @@ let tests =
                             for writable in [ false; true ] do
                                 let child =
                                     { child with
-                                        lineage = SessionLineage.Child(parent.id, parent.id, writable)
-                                        settings = { child.settings with mode = mode } }
+                                        settings =
+                                            { child.settings with
+                                                mode = mode
+                                                workspace =
+                                                    Workspace.Dir(
+                                                        "/work",
+                                                        if writable then
+                                                            WorkspaceAccess.ReadWrite
+                                                        else
+                                                            WorkspaceAccess.ReadOnly
+                                                    ) } }
 
                                 for scope in [ CommandScope.NetworkSandbox; CommandScope.Unsandboxed ] do
                                     let shell =
@@ -7140,9 +10772,9 @@ let tests =
                                             (Some classifier)
                                             (fun _ -> failtest "no charge expected")
                                             ignore
-                                            (fun () -> 1)
                                             child
                                             call
+                                            Map.empty
                                             (Some(ToolKind.Shell, Some shell))
                                             CancellationToken.None
 
@@ -7180,7 +10812,7 @@ let tests =
                                     toolSnapshot =
                                         fun () ->
                                             { c.toolSnapshot () with
-                                                tools = [ run ] } })
+                                                adapters = [ run ] } })
 
                         let s = createdIn f (settings PermissionMode.Auto)
                         f.model.Reply(fun _ -> turn "oversized" [ call "a" "run" long; call "b" "run" "short" ])
@@ -7402,27 +11034,26 @@ let tests =
                         let invalidUtf16 = "{\"prompt\":\"" + string (char 0xD800) + "\"}"
 
                         let invalid =
-                            [ "agent", "{", "arguments must be a JSON object."
-                              "agent", "{\"prompt\":\"go\"} trailing", "arguments must be a JSON object."
-                              "agent", invalidUtf16, "arguments must be a JSON object."
-                              "agent", "null", "arguments must be a JSON object."
-                              "agent", "{}", "requires a string 'prompt'."
-                              "agent", """{"prompt":null}""", "requires a string 'prompt'."
-                              "agent", """{"prompt":"\uD800"}""", "requires a string 'prompt'."
-                              "agent", """{"prompt":"go","tools":{}}""", "'tools' must be an array of strings."
-                              "agent",
+                            [ "agent_spawn", "{", "arguments must be a JSON object."
+                              "agent_spawn", "{\"prompt\":\"go\"} trailing", "arguments must be a JSON object."
+                              "agent_spawn", invalidUtf16, "arguments must be a JSON object."
+                              "agent_spawn", "null", "arguments must be a JSON object."
+                              "agent_spawn", "{}", "requires a string 'prompt'."
+                              "agent_spawn", """{"prompt":null}""", "requires a string 'prompt'."
+                              "agent_spawn", """{"prompt":"\uD800"}""", "requires a string 'prompt'."
+                              "agent_spawn", """{"prompt":"go","tools":{}}""", "'tools' must be an array of strings."
+                              "agent_spawn",
                               """{"prompt":"go","tools":["read",null]}""",
                               "'tools' must be an array of strings."
-                              "agent", """{"prompt":"go","tools":[5]}""", "'tools' must be an array of strings."
-                              "agent",
-                              """{"prompt":"go","workdir":null}""",
-                              "'workdir' must be a nonblank directory path."
-                              "agent",
-                              """{"prompt":"go","workdir":" "}""",
-                              "'workdir' must be a nonblank directory path."
-                              "agent",
-                              """{"prompt":"go","workdir":"x\u0000y"}""",
-                              "'workdir' must be a nonblank directory path."
+                              "agent_spawn", """{"prompt":"go","tools":[5]}""", "'tools' must be an array of strings."
+                              "agent_spawn", """{"prompt":"go","workdir":null}""", "invalid field 'workdir'."
+                              "agent_spawn", """{"prompt":"go","workdir":" "}""", "invalid field 'workdir'."
+                              "agent_spawn", """{"prompt":"go","workdir":"x\u0000y"}""", "invalid field 'workdir'."
+                              "agent_spawn", """{"prompt":"go","wait":null}""", "wait must be a boolean."
+                              "agent_spawn", """{"prompt":"go","auto_close":1}""", "auto_close must be a boolean."
+                              "agent_send",
+                              """{"session":"s","message":"go","wait":"true"}""",
+                              "wait must be a boolean."
                               "agent_send", "[]", "arguments must be a JSON object."
                               "agent_send", "{}", "requires a string 'session'."
                               "agent_send", """{"session":7,"message":"go"}""", "requires a string 'session'."
@@ -7511,15 +11142,23 @@ let tests =
                         use f = fixture id
                         let s = createdIn f (settings PermissionMode.Ask)
 
-                        let respond (request: ModelRequest) =
-                            match request.messages |> List.map _.body with
-                            | MessageBody.Input(Source.User, [ Part.Text "find it" ]) :: _ -> turn "child answer" []
-                            | [ MessageBody.Input(Source.User, _) ] ->
-                                turn "delegating" [ call "c1" "agent" """{"prompt":"find it"}""" ]
-                            | _ -> turn "noted" []
+                        let parentContinued = signal ()
+
+                        let respond (request: ModelRequest) (ct: CancellationToken) =
+                            task {
+                                match (List.last request.messages).body with
+                                | MessageBody.Input(Source.Peer(PeerOrigin.Session id), _) when id = s.id ->
+                                    do! parentContinued.Task.WaitAsync(ct)
+                                    return turn "child answer" []
+                                | MessageBody.Input(Source.User, _) ->
+                                    return turn "delegating" [ call "c1" "agent_spawn" """{"prompt":"find it"}""" ]
+                                | _ ->
+                                    parentContinued.TrySetResult() |> ignore
+                                    return turn "noted" []
+                            }
 
                         for _ in 1..6 do
-                            f.model.Reply respond
+                            f.model.ReplyAsync respond
 
                         send f s.id "delegate"
                         do! eventually (fun () -> f.store.Sessions().Length = 2) "child created"
@@ -7551,9 +11190,7 @@ let tests =
                         )
                         |> ignore
 
-                        let child =
-                            f.store.CreateSession(s.settings, Some s.id, None, DateTimeOffset.UtcNow)
-                            |> Result.defaultWith failtest
+                        let child = childOf f s
 
                         f.model.Reply(fun _ -> turn "unexpected" [])
                         send f child.id "work"
@@ -7649,7 +11286,7 @@ let tests =
                                     store.CreateTask(
                                         first.id,
                                         permission,
-                                        TaskState.WaitingForPermission directory,
+                                        TaskState.WaitingForPermission(Some directory),
                                         firstTurn.message.id
                                     )
 
@@ -7663,10 +11300,9 @@ let tests =
                             let adapter =
                                 tool "shell" ToolKind.External within (fun _ _ -> failtest "recovery replayed a tool")
 
-                            let config = HostConfig.defaults (fun _ -> fake.Adapter) [ adapter ]
-
                             let snapshot () =
                                 use store = Store.Open directory
+                                let config = HostConfig.defaults store (fun _ -> fake.Adapter) [ adapter ]
                                 use host = new Host(store, config)
                                 Expect.isFalse (host.Busy()) "startup returns with interrupted work settled"
 

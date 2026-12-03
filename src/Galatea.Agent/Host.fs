@@ -9,15 +9,17 @@ type Host(store: Store, config: HostConfig) as this =
     let startedAt = config.clock ()
 
     do
-        store.DiscardIsolatedInputs()
         Recovery.recover store (store.RecoveryCandidates()) startedAt
+        store.RecoverGroupWakes startedAt
+        store.RecoverPrivateChildren startedAt
 
     let runtime = HostRuntime()
     let shutdown = new CancellationTokenSource()
     let taskRunner = new HostTaskRunner(store, config, shutdown.Token)
     let mutable disposed = 0
 
-    let catalog = ToolCatalog(config)
+    let worktrees = HostWorktrees(store, config)
+    let catalog = ToolCatalog(config, worktrees.CanWrite)
     let classifier = config.classifier |> Option.map AutoClassifier.bounded
 
     let now () = config.clock ()
@@ -45,9 +47,8 @@ type Host(store: Store, config: HostConfig) as this =
         || (current.root <> current.id
             && store.Session current.root |> Option.exists Loop.budgetSpent)
 
-    let rec belongsTo id (current: Session) =
-        current.id = id
-        || (current.parent |> Option.bind store.Session |> Option.exists (belongsTo id))
+    let belongsTo id (current: Session) =
+        current.id = id || current.parent = Some id
 
     let cancel (token: CancellationTokenSource) =
         try
@@ -56,11 +57,12 @@ type Host(store: Store, config: HostConfig) as this =
         with :? ObjectDisposedException ->
             ()
 
-    let depth = store.SessionDepth
     let context = HostContext(store, config, runtime, catalog)
 
     let clearClosed ids =
         for id in ids do
+            runtime.PreferOrdinary.Remove id |> ignore
+            runtime.GroupTurns.Remove id |> ignore
             context.ForgetSession id
 
             match runtime.Suspended.TryGetValue id with
@@ -78,6 +80,11 @@ type Host(store: Store, config: HostConfig) as this =
     let publishTask id =
         store.Task id |> Option.iter (Event.TaskChanged >> publish)
 
+    let loopEntry =
+        TaskCompletionSource<SessionId -> CancellationTokenSource -> bool -> StoredMessage option -> Task>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        )
+
     let scheduleLoop id progressed input =
         let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
         runtime.StepTokens.Add(id, token)
@@ -94,7 +101,8 @@ type Host(store: Store, config: HostConfig) as this =
                 Func<Task>(fun () ->
                     task {
                         do! previousPublication
-                        do! this.RunLoop(id, token, progressed, input)
+                        let! run = loopEntry.Task
+                        do! run id token progressed input
                     })
             )
         )
@@ -107,6 +115,27 @@ type Host(store: Store, config: HostConfig) as this =
                 && runtime.Transition(HostState.wake id)
             then
                 scheduleLoop id false None)
+
+    let wakeReady () =
+        for id in store.ReadyGroupSessions() do
+            if not (runtime.Suspended.ContainsKey id) then
+                wake id
+
+    let announcePost (message: GroupMessageRecord, change) =
+        match change with
+        | GroupPostChange.Replay -> ()
+        | GroupPostChange.RelayPaused notice ->
+            publish (Event.GroupMessage message)
+            publish (Event.GroupMessage notice)
+            publish (Event.GroupUpdated message.groupId)
+        | GroupPostChange.Posted ->
+            try
+                publish (Event.GroupMessage message)
+                publish (Event.GroupUpdated message.groupId)
+            finally
+                runtime.Run wakeReady
+
+        message
 
     let startInput (stored: StoredMessage) =
         let id = stored.message.session
@@ -189,13 +218,69 @@ type Host(store: Store, config: HostConfig) as this =
             for stop in tasks do
                 stop ())
 
+    let closeChild authorized child =
+        task {
+            let closed =
+                runtime.Close(fun () ->
+                    if authorized () then
+                        this.CloseSubtree child
+                        |> List.tryHead
+                        |> Option.map snd
+                        |> Option.defaultWith (fun () -> this.AwaitClosedWorktree child)
+                        |> Ok
+                    else
+                        Error "An owned child Session is required.")
+
+            match closed with
+            | Error reason -> return Error reason
+            | Ok sealing ->
+                let! settled = sealing
+
+                return
+                    settled
+                    |> Result.mapError (fun reason ->
+                        "The child Session was closed, but worktree sealing failed: " + reason)
+        }
+
     let runTool =
         HostBuiltIns.runTool
             { store = store
               config = config
               runtime = runtime
               catalog = catalog
-              depth = depth
+              worktrees = worktrees
+              announcePost = announcePost
+              applyChildWorktree = fun id dir reclaim token -> this.ApplyWorktree(id, dir, reclaim, token)
+              closeChild = closeChild
+              bindChild =
+                fun authorized child request ->
+                    runtime.Run(fun () ->
+                        if
+                            not (authorized ())
+                            || not (isOpen child)
+                            || not (store.UnfinishedTasks child).IsEmpty
+                            || isStepping child
+                            || runtime.Suspended.ContainsKey child
+                        then
+                            Error "An idle owned child Session is required."
+                        else
+                            let previous = (session child).settings
+
+                            config.resolveBindModel previous request
+                            |> Result.bind (fun resolved ->
+                                let next =
+                                    { previous with
+                                        model = resolved.model
+                                        effort = resolved.effort
+                                        providerProfile = resolved.providerProfile }
+
+                                store.Bind(child, fun _ -> next)
+                                |> Result.map (fun () ->
+                                    context.ForgetInstructions child
+                                    next)))
+                    |> Result.map (fun next ->
+                        publish (Event.SessionChanged child)
+                        next)
               wake = wake
               stopSession = stopSession
               prepareStopTask = prepareStopTask
@@ -222,9 +307,15 @@ type Host(store: Store, config: HostConfig) as this =
                 else
                     runtime.Transition(HostState.taskFinished record.id outcome))
 
+        let turnCancellation =
+            match record.name, runtime.StepTokens.TryGetValue current.id with
+            | (BuiltInTool.AgentSpawn | BuiltInTool.AgentManage | BuiltInTool.AgentSend), (true, turn) -> turn.Token
+            | _ -> CancellationToken.None
+
         let completion, worker =
             taskRunner.Start(
                 record,
+                turnCancellation,
                 (fun cancellation ->
                     runtime.Run(fun () ->
                         if not cancellation.IsCancellationRequested && canRun () then
@@ -235,7 +326,14 @@ type Host(store: Store, config: HostConfig) as this =
                 (runTool current origin record adapter reviewedTarget yieldTurn),
                 (fun outcome ->
                     runtime.Run(fun () ->
-                        match store.SetTaskState(record.id, TaskState.Done outcome, now ()) with
+                        match
+                            store.SetTaskState(
+                                record.id,
+                                TaskState.Done outcome.outcome,
+                                now (),
+                                ?facts = outcome.facts
+                            )
+                        with
                         | Some(TaskState.Done _)
                         | None -> false
                         | Some _ -> true)),
@@ -274,7 +372,6 @@ type Host(store: Store, config: HostConfig) as this =
               config = config
               runtime = runtime
               classifier = classifier
-              depth = depth
               isOpen = isOpen
               launch = launch
               session = session
@@ -342,42 +439,90 @@ type Host(store: Store, config: HostConfig) as this =
         }
 
 
-    let childFinished id =
-        runtime.Run(fun () ->
-            if
-                isOpen id
-                && not (isStepping id)
-                && not (runtime.Suspended.ContainsKey id)
-                && (store.UnfinishedTasks id).IsEmpty
-            then
-                let outcome = Loop.childOutcome (store.Head id |> Option.map _.body)
+    let sealStopped recordFailure id =
+        let current = session id
 
-                match runtime.ChildWaiters.TryGetValue id, (session id).parent, outcome with
-                | (true, waiter), _, _ ->
-                    runtime.ChildWaiters.Remove id |> ignore
-                    waiter.TrySetResult outcome |> ignore
-                // A follow-up finished after the spawning task: report to the parent directly.
-                | _, Some parent, Outcome.Returned parts -> deliver parent (MessageBody.Input(Source.Agent id, parts))
-                | _, Some parent, Outcome.Failed text ->
-                    deliver parent (MessageBody.Input(Source.Agent id, [ Part.Text text ]))
-                | _ -> ())
+        match Workspace.ownedWorktree current.settings.workspace with
+        | None -> Task.FromResult(Ok None)
+        | Some wt ->
+            let sealing = worktrees.Seal(wt, runtime.PendingWorkSnapshot [ id ])
 
-    let releaseIsolatedTurn id =
-        match runtime.IsolatedTurns.TryGetValue id with
+            let finish =
+                Task.Run(
+                    Func<Task>(fun () ->
+                        task {
+                            match! sealing with
+                            | Ok _ -> publish (Event.SessionChanged id)
+                            | Error reason when recordFailure ->
+                                let notice =
+                                    store.Append(id, MessageBody.Notice("Worktree seal failed: " + reason), now ())
+
+                                publish (Event.MessageAppended notice)
+                            | Error _ -> ()
+                        })
+                )
+
+            runtime.Track(id, finish)
+
+            task {
+                let! result = sealing
+                return Result.map Some result
+            }
+
+    let deliverChildReport (child: Session) =
+        let id = child.id
+
+        let canClose (current: Session) =
+            not current.closed
+            && not (runtime.Suspended.ContainsKey id)
+            && not (store.HasPendingChildWork id)
+            && (store.Head id |> Option.bind (fun head -> ChildReport.parts head.body)).IsSome
+
+        runtime.Close(fun () ->
+            let seal =
+                if child.autoClose then
+                    this.CloseSubtree(id, condition = canClose, seal = sealStopped false)
+                    |> List.tryHead
+                else
+                    None
+
+            match seal with
+            | None -> store.DeliverChildReport(id, now ()) |> Option.iter wake
+            | Some(_, sealing) ->
+                runtime.Track(
+                    id,
+                    task {
+                        let! settled = sealing
+
+                        let failure =
+                            match settled with
+                            | Error reason -> Some reason
+                            | Ok _ -> None
+
+                        let parent, notice =
+                            runtime.Close(fun () ->
+                                store.DeliverChildReport(
+                                    id,
+                                    now (),
+                                    allowClosedAutoClose = true,
+                                    sealFailure = failure
+                                ))
+
+                        try
+                            notice |> Option.iter (Event.MessageAppended >> publish)
+                        finally
+                            parent |> Option.iter wake
+                    }
+                ))
+
+    let releaseClientTurn id =
+        match runtime.ClientTurns.TryGetValue id with
         | true, turn ->
-            let attached =
-                match turn.owner with
-                | IsolatedTurnOwner.Client -> true
-                | IsolatedTurnOwner.Room ->
-                    let attached = store.HasAttachedInput(id, turn.receipt)
-                    store.DiscardIsolatedInputs(turn.receipt)
-                    attached
-
-            runtime.IsolatedTurns.Remove id |> ignore
-            Some(turn, attached)
+            runtime.ClientTurns.Remove id |> ignore
+            Some turn
         | _ -> None
 
-    let publishStepRelease id (token: CancellationTokenSource) settle =
+    let publishStepRelease id (token: CancellationTokenSource) afterRelease settle =
         let published =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
@@ -390,6 +535,7 @@ type Host(store: Store, config: HostConfig) as this =
                         runtime.StepPublications.Add(id, published)
                         settle ()))
 
+            afterRelease ()
             publish (Event.SessionChanged id)
 
             receipt
@@ -402,26 +548,69 @@ type Host(store: Store, config: HostConfig) as this =
             token.Dispose()
 
     let finishStep id (token: CancellationTokenSource) progressed =
-        publishStepRelease id token (fun () ->
+        let mutable settled = None
+
+        let announce () =
+            settled
+            |> Option.iter (fun (group, message) ->
+                try
+                    message |> Option.iter (Event.GroupMessage >> publish)
+                    publish (Event.GroupUpdated group)
+                finally
+                    runtime.Run(fun () ->
+                        for ready in store.ReadyGroupSessions() do
+                            if ready <> id && not (runtime.Suspended.ContainsKey ready) then
+                                wake ready))
+
+        publishStepRelease id token announce (fun () ->
+            let suspended = runtime.Suspended.ContainsKey id
+
+            match runtime.GroupTurns.TryGetValue id with
+            | true, active when not suspended ->
+                let wake = active.wake
+                runtime.GroupTurns.Remove id |> ignore
+
+                let message =
+                    match active.post with
+                    | GroupTurnPost.Settled -> None
+                    | post ->
+                        let posted =
+                            match post with
+                            | GroupTurnPost.Published seq
+                            | GroupTurnPost.WaitRequested seq -> Some seq
+                            | _ -> None
+
+                        let success = not token.IsCancellationRequested && active.finalReply.IsSome
+                        store.SettleGroupWake(wake.inputId, success, posted, active.finalReply, now ())
+
+                settled <- Some(wake.groupId, message)
+            | _ -> ()
+
             let released =
                 if runtime.Suspended.ContainsKey id then
                     None
                 else
-                    releaseIsolatedTurn id
+                    releaseClientTurn id
 
             let handoff =
                 match released with
-                | Some({ interrupt = Some InterruptScope.Receipt }, _) -> true
-                | Some({ owner = IsolatedTurnOwner.Client
-                         interrupt = Some InterruptScope.Session },
-                       _) -> false
+                | Some { interrupt = Some InterruptScope.Receipt } -> true
+                | Some { interrupt = Some InterruptScope.Session } -> false
                 | Some _ -> not token.IsCancellationRequested
                 | None -> false
 
             let again =
                 runtime.Transition(fun current ->
                     let next, again = HostState.loopEnded id current
-                    let again = again || (handoff && store.HasQueued(id, requiringStep = true))
+
+                    let groupWork =
+                        not suspended
+                        && (store.GroupOf id).IsSome
+                        && (store.HasQueued(id, requiringStep = true)
+                            || store.ReadyGroupSessions() |> List.contains id)
+
+                    let again =
+                        again || groupWork || (handoff && store.HasQueued(id, requiringStep = true))
 
                     if again && not shutdown.IsCancellationRequested && isOpen id then
                         HostState.wake id next
@@ -433,11 +622,7 @@ type Host(store: Store, config: HostConfig) as this =
             elif not shutdown.IsCancellationRequested && isOpen id then
                 store.TryMarkClean(id, Recovery.plan)
 
-                if progressed && (session id).parent.IsSome then
-                    childFinished id
-
-            released
-            |> Option.bind (fun (turn, attached) -> if attached then Some turn.receipt else None))
+            released |> Option.map _.receipt)
 
     let runLoop id (token: CancellationTokenSource) previouslyProgressed input =
         task {
@@ -470,18 +655,39 @@ type Host(store: Store, config: HostConfig) as this =
 
                                     if isOpen id then
                                         let attached =
-                                            match runtime.IsolatedTurns.TryGetValue id with
-                                            | true, { owner = IsolatedTurnOwner.Client } -> []
-                                            | true, turn ->
+                                            if
+                                                runtime.ClientTurns.ContainsKey id || runtime.GroupTurns.ContainsKey id
+                                            then
+                                                []
+                                            elif (store.GroupOf id).IsNone then
+                                                store.AttachQueued id
+                                            elif not firstIteration || resumed then
+                                                []
+                                            else
+                                                let ordinary () =
+                                                    let rows = store.AttachQueued id
+
+                                                    if not rows.IsEmpty then
+                                                        runtime.PreferOrdinary.Remove id |> ignore
+
+                                                    rows
+
                                                 if
-                                                    store.HasQueued(id, requiringStep = true)
-                                                    && not (store.HasAttachedInput(id, turn.receipt))
+                                                    runtime.PreferOrdinary.Contains id
+                                                    && store.HasQueued(id, requiringStep = true)
                                                 then
-                                                    releaseIsolatedTurn id |> ignore
-                                                    store.AttachQueued id
+                                                    ordinary ()
                                                 else
-                                                    store.AttachQueued(id, isolated = turn.receipt)
-                                            | _ -> store.AttachQueued id
+                                                    match store.ClaimGroupWake(id, now (), config.canReadWorktree) with
+                                                    | Some(w, stored) ->
+                                                        runtime.GroupTurns[id] <-
+                                                            { wake = w
+                                                              post = GroupTurnPost.Unposted
+                                                              finalReply = None }
+
+                                                        runtime.PreferOrdinary.Add id |> ignore
+                                                        [ stored ]
+                                                    | None -> ordinary ()
 
                                         runtime.Update(HostState.clearRerun id)
 
@@ -503,8 +709,15 @@ type Host(store: Store, config: HostConfig) as this =
                             for message in attached do
                                 publish (Event.MessageAppended message)
 
+                                match message.message.body with
+                                | MessageBody.Input(Source.Peer(PeerOrigin.Group group), _) ->
+                                    publish (Event.GroupUpdated group)
+                                | _ -> ()
+
                             let needsStep =
                                 match store.Head id |> Option.map _.body with
+                                | _ when firstIteration && not resumed && attached.IsEmpty && (store.GroupOf id).IsSome ->
+                                    false
                                 | Some(MessageBody.Result _) when firstIteration && not resumed && attached.IsEmpty ->
                                     false
                                 | head -> Loop.needsStep head
@@ -539,6 +752,12 @@ type Host(store: Store, config: HostConfig) as this =
                     |> ignore
 
                     runtime.Transition(fun s -> HostState.interrupt id s, ())
+
+                if not shutdown.IsCancellationRequested then
+                    let current = session id
+
+                    if current.parent.IsSome && not current.closed then
+                        deliverChildReport current
             finally
                 finishStep id token progressed
         }
@@ -546,7 +765,7 @@ type Host(store: Store, config: HostConfig) as this =
     let stopClosed id =
         let token, tasks, changed, messages, released =
             runtime.Run(fun () ->
-                let released = if isStepping id then None else releaseIsolatedTurn id
+                let released = if isStepping id then None else releaseClientTurn id
                 runtime.Update(HostState.interrupt id)
 
                 let token =
@@ -563,12 +782,6 @@ type Host(store: Store, config: HostConfig) as this =
 
                 let changed, messages = store.Recover(id, Recovery.close, now ())
 
-                match runtime.ChildWaiters.TryGetValue id with
-                | true, waiter ->
-                    runtime.ChildWaiters.Remove id |> ignore
-                    waiter.TrySetResult(Outcome.Unknown "The child Session was closed.") |> ignore
-                | _ -> ()
-
                 token, tasks, changed, messages, released)
 
         try
@@ -580,10 +793,14 @@ type Host(store: Store, config: HostConfig) as this =
             tasks |> List.iter cancel
 
         match released with
-        | Some(turn, true) -> publish (Event.TurnFinished(id, turn.receipt))
+        | Some turn -> publish (Event.TurnFinished(id, turn.receipt))
         | _ -> ()
 
-    let subtree (current: Session) = current :: store.Descendants current.id
+    let subtree (current: Session) =
+        if current.parent.IsSome then
+            [ current ]
+        else
+            current :: store.DirectChildren current.id
 
     let openOrActive (current: Session) =
         not current.closed
@@ -600,6 +817,7 @@ type Host(store: Store, config: HostConfig) as this =
         HostControl(
             { config = config
               store = store
+              worktrees = worktrees
               runtime = runtime
               shutdown = shutdown
               publishTask = publishTask
@@ -614,6 +832,7 @@ type Host(store: Store, config: HostConfig) as this =
               clearClosed = clearClosed
               subtree = subtree
               openOrActive = openOrActive
+              sealStopped = sealStopped true
               stopClosed = stopClosed
               waitForIdle = fun timeout pending -> HostRuntime.WaitForIdle(timeout, pending)
               cancel = cancel
@@ -637,7 +856,7 @@ type Host(store: Store, config: HostConfig) as this =
               isStepping = isStepping
               isOpen = isOpen
               track = fun id running -> runtime.Track(id, running)
-              publishStepRelease = publishStepRelease
+              publishStepRelease = fun id token -> publishStepRelease id token ignore
               budgetSpent = budgetSpent
               captureRequest = context.CaptureRequest
               finishStep = finishStep
@@ -646,18 +865,150 @@ type Host(store: Store, config: HostConfig) as this =
               append = append }
         )
 
+    let checkAttach edits action =
+        runtime.Run(fun () ->
+            if
+                edits
+                |> List.exists (function
+                    | GroupMemberEdit.Add(GroupMemberSession.Existing id, _, _) ->
+                        isStepping id || runtime.Suspended.ContainsKey id
+                    | _ -> false)
+            then
+                Error "Attaching a Session requires an idle Root."
+            else
+                action ())
+
+
+    let invalidateGroupInstructions sid =
+        context.ForgetInstructions sid
+        runtime.Update(HostState.invalidateReportedInput sid)
+
+    do
+        loopEntry.SetResult(fun id token progressed input -> runLoop id token progressed input :> Task)
+        runtime.Run wakeReady
+
+    member _.CreateGroup(id, title, members) =
+        checkAttach members (fun () ->
+            store.CreateGroup(id, title, members, now ())
+            |> Result.map (fun row ->
+                for m in row.members do
+                    invalidateGroupInstructions m.sessionId
+
+                row))
+        |> Result.map (fun row ->
+            publish (Event.GroupUpdated id)
+            row)
+
+    member _.EditGroup(id, edit) =
+        runtime.Close(fun () ->
+            checkAttach edit.members (fun () ->
+                let eligible (group: GroupRecord) =
+                    group.members
+                    |> Seq.choose (fun m ->
+                        if not group.archived && not m.muted then
+                            Some m.sessionId
+                        else
+                            None)
+                    |> Set.ofSeq
+
+                let before =
+                    store.GetGroup id |> Option.map eligible |> Option.defaultValue Set.empty
+
+                store.EditGroup(id, edit, now ())
+                |> Result.map (fun (row, notices) ->
+                    let after = eligible row
+
+                    Set.union (before - after) (after - before)
+                    |> Set.iter invalidateGroupInstructions
+
+                    let revoked =
+                        [ for KeyValue(sid, { wake = wake }) in runtime.GroupTurns do
+                              if wake.groupId = id && not (store.OwnsGroupWake wake.inputId) then
+                                  yield sid, wake.inputId ]
+
+                    for change in edit.members do
+                        match change with
+                        | GroupMemberEdit.Remove sid -> runtime.PreferOrdinary.Remove sid |> ignore
+                        | _ -> ()
+
+                    row, notices, revoked))
+            |> Result.map (fun (row, notices, revoked) ->
+                for sid, input in revoked do
+                    control.Interrupt(sid, Some input)
+
+                notices |> List.iter (Event.GroupMessage >> publish)
+                publish (Event.GroupUpdated id)
+                row))
+
+    member _.DeleteGroup(id) =
+        runtime.Close(fun () ->
+            runtime.Run(fun () ->
+                let members = store.GetGroup id |> Option.map _.members |> Option.defaultValue []
+
+                store.DeleteGroup(id, now ())
+                |> Result.map (fun () ->
+                    for m in members do
+                        invalidateGroupInstructions m.sessionId
+                        runtime.PreferOrdinary.Remove m.sessionId |> ignore
+
+                    [ for KeyValue(sid, { wake = wake }) in runtime.GroupTurns do
+                          if wake.groupId = id then
+                              yield sid, wake.inputId ]))
+            |> Result.map (fun revoked ->
+                for sid, input in revoked do
+                    control.Interrupt(sid, Some input)
+
+                publish (Event.GroupDeleted id)))
+
+    member _.PostGroupMessage(id, content, dispatch, ?postId) =
+        runtime.Run(fun () -> store.PostGroupMessage(id, None, content, dispatch, now (), ?postId = postId))
+        |> Result.map announcePost
+
+    member _.ContinueGroup(id) =
+        runtime.Run(fun () -> store.ContinueGroup(id, now ()))
+        |> Result.map (fun sid ->
+            try
+                publish (Event.GroupUpdated id)
+            finally
+                wake sid)
+
+    member _.GroupHistory(id, after, limit) = store.GroupHistory(id, after, limit)
+    member _.GroupPendingWakes(id) = store.GroupPendingWakes id
+    member _.GetGroup(id) = store.GetGroup id
+    member _.ListGroups() = store.ListGroups()
+
+    member _.GroupSummariesFrom(start, inclusive, limit) =
+        store.GroupSummariesFrom(start, inclusive, limit)
+
+    member _.GroupOf(id) = store.GroupOf id
+
+    member _.IsGroupTurnActive(id) =
+        runtime.Run(fun () ->
+            match runtime.GroupTurns.TryGetValue id with
+            | true, { wake = wake } -> store.OwnsGroupWake wake.inputId
+            | _ -> false)
+
     static member BuiltInTools = HostTools.builtins
+    static member AutomaticToolNames = BuiltInTool.automatic
+
+    member _.NewRootAdapters(settings) =
+        catalog.RootAdapters settings |> Map.values |> List.ofSeq
+
+    member _.NewRootTools(settings, activatedTools) =
+        HostTools.offered config false None (catalog.RootAdapters settings) settings activatedTools
+
+    member _.SessionAdapters(session) =
+        catalog.Adapters session |> Map.values |> Seq.toList
 
     member _.UnavailableBuiltInTools(?session: Session) =
-        let currentDepth = session |> Option.map depth |> Option.defaultValue 0
+        let member_ = session |> Option.bind (fun s -> store.GroupMember s.id)
 
-        if currentDepth < config.maxDepth then
-            []
-        else
-            [ BuiltInTool.Agent; BuiltInTool.AgentSend ]
-
-    member private _.RunLoop(id, token, progressed, input) : Task =
-        runLoop id token progressed input :> Task
+        [ yield BuiltInTool.ToolSearch
+          for spec in HostTools.builtins do
+              if not (HostTools.available member_ spec.name) then
+                  yield spec.name
+          if session |> Option.exists (fun s -> s.parent.IsSome) then
+              yield! BuiltInTool.delegation ]
 
     member _.RuntimeMetrics() =
         let running, pending = taskRunner.Counts
@@ -686,7 +1037,13 @@ type Host(store: Store, config: HostConfig) as this =
         context.InspectHead id
         |> Option.map (fun (preview, adapters) ->
             Context.breakdown
-                (fun name -> adapters.TryFind name |> Option.bind (fun adapter -> adapter.source.Group))
+                (fun name ->
+                    adapters.TryFind name
+                    |> Option.bind (fun adapter ->
+                        if adapter.kind = ToolKind.External then
+                            Some(ToolSearch.server adapter)
+                        else
+                            adapter.source.Group))
                 preview)
 
     member _.PreviewRequest(id: SessionId) =
@@ -706,15 +1063,18 @@ type Host(store: Store, config: HostConfig) as this =
             not runtime.State.stepping.IsEmpty
             || runtime.StepPublications.Count > 0
             || runtime.HasPendingWork()
+            || worktrees.HasPending()
+            || store.HasGroupWakes()
             || store.HasUnfinishedTasks())
 
-    member _.CreateSession(settings, ?title, ?id, ?selector, ?preparedInstructionLength, ?budget) =
+    member _.CreateSession(settings, ?title, ?id, ?selector, ?preparedInstructionLength, ?budget, ?activatedTools) =
         control.CreateSession(
             settings,
             ?title = title,
             ?id = id,
             ?selector = selector,
             ?preparedInstructionLength = preparedInstructionLength,
+            ?activatedTools = activatedTools,
             ?budget = budget
         )
 
@@ -725,15 +1085,6 @@ type Host(store: Store, config: HostConfig) as this =
 
     member _.SendWhenIdle(id, source, parts, client, binding, budget) =
         control.SendWhenIdle(id, source, parts, client, binding, budget)
-
-    member _.IsolatedAdmission(id) = control.IsolatedAdmission(id)
-
-    member _.WakeOrdinaryInput(id) = control.WakeOrdinaryInput(id)
-
-    member _.SendIsolated(id, parts, ?receipt) =
-        control.SendIsolated(id, parts, receipt)
-
-    member _.IsolatedInput(id) = control.IsolatedInput(id)
 
     member _.SendContext(id, source, parts, ?client) =
         control.SendContext(id, source, parts, ?client = client)
@@ -757,7 +1108,42 @@ type Host(store: Store, config: HostConfig) as this =
     member _.Respond(id, text) = control.Respond(id, text)
 
     member _.StopTask(id) = control.StopTask(id)
-    member _.Close(id) = control.Close(id)
+
+    member private _.CloseSubtree(id, ?condition, ?seal) =
+        control.Close(id, ?condition = condition, ?seal = seal)
+
+    member _.Close(id) = control.Close(id) |> ignore
+
+    member _.AwaitClosedWorktree(id) =
+        match store.Session id with
+        | Some { closed = true
+                 settings = { workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) } } ->
+            task {
+                let! result = worktrees.Seal(wt, runtime.PendingWorkSnapshot [ id ])
+                return Result.map Some result
+            }
+        | Some { closed = true } -> Task.FromResult(Ok None)
+        | _ -> Task.FromResult(Error "The Session must be closed before sealing.")
+
+    member _.ListWorktrees() = store.ListWorktrees()
+    member _.OpenWorktreeBorrowerCount(id) = store.OpenWorktreeBorrowerCount id
+
+    member _.ApplyWorktree(id: string, targetDir: string, reclaim: bool, cancellation: CancellationToken) =
+        runtime.Close(fun () ->
+            worktrees.Apply(
+                id,
+                targetDir,
+                reclaim,
+                cancellation,
+                onReclaimed = fun row -> row.ownerSession |> Option.iter (Event.SessionChanged >> publish)
+            ))
+
+    member _.ReclaimWorktree(id, ct, ?verify, ?onRefused) =
+        let completed (row: WorktreeRecord) =
+            row.ownerSession |> Option.iter (Event.SessionChanged >> publish)
+
+        runtime.Close(fun () ->
+            worktrees.Reclaim(id, ct, ?verify = verify, ?onRefused = onRefused, onCompleted = completed))
 
     member _.Delete(id, force, ?finalizeDeletion) =
         control.Delete(id, force, ?finalizeDeletion = finalizeDeletion)
@@ -805,7 +1191,7 @@ type Host(store: Store, config: HostConfig) as this =
 
     /// Waits until no Session loop or task of this host is running.
     member _.WhenIdle(timeout: TimeSpan) =
-        HostRuntime.WaitForIdle(timeout, runtime.PendingWorkSnapshot)
+        HostRuntime.WaitForIdle(timeout, fun () -> Array.append (runtime.PendingWorkSnapshot()) (worktrees.Pending()))
 
     interface IDisposable with
         member this.Dispose() =

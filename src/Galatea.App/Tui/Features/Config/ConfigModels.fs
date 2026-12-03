@@ -230,8 +230,11 @@ type DetailAction =
     | StartProfileNamed of name: string * chooseDirectory: bool
     | StartProfile of browse: bool
     | ConfirmSessionDelete of string
-    | DeleteSession
-    | CancelSessionDelete
+    | ConfirmSessionClose of session: string
+    | ConfirmWorktreeApply of session: string
+    | ConfirmWorktreeReclaim of session: string
+    | AcceptHubConfirmation
+    | CancelHubConfirmation
 
 [<RequireQualifiedAccess>]
 type SettingsMsg =

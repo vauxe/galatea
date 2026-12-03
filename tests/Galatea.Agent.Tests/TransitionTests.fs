@@ -80,6 +80,7 @@ let private task turn id callId state : TaskRecord =
       name = "run"
       arguments = ""
       state = state
+      facts = None
       output = FileRef("tasks/" + id)
       startedAt = None
       finishedAt = None }
@@ -87,7 +88,7 @@ let private task turn id callId state : TaskRecord =
 let private stateGen =
     Gen.elements
         [ TaskState.Pending
-          TaskState.WaitingForPermission "/work"
+          TaskState.WaitingForPermission(Some "/work")
           TaskState.WaitingForAnswer
           TaskState.Running
           TaskState.Done(Outcome.Returned []) ]

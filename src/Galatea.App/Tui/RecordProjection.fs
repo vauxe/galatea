@@ -147,6 +147,12 @@ module RecordProjection =
             parts = content.parts
             partCount = Some(int64 content.part_count) }
 
+    let factRows =
+        function
+        | TaskFactsSnapshot.Shell(code, timedOut) ->
+            [ "exit_code", (code |> Option.map string<int> |> Option.defaultValue "none")
+              "timed_out", if timedOut then "true" else "false" ]
+
     let private toolItem (entry: ChainCall) =
         let key = callKey entry.assistant.id entry.call.id
 
@@ -186,8 +192,18 @@ module RecordProjection =
          |> ClientItem.toolIdentity (Some(ToolIdentity.ofName entry.call.name))
          |> ClientItem.arguments (Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments))
          |> ClientItem.summary (
-             match entry.reply, outcome |> Option.bind _.summary with
-             | Some(_, ToolReply.Finished _), Some text ->
+             match entry.task |> Option.bind _.facts, entry.reply, outcome |> Option.bind _.summary with
+             | Some facts, _, _ ->
+                 Some
+                     { action = entry.call.name
+                       subject = entry.call.subject
+                       outcome =
+                         Some(
+                             factRows facts
+                             |> List.map (fun (label, value) -> label + "=" + value)
+                             |> String.concat " · "
+                         ) }
+             | None, Some(_, ToolReply.Finished _), Some text ->
                  Some
                      { action = entry.call.name
                        subject = entry.call.subject
@@ -229,17 +245,20 @@ module RecordProjection =
                                        starts_turn = Some true }
                            ))
                           |> withParts content
-                  | MessageContent.Input(InputSource.Agent _, content, _) ->
+                  | MessageContent.Input(InputSource.Peer(origin, _), content, _) ->
                       yield
                           baseItem
                               message
                               inputId
                               ItemKind.Message
-                              "Agent message"
+                              (if origin = OriginKind.Group then
+                                   "Group timeline"
+                               else
+                                   "Peer message")
                               (Some(textOf content.parts))
                               content.complete
                           |> withParts content
-                  | MessageContent.Input(InputSource.Harness name, content, _) ->
+                  | MessageContent.Input(InputSource.System name, content, _) ->
                       let text = textOf content.parts
 
                       yield
@@ -348,6 +367,7 @@ module RecordProjection =
           result = result
           problem = problem
           summary = Some task.summary
+          facts = task.facts
           awaitingApproval = task.state = TaskRunState.Waiting }
 
     /// The model request of a streaming turn.
@@ -361,4 +381,5 @@ module RecordProjection =
           result = None
           problem = None
           summary = None
+          facts = None
           awaitingApproval = false }

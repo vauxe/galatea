@@ -13,7 +13,9 @@ let private settings: Galatea.Agent.Settings =
       instructions = None
       model = "fixture"
       effort = None
-      directory = "/work"
+      workspace = Galatea.Agent.Workspace.Dir("/work", Galatea.Agent.WorkspaceAccess.ReadWrite)
+      profile = None
+      rawPrompt = false
       tools = Set.empty
       mode = Galatea.Agent.PermissionMode.Ask }
 
@@ -106,31 +108,28 @@ let tests =
                             "source and target overlap through a link"
 
                         Expect.isFalse (Directory.Exists target) "overlap was refused before claiming the supervisor"))
-                testCase "a failed channel copy leaves neither store published and supports retry" (fun () ->
+                testCase "a failed database copy leaves no store published and supports retry" (fun () ->
                     withDirectorySync "galatea-maintenance-rollback-" (fun root ->
                         let source = Path.Combine(root, "source")
                         AgentDirectory.initialize source
                         seed source |> ignore
-                        let channels = ChannelDatabase.path (Config.storeDirectory source)
-                        File.WriteAllText(channels, "not a SQLite database")
+                        let database = Path.Combine(Config.storeDirectory source, "galatea.sqlite")
+                        let original = File.ReadAllBytes database
+                        File.WriteAllText(database, "not a SQLite database")
                         let archive = Path.Combine(root, "archive")
                         Directory.CreateDirectory archive |> ignore
-                        Expect.isError (Maintenance.backup source archive) "channel backup fails"
+                        Expect.isError (Maintenance.backup source archive) "Group backup fails"
                         Expect.isEmpty (Directory.GetFileSystemEntries archive) "existing empty archive stays empty"
                         Expect.isEmpty (Directory.GetDirectories(root, ".galatea-copy-*")) "no backup staging remains"
 
-                        File.Delete channels
-
-                        do
-                            use _channels = ChannelStore.Open(Config.storeDirectory source)
-                            ()
+                        File.WriteAllBytes(database, original)
 
                         Maintenance.backup source archive |> ok
-                        let archiveChannels = ChannelDatabase.path archive
-                        File.WriteAllText(archiveChannels, "not a SQLite database")
+                        let archiveDatabase = Path.Combine(archive, "galatea.sqlite")
+                        File.WriteAllText(archiveDatabase, "not a SQLite database")
                         let target = Path.Combine(root, "target")
                         let targetStore = Config.storeDirectory target
-                        Expect.isError (Maintenance.restore target archive) "channel restore fails"
+                        Expect.isError (Maintenance.restore target archive) "Group restore fails"
                         Expect.isFalse (Directory.Exists targetStore) "no half-restored store is visible"
 
                         Expect.isFalse
@@ -143,7 +142,7 @@ let tests =
                             (Directory.GetDirectories(root, ".galatea-copy-*"))
                             "no restore staging remains"
 
-                        File.Copy(channels, archiveChannels, overwrite = true)
+                        File.Copy(database, archiveDatabase, overwrite = true)
 
                         let invalidTarget = Path.Combine(root, "invalid-target")
                         Directory.CreateDirectory(Path.Combine(invalidTarget, "config.json")) |> ignore
@@ -157,7 +156,10 @@ let tests =
                             "no store was published"
 
                         Maintenance.restore target archive |> ok
-                        Expect.isTrue (File.Exists(ChannelDatabase.path targetStore)) "retry publishes both databases"))
+
+                        Expect.isTrue
+                            (File.Exists(Path.Combine(targetStore, "galatea.sqlite")))
+                            "retry publishes the database"))
                 testCase "backup cannot silently initialize a missing store" (fun () ->
                     let root = TestPaths.temporaryPath "galatea-missing-"
                     Expect.isError (Maintenance.backup root (root + "-backup")) "missing source refuses"

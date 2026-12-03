@@ -381,13 +381,90 @@ let tests =
               Expect.notEqual fresh (requestId sent) "new request"
               Expect.equal exposed.panel.Value.requestId (Some fresh) "uncovered page owns new read"
 
-          testCase "Room editor loads offline-expanded session candidates on reconnect"
+          testCase "Hub opened offline requests Groups and filtered Sessions on reconnect"
           <| fun () ->
-              let editor = RoomEditorModel.Empty RoomEditorMode.Create
+              let offline =
+                  initial ()
+                  |> event (ClientEvent.Disconnected "lost")
+                  |> apply ClientAction.OpenHubGroups
+                  |> set FormField.HubQuery "  review  "
+
+              let _, effects = ClientTransition.update 0L ClientEvent.Reconnected offline
+
+              Expect.isTrue
+                  (effects
+                   |> List.exists (function
+                       | ClientEffect.Send(Request.Group(_, GroupRequest.List None)) -> true
+                       | _ -> false))
+                  "refreshes the Group list"
+
+              let queries =
+                  effects
+                  |> List.choose (function
+                      | ClientEffect.Send(Request.Sessions(_, query)) -> Some query
+                      | _ -> None)
+
+              Expect.contains
+                  queries
+                  { SessionsQuery.empty with
+                      include_ended = true
+                      query = Some "review" }
+                  "refreshes the first Sessions page with the active filter"
+
+          testCase "Group editor offers only standalone open Root Sessions"
+          <| fun () ->
+              let editor =
+                  initial ()
+                  |> apply ClientAction.OpenHubGroups
+                  |> apply (ClientAction.Channel ChannelAction.CreateGroup)
+
+              let loading, effects =
+                  act (ClientAction.Channel(ChannelAction.PickExisting None)) editor
+
+              let entries =
+                  [ root
+                    { QueryResponseFixtures.snapshot "member" with
+                        group_id = Some "other-group" }
+                    child
+                    { QueryResponseFixtures.snapshot "closed" with
+                        state = SessionRunState.Closed } ]
+                  |> List.map (fun snapshot ->
+                      { snapshot = snapshot
+                        activity = ""
+                        priority = 0L
+                        last_activity = 0L })
+
+              let loaded =
+                  receive (Notification.Sessions(requestId effects, { entries = entries; cursor = None })) loading
+
+              match loaded.panel.Value.state with
+              | PanelPage.GroupEditor(ChannelDetail.Edit local) ->
+                  Expect.equal (local.candidates |> List.map _.snapshot.session) [ root.session ] "eligible Sessions"
+              | _ -> failtest "Expected group editor"
+
+          testCase "successful Group preset list retry clears its feedback error"
+          <| fun () ->
+              let listPresets = act (ClientAction.Channel ChannelAction.ListPresets)
+              let loading, effects = initial () |> apply ClientAction.OpenHubGroups |> listPresets
+              let id = requestId effects
+              let owner = ClientRequests.requestOwner loading.pending[id]
+              let failed = refuse id loading
+              Expect.equal failed.feedback.conditions[owner].text "read failed" "the refusal is active"
+
+              let retrying, effects = listPresets failed
+
+              let loaded =
+                  receive (Notification.GroupPreset(requestId effects, GroupPresetReply.Listed [ "team" ])) retrying
+
+              Expect.isFalse (loaded.feedback.conditions.ContainsKey owner) "the successful reply resolves the refusal"
+
+          testCase "Group editor loads offline-expanded session candidates on reconnect"
+          <| fun () ->
+              let editor = GroupEditorModel.Empty GroupEditorMode.Create
 
               let offline =
                   initial ()
-                  |> PanelRouter.openPanel (PanelPage.RoomEditor(ChannelDetail.Edit editor))
+                  |> PanelRouter.openPanel (PanelPage.GroupEditor(ChannelDetail.Edit editor))
                   |> event (ClientEvent.Disconnected "lost")
 
               let expanded, effects =
@@ -401,7 +478,7 @@ let tests =
                   effects
                   |> List.pick (function
                       | ClientEffect.Send(Request.Sessions(id, _)) when
-                          online.pending[id].context = RequestContext.RoomCandidates false
+                          online.pending[id].context = RequestContext.GroupCandidates false
                           ->
                           Some id
                       | _ -> None)
@@ -410,9 +487,9 @@ let tests =
                   receive (Notification.Sessions(id, { entries = []; cursor = None })) online
 
               match loaded.panel.Value.state with
-              | PanelPage.RoomEditor(ChannelDetail.Edit local) ->
+              | PanelPage.GroupEditor(ChannelDetail.Edit local) ->
                   Expect.isTrue local.candidatesLoaded "an empty page is loaded"
-              | _ -> failtest "Expected room editor"
+              | _ -> failtest "Expected group editor"
 
               Expect.isEmpty (snd (ClientState.initializePanel loaded.panel.Value loaded)) "already loaded"
 

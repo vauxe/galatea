@@ -43,8 +43,7 @@ module ComposerTray =
                   view.snapshot.members
                   |> List.filter ClientChannels.eligible
                   |> List.map _.handle
-              if view.snapshot.mode = RoomMode.Mention then
-                  yield "all" ]
+              yield "all" ]
             |> List.distinct
             |> List.filter (fun handle -> handle.StartsWith(search.query, System.StringComparison.OrdinalIgnoreCase))
         | _ -> []
@@ -55,9 +54,9 @@ module ComposerTray =
         |> Option.defaultValue []
         |> List.map (fun path ->
             match state.activeChannel with
-            | Some room when
+            | Some group when
                 path.Equals("all", System.StringComparison.OrdinalIgnoreCase)
-                || (room.snapshot.members
+                || (group.snapshot.members
                     |> List.exists (fun member_ ->
                         member_.handle.Equals(path, System.StringComparison.OrdinalIgnoreCase)))
                 ->

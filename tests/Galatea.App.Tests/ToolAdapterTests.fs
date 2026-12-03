@@ -29,6 +29,17 @@ type private Harness =
       sessionDirectory: string
       output: unit -> string }
 
+let private capabilities child access =
+    { workspace = Workspace.Dir("/fixture", access)
+      isChild = child
+      mode = PermissionMode.Ask
+      allowUnsandboxed = true }
+
+let private selected (tools: ToolSet) child access =
+    ToolCatalog.SelectAdapters(tools.snapshot (), capabilities child access)
+    |> Map.values
+    |> List.ofSeq
+
 let private harness (root: string) =
     let directory = Path.Combine(root, "work")
     let sessionDirectory = Path.Combine(root, "session")
@@ -37,18 +48,22 @@ let private harness (root: string) =
     let buffer = StringBuilder()
 
     let context: ToolContext =
-        { session = SessionId "session"
+        { isChild = false
+          session = SessionId "session"
           turn = MessageId "turn"
           settings =
             { providerProfile = None
               instructions = None
               model = ""
               effort = None
-              directory = Path.GetTempPath()
+              workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
+              profile = None
+              rawPrompt = false
               tools = Set.empty
               mode = PermissionMode.Auto }
-          directory = directory
+          directory = Some directory
           sessionDirectory = sessionDirectory
+          worktreeReads = fun () -> Ok(None, [])
           reviewedPath = None
           commitObservation = fun commit -> commit ()
           yieldTurn = ignore
@@ -68,13 +83,19 @@ let private harness (root: string) =
       output = fun () -> lock buffer (fun () -> buffer.ToString()) }
 
 let private scope (h: Harness) : ToolScope =
-    { directory = h.directory
+    { directory = Some h.directory
       sessionDirectory = h.sessionDirectory }
 
 let private args (value: obj) = JsonSerializer.Serialize value
 
+let private outcomeOf (operation: Task<ToolResult>) =
+    task {
+        let! result = operation
+        return result.outcome
+    }
+
 let private run (adapter: ToolAdapter) (h: Harness) (value: obj) =
-    adapter.run h.context (args value) CancellationToken.None
+    adapter.run h.context (args value) CancellationToken.None |> outcomeOf
 
 let private returnedText outcome =
     match outcome with
@@ -134,7 +155,7 @@ let private diffSaveTests =
 
                       let! read = run (Composition.readFile h.tracker) h {| path = path |}
                       returnedText read |> ignore
-                      let! outcome = adapter.run context arguments CancellationToken.None
+                      let! outcome = adapter.run context arguments CancellationToken.None |> outcomeOf
                       Expect.equal (File.ReadAllText path) replacement "workspace write committed"
                       Expect.stringContains (returnedText outcome) "Full diff could not be saved." "success note"
 
@@ -182,7 +203,7 @@ let private atomicWriteTests =
                              content = "prepared" |})
                       CancellationToken.None
 
-              returnedText result |> ignore
+              returnedText result.outcome |> ignore
               Expect.isTrue prepared "commit was called"
               Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "rename consumed the temporary file"
           }
@@ -201,7 +222,7 @@ let private atomicWriteTests =
                              content = "discard" |})
                       CancellationToken.None
 
-              Expect.stringContains (failedText result) "no longer active" "inactive turn is refused"
+              Expect.stringContains (failedText result.outcome) "no longer active" "inactive turn is refused"
               Expect.isEmpty (Directory.GetFiles h.directory) "neither destination nor temporary file survives"
           } ]
 
@@ -264,7 +285,9 @@ let private readTests =
                     instructions = None
                     model = ""
                     effort = None
-                    directory = h.directory
+                    workspace = Galatea.Agent.Workspace.Dir(h.directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                    profile = None
+                    rawPrompt = false
                     tools = Set.empty
                     mode = PermissionMode.Ask }
 
@@ -285,7 +308,8 @@ let private readTests =
               | Ok _ -> failtest "unconfigured host returned a model reply"
 
               let read =
-                  services.toolSnapshot.tools |> List.find (fun tool -> tool.spec.name = "read")
+                  services.toolSnapshot.adapters
+                  |> List.find (fun tool -> tool.spec.name = "read")
 
               let! outcome = run read h {| path = "pixel.png" |}
               do! services.close ()
@@ -551,7 +575,7 @@ let private fileTrackingTests =
                old_string = oldText
                new_string = newText |}
 
-    let otherSession h =
+    let otherSession (h: Harness) =
         { h with
             context =
                 { h.context with
@@ -794,6 +818,8 @@ let private sandboxTests =
               { workdir = "/project space"
                 tempDirectory = "/scratch"
                 dataDirectory = "/project space/state"
+                worktreeRoot = None
+                allowedReadWorktrees = []
                 readOnlyPaths = [ "/project space/.git/hooks" ]
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
@@ -847,6 +873,8 @@ let private sandboxTests =
               { workdir = "/project with \"quotes\" and \\slash"
                 tempDirectory = "/private/var/temp"
                 dataDirectory = "/project with \"quotes\" and \\slash/state"
+                worktreeRoot = None
+                allowedReadWorktrees = []
                 readOnlyPaths = [ "/project/.git/hooks" ]
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
@@ -868,6 +896,52 @@ let private sandboxTests =
               |> String.concat "\n"
 
           Expect.equal (Sandbox.seatbeltProfile policy) expected "the full profile preserves rule order and escaping"
+
+      fileCase "shell sandboxes hide the managed root and reopen just the owned and authorized worktrees"
+      <| fun h ->
+          task {
+              let root = Directory.CreateDirectory(Path.Combine(h.directory, "trees")).FullName
+
+              let own, peer, foreign =
+                  Path.Combine(root, "own"), Path.Combine(root, "peer"), Path.Combine(root, "foreign")
+
+              let git = Path.Combine(own, ".git")
+
+              let policy =
+                  { workdir = own
+                    worktreeRoot = Some root
+                    allowedReadWorktrees = [ peer; own ]
+                    access = ShellAccess.ChildWorkspace
+                    readOnlyPaths = [ git ]
+                    dataDirectory = h.sessionDirectory
+                    tempDirectory = "/scratch" }
+
+              let args = Sandbox.bubblewrapArguments policy []
+
+              let index xs =
+                  args |> List.windowed (List.length xs) |> List.findIndex ((=) xs)
+
+              let mask = index [ "--tmpfs"; root ]
+              let ownMount = index [ "--bind"; own; own ]
+              let peerMount = index [ "--ro-bind-try"; peer; peer ]
+              Expect.isLessThan mask ownMount "hide root before binding owner"
+              Expect.isLessThan mask peerMount "hide root before binding peer"
+              Expect.isLessThan ownMount (index [ "--ro-bind-try"; git; git ]) "owner Git pointer read-only"
+              Expect.isGreaterThan (index [ "--remount-ro"; root ]) peerMount "root sealed after creating mount points"
+              Expect.isFalse (args |> List.contains foreign) "foreign checkout hidden"
+              let profile = Sandbox.seatbeltProfile policy
+
+              let pos (rule: string) =
+                  Expect.stringContains profile rule "Seatbelt rule"
+                  profile.IndexOf(rule, StringComparison.Ordinal)
+
+              let deny = pos $"(deny file-read* file-write* (subpath \"%s{root}\"))"
+              Expect.isLessThan deny (pos $"(allow file-read* (subpath \"%s{peer}\"))") "read-only peer"
+              let owner = pos $"(allow file-read* file-write* (subpath \"%s{own}\"))"
+              Expect.isLessThan deny owner "writable owner"
+              Expect.isLessThan owner (pos $"(deny file-write* (subpath \"%s{git}\"))") "protected Git pointer"
+              Expect.isFalse (profile.Contains foreign) "no foreign exception"
+          }
 
       testCase "Linux refuses activation when bubblewrap is unavailable"
       <| fun () ->
@@ -908,57 +982,39 @@ let private sandboxTests =
               Directory.CreateSymbolicLink(dataLink, "../state") |> ignore
 
               Expect.equal
-                  (Sandbox.policy (ShellAccess.Workspace NetworkAccess.Offline) dataLink workLink tempLink)
+                  (Sandbox.policy (ShellAccess.Workspace NetworkAccess.Offline) dataLink workLink tempLink (None, []))
                   (Ok
                       { workdir = h.directory
                         tempDirectory = h.sessionDirectory
                         dataDirectory = state
+                        worktreeRoot = None
+                        allowedReadWorktrees = []
                         readOnlyPaths = [ actualHooks ]
                         access = ShellAccess.Workspace NetworkAccess.Offline })
                   "links resolve before mounting writable or protected paths"
           }
 
-      fileCase "child workdirs resolve relative and absolute paths and reject escapes"
+      fileCase "a Session without a workspace cannot resolve file targets"
       <| fun h ->
           task {
-              let root = (Directory.GetParent h.directory |> nonNull).FullName
-              let clone = Directory.CreateDirectory(Path.Combine(h.directory, "clone")).FullName
-              let state = Directory.CreateDirectory(Path.Combine(h.directory, "state")).FullName
-
-              let hooks =
-                  Directory.CreateDirectory(Path.Combine(h.directory, "clone", ".git", "hooks")).FullName
-
-              let other = Directory.CreateDirectory(Path.Combine(root, "work-other")).FullName
-              let file = Path.Combine(h.directory, "file")
-              File.WriteAllText(file, "file")
-
-              Directory.CreateSymbolicLink(Path.Combine(h.directory, "alias"), clone)
-              |> ignore
-
-              Directory.CreateSymbolicLink(Path.Combine(h.directory, "escape"), other)
-              |> ignore
-
-              let validate = HostFilePath.childDirectory state h.directory
-              let canonical = HostFilePath.resolveRealPath clone
-              Expect.equal (validate "clone/") canonical "relative directory"
-              Expect.equal (validate clone) canonical "absolute directory"
-
-              for path in
-                  [ "."
-                    h.directory
-                    "file"
-                    "absent"
-                    "../work-other"
-                    other
-                    "alias"
-                    "escape"
-                    hooks
-                    state ] do
-                  Expect.isError (validate path) path
+              for path in [ "relative.txt"; Path.Combine(h.directory, "absolute.txt") ] do
+                  Expect.isError (ToolPaths.resolve None path) "a file target requires a workspace"
           } ]
 
 let private pathPermissionTests =
-    [ fileCase "read, edit and write resolve symlinks before deciding workspace permissions"
+    [ testCase "worktree overlap and Git metadata segments use the volume case policy"
+      <| fun () ->
+          for comparison, aliases in [ StringComparison.OrdinalIgnoreCase, true; StringComparison.Ordinal, false ] do
+              Expect.equal (Galatea.HostPaths.within comparison "/Work/Tree" "/work/tree/sub") aliases "worktree prefix"
+              Expect.isFalse (Galatea.HostPaths.within comparison "/Work/Tree" "/Work/Trees") "directory boundary"
+
+              Expect.equal
+                  (ToolPaths.outsideGitMetadata comparison "/Work" "/Work/sub/.GIT/config")
+                  (not aliases)
+                  "nested metadata"
+
+              Expect.isTrue (ToolPaths.outsideGitMetadata comparison "/Work" "/Work/.github/config") "ordinary path"
+      fileCase "read, edit and write resolve symlinks before deciding workspace permissions"
       <| fun h ->
           task {
               let root = (Directory.GetParent h.directory |> nonNull).FullName
@@ -972,7 +1028,8 @@ let private pathPermissionTests =
               |> ignore
 
               let permissions =
-                  { directory = h.directory
+                  { worktreeRoot = None
+                    directory = Some h.directory
                     sessionDirectory = h.sessionDirectory
                     readablePaths = []
                     home = root
@@ -1051,7 +1108,7 @@ let private pathPermissionTests =
                       CancellationToken.None
 
               Expect.stringContains
-                  (failedText outcome)
+                  (failedText outcome.outcome)
                   "resolved path changed"
                   "a changed destination requires a new call"
 
@@ -1120,12 +1177,16 @@ let private skillTests =
       fileCase "built-in guide keeps precedence and renders each invocation from the calling context"
       <| fun h ->
           task {
-              let reserved = Directory.CreateDirectory(Path.Combine(h.directory, "galatea-guide"))
+              let builtins =
+                  [ "galatea-guide"; "galatea-query"; "galatea-review"; "galatea-race" ]
 
-              File.WriteAllText(
-                  Path.Combine(reserved.FullName, "SKILL.md"),
-                  "---\nname: galatea-guide\ndescription: shadow-description\n---\nshadow-body"
-              )
+              for name in builtins do
+                  let reserved = Directory.CreateDirectory(Path.Combine(h.directory, name))
+
+                  File.WriteAllText(
+                      Path.Combine(reserved.FullName, "SKILL.md"),
+                      "---\nname: " + name + "\ndescription: shadow-description\n---\nshadow-body"
+                  )
 
               let mutable profiles = []
 
@@ -1133,18 +1194,82 @@ let private skillTests =
                   SkillTool.withGuide (fun _ -> None) (fun () -> Ok profiles) [] [ h.directory ]
                   |> requireOk "guide catalog"
 
-              Expect.stringContains
-                  (List.exactlyOne notices)
-                  "built-in Skill 'galatea-guide' takes precedence"
-                  "collision is visible"
+              Expect.hasLength notices builtins.Length "one notice per reserved name"
+
+              for name in builtins do
+                  Expect.isTrue
+                      (notices
+                       |> List.exists (fun notice -> notice.Contains("built-in Skill '" + name + "' takes precedence")))
+                      name
 
               let! list = run adapter h (obj ())
               Expect.stringContains (returnedText list) "- galatea-guide:" "listed by name"
               Expect.stringContains adapter.spec.description "- galatea-guide:" "advertised to the model"
               Expect.isFalse ((returnedText list).Contains "shadow-description") "reserved metadata stays authoritative"
 
+              Expect.stringContains
+                  (returnedText list)
+                  "- galatea-query: Full SQLite schema"
+                  "query reference is listed"
+
+              let! reference = run adapter h {| name = "galatea-query" |}
+
+              for term in
+                  [ "sessions(id, parent_id"
+                    "parent_reported_id, auto_close, activated_tools)"
+                    "messages(seq, id"
+                    "messages_fts(body_text)"
+                    "tasks(id, session_id"
+                    "worktrees(id, owner_session_id"
+                    "$session_id"
+                    "$workdir"
+                    "contains_ci"
+                    "REGEXP"
+                    "json_each"
+                    "json_tree"
+                    "json_valid"
+                    "octet_length"
+                    "format"
+                    "row_number"
+                    "lag"
+                    "lead"
+                    "two calls"
+                    "two seconds"
+                    "200 complete rows"
+                    "30,000"
+                    "BLOB"
+                    "forked Skill"
+                    "SELECT id, kind FROM messages"
+                    "SELECT m.id, j.key"
+                    "WHERE messages_fts MATCH"
+                    "WITH RECURSIVE branch"
+                    "count(*) AS unfinished" ] do
+                  Expect.stringContains (returnedText reference) term "loaded query reference"
+
+              for name in [ "galatea-review"; "galatea-race" ] do
+                  Expect.stringContains (returnedText list) name "recipe appears in full catalog"
+                  Expect.stringContains adapter.spec.description name "recipe offered to the model"
+                  let! loaded = run adapter h {| name = name |}
+
+                  if name = "galatea-review" then
+                      for term in
+                          [ "worktree_state"
+                            "reclaimed"
+                            "no checkout to review"
+                            "sealed"
+                            "active"
+                            "readonly_worktree" ] do
+                          Expect.stringContains (returnedText loaded) term "review respects the close receipt"
+
+                  for term in [ "agent_spawn"; "session_query"; "exitCode"; "worktree" ] do
+                      Expect.stringContains
+                          (returnedText loaded)
+                          term
+                          "loaded recipe uses actual tool and database fields"
+
               let load context =
                   adapter.run context """{"name":"galatea-guide"}""" CancellationToken.None
+                  |> outcomeOf
 
               let! first = load h.context
               let text = returnedText first
@@ -1223,8 +1348,8 @@ let private mountPolicyTests =
               use available = optional |> Result.defaultWith failtest
 
               Expect.equal
-                  (available.tools |> List.map _.spec.name)
-                  [ "read"; "edit"; "write"; "web_fetch"; "shell"; "skill" ]
+                  (selected available false WorkspaceAccess.ReadWrite |> List.map _.spec.name)
+                  [ "edit"; "read"; "shell"; "skill"; "web_fetch"; "write" ]
                   "local tools remain available"
 
               Expect.stringStarts (List.exactlyOne available.notices) "MCP fixture:" "optional startup notice"
@@ -1328,28 +1453,28 @@ let private optionalToolTests =
                               (tools :> IAsyncDisposable).DisposeAsync().AsTask().Wait() }
 
                   Expect.equal
-                      (tools.tools |> List.map _.spec.name)
-                      [ "read"; "edit"; "write"; "web_fetch"; "shell"; "skill" ]
+                      (selected tools false WorkspaceAccess.ReadWrite |> List.map _.spec.name)
+                      [ "edit"; "read"; "shell"; "skill"; "web_fetch"; "write" ]
                       "required tools"
 
                   Expect.equal
-                      (tools.tools |> List.map _.kind)
-                      [ ToolKind.Read
-                        ToolKind.Edit
-                        ToolKind.Edit
+                      (selected tools false WorkspaceAccess.ReadWrite |> List.map _.kind)
+                      [ ToolKind.Edit
                         ToolKind.Read
                         ToolKind.Shell
-                        ToolKind.Harness ]
+                        ToolKind.Harness
+                        ToolKind.ReadWithoutWorkspace
+                        ToolKind.Edit ]
                       "required tool kinds"
 
                   Expect.equal
-                      (tools.childTools |> List.map _.spec.name)
-                      [ "read"; "web_fetch"; "shell"; "skill" ]
+                      (selected tools true WorkspaceAccess.ReadOnly |> List.map _.spec.name)
+                      [ "read"; "shell"; "skill"; "web_fetch" ]
                       "read-only child tools include web fetch"
 
                   Expect.equal
-                      (tools.writableChildTools |> List.map _.spec.name)
-                      [ "read"; "edit"; "write"; "web_fetch"; "shell"; "skill" ]
+                      (selected tools true WorkspaceAccess.ReadWrite |> List.map _.spec.name)
+                      [ "edit"; "read"; "shell"; "skill"; "web_fetch"; "write" ]
                       "writable child tools include web fetch"
           } ]
 
@@ -1389,7 +1514,7 @@ let private shellPassEnvironment =
                     member _.DisposeAsync() = ValueTask(services.close ()) }
 
             let shell =
-                services.toolSnapshot.tools |> List.find (fun tool -> tool.spec.name = "shell")
+                services.toolSnapshot.shell.Value(capabilities false WorkspaceAccess.ReadWrite)
 
             let allowed = "GALATEA_SHELL_TEST_ALLOWED"
             let hidden = "GALATEA_SHELL_TEST_HIDDEN"
@@ -1597,7 +1722,7 @@ let private shellTests =
                       CancellationToken.None
 
               let! abandoned = run ignore
-              Expect.stringContains (failedText abandoned) "no longer active" "stale turn"
+              Expect.stringContains (failedText abandoned.outcome) "no longer active" "stale turn"
 
               let! disabled =
                   run (fun commit ->
@@ -1605,7 +1730,7 @@ let private shellTests =
                       allowed <- false)
 
               Expect.equal
-                  disabled
+                  disabled.outcome
                   (Outcome.Failed "Unsandboxed commands are disabled by permissions.allow_unsandboxed.")
                   "policy changed after admission"
 
@@ -1664,14 +1789,14 @@ let private shellTests =
                       let! missing =
                           adapter.run
                               { h.context with
-                                  directory = Path.Combine(h.directory, "missing") }
+                                  directory = Some(Path.Combine(h.directory, "missing")) }
                               (args
                                   {| command = "true"
                                      description = "invalid cwd"
                                      unsandboxed = true |})
                               CancellationToken.None
 
-                      Expect.stringContains (failedText missing) "working directory" "invalid launch"
+                      Expect.stringContains (failedText missing.outcome) "working directory" "invalid launch"
                       Expect.isEmpty (Directory.GetFileSystemEntries tempRoot) "failed launch removed its temp"
                   finally
                       for name, value in prior do
@@ -1697,7 +1822,7 @@ let private shellTests =
                       {| command = "if " + command + "; then exit 1; else echo hidden; fi" |}
                       CancellationToken.None
 
-              Expect.stringContains (returnedText sandboxed) "hidden\nExit code: 0" "sandbox hides Galatea data"
+              Expect.stringContains (returnedText sandboxed.outcome) "hidden\nExit code: 0" "sandbox hides Galatea data"
 
               let adapter =
                   ShellTool.create
@@ -1781,7 +1906,7 @@ let private shellTests =
                       let! result = pending.WaitAsync(TimeSpan.FromSeconds 10.)
 
                       Expect.stringContains
-                          (failedText result)
+                          (failedText result.outcome)
                           $"timed out after %d{timeout} ms"
                           "timeout terminated command"
 
@@ -1790,7 +1915,7 @@ let private shellTests =
                       let! result = pending.WaitAsync(TimeSpan.FromSeconds 5.)
 
                       Expect.equal
-                          (returnedText result)
+                          (returnedText result.outcome)
                           "ready\nleader-done\nExit code: 0"
                           "capture reached EOF before drain deadline"
 
@@ -1811,13 +1936,13 @@ let private shellTests =
 
               let! refused = shellRun stale command CancellationToken.None
 
-              match refused with
+              match refused.outcome with
               | Outcome.Failed reason -> Expect.stringContains reason "no longer active" "stale turn is refused"
               | other -> failtestf "Expected refusal, got %A" other
 
               Expect.isFalse (File.Exists marker) "stale invocation never spawned a subprocess"
               let! executed = shellRun h command CancellationToken.None
-              returnedText executed |> ignore
+              returnedText executed.outcome |> ignore
               Expect.isTrue (File.Exists marker) "active turn started the subprocess"
 
           }
@@ -1845,7 +1970,12 @@ let private shellTests =
               let! outcome = pending
               Expect.isTrue streamed "the first line reaches the output before exit"
               Expect.isFalse completedBeforeRelease "the command is still running"
-              Expect.equal (returnedText outcome) "first\nsecond\nExit code: 0" "the result has the combined output"
+
+              Expect.equal
+                  (returnedText outcome.outcome)
+                  "first\nsecond\nExit code: 0"
+                  "the result has the combined output"
+
               Expect.equal (h.output ()) "first\nsecond\n" "the output file has every line"
           }
 
@@ -1855,7 +1985,7 @@ let private shellTests =
 
               let! outcome = shellRun h {| command = "pwd; echo err >&2; exit 3" |} CancellationToken.None
 
-              let text = returnedText outcome
+              let text = returnedText outcome.outcome
               Expect.stringContains text h.directory "the command runs in the working directory"
               Expect.stringContains text "err\n" "stderr is combined"
               Expect.isTrue (text.EndsWith("Exit code: 3", StringComparison.Ordinal)) "the exit code is reported"
@@ -1873,7 +2003,7 @@ let private shellTests =
                          timeout_ms = 500 |}
                       watchdog.Token
 
-              let text = failedText outcome
+              let text = failedText outcome.outcome
               Expect.stringContains text "timed out after 500 ms" "the timeout is reported"
           }
 
@@ -2018,13 +2148,14 @@ PY"""
 
                       let! outcome =
                           shell.run
-                              { h.context with directory = alias }
+                              { h.context with
+                                  directory = Some alias }
                               (args
                                   {| command = command
                                      timeout_ms = 5000 |})
                               CancellationToken.None
 
-                      let output = returnedText outcome
+                      let output = returnedText outcome.outcome
                       Expect.stringContains output "Exit code: 0" "only the authorized writes succeeded"
 
                       Expect.equal
@@ -2053,11 +2184,16 @@ PY"""
 
                       let! outcome =
                           shell.run
-                              { h.context with directory = worktree }
+                              { h.context with
+                                  directory = Some worktree }
                               (args {| command = "printf worktree > created.txt" |})
                               CancellationToken.None
 
-                      Expect.stringContains (returnedText outcome) "Exit code: 0" "the .git file permits shell startup"
+                      Expect.stringContains
+                          (returnedText outcome.outcome)
+                          "Exit code: 0"
+                          "the .git file permits shell startup"
+
                       Expect.equal (File.ReadAllText(Path.Combine(worktree, "created.txt"))) "worktree" "worktree write"
                   finally
                       Environment.SetEnvironmentVariable("TMPDIR", previous)
@@ -2176,7 +2312,7 @@ let private propertyTests =
                   let expected = pathOf components
                   let inside = List.truncate 2 components = [ "work"; "root" ]
 
-                  ToolPaths.resolve root (String.concat "/" segments) = Ok expected
+                  ToolPaths.resolve (Some root) (String.concat "/" segments) = Ok expected
                   && Permissions.within root expected = inside)
           )
 
@@ -2185,14 +2321,14 @@ let private propertyTests =
           let session = TestPaths.absolutePath "/data/session"
 
           let s: ToolScope =
-              { directory = root
+              { directory = Some root
                 sessionDirectory = session }
 
           Check.One(
               config,
               Prop.forAll segmentsCase (fun segments ->
                   let path = String.concat "/" ("tasks" :: segments)
-                  let inWorkingDirectory = ToolPaths.resolve root path
+                  let inWorkingDirectory = ToolPaths.resolve (Some root) path
                   let candidate = Path.GetFullPath(Path.Combine(session, path))
 
                   let expected =
@@ -2601,7 +2737,7 @@ let private diffTests =
                           Galatea.TestSupport.throwsTask<UnauthorizedAccessException>
                               (fun () ->
                                   task {
-                                      let! _ = adapter.run h.context arguments CancellationToken.None
+                                      let! _ = adapter.run h.context arguments CancellationToken.None |> outcomeOf
                                       return ()
                                   })
                               "the atomic write fails in a read-only directory"
@@ -2764,7 +2900,8 @@ let private webTests =
                   Rule.parse value |> Result.defaultWith failtest
 
               let scope: Scope =
-                  { directory = h.directory
+                  { worktreeRoot = None
+                    directory = Some h.directory
                     sessionDirectory = h.sessionDirectory
                     readablePaths = []
                     protectedPaths = []
@@ -2800,7 +2937,7 @@ let private webTests =
                           { h.context with
                               settings = { h.context.settings with mode = mode } }
 
-                      let! outcome = adapter.run context (args {| url = start |}) CancellationToken.None
+                      let! outcome = adapter.run context (args {| url = start |}) CancellationToken.None |> outcomeOf
                       return outcome, List.ofSeq seen
                   }
 

@@ -39,9 +39,10 @@ module Transcript =
     let private role =
         function
         | MessageBody.Input(Source.User, _) -> "user"
-        | MessageBody.Input(Source.Agent(SessionId id), _) -> "agent:" + id
+        | MessageBody.Input(Source.Peer(PeerOrigin.Session(SessionId id)), _) -> "session:" + id
+        | MessageBody.Input(Source.Peer(PeerOrigin.Group(GroupId id)), _) -> "group:" + id
         | MessageBody.Input(Source.Task(TaskId id), _) -> "task:" + id
-        | MessageBody.Input(Source.Harness name, _) -> "harness:" + name
+        | MessageBody.Input(Source.System name, _) -> "system:" + name
         | MessageBody.Assistant _ -> "assistant"
         | MessageBody.Result _ -> "tool"
         | MessageBody.Summary _ -> "summary"

@@ -10,6 +10,100 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.Protocol
 
+module internal PresetFiles =
+    let guard io =
+        BoundedIO.tryFile io
+        |> Result.mapError (fun failure ->
+            if BoundedIO.isMissing failure then
+                "The requested file is unavailable."
+            else
+                failure.Message)
+        |> Result.bind id
+
+    let attributes (path: string) =
+        try
+            Some(File.GetAttributes path)
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> None
+
+    let folder category data =
+        result {
+            let! root = HostFilePath.resolveRealPath data
+            let path = Path.Combine(root, category)
+
+            do!
+                check
+                    (attributes path
+                     |> Option.forall (fun value ->
+                         value.HasFlag FileAttributes.Directory
+                         && not (value.HasFlag FileAttributes.ReparsePoint)))
+                    "The preset directory must be a directory without links."
+
+            return path
+        }
+
+    let directFile path =
+        check
+            (attributes path
+             |> Option.forall (fun value ->
+                 not (
+                     value.HasFlag FileAttributes.Directory
+                     || value.HasFlag FileAttributes.ReparsePoint
+                     || value.HasFlag FileAttributes.Device
+                 )))
+            "The entry must be a regular file without links."
+
+    let target category extension data name =
+        result {
+            let! name = RequestChecks.profileName "$.name" name
+            let! folder = folder category data
+            let path = Path.Combine(folder, name + extension)
+            do! directFile path
+            return folder, path
+        }
+
+    let names extension directory =
+        if Directory.Exists directory then
+            Directory.EnumerateFiles(directory, "*" + extension)
+            |> Seq.choose (fun path ->
+                let name = Path.GetFileNameWithoutExtension path |> nonNull
+
+                if
+                    Result.isOk (RequestChecks.profileName "$.name" name)
+                    && Result.isOk (directFile path)
+                then
+                    Some name
+                else
+                    None)
+
+        else
+            Seq.empty
+
+    let write folder path content =
+        result {
+            Directory.CreateDirectory folder |> ignore
+            let temporary = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp")
+
+            try
+                do
+                    let options =
+                        FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None)
+
+                    options.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+
+                    use output = new FileStream(temporary, options)
+
+                    output.Write(Encoding.UTF8.GetBytes(content: string))
+                    output.Flush(true)
+
+                do! directFile path
+                File.Move(temporary, path, overwrite = true)
+                return ()
+            finally
+                File.Delete temporary
+        }
+
 module internal Profiles =
     let private maximumBytes = 81_920
     let private maximumProfiles = 256
@@ -121,7 +215,7 @@ module internal Profiles =
                       system_prompt = text.Substring(header.Length) }
         }
 
-    let private serialize profile =
+    let private serialize (profile: Profile) =
         let optional field value =
             value |> Option.map (fun value -> field + ": " + HostJson.serialize value)
 
@@ -138,76 +232,15 @@ module internal Profiles =
           yield profile.system_prompt ]
         |> String.concat "\n"
 
-    let private guard io =
-        BoundedIO.tryFile io
-        |> Result.mapError (fun failure ->
-            if BoundedIO.isMissing failure then
-                "Profile is unavailable."
-            else
-                failure.Message)
-        |> Result.bind id
+    let private folder = PresetFiles.folder "profiles"
+    let private target = PresetFiles.target "profiles" ".md"
+    let private guard body = PresetFiles.guard body
 
-    let private attributes (path: string) =
-        try
-            Some(File.GetAttributes path)
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> None
-
-    let private folder data =
-        result {
-            let! root = HostFilePath.resolveRealPath data
-            let path = Path.Combine(root, "profiles")
-
-            do!
-                check
-                    (attributes path
-                     |> Option.forall (fun value ->
-                         value.HasFlag FileAttributes.Directory
-                         && not (value.HasFlag FileAttributes.ReparsePoint)))
-                    "The profiles directory must be a directory without links."
-
-            return path
-        }
-
-    let private directFile path =
-        check
-            (attributes path
-             |> Option.forall (fun value ->
-                 not (
-                     value.HasFlag FileAttributes.Directory
-                     || value.HasFlag FileAttributes.ReparsePoint
-                     || value.HasFlag FileAttributes.Device
-                 )))
-            "A profile must be a regular file without links."
-
-    let private target data name =
-        result {
-            let! name = RequestChecks.profileName "$.name" name
-            let! folder = folder data
-            let path = Path.Combine(folder, name + ".md")
-            do! directFile path
-            return folder, path
-        }
-
-    let private names directory =
-        if Directory.Exists directory then
-            Directory.EnumerateFiles(directory, "*.md")
-            |> Seq.choose (fun path ->
-                let name = Path.GetFileNameWithoutExtension path |> nonNull
-
-                if
-                    Result.isOk (RequestChecks.profileName "$.name" name)
-                    && Result.isOk (directFile path)
-                then
-                    Some name
-                else
-                    None)
-            |> Seq.truncate (maximumProfiles + 1)
-            |> Seq.sort
-            |> Seq.toList
-        else
-            []
+    let private names dir =
+        PresetFiles.names ".md" dir
+        |> Seq.truncate (maximumProfiles + 1)
+        |> Seq.sort
+        |> Seq.toList
 
     let list data =
         guard (fun () ->
@@ -238,30 +271,8 @@ module internal Profiles =
                 if not (File.Exists path) then
                     do! check ((names folder).Length < maximumProfiles) "There are already 256 profiles."
 
-                Directory.CreateDirectory folder |> ignore
-                let temporary = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp")
-
-                try
-                    do
-                        let options =
-                            FileStreamOptions(
-                                Mode = FileMode.CreateNew,
-                                Access = FileAccess.Write,
-                                Share = FileShare.None
-                            )
-
-                        options.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-
-                        use output = new FileStream(temporary, options)
-
-                        output.Write(encoding.GetBytes content)
-                        output.Flush(true)
-
-                    do! directFile path
-                    File.Move(temporary, path, overwrite = true)
-                    return profile
-                finally
-                    File.Delete temporary
+                do! PresetFiles.write folder path content
+                return profile
             })
 
     let delete data name =

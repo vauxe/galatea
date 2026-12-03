@@ -20,7 +20,8 @@ let private rowText width (row: TranscriptRow) =
     |> String.concat ""
 
 let private makeSession state tokensCharged budgetLimit _balance estimatedTokens windowTokens : SessionSnapshot =
-    { session = "sess-01"
+    { group_id = None
+      session = "sess-01"
       selector = "sess-01"
       title = Some "Alpha task"
       preview = ""
@@ -31,14 +32,13 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
         { provider = None
           model = "claude-sonnet"
           reasoning_effort = Some "high"
-          workdir = absolutePath "/project"
           tools = []
           permission_mode = SessionPermissionMode.Ask }
       todos = None
       question = None
       root = "sess-01"
       profile = None
-      workspace_write = None
+      workspace = WorkspaceSnapshot.Dir(absolutePath "/project", SnapshotAccess.ReadWrite)
       head = None
       budget_limit = budgetLimit
       instance = "inst-1"
@@ -628,7 +628,9 @@ let tests =
                         ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let next =
-                        ClientState.create session.binding.workdir session.selector
+                        ClientState.create
+                            (WorkspaceSnapshot.directory session.workspace |> Option.get)
+                            session.selector
                         |> apply (Notification.Session session)
                         |> apply (Notification.Message assistant)
                         |> apply (Notification.Message finished)
@@ -666,7 +668,10 @@ let tests =
                             | ClientEffect.NotifyAttention message -> Some message
                             | _ -> None)
 
-                    let blank = ClientState.create running.binding.workdir running.selector
+                    let blank =
+                        ClientState.create
+                            (WorkspaceSnapshot.directory running.workspace |> Option.get)
+                            running.selector
 
                     let unfocused, _ =
                         ClientTransition.update 0L (ClientEvent.TerminalFocusChanged false) blank

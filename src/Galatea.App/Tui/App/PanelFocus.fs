@@ -11,14 +11,15 @@ module internal PanelFocus =
         let button name = PanelKeys.button panel.name name
 
         match panel.state with
-        | PanelPage.Workspace { deletion = Some _ } -> [ WorkspaceModel.cancelKey ]
-        | PanelPage.Workspace _ -> [ list "" ]
-        | PanelPage.RoomEditor(ChannelDetail.Edit _) -> [ entry (FormField.Room(RoomField.Room ChannelField.Title)) ]
-        | PanelPage.RoomEditor(ChannelDetail.ConfirmDelete _) -> [ button "detail:cancel-delete" ]
+        | PanelPage.Hub { confirmation = Some _ } -> [ HubModel.cancelKey ]
+        | PanelPage.Hub _ -> [ list "" ]
+        | PanelPage.GroupEditor(ChannelDetail.Edit _) ->
+            [ entry (FormField.Group(GroupField.Group ChannelField.Title)) ]
+        | PanelPage.GroupEditor(ChannelDetail.ConfirmDelete _) -> [ button "detail:cancel-delete" ]
         | PanelPage.Question question ->
             let target =
                 match question with
-                | QuestionModel.Room _ ->
+                | QuestionModel.Group _ ->
                     QuestionActions.currentQuestion state
                     |> Option.map (fun (sid, _, q) -> ("answer:" + sid + ":" + q.id), q)
                 | QuestionModel.Private question -> question |> Option.map (fun q -> "", q)

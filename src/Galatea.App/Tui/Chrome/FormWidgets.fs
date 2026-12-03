@@ -30,7 +30,7 @@ module internal FormWidgets =
         let fieldKey =
             match key with
             | FormField.Detail id -> id.key
-            | FormField.Room id -> id.key
+            | FormField.Group id -> id.key
             | _ -> key.key
 
         match field.input with

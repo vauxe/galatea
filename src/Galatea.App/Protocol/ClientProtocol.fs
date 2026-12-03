@@ -27,7 +27,7 @@ module ClientProtocol =
 
         if root.ValueKind = JsonValueKind.Object then
             match memberText HostJson.tag with
-            | Some("btw" | "history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "room") ->
+            | Some("btw" | "history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "group_preset" | "group" | "worktree") ->
                 memberText "id"
             | _ -> None
         else
@@ -47,6 +47,12 @@ module ClientProtocol =
             let decoded =
                 HostJson.decode<Notification> root
                 |> Result.bind (function
+                    | Notification.Group(_, GroupReply.Listed(groups, Some cursor)) as notification ->
+                        result {
+                            let! _ = RequestChecks.identity "$.next_cursor" cursor
+                            do! check (not groups.IsEmpty) "A continued group page requires an entry."
+                            return notification
+                        }
                     | Notification.Capabilities(id, page) ->
                         CapabilityPage.validate page
                         |> Result.map (fun page -> Notification.Capabilities(id, page))

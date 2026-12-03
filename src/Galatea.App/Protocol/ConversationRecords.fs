@@ -2,13 +2,29 @@ namespace Galatea.Protocol
 
 open System.Text.Json.Serialization
 open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type OriginKind =
+    | Session
+    | Group
+
+    member this.key = WireValues.key this
+
+    interface IWireValue<OriginKind> with
+        member this.key = this.key
+
+        static member parse value =
+            WireValues.tryParse<OriginKind> value |> ofOption "Invalid OriginKind."
+
+
 
 [<RequireQualifiedAccess>]
 type InputSource =
     | User
-    | Agent of session: string
+    | Peer of origin_kind: OriginKind * id: string
     | Task of task: string
-    | Harness of name: string
+    | System of name: string
 
 [<RequireQualifiedAccess>]
 type HistoryPart =
@@ -27,25 +43,13 @@ type OutcomeKind =
     /// Started, but its result was not observed.
     | Unknown
 
-    member this.key =
-        match this with
-        | OutcomeKind.Returned -> "returned"
-        | OutcomeKind.Failed -> "failed"
-        | OutcomeKind.Denied -> "denied"
-        | OutcomeKind.Cancelled -> "cancelled"
-        | OutcomeKind.Unknown -> "unknown"
+    member this.key = WireValues.key this
 
     interface IWireValue<OutcomeKind> with
         member this.key = this.key
 
         static member parse value =
-            match value with
-            | "returned" -> Ok OutcomeKind.Returned
-            | "failed" -> Ok OutcomeKind.Failed
-            | "denied" -> Ok OutcomeKind.Denied
-            | "cancelled" -> Ok OutcomeKind.Cancelled
-            | "unknown" -> Ok OutcomeKind.Unknown
-            | _ -> Error "is not a known outcome."
+            WireValues.tryParse<OutcomeKind> value |> ofOption "is not a known outcome."
 
 /// One tool call as the model issued it. `subject` is what the call acts on, extracted by its tool for display.
 /// `arguments` is cut at the record text limit when `arguments_complete` is false.
@@ -109,6 +113,9 @@ type TaskRunState =
         | TaskRunState.Done _ -> true
         | _ -> false
 
+[<RequireQualifiedAccess>]
+type TaskFactsSnapshot = Shell of exit_code: int option * timed_out: bool
+
 type TaskSnapshot =
     { session: string
       id: string
@@ -116,5 +123,6 @@ type TaskSnapshot =
       name: string
       arguments: string
       state: TaskRunState
+      facts: TaskFactsSnapshot option
       started_at_ms: int64 option
       summary: ToolSummary }
