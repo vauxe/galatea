@@ -14,8 +14,8 @@ module internal ClientActions =
 
     let actNotice text (state: ClientSnapshot) =
         let operation =
-            if state.activeChannel.IsSome then
-                ClientOperation.ChannelManagement
+            if state.activeGroup.IsSome then
+                ClientOperation.GroupManagement
             else
                 ClientOperation.Notice
 
@@ -55,7 +55,7 @@ module internal ClientActions =
                     { state.interaction with
                         focusIntent = FocusIntent.Composer }
                 lastSession = id
-                channelReturn = None
+                groupReturn = None
                 conversations = state.conversations.Add(id, draft state state.workdir)
                 presentationUpdates = state.presentationUpdates.Add id
                 feedback = { state.feedback with progress = None } }
@@ -91,10 +91,10 @@ module internal ClientActions =
 
         let state =
             match name, state.active with
-            | PanelKind.Settings, ActiveSurface.Channel _ ->
+            | PanelKind.Settings, ActiveSurface.Group _ ->
                 { state with
                     active = ActiveSurface.Session state.lastSession
-                    channelReturn = None
+                    groupReturn = None
                     interaction =
                         { state.interaction with
                             focusIntent = FocusIntent.Composer } }
@@ -106,8 +106,8 @@ module internal ClientActions =
         let page =
             if name = PanelKind.Question then
                 PanelPage.Question(
-                    if state.activeChannel.IsSome then
-                        QuestionModel.Group state.channelQuestion
+                    if state.activeGroup.IsSome then
+                        QuestionModel.Group state.groupQuestion
                     else
                         QuestionModel.Private(selectedSession state |> Option.bind _.question)
                 )
@@ -141,7 +141,7 @@ module internal ClientActions =
             match name with
             | PanelKind.Hub ->
                 let next, sessions = HubActions.search None next
-                let next, groups = ClientChannels.list next
+                let next, groups = ClientGroups.list next
                 next, sessions @ groups
             | PanelKind.Settings
             | PanelKind.ModelPicker when next.connected ->
@@ -170,7 +170,7 @@ module internal ClientActions =
     let actOpenHub start (state: ClientSnapshot) =
         let focused =
             match start, state.active with
-            | (HubStart.Groups | HubStart.Relevant), ActiveSurface.Channel cid -> Some(HubRowId.Group cid)
+            | (HubStart.Groups | HubStart.Relevant), ActiveSurface.Group cid -> Some(HubRowId.Group cid)
             | _ -> None
 
         let browser =
@@ -443,7 +443,7 @@ module internal ClientActions =
                         readers = state.interaction.readers.Add(rKey, reader) } }
 
         match state.active with
-        | ActiveSurface.Channel _ -> next, []
+        | ActiveSurface.Group _ -> next, []
         | ActiveSurface.Session key ->
             next
             |> change key (fun view ->
@@ -461,8 +461,8 @@ module internal ClientActions =
     let actAnswerQuestion session question text (state: ClientSnapshot) =
         let current =
             match state.active with
-            | ActiveSurface.Channel _ ->
-                channelQuestions state
+            | ActiveSurface.Group _ ->
+                groupQuestions state
                 |> List.exists (fun (sid, _, current) -> sid = session && current.id = question)
             | ActiveSurface.Session _ ->
                 selectedSession state
@@ -471,8 +471,8 @@ module internal ClientActions =
                     && (value.question |> Option.exists (fun value -> value.id = question)))
 
         let operation =
-            if state.activeChannel.IsSome then
-                ClientOperation.ChannelAnswer
+            if state.activeGroup.IsSome then
+                ClientOperation.GroupAnswer
             else
                 ClientOperation.Answer
 
@@ -501,8 +501,8 @@ module internal ClientActions =
             match state.active with
             | ActiveSurface.Session _ ->
                 sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
-            | ActiveSurface.Channel cid ->
-                sendAs cid None (RequestContext.ChannelAnswer cid) (Request.Answer(id, session, question, text)) next
+            | ActiveSurface.Group cid ->
+                sendAs cid None (RequestContext.GroupAnswer cid) (Request.Answer(id, session, question, text)) next
 
     let actInspectConversationItem id (state: ClientSnapshot) =
         let reader = state.interaction.reader (ReaderKey.Conversation state.selected)
@@ -606,7 +606,7 @@ module internal ClientActions =
     let actCopyLatest (state: ClientSnapshot) =
         match state.active with
         | ActiveSurface.Session _ -> copyLatestSession state
-        | ActiveSurface.Channel _ ->
+        | ActiveSurface.Group _ ->
             let latest =
                 (state.interaction.reader state.readerKey).Entries
                 |> List.tryFindBack (fun e -> e.kind = TranscriptKind.AssistantMessage && e.complete)
@@ -801,7 +801,7 @@ module internal ClientActions =
         SettingsActions.setSessionPermission next state
 
     let actStopAgent (state: ClientSnapshot) =
-        if state.activeChannel.IsSome then
+        if state.activeGroup.IsSome then
             state, []
         elif (conversation state).session.IsSome && hasPendingCancel state.selected state then
             state, []
@@ -811,7 +811,7 @@ module internal ClientActions =
     let actInterrupt (state: ClientSnapshot) =
         let view = conversation state
 
-        if state.activeChannel.IsSome then
+        if state.activeGroup.IsSome then
             state, []
         elif shellMode state then
             match view.shellRunning with
@@ -938,9 +938,9 @@ module internal ClientActions =
     let actExitEmptyComposer (state: ClientSnapshot) =
         let recoveredWork = not state.recoveredDrafts.IsEmpty
 
-        let pendingChannelPost =
+        let pendingGroupPost =
             state.pending
-            |> Map.exists (fun _ pending -> pending.unconfirmed && pending.operation = ClientOperation.ChannelPost)
+            |> Map.exists (fun _ pending -> pending.unconfirmed && pending.operation = ClientOperation.GroupPost)
 
         let pendingHistoryChange =
             state.pending
@@ -950,11 +950,11 @@ module internal ClientActions =
                 | Request.Control(_, ControlRequest.Fork _) -> true
                 | _ -> false)
 
-        if recoveredWork || pendingHistoryChange || pendingChannelPost then
+        if recoveredWork || pendingHistoryChange || pendingGroupPost then
             let message =
                 if pendingHistoryChange then
                     "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
-                elif pendingChannelPost then
+                elif pendingGroupPost then
                     "An unconfirmed group post remains. Retry it before exiting, or use /quit."
                 else
                     "Recovered drafts remain. Review them before exiting, or use /quit."
@@ -1009,7 +1009,7 @@ module internal ClientActions =
                     actReturnToSearch unprimed
                 elif not (composerFocused unprimed) then
                     unprimed, []
-                elif unprimed.activeChannel.IsSome || executionActive unprimed then
+                elif unprimed.activeGroup.IsSome || executionActive unprimed then
                     actInterrupt unprimed
                 elif shellMode unprimed then
                     Composer.setShellMode false unprimed
@@ -1028,7 +1028,7 @@ module internal ClientActions =
 
             if
                 active.Length > 0
-                || (state.activeChannel.IsNone
+                || (state.activeGroup.IsNone
                     && not (shellMode state)
                     && not (conversation state).attachments.IsEmpty)
             then
@@ -1048,11 +1048,11 @@ module internal ClientActions =
     let finish before next effects =
         let next = next |> QuestionActions.reconcileQuestion |> selectFeedback
 
-        let previousChannel = desiredChannelSubscription before
+        let previousGroup = desiredGroupSubscription before
 
         let next =
-            if previousChannel <> desiredChannelSubscription next then
-                ClientChannels.leaveSubscription previousChannel next
+            if previousGroup <> desiredGroupSubscription next then
+                ClientGroups.leaveSubscription previousGroup next
             else
                 next
 

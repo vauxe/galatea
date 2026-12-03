@@ -29,7 +29,7 @@ module ClientTransition =
 
             let next =
                 match state.active, state.panel, state.coveredPanels with
-                | ActiveSurface.Channel _, _, _ -> PanelRouter.showConversation state
+                | ActiveSurface.Group _, _, _ -> PanelRouter.showConversation state
                 | _, Some { state = PanelPage.ModelPicker _ }, ({ state = PanelPage.Settings _ }, _) :: _ ->
                     PanelRouter.pop state
                 | _ -> state
@@ -38,7 +38,7 @@ module ClientTransition =
 
             { next with
                 active = ActiveSurface.Session next.selected
-                channelReturn = None
+                groupReturn = None
                 setup = Some wizard
                 setupAutoOpen = false },
             List.map ClientEffect.Setup work
@@ -480,7 +480,7 @@ module ClientTransition =
                     current |> thenAct (ClientAction.OpenConversationLink(session, target))
                 | ReaderSignal.OpenLink target, _ -> current |> thenAct (ClientAction.OpenLink target)
                 | ReaderSignal.BlankClick, ReaderKey.Conversation _
-                | ReaderSignal.BlankClick, ReaderKey.Channel _ ->
+                | ReaderSignal.BlankClick, ReaderKey.Group _ ->
                     current |> thenAct (ClientAction.FocusRegion FocusRegion.Composer)
                 | _ -> current)
         | ClientEvent.Act(ClientAction.RevealSearchResult id) -> finish (actRevealSearchResult id)
@@ -531,8 +531,8 @@ module ClientTransition =
                 | _ -> HubActions.act action state
 
             finish apply
-        | ClientEvent.Act(ClientAction.Channel action) -> finish (GroupEditorActions.act action)
-        | ClientEvent.Act(ClientAction.OpenChannelSession sid) -> finish (ClientChannels.openSession sid)
+        | ClientEvent.Act(ClientAction.Group action) -> finish (GroupEditorActions.act action)
+        | ClientEvent.Act(ClientAction.OpenGroupSession sid) -> finish (ClientGroups.openSession sid)
         | ClientEvent.Act ClientAction.ReturnToGroupOrParent -> finish TranscriptPane.back
         | ClientEvent.Act(ClientAction.Navigate direction) -> finish (TranscriptPane.spatial direction)
         | ClientEvent.Act ClientAction.PostGroupNote when
@@ -540,18 +540,18 @@ module ClientTransition =
             && not (state.interaction.reference.IsSome)
             && state.interaction.historySearch.IsNone
             ->
-            finish (ClientChannels.post true)
+            finish (ClientGroups.post true)
         | ClientEvent.Act ClientAction.PostGroupNote -> state, []
-        | ClientEvent.Act(ClientAction.RetryGroupHistory cid) -> finish (ClientChannels.catchUp cid)
-        | ClientEvent.Act ClientAction.ToggleGroupOrder -> finish ClientChannels.toggleOrder
-        | ClientEvent.Act ClientAction.ToggleGroupNote -> finish ClientChannels.toggleNote
-        | ClientEvent.Act ClientAction.ChannelContinue -> finish ClientChannels.continueGroup
+        | ClientEvent.Act(ClientAction.RetryGroupHistory cid) -> finish (ClientGroups.catchUp cid)
+        | ClientEvent.Act ClientAction.ToggleGroupOrder -> finish ClientGroups.toggleOrder
+        | ClientEvent.Act ClientAction.ToggleGroupNote -> finish ClientGroups.toggleNote
+        | ClientEvent.Act ClientAction.GroupContinue -> finish ClientGroups.continueGroup
         | ClientEvent.Act(ClientAction.OpenGroupQuestion sid) -> finish (QuestionActions.openQuestion sid)
         | ClientEvent.Act(ClientAction.SelectGroupAnswer(sid, question, value)) ->
             finish (QuestionActions.selectAnswer sid question value)
         | ClientEvent.Act(ClientAction.SetQuestionDraft(key, editor)) ->
             finish (fun state -> ClientEditors.set key editor state, [])
-        | ClientEvent.Act(ClientAction.ChannelQuestion delta) -> finish (QuestionActions.stepQuestion delta)
+        | ClientEvent.Act(ClientAction.GroupQuestion delta) -> finish (QuestionActions.stepQuestion delta)
         | ClientEvent.Act ClientAction.RefreshAvailableModels -> finish refreshAvailableModels
         | ClientEvent.Act(ClientAction.FocusPanelFilter field) ->
             finish (fun state -> PanelRouter.requestFocus (fun panel -> PanelKeys.entry panel.name field) state, [])
@@ -651,7 +651,7 @@ module ClientTransition =
             finish (onClipboardFinished operation target result)
         | ClientEvent.GitBranchRead(target, id, directory, branch) ->
             finish (onGitBranchRead target id directory branch)
-        | ClientEvent.ChannelSubscriptionFailed(cid, problem) -> finish (ClientChannels.subscriptionFailed cid problem)
+        | ClientEvent.GroupSubscriptionFailed(cid, problem) -> finish (ClientGroups.subscriptionFailed cid problem)
         | ClientEvent.Disconnected reason -> finish (onDisconnected reason)
         | ClientEvent.ReconnectFailed reason ->
             finish (fun state ->

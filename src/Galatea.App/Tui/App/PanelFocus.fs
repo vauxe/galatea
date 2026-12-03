@@ -13,9 +13,9 @@ module internal PanelFocus =
         match panel.state with
         | PanelPage.Hub { confirmation = Some _ } -> [ HubModel.cancelKey ]
         | PanelPage.Hub _ -> [ list "" ]
-        | PanelPage.GroupEditor(ChannelDetail.Edit _) ->
-            [ entry (FormField.Group(GroupField.Group ChannelField.Title)) ]
-        | PanelPage.GroupEditor(ChannelDetail.ConfirmDelete _) -> [ button "detail:cancel-delete" ]
+        | PanelPage.GroupEditor(GroupDetail.Edit _) ->
+            [ entry (FormField.Group(GroupField.Group GroupHeaderField.Title)) ]
+        | PanelPage.GroupEditor(GroupDetail.ConfirmDelete _) -> [ button "detail:cancel-delete" ]
         | PanelPage.Question question ->
             let target =
                 match question with

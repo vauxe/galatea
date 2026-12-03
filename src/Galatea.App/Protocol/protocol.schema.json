@@ -341,7 +341,13 @@
           "type": "string"
         },
         "reasoning_effort": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
         }
       },
       "required": [
@@ -493,18 +499,6 @@
     },
     "InlineAgentSpec": {
       "type": "object",
-      "anyOf": [
-        {
-          "required": [
-            "profile"
-          ]
-        },
-        {
-          "required": [
-            "role_prompt"
-          ]
-        }
-      ],
       "if": {
         "properties": {
           "workspace": {
@@ -572,7 +566,10 @@
           "description": "At most 256 UTF-8 bytes."
         },
         "reasoning_effort": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "pattern": "\\S",
           "maxLength": 256,
           "description": "At most 256 UTF-8 bytes."

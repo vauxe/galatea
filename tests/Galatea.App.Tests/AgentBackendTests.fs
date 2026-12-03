@@ -5502,7 +5502,7 @@ let private asyncDeletionTests =
                                   [ GroupMemberSpec.ExistingSession(target, Some "worker", false) ]
                               ))
 
-                      let channel =
+                      let group =
                           match created with
                           | Ok(Notification.Group(_, GroupReply.Saved snapshot)) ->
                               Expect.exists
@@ -5515,7 +5515,7 @@ let private asyncDeletionTests =
 
                       let checkMembership id =
                           task {
-                              match! request id (GroupRequest.Subscribe(Some channel)) with
+                              match! request id (GroupRequest.Subscribe(Some group)) with
                               | Ok(Notification.Group(_, GroupReply.Subscribed(Some snapshot))) ->
                                   Expect.exists
                                       snapshot.members
@@ -5532,7 +5532,7 @@ let private asyncDeletionTests =
                       )
 
                       service.Host.PostGroupMessage(
-                          GroupId channel,
+                          GroupId group,
                           "start",
                           Galatea.Agent.GroupDispatch.All Galatea.Agent.GroupOrder.Parallel
                       )
@@ -5847,12 +5847,12 @@ let private sideQuestionTransportTests =
                     )
                 )
 
-            let channel =
+            let group =
                 match created with
                 | Notification.Group(_, GroupReply.Saved snapshot) -> snapshot.group_id
                 | other -> failtestf "expected a Group, got %A" other
 
-            match! send (Request.Group("Group-details", GroupRequest.Subscribe(Some channel))) with
+            match! send (Request.Group("Group-details", GroupRequest.Subscribe(Some group))) with
             | Notification.Group(_, GroupReply.Subscribed(Some _)) -> ()
             | other -> failtestf "expected a Group subscription, got %A" other
 
@@ -5870,7 +5870,7 @@ let private sideQuestionTransportTests =
                     Request.Group(
                         "post",
                         GroupRequest.Post(
-                            channel,
+                            group,
                             "@worker please reply",
                             Galatea.Protocol.GroupDispatch.All Galatea.Protocol.GroupOrder.Parallel
                         )
@@ -5885,7 +5885,7 @@ let private sideQuestionTransportTests =
                 client.WaitFor(
                     (function
                     | Notification.GroupMessage(id, Some target, _, message) when
-                        id = channel && target = session && message.content = "Group answer"
+                        id = group && target = session && message.content = "Group answer"
                         ->
                         Some message
                     | _ -> None),

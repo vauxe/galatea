@@ -75,7 +75,7 @@ The Markdown body replaces the built-in persona and retains environment and sele
 
 ### Group presets
 
-Group presets save reusable multi-agent teams as plain JSON under `<GALATEA_HOME>/groups/<name>.json` and are managed via the [Group preset protocol](client.md#groups) or `/hub` / Group editor. Each preset defines `name`, `title`, and a list of members (`handle`, `is_coordinator`, `workspace` `none`, `dir_ro`, `dir_rw`, or `worktree`, optional `profile`, `role_prompt`, `provider`, `model`, and `reasoning_effort`). Groups containing borrowed read-only worktree members (`Worktree(_, ReadOnly)`) cannot be saved as presets so a blind reviewer is never silently turned into a writable checkout. Launching from a preset supplies a single target directory to spin up the entire team atomically.
+Group presets save reusable multi-agent teams as plain JSON under `<GALATEA_HOME>/groups/<name>.json` and are managed via the [Group preset protocol](client.md#groups) or `/hub` / Group editor. Each preset defines `name`, `title`, and a list of members (`handle`, `is_coordinator`, `workspace` `none`, `dir_ro`, `dir_rw`, or `worktree`, optional `profile`, `role_prompt`, `provider`, `model`, and `reasoning_effort`, where omitting `reasoning_effort` inherits defaults and `null` clears it). Groups containing borrowed read-only worktree members (`Worktree(_, ReadOnly)`) cannot be saved as presets so a blind reviewer is never silently turned into a writable checkout. Launching from a preset supplies a single target directory to spin up the entire team atomically.
 
 ### Workspace memory
 

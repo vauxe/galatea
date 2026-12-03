@@ -46,8 +46,8 @@ module internal ClientState =
             pending.target = target && admissionUnknown id state
             ->
             Some message.text
-        | ActiveSurface.Channel active, Request.Group(_, GroupRequest.Post(channel, text, _)) when
-            active = channel && admissionUnknown id state
+        | ActiveSurface.Group active, Request.Group(_, GroupRequest.Post(group, text, _)) when
+            active = group && admissionUnknown id state
             ->
             Some text
         | _ -> None
@@ -58,9 +58,9 @@ module internal ClientState =
 
     let private localAction =
         function
-        | ClientAction.Channel _
-        | ClientAction.ChannelContinue -> Some ClientOperation.ChannelManagement
-        | ClientAction.PostGroupNote -> Some ClientOperation.ChannelPost
+        | ClientAction.Group _
+        | ClientAction.GroupContinue -> Some ClientOperation.GroupManagement
+        | ClientAction.PostGroupNote -> Some ClientOperation.GroupPost
         | ClientAction.AnswerQuestion _
         | ClientAction.SubmitQuestionAnswer _ -> Some ClientOperation.Answer
         | ClientAction.PanelMessage(_, PanelMsg.Rename RenameMsg.Submit) -> Some ClientOperation.Rename
@@ -112,13 +112,13 @@ module internal ClientState =
           director = DirectorSignals.empty
           liveSessions = Set.empty
           lastSession = selector
-          channelReturn = None
-          channels = Map.empty
+          groupReturn = None
+          groups = Map.empty
           groupSummaries = []
           groupListError = None
           deletedGroups = Set.empty
-          subscribedChannel = None
-          channelOpenVersion = 0L
+          subscribedGroup = None
+          groupOpenVersion = 0L
           groupAnswerOptions = Map.empty
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
@@ -222,18 +222,18 @@ module internal ClientState =
         | ActiveSurface.Session key ->
             (conversation state).session
             |> Option.orElseWith (fun () -> Some key |> Option.filter (String.IsNullOrWhiteSpace >> not))
-        | ActiveSurface.Channel _ -> None
+        | ActiveSurface.Group _ -> None
 
-    let desiredChannelSubscription state =
+    let desiredGroupSubscription state =
         match state.panel with
-        | Some { state = PanelPage.GroupEditor(ChannelDetail.Loading group) } -> Some group
+        | Some { state = PanelPage.GroupEditor(GroupDetail.Loading group) } -> Some group
         | _ ->
             match state.active with
-            | ActiveSurface.Session _ -> state.channelReturn |> Option.map _.channelId
-            | ActiveSurface.Channel cid -> Some cid
+            | ActiveSurface.Session _ -> state.groupReturn |> Option.map _.groupId
+            | ActiveSurface.Group cid -> Some cid
 
-    let channelQuestions (state: ClientSnapshot) =
-        state.activeChannel
+    let groupQuestions (state: ClientSnapshot) =
+        state.activeGroup
         |> Option.map (fun view ->
             view.snapshot.members
             |> List.choose (fun member_ ->
@@ -243,7 +243,7 @@ module internal ClientState =
                 | _ -> None))
         |> Option.defaultValue []
 
-    let runningChannelMembers (view: ChannelView) =
+    let runningGroupMembers (view: GroupView) =
         view.snapshot.members
         |> List.filter (fun m -> m.turn_active = Some true && m.state = Some SessionRunState.Running)
         |> List.length
@@ -251,7 +251,7 @@ module internal ClientState =
     let shellMode state =
         match state.active with
         | ActiveSurface.Session _ -> (conversation state).shellMode
-        | ActiveSurface.Channel _ -> false
+        | ActiveSurface.Group _ -> false
 
     let canSubmitInput (state: ClientSnapshot) =
         state.panel.IsNone
@@ -615,7 +615,7 @@ module internal ClientState =
         let editor =
             state.interaction.editors.TryFind(EditorKey.composer state.selected false)
 
-        state.activeChannel.IsNone
+        state.activeGroup.IsNone
         && state.connected
         && view.session.IsSome
         && not view.shellMode
@@ -628,7 +628,7 @@ module internal ClientState =
     let composerKey (state: ClientSnapshot) =
         match state.active with
         | ActiveSurface.Session key -> EditorKey.composer key (conversation state).shellMode
-        | ActiveSurface.Channel cid -> EditorKey.ChannelMessage cid
+        | ActiveSurface.Group cid -> EditorKey.GroupMessage cid
 
     let composerEditor (state: ClientSnapshot) =
         state.interaction.editor (composerKey state)
@@ -642,8 +642,8 @@ module internal ClientState =
     let executionActive (state: ClientSnapshot) =
         let view = conversation state
 
-        match state.activeChannel with
-        | Some group -> runningChannelMembers group > 0
+        match state.activeGroup with
+        | Some group -> runningGroupMembers group > 0
         | None when view.shellMode -> view.shellRunning.IsSome || view.shellPending
         | None ->
             hasPendingCancel state.selected state
@@ -657,7 +657,7 @@ module internal ClientState =
 
     let answerEditorKey session question (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel group -> EditorKey.GroupAnswer(group, session, question)
+        | ActiveSurface.Group group -> EditorKey.GroupAnswer(group, session, question)
         | ActiveSurface.Session key -> EditorKey.PrivateAnswer(key, session, question)
 
     let pendingAnswers (state: ClientSnapshot) =
@@ -667,16 +667,16 @@ module internal ClientState =
             match pending.request with
             | Request.AnswerPayload(session, question, text) ->
                 match pending.context, state.active with
-                | RequestContext.ChannelAnswer cid, ActiveSurface.Channel current when cid = current ->
+                | RequestContext.GroupAnswer cid, ActiveSurface.Group current when cid = current ->
                     Some(id, session, question, text)
-                | RequestContext.ChannelAnswer _, _ -> None
+                | RequestContext.GroupAnswer _, _ -> None
                 | _, ActiveSurface.Session key when key = pending.target -> Some(id, session, question, text)
                 | _ -> None
             | _ -> None)
 
     let hasQuestions state =
         match state.active with
-        | ActiveSurface.Channel _ -> not (channelQuestions state).IsEmpty || not (pendingAnswers state).IsEmpty
+        | ActiveSurface.Group _ -> not (groupQuestions state).IsEmpty || not (pendingAnswers state).IsEmpty
         | ActiveSurface.Session _ ->
             (selectedSession state |> Option.bind _.question |> Option.isSome)
             || not (pendingAnswers state).IsEmpty
@@ -775,8 +775,8 @@ module internal ClientState =
         | PanelPage.ProfileDetail { mode = ProfileDetail.Loading name } when panel.request.IsNone && state.connected ->
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
-        | PanelPage.GroupEditor(ChannelDetail.Edit { selection = Some GroupEditorSelection.ExistingSessions
-                                                     candidatesLoaded = false }) when
+        | PanelPage.GroupEditor(GroupDetail.Edit { selection = Some GroupEditorSelection.ExistingSessions
+                                                   candidatesLoaded = false }) when
             panel.request.IsNone && state.connected
             ->
             requestGroupCandidates None state
@@ -794,7 +794,7 @@ module internal ClientState =
 
     let requestContext (state: ClientSnapshot) =
         match state.panel, (conversation state).session with
-        | Some { state = PanelPage.Context _ }, Some session when state.connected && state.activeChannel.IsNone ->
+        | Some { state = PanelPage.Context _ }, Some session when state.connected && state.activeGroup.IsNone ->
             let id, next = requestId state
 
             sendRequest
@@ -818,8 +818,8 @@ module internal ClientState =
             | _ -> []
 
         match panel.state with
-        | PanelPage.GroupEditor(ChannelDetail.Edit { selection = Some(GroupEditorSelection.Inline index) }) ->
-            [ FormField.Group(GroupField.Member(index, ChannelMemberField.RolePrompt)) ]
+        | PanelPage.GroupEditor(GroupDetail.Edit { selection = Some(GroupEditorSelection.Inline index) }) ->
+            [ FormField.Group(GroupField.Member(index, GroupMemberField.RolePrompt)) ]
         | _ ->
             fields
             |> List.choose (fun field ->
@@ -1026,7 +1026,7 @@ module internal ClientState =
         let editor = state.interaction.editor key
 
         let navigation =
-            if editor.HasSelection || state.activeChannel.IsSome then
+            if editor.HasSelection || state.activeGroup.IsSome then
                 None
             elif (direction > 0 && atTopRow) || (direction < 0 && atBottomRow) then
                 match state.interaction.historyPositions.TryFind key with
@@ -1064,23 +1064,21 @@ module internal ClientState =
                             else
                                 state.interaction.historyPositions } }
 
-    let private clearChannelSubscriptionError cid (state: ClientSnapshot) =
+    let private clearGroupSubscriptionError cid (state: ClientSnapshot) =
         { state with
-            feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.ChannelSubscription) state.feedback }
+            feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.GroupSubscription) state.feedback }
 
     let prepareEvent event (state: ClientSnapshot) =
         let state =
             match event with
             | ClientEvent.Received(Notification.Group(_, GroupReply.Subscribed(Some snapshot))) when
-                desiredChannelSubscription state = Some snapshot.group_id
+                desiredGroupSubscription state = Some snapshot.group_id
                 ->
-                clearChannelSubscriptionError snapshot.group_id state
-            | ClientEvent.Received(Notification.GroupDeleted cid) -> clearChannelSubscriptionError cid state
+                clearGroupSubscriptionError snapshot.group_id state
+            | ClientEvent.Received(Notification.GroupDeleted cid) -> clearGroupSubscriptionError cid state
             | ClientEvent.Received(Notification.GroupMessage(cid, _, _, _))
-            | ClientEvent.Received(Notification.GroupDelta(cid, _, _, _)) when
-                desiredChannelSubscription state = Some cid
-                ->
-                clearChannelSubscriptionError cid state
+            | ClientEvent.Received(Notification.GroupDelta(cid, _, _, _)) when desiredGroupSubscription state = Some cid ->
+                clearGroupSubscriptionError cid state
             | ClientEvent.Received(Notification.Settings(id, _))
             | ClientEvent.Received(Notification.Accepted(id, _, _, _))
             | ClientEvent.Received(Notification.History(id, _))
@@ -1102,8 +1100,8 @@ module internal ClientState =
                 localAction action
                 |> Option.map (fun operation ->
                     let operation =
-                        if operation = ClientOperation.Answer && state.activeChannel.IsSome then
-                            ClientOperation.ChannelAnswer
+                        if operation = ClientOperation.Answer && state.activeGroup.IsSome then
+                            ClientOperation.GroupAnswer
                         else
                             operation
 
@@ -1121,18 +1119,18 @@ module internal ClientState =
         | _ -> state
 
     let selectFeedback (state: ClientSnapshot) =
-        let showChannel =
-            state.activeChannel.IsSome
-            || state.channelReturn.IsSome
+        let showGroup =
+            state.activeGroup.IsSome
+            || state.groupReturn.IsSome
             || PanelRouter.exists (fun panel -> panel.name = PanelKind.Hub || panel.name = PanelKind.GroupEditor) state
 
         let feedback =
             ClientFeedback.selectWhere
                 (function
-                | FeedbackOwner.Request(cid, ClientOperation.ChannelSubscription, _) ->
-                    showChannel || not (state.channels.ContainsKey cid)
+                | FeedbackOwner.Request(cid, ClientOperation.GroupSubscription, _) ->
+                    showGroup || not (state.groups.ContainsKey cid)
                 | FeedbackOwner.Local(_, operation)
-                | FeedbackOwner.Request(_, operation, _) -> showChannel || not operation.isChannel
+                | FeedbackOwner.Request(_, operation, _) -> showGroup || not operation.isGroup
                 | _ -> true)
                 state.active.target
                 state.feedback
@@ -1562,7 +1560,7 @@ module internal ClientState =
                 { next.interaction with
                     focusIntent = FocusIntent.Composer }
             lastSession = id
-            channelReturn = None
+            groupReturn = None
             feedback =
                 { next.feedback with
                     progress = None
@@ -1700,14 +1698,14 @@ module internal ClientState =
                 interaction =
                     { next.interaction with
                         focusIntent =
-                            if selectionChanged || state.activeChannel.IsSome then
+                            if selectionChanged || state.activeGroup.IsSome then
                                 FocusIntent.Composer
                             else
                                 next.interaction.focusIntent }
                 lastSession = key
-                channelReturn =
+                groupReturn =
                     if state.active = ActiveSurface.Session key then
-                        state.channelReturn
+                        state.groupReturn
                     else
                         None
                 feedback = { next.feedback with progress = None } }

@@ -78,16 +78,16 @@ let private historyPage id boundary cursor positions state =
 let private existingTests =
     [ testList
           "unit"
-          [ testCase "Settings and Setup opened from a Channel return to the Session composer"
+          [ testCase "Settings and Setup opened from a Group return to the Session composer"
             <| fun () ->
                 for openAction, closeAction in
                     [ ClientAction.OpenPanel PanelKind.Settings, ClientAction.ClosePanel
                       ClientAction.OpenSetup, ClientAction.Escape ] do
                     let initial = ClientState.create (absolutePath "/project") "main"
 
-                    let channel =
+                    let group =
                         { initial with
-                            active = ActiveSurface.Channel "group"
+                            active = ActiveSurface.Group "group"
                             interaction =
                                 { initial.interaction with
                                     terminal =
@@ -95,7 +95,7 @@ let private existingTests =
                                             FocusedKey = "channel:group:message"
                                             FocusedRegion = FocusRegion.Composer.key } } }
 
-                    let opened, _ = apply openAction channel
+                    let opened, _ = apply openAction group
 
                     Expect.equal
                         opened.active
@@ -112,7 +112,7 @@ let private existingTests =
                     Expect.equal
                         closed.interaction.terminal.FocusedKey
                         ""
-                        "the Channel composer key does not leak into the Session"
+                        "the Group composer key does not leak into the Session"
 
             testCase "clock advancement returns metadata effects for every admitted pending request"
             <| fun () ->

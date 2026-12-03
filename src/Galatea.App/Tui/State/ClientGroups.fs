@@ -7,7 +7,7 @@ open System.Text
 open Galatea.Protocol
 open Galatea.Terminal
 
-module internal ClientChannels =
+module internal ClientGroups =
     open ClientRequests
     open ClientState
 
@@ -22,7 +22,7 @@ module internal ClientChannels =
 
     let private change cid transform (state: ClientSnapshot) =
         { state with
-            channels = state.channels |> Map.change cid (Option.map transform) }
+            groups = state.groups |> Map.change cid (Option.map transform) }
 
     let private canStream (member_: GroupMember) =
         not member_.muted
@@ -43,7 +43,7 @@ module internal ClientChannels =
                 state.pending
                 |> Map.filter (fun _ pending ->
                     match pending.context, pending.request with
-                    | RequestContext.ChannelAnswer group, Request.AnswerPayload(sid, question, _) ->
+                    | RequestContext.GroupAnswer group, Request.AnswerPayload(sid, question, _) ->
                         keep group sid question
                     | _ -> true)
             interaction =
@@ -62,7 +62,7 @@ module internal ClientChannels =
                 (fun feedback owner _ ->
                     match owner with
                     | FeedbackOwner.Request(target,
-                                            ClientOperation.ChannelAnswer,
+                                            ClientOperation.GroupAnswer,
                                             RequestSource.Answer(session, question)) when
                         target = cid && not (retained.Contains(session, question))
                         ->
@@ -84,8 +84,7 @@ module internal ClientChannels =
         let snapshot = { snapshot with members = members }
         let cid = snapshot.group_id
 
-        let view =
-            state.channels.TryFind cid |> Option.defaultWith (fun () -> empty snapshot)
+        let view = state.groups.TryFind cid |> Option.defaultWith (fun () -> empty snapshot)
 
         let streamingMembers =
             snapshot.members |> List.filter canStream |> List.map _.session_id |> Set.ofList
@@ -112,8 +111,8 @@ module internal ClientChannels =
             groupSummaries =
                 state.groupSummaries
                 |> List.map (fun group -> if group.group_id = cid then summary else group)
-            channels =
-                state.channels.Add(
+            groups =
+                state.groups.Add(
                     cid,
                     { view with
                         snapshot =
@@ -171,13 +170,13 @@ module internal ClientChannels =
         |> List.sortBy (fun group -> -group.updated_at, group.group_id)
 
     let historyFailure cid (state: ClientSnapshot) =
-        state.feedback.conditions.TryFind(operationOwner cid ClientOperation.ChannelHistory)
+        state.feedback.conditions.TryFind(operationOwner cid ClientOperation.GroupHistory)
 
     let catchUp cid (state: ClientSnapshot) =
-        match state.channels.TryFind cid with
+        match state.groups.TryFind cid with
         | Some view when
             state.connected
-            && desiredChannelSubscription state = Some cid
+            && desiredGroupSubscription state = Some cid
             && view.historyRequest.IsNone
             && view.syncedThrough < view.snapshot.latest_seq
             ->
@@ -189,7 +188,7 @@ module internal ClientChannels =
                     (fun view -> { view with historyRequest = Some id })
                     { next with
                         feedback =
-                            ClientFeedback.resolve (operationOwner cid ClientOperation.ChannelHistory) next.feedback }
+                            ClientFeedback.resolve (operationOwner cid ClientOperation.GroupHistory) next.feedback }
 
             sendBackground
                 cid
@@ -201,12 +200,12 @@ module internal ClientChannels =
 
     let private show cid state =
         { state with
-            active = ActiveSurface.Channel cid
+            active = ActiveSurface.Group cid
             interaction =
                 { state.interaction with
                     focusIntent = FocusIntent.Composer }
-            channelOpenVersion = state.channelOpenVersion + 1L
-            channelReturn = None
+            groupOpenVersion = state.groupOpenVersion + 1L
+            groupReturn = None
             feedback =
                 { state.feedback with
                     progress = None
@@ -214,66 +213,66 @@ module internal ClientChannels =
         |> PanelRouter.showConversation
 
     let private subscriptionOwner cid =
-        operationOwner cid ClientOperation.ChannelSubscription
+        operationOwner cid ClientOperation.GroupSubscription
 
     let private editorPanel snapshot =
         GroupEditorModel.Empty(GroupEditorMode.Manage snapshot)
-        |> GroupEditorModel.seed (GroupForms.channelSeed snapshot)
-        |> ChannelDetail.Edit
+        |> GroupEditorModel.seed (GroupForms.groupSeed snapshot)
+        |> GroupDetail.Edit
         |> PanelPage.GroupEditor
 
-    let manageGroup (view: ChannelView) state =
+    let manageGroup (view: GroupView) state =
         state |> PanelRouter.openPanel (editorPanel view.snapshot), []
 
-    let openChannel cid (state: ClientSnapshot) =
-        if state.channels.ContainsKey cid then
+    let openGroup cid (state: ClientSnapshot) =
+        if state.groups.ContainsKey cid then
             show cid state |> catchUp cid
         elif state.connected && not (state.deletedGroups.Contains cid) then
             { state with
-                channelOpenVersion = state.channelOpenVersion + 1L }
-            |> PanelRouter.openPanel (PanelPage.GroupEditor(ChannelDetail.Loading cid)),
+                groupOpenVersion = state.groupOpenVersion + 1L }
+            |> PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Loading cid)),
             []
         else
             state, []
 
     let openSession sid (state: ClientSnapshot) =
-        match state.activeChannel with
+        match state.activeGroup with
         | Some view when view.snapshot.members |> List.exists (fun m -> m.session_id = sid) ->
             let cid = view.snapshot.group_id
 
             let returning =
-                { channelId = cid
-                  bookmark = (state.interaction.reader (ReaderKey.Channel cid)).Bookmark() }
+                { groupId = cid
+                  bookmark = (state.interaction.reader (ReaderKey.Group cid)).Bookmark() }
 
             let next, effects = selectSession false sid state
 
             { next with
-                channelReturn = Some returning },
+                groupReturn = Some returning },
             effects
         | _ -> state, []
 
-    let returnToChannel (state: ClientSnapshot) =
-        match state.channelReturn with
-        | Some returning when state.channels.ContainsKey returning.channelId ->
-            let key = ReaderKey.Channel returning.channelId
+    let returnToGroup (state: ClientSnapshot) =
+        match state.groupReturn with
+        | Some returning when state.groups.ContainsKey returning.groupId ->
+            let key = ReaderKey.Group returning.groupId
             let reader = (state.interaction.reader key).RestoreBookmark returning.bookmark
 
-            openChannel
-                returning.channelId
+            openGroup
+                returning.groupId
                 { state with
                     interaction =
                         { state.interaction with
                             readers = state.interaction.readers.Add(key, reader) } }
         | _ -> state, []
 
-    let leaveSubscription channel state =
-        let next = { state with subscribedChannel = None }
+    let leaveSubscription group state =
+        let next = { state with subscribedGroup = None }
 
-        match channel with
+        match group with
         | Some cid -> change cid (fun view -> { view with streams = Map.empty }) next
         | None -> next
 
-    let private mergeMessage (message: GroupMessage) (view: ChannelView) =
+    let private mergeMessage (message: GroupMessage) (view: GroupView) =
         { view with
             messages = view.messages.Add(message.seq, message)
             snapshot =
@@ -281,12 +280,12 @@ module internal ClientChannels =
                     latest_seq = max view.snapshot.latest_seq message.seq } }
 
     let private receiveMessage cid (message: GroupMessage) state =
-        if desiredChannelSubscription state = Some cid then
+        if desiredGroupSubscription state = Some cid then
             change
                 cid
                 (fun view ->
                     let caughtUp =
-                        state.subscribedChannel = Some cid
+                        state.subscribedGroup = Some cid
                         && view.historyRequest.IsNone
                         && view.syncedThrough >= view.snapshot.latest_seq
 
@@ -305,7 +304,7 @@ module internal ClientChannels =
             state
 
     let private receiveHistory id (page: GroupHistory) state =
-        match state.channels.TryFind page.group_id with
+        match state.groups.TryFind page.group_id with
         | Some view when view.historyRequest = Some id ->
             let cursor =
                 page.next_after
@@ -328,7 +327,7 @@ module internal ClientChannels =
         | _ -> state, []
 
     let private receiveDelta cid sessionId handle (text: string) state =
-        let append (view: ChannelView) =
+        let append (view: GroupView) =
             if
                 view.snapshot.members
                 |> List.exists (fun m -> m.session_id = sessionId && canStream m)
@@ -358,7 +357,7 @@ module internal ClientChannels =
             else
                 view
 
-        if desiredChannelSubscription state = Some cid then
+        if desiredGroupSubscription state = Some cid then
             change cid append state
         else
             state
@@ -390,7 +389,7 @@ module internal ClientChannels =
 
     let private streamPrefix = "group-stream:"
 
-    let private streamEntry id (stream: ChannelStream) text =
+    let private streamEntry id (stream: GroupStream) text =
         { id = id
           kind = TranscriptKind.AssistantMessage
           summary = TranscriptSummary.plain ("@" + stream.handle)
@@ -400,13 +399,13 @@ module internal ClientChannels =
           complete = false
           expanded = true }
 
-    let tryStream (view: ChannelView) (entryId: string) =
+    let tryStream (view: GroupView) (entryId: string) =
         if entryId.StartsWith(streamPrefix, StringComparison.Ordinal) then
             view.streams.TryFind(entryId.Substring streamPrefix.Length)
         else
             None
 
-    let tryEntry (view: ChannelView) includeBody entryId =
+    let tryEntry (view: GroupView) includeBody entryId =
         match tryStream view entryId with
         | Some stream ->
             let text =
@@ -420,7 +419,7 @@ module internal ClientChannels =
             let _, byId = historyEntries view.messages
             byId.Value.TryFind entryId
 
-    let entries (view: ChannelView) =
+    let entries (view: GroupView) =
         let entries, _ = historyEntries view.messages
 
         if view.streams.IsEmpty then
@@ -436,13 +435,13 @@ module internal ClientChannels =
         && member_.state.IsSome
         && member_.state <> Some SessionRunState.Closed
 
-    let canContinue (state: ClientSnapshot) (view: ChannelView) =
+    let canContinue (state: ClientSnapshot) (view: GroupView) =
         state.connected
         && not view.snapshot.archived
         && List.exists eligible view.snapshot.members
 
     let continueGroup (state: ClientSnapshot) =
-        match state.activeChannel with
+        match state.activeGroup with
         | Some view when canContinue state view ->
             let group = view.snapshot.group_id
             send group None (GroupRequest.Continue group) state
@@ -450,9 +449,9 @@ module internal ClientChannels =
 
     let sendingPost cid (state: ClientSnapshot) =
         state.pending
-        |> Map.exists (fun _ p -> p.target = cid && p.operation = ClientOperation.ChannelPost && not p.unconfirmed)
+        |> Map.exists (fun _ p -> p.target = cid && p.operation = ClientOperation.GroupPost && not p.unconfirmed)
 
-    let postReason (state: ClientSnapshot) (view: ChannelView) =
+    let postReason (state: ClientSnapshot) (view: GroupView) =
         if view.snapshot.archived then
             Some "This group is archived."
         elif not state.connected then
@@ -473,7 +472,7 @@ module internal ClientChannels =
             @"(?<![\p{L}\p{N}_@/.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![\p{L}\p{N}_/-]|\.[a-zA-Z0-9])"
         )
 
-    let target (view: ChannelView) note text =
+    let target (view: GroupView) note text =
         let members = view.snapshot.members
 
         let names =
@@ -514,7 +513,7 @@ module internal ClientChannels =
         | Ok(GroupDispatch.Handles(names, order)) -> "→ @" + String.concat ", @" names + " · " + order.key
 
     let toggleOrder (state: ClientSnapshot) =
-        match state.activeChannel with
+        match state.activeGroup with
         | Some view ->
             change
                 view.snapshot.group_id
@@ -530,12 +529,12 @@ module internal ClientChannels =
         | None -> state, []
 
     let toggleNote (state: ClientSnapshot) =
-        match state.activeChannel with
+        match state.activeGroup with
         | Some view -> change view.snapshot.group_id (fun v -> { v with note = not v.note }) state, []
         | None -> state, []
 
     let post note (state: ClientSnapshot) =
-        match state.activeChannel with
+        match state.activeGroup with
         | None -> state, []
         | Some view ->
             let editor = composerEditor state
@@ -551,7 +550,7 @@ module internal ClientChannels =
 
             match reason, target view note text with
             | Some reason, _
-            | _, Error reason -> validationFailed ClientOperation.ChannelPost reason state
+            | _, Error reason -> validationFailed ClientOperation.GroupPost reason state
             | None, _ when String.IsNullOrWhiteSpace text -> state, []
             | None, Ok intent ->
                 let cid = view.snapshot.group_id
@@ -568,10 +567,10 @@ module internal ClientChannels =
                 let cleared = editor.Replace ""
 
                 next
-                |> ClientEditors.set (EditorKey.ChannelMessage cid) cleared
+                |> ClientEditors.set (EditorKey.GroupMessage cid) cleared
                 |> ClientDrafts.track
                     id
-                    (ActiveSurface.Channel cid)
+                    (ActiveSurface.Group cid)
                     (SubmittedPrompt.Editor(editor, Some cleared.Version, [])),
                 effects
 
@@ -594,9 +593,9 @@ module internal ClientChannels =
 
     let disconnected (state: ClientSnapshot) =
         { state with
-            subscribedChannel = None
-            channels =
-                state.channels
+            subscribedGroup = None
+            groups =
+                state.groups
                 |> Map.map (fun _ view ->
                     { view with
                         historyRequest = None
@@ -606,7 +605,7 @@ module internal ClientChannels =
         let state =
             settleQuestions cid (fun _ -> true) state |> clearAnswerErrors cid Set.empty
 
-        let key = EditorKey.ChannelMessage cid
+        let key = EditorKey.GroupMessage cid
         let editor = state.interaction.editor key
 
         let state =
@@ -618,7 +617,7 @@ module internal ClientChannels =
 
                 ClientDrafts.retain
                     id
-                    (ActiveSurface.Channel cid)
+                    (ActiveSurface.Group cid)
                     editor
                     []
                     AdmissionState.NotSent
@@ -628,17 +627,15 @@ module internal ClientChannels =
 
         let next =
             { state with
-                channels = state.channels.Remove cid
+                groups = state.groups.Remove cid
                 groupSummaries = List.filter (fun group -> group.group_id <> cid) state.groupSummaries
                 deletedGroups = state.deletedGroups.Add cid
-                subscribedChannel = state.subscribedChannel |> Option.filter ((<>) cid)
-                channelReturn =
-                    state.channelReturn
-                    |> Option.filter (fun returning -> returning.channelId <> cid)
+                subscribedGroup = state.subscribedGroup |> Option.filter ((<>) cid)
+                groupReturn = state.groupReturn |> Option.filter (fun returning -> returning.groupId <> cid)
                 interaction =
                     { state.interaction with
                         editors = state.interaction.editors.Remove key
-                        readers = state.interaction.readers.Remove(ReaderKey.Channel cid) } }
+                        readers = state.interaction.readers.Remove(ReaderKey.Group cid) } }
 
         let next =
             (next, state.pending)
@@ -653,7 +650,7 @@ module internal ClientChannels =
                             feedback = ClientFeedback.resolve (requestOwner pending) current.feedback }
                 | _ -> current)
 
-        if state.active = ActiveSurface.Channel cid then
+        if state.active = ActiveSurface.Group cid then
             let next =
                 { next with
                     active = ActiveSurface.Session state.lastSession }
@@ -672,8 +669,8 @@ module internal ClientChannels =
     let private closeDeletedDetail cid (state: ClientSnapshot) =
         let deleted (panel: ClientPanel) =
             match panel.state with
-            | PanelPage.GroupEditor(ChannelDetail.ConfirmDelete(group, _) | ChannelDetail.Loading group)
-            | PanelPage.GroupEditor(ChannelDetail.Edit { mode = GroupEditorMode.Manage { group_id = group } }) ->
+            | PanelPage.GroupEditor(GroupDetail.ConfirmDelete(group, _) | GroupDetail.Loading group)
+            | PanelPage.GroupEditor(GroupDetail.Edit { mode = GroupEditorMode.Manage { group_id = group } }) ->
                 group = cid
             | _ -> false
 
@@ -687,7 +684,7 @@ module internal ClientChannels =
             PanelRouter.evictClosed next
 
     let subscriptionFailed cid (problem: ProtocolProblem) (state: ClientSnapshot) =
-        if desiredChannelSubscription state <> Some cid then
+        if desiredGroupSubscription state <> Some cid then
             state, []
         else
             let refused = problem.code = ProblemCode.Refused
@@ -700,7 +697,7 @@ module internal ClientChannels =
 
             let next =
                 match next.panel with
-                | Some { state = PanelPage.GroupEditor(ChannelDetail.Loading group) } when group = cid ->
+                | Some { state = PanelPage.GroupEditor(GroupDetail.Loading group) } when group = cid ->
                     PanelRouter.update
                         (fun panel ->
                             { panel with
@@ -711,7 +708,7 @@ module internal ClientChannels =
             let owner = subscriptionOwner cid
 
             let target =
-                if next.active = ActiveSurface.Channel cid then
+                if next.active = ActiveSurface.Group cid then
                     Some cid
                 else
                     None
@@ -788,12 +785,12 @@ module internal ClientChannels =
                 let cid = snapshot.group_id
                 // A subscribed group receives the current snapshot before the edit receipt.
                 let next =
-                    if next.subscribedChannel = Some cid then
+                    if next.subscribedGroup = Some cid then
                         next
                     else
                         applySnapshot snapshot next
 
-                let saved = next.channels[cid].snapshot
+                let saved = next.groups[cid].snapshot
 
                 next
                 |> saveSummary saved
@@ -818,7 +815,7 @@ module internal ClientChannels =
     let receive notification (state: ClientSnapshot) =
         match notification with
         | Notification.Group(_, GroupReply.Subscribed(Some snapshot)) when
-            desiredChannelSubscription state = Some snapshot.group_id
+            desiredGroupSubscription state = Some snapshot.group_id
             ->
             let cid = snapshot.group_id
 
@@ -826,16 +823,16 @@ module internal ClientChannels =
                 applySnapshot
                     snapshot
                     { state with
-                        subscribedChannel = Some cid }
+                        subscribedGroup = Some cid }
 
             match next.panel with
-            | Some { state = PanelPage.GroupEditor(ChannelDetail.Loading group) } when group = cid ->
+            | Some { state = PanelPage.GroupEditor(GroupDetail.Loading group) } when group = cid ->
                 show cid next |> catchUp cid
             | _ -> catchUp cid next
-        | Notification.Group(_, GroupReply.Subscribed None) when (desiredChannelSubscription state).IsNone ->
-            { state with subscribedChannel = None }, []
+        | Notification.Group(_, GroupReply.Subscribed None) when (desiredGroupSubscription state).IsNone ->
+            { state with subscribedGroup = None }, []
         | Notification.Group(id, response) -> reply id response state
-        | Notification.GroupUpdated snapshot when state.channels.ContainsKey snapshot.group_id ->
+        | Notification.GroupUpdated snapshot when state.groups.ContainsKey snapshot.group_id ->
             applySnapshot snapshot state, []
         | Notification.GroupDeleted cid -> delete cid state |> closeDeletedDetail cid, []
         | Notification.GroupMessage(cid, _, _, message) -> receiveMessage cid message state, []

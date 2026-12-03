@@ -70,7 +70,7 @@ module internal GroupPresets =
 
                     return
                         { handle = member_.handle
-                          role_prompt = settings.instructions
+                          role_prompt = settings.instructions |> Option.filter (String.IsNullOrWhiteSpace >> not)
                           profile = settings.profile
                           provider = binding |> Option.map _.provider
                           model =
@@ -78,7 +78,7 @@ module internal GroupPresets =
                                 None
                             else
                                 Some settings.model
-                          reasoning_effort = settings.effort
+                          reasoning_effort = Some settings.effort
                           is_coordinator = member_.isCoordinator
                           workspace = BackendProjection.groupWorkspace settings.workspace }
                 }

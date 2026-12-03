@@ -4262,7 +4262,63 @@ let private todoTests =
 let private delegationPolicyTests =
     testList
         "delegation policy/unit"
-        [ testCaseTask "child web fetch follows tool intersections and URL permissions"
+        [ testCase "agent_spawn distinguishes inherited, cleared and explicit reasoning effort"
+          <| fun () ->
+              use f = fixture id
+
+              let parent =
+                  { settings PermissionMode.Bypass with
+                      effort = Some "high" }
+
+              let parse = HostTools.agentArguments parent
+
+              for arguments, expected in
+                  [ """{"prompt":"go"}""", Some "high"
+                    """{"prompt":"go","reasoning_effort":null}""", None
+                    """{"prompt":"go","reasoning_effort":"low"}""", Some "low" ] do
+                  let child =
+                      parse arguments
+                      |> Result.bind f.config.resolveSpawn
+                      |> Result.defaultWith failtest
+
+                  Expect.equal child.effort expected arguments
+
+              for value in [ "\"\""; "\" \""; "\"x\\u0000y\""; "1"; "true"; "{}"; "[]" ] do
+                  Expect.isError (parse ($"""{{"prompt":"go","reasoning_effort":%s{value}}}""")) value
+
+          testCase "default model binding applies provider, model and three-state effort"
+          <| fun () ->
+              use f = fixture id
+
+              let current =
+                  { settings PermissionMode.Bypass with
+                      providerProfile = Some "original"
+                      effort = Some "high" }
+
+              let resolve provider model effort =
+                  f.config.resolveBindModel
+                      current
+                      { provider = provider
+                        model = model
+                        effort = effort }
+
+              Expect.equal (resolve None None None) (Ok current) "omitted fields preserve the settings"
+
+              Expect.equal
+                  (resolve (Some "other") (Some "new-model") (Some None))
+                  (Ok
+                      { current with
+                          providerProfile = Some "other"
+                          model = "new-model"
+                          effort = None })
+                  "explicit provider and model replace the originals while null clears effort"
+
+              Expect.equal
+                  (resolve None None (Some(Some "low")))
+                  (Ok { current with effort = Some "low" })
+                  "an explicit tier replaces the previous effort"
+
+          testCaseTask "child web fetch follows tool intersections and URL permissions"
           <| fun () ->
               task {
                   let url = "https://example.com/result"
@@ -5335,8 +5391,8 @@ let private privateChildTests =
                                   Ok
                                       { s with
                                           model = defaultArg req.model s.model
-                                          providerProfile = req.provider
-                                          effort = req.effort }
+                                          providerProfile = req.provider |> Option.orElse s.providerProfile
+                                          effort = req.effort |> Option.defaultValue s.effort }
                           acquireWorktree =
                               fun (SessionId id) repo _ ->
                                   let wt: WorktreeRef =

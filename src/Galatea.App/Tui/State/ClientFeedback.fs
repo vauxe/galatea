@@ -13,12 +13,12 @@ type ClientOperation =
     | Control
     | Profiles
     | HostStatus
-    | ChannelManagement
-    | ChannelList
-    | ChannelHistory
-    | ChannelPost
-    | ChannelSubscription
-    | ChannelAnswer
+    | GroupManagement
+    | GroupList
+    | GroupHistory
+    | GroupPost
+    | GroupSubscription
+    | GroupAnswer
     | Worktrees
     | DeleteSession
     | History
@@ -40,14 +40,14 @@ type ClientOperation =
     | Avatar
     | Settings of SettingsOperation
 
-    member this.isChannel =
+    member this.isGroup =
         match this with
-        | ClientOperation.ChannelManagement
-        | ClientOperation.ChannelList
-        | ClientOperation.ChannelHistory
-        | ClientOperation.ChannelPost
-        | ClientOperation.ChannelSubscription
-        | ClientOperation.ChannelAnswer -> true
+        | ClientOperation.GroupManagement
+        | ClientOperation.GroupList
+        | ClientOperation.GroupHistory
+        | ClientOperation.GroupPost
+        | ClientOperation.GroupSubscription
+        | ClientOperation.GroupAnswer -> true
         | _ -> false
 
     static member ofHistory(request: HistoryRead) =
@@ -69,15 +69,15 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
-        | Request.GroupPreset _ -> ClientOperation.ChannelManagement
+        | Request.GroupPreset _ -> ClientOperation.GroupManagement
         | Request.Profile _ -> ClientOperation.Profiles
         | Request.HostStatus _ -> ClientOperation.HostStatus
         | Request.Worktree _ -> ClientOperation.Worktrees
         | Request.DeleteSession _ -> ClientOperation.DeleteSession
-        | Request.Group(_, GroupRequest.List _) -> ClientOperation.ChannelList
-        | Request.Group(_, GroupRequest.History _) -> ClientOperation.ChannelHistory
-        | Request.Group(_, GroupRequest.Post _) -> ClientOperation.ChannelPost
-        | Request.Group _ -> ClientOperation.ChannelManagement
+        | Request.Group(_, GroupRequest.List _) -> ClientOperation.GroupList
+        | Request.Group(_, GroupRequest.History _) -> ClientOperation.GroupHistory
+        | Request.Group(_, GroupRequest.Post _) -> ClientOperation.GroupPost
+        | Request.Group _ -> ClientOperation.GroupManagement
         | Request.Subscribe _
         | Request.QuitAgent _ -> ClientOperation.Control
 

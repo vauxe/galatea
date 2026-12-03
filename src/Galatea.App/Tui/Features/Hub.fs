@@ -231,7 +231,7 @@ module internal Hub =
         let query = browser.filter.Text.Trim()
         let canAct = browser.confirmation.IsNone
         let groups = state.groupSummaries
-        let matching = ClientChannels.matchingGroups query groups
+        let matching = ClientGroups.matchingGroups query groups
 
         let newGroup label = Some(HubRowId.NewGroup), label
 
@@ -242,7 +242,7 @@ module internal Hub =
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
         let groupRows =
-            if groups.IsEmpty && ClientChannels.groupListPending state then
+            if groups.IsEmpty && ClientGroups.groupListPending state then
                 [ None, "Loading groups…" ]
             elif groups.IsEmpty && not state.connected then
                 [ None, "Reconnect to load groups" ]
@@ -342,10 +342,10 @@ module internal Hub =
 
         let activate =
             function
-            | HubRowId.Presets -> ClientAction.Channel ChannelAction.ListPresets
-            | HubRowId.Group id -> ClientAction.Channel(ChannelAction.Open id)
+            | HubRowId.Presets -> ClientAction.Group GroupAction.ListPresets
+            | HubRowId.Group id -> ClientAction.Group(GroupAction.Open id)
             | HubRowId.Session id -> ClientAction.OpenBrowserSession id
-            | HubRowId.NewGroup -> ClientAction.Channel(ChannelAction.CreateGroup)
+            | HubRowId.NewGroup -> ClientAction.Group(GroupAction.CreateGroup)
             | HubRowId.MoreSessions token -> ClientAction.SearchSessions(Some token)
 
         let confirm make id = dispatch (ClientAction.Detail(make id))
@@ -373,7 +373,7 @@ module internal Hub =
                 | _ -> None)
 
         let fallbackFollow =
-            if browser.focusedRow.IsNone && state.activeChannel.IsNone then
+            if browser.focusedRow.IsNone && state.activeGroup.IsNone then
                 ClientState.selectedSession state
                 |> Option.bind (fun session -> followUp session.session)
             else
@@ -539,7 +539,7 @@ module internal Hub =
                             if canAct then
                                 match bindings.SelectedListIndex() with
                                 | Some index when index < firstSession ->
-                                    dispatch (ClientAction.Channel(ChannelAction.CreateGroup))
+                                    dispatch (ClientAction.Group(GroupAction.CreateGroup))
                                 | _ -> dispatch (ClientAction.NewSession "")
                     )
 

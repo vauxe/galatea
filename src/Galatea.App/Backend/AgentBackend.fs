@@ -128,7 +128,7 @@ module internal AgentRequests =
                                 spec.workdir
                         provider = spec.provider
                         model = spec.model
-                        reasoning_effort = Option.map Some spec.reasoning_effort }
+                        reasoning_effort = spec.reasoning_effort }
 
                 let! settings, _ = prepareSession service setup
                 let id = SessionId(key ())

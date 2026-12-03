@@ -174,7 +174,7 @@ module internal ClientRuntimeEvents =
                                  && not (
                                      retained
                                      |> Map.exists (fun _ pending ->
-                                         pending.unconfirmed && pending.operation = ClientOperation.ChannelPost)
+                                         pending.unconfirmed && pending.operation = ClientOperation.GroupPost)
                                  )
                              then
                                  "Connection dropped. " + reason
@@ -276,7 +276,7 @@ module internal ClientRuntimeEvents =
                             else
                                 panel.notice }
                     |> ClientPanel.withRequest (panel.requestId |> Option.filter retained.ContainsKey))
-                (ClientChannels.disconnected next),
+                (ClientGroups.disconnected next),
             []
 
     let onReconnected (state: ClientSnapshot) =
@@ -296,7 +296,7 @@ module internal ClientRuntimeEvents =
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
         let next, browser =
-            ClientChannels.list (PanelRouter.mapStatus (fun local -> { local with snapshot = None }) next)
+            ClientGroups.list (PanelRouter.mapStatus (fun local -> { local with snapshot = None }) next)
 
         let refreshed, effects =
             match next.panel with

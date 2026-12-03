@@ -4,7 +4,7 @@ namespace Galatea.Tui
 [<RequireQualifiedAccess>]
 type EditorKey =
     | Message of conversation: string
-    | ChannelMessage of channelId: string
+    | GroupMessage of groupId: string
     | Shell of conversation: string
     | PrivateAnswer of conversation: string * session: string * question: string
     | GroupAnswer of group: string * session: string * question: string
@@ -12,7 +12,7 @@ type EditorKey =
     static member prompt =
         function
         | ActiveSurface.Session key -> EditorKey.Message key
-        | ActiveSurface.Channel cid -> EditorKey.ChannelMessage cid
+        | ActiveSurface.Group cid -> EditorKey.GroupMessage cid
 
     static member composer conversation shell =
         if shell then

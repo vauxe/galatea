@@ -3,12 +3,12 @@ namespace Galatea.Tui
 [<RequireQualifiedAccess>]
 type ActiveSurface =
     | Session of key: string
-    | Channel of channelId: string
+    | Group of groupId: string
 
     member this.target =
         match this with
         | ActiveSurface.Session key
-        | ActiveSurface.Channel key -> key
+        | ActiveSurface.Group key -> key
 
 [<RequireQualifiedAccess>]
 type RuleGroup =

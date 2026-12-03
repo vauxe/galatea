@@ -75,28 +75,28 @@ type ExternalEditTarget =
     | Composer of EditorKey
     | Panel of scope: PanelId * field: FormField * origin: ActiveSurface
 
-type ChannelReturn =
-    { channelId: string
+type GroupReturn =
+    { groupId: string
       bookmark: TranscriptBookmark }
 
-type ChannelStream =
+type GroupStream =
     { handle: string
       text: ClientText
       utf8Bytes: int64 }
 
-type ChannelView =
+type GroupView =
     { order: GroupOrder
       note: bool
       snapshot: GroupSnapshot
       messages: Map<int64, GroupMessage>
-      streams: Map<string, ChannelStream>
+      streams: Map<string, GroupStream>
       syncedThrough: int64
       historyRequest: string option }
 
 [<RequireQualifiedAccess>]
 type PanelPage =
     | Hub of HubModel
-    | GroupEditor of ChannelDetail
+    | GroupEditor of GroupDetail
     | Question of QuestionModel
     | Settings of SettingsModel
     | ModelPicker of ModelPickerModel
@@ -197,7 +197,7 @@ type PanelPage =
             { PanelMeta.standard with
                 destructive =
                     match detail with
-                    | ChannelDetail.ConfirmDelete _ -> true
+                    | GroupDetail.ConfirmDelete _ -> true
                     | _ -> false
                 transcriptOverlay = TranscriptOverlay.Cover }
         | PanelPage.Settings _
@@ -285,7 +285,7 @@ type ClientPanel =
 
     member this.tryEditor field =
         match this.state, field with
-        | PanelPage.GroupEditor(ChannelDetail.Edit model), FormField.Group field -> model.fields.TryFind field
+        | PanelPage.GroupEditor(GroupDetail.Edit model), FormField.Group field -> model.fields.TryFind field
         | PanelPage.Hub model, FormField.HubQuery -> Some model.filter
         | PanelPage.ModelPicker model, FormField.ModelFilter -> Some model.filter
         | PanelPage.Settings model, FormField.SettingsFilter -> Some model.filter
@@ -365,11 +365,11 @@ module ClientPanel =
 
     let withEditor field editor panel =
         match panel.state, field with
-        | PanelPage.GroupEditor(ChannelDetail.Edit model), FormField.Group field ->
+        | PanelPage.GroupEditor(GroupDetail.Edit model), FormField.Group field ->
             { panel with
                 state =
                     PanelPage.GroupEditor(
-                        ChannelDetail.Edit
+                        GroupDetail.Edit
                             { model with
                                 fields = model.fields.Add(field, editor) }
                     ) }
@@ -544,7 +544,7 @@ type RequestContext =
     | ConversationBody of displayId: string
     | GroupCandidates of append: bool
     | GroupProfile of draft: int
-    | ChannelAnswer of channelId: string
+    | GroupAnswer of groupId: string
     | SetupBind
     | SettingsRead of panel: PanelKind
     | CapabilitySearch of followUp: string option
@@ -570,7 +570,7 @@ type PendingRequest =
         match this.context with
         | RequestContext.Configuration -> ClientOperation.Configuration
         | RequestContext.SessionMetadata -> ClientOperation.SessionMetadata
-        | RequestContext.ChannelAnswer _ -> ClientOperation.ChannelAnswer
+        | RequestContext.GroupAnswer _ -> ClientOperation.GroupAnswer
         | _ -> ClientOperation.ofRequest this.request
 
     member this.messageOrigin =
@@ -966,16 +966,16 @@ type ClientAction =
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
     | Detail of DetailAction
-    | Channel of ChannelAction
-    | OpenChannelSession of string
+    | Group of GroupAction
+    | OpenGroupSession of string
     | ReturnToGroupOrParent
     | Navigate of SpatialNavigation
     | ToggleGroupOrder
     | ToggleGroupNote
     | PostGroupNote
     | RetryGroupHistory of string
-    | ChannelContinue
-    | ChannelQuestion of int
+    | GroupContinue
+    | GroupQuestion of int
     | OpenGroupQuestion of session: string
     | SelectGroupAnswer of session: string * question: string * optionId: string
     | BrowseTools
@@ -1233,13 +1233,13 @@ type ClientSnapshot =
         director: DirectorSignals
         liveSessions: Set<string>
         lastSession: string
-        channelReturn: ChannelReturn option
-        channels: Map<string, ChannelView>
+        groupReturn: GroupReturn option
+        groups: Map<string, GroupView>
         groupSummaries: GroupSummary list
         groupListError: string option
         deletedGroups: Set<string>
-        subscribedChannel: string option
-        channelOpenVersion: int64
+        subscribedGroup: string option
+        groupOpenVersion: int64
         groupAnswerOptions: Map<string * string * string, string>
         requestPrefix: string
         requestSequence: int64
@@ -1280,7 +1280,7 @@ type ClientSnapshot =
         attention: Set<string>
     }
 
-    member this.channelQuestion =
+    member this.groupQuestion =
         this.panel
         |> Option.bind (fun panel ->
             match panel.state with
@@ -1290,17 +1290,17 @@ type ClientSnapshot =
     member this.selected =
         match this.active with
         | ActiveSurface.Session key -> key
-        | ActiveSurface.Channel _ -> this.lastSession
+        | ActiveSurface.Group _ -> this.lastSession
 
-    member this.activeChannel =
+    member this.activeGroup =
         match this.active with
-        | ActiveSurface.Channel cid -> this.channels.TryFind cid
+        | ActiveSurface.Group cid -> this.groups.TryFind cid
         | ActiveSurface.Session _ -> None
 
     member this.readerKey =
         match this.active with
         | ActiveSurface.Session key -> ReaderKey.Conversation key
-        | ActiveSurface.Channel cid -> ReaderKey.Channel cid
+        | ActiveSurface.Group cid -> ReaderKey.Group cid
 
     member this.recoveredDrafts =
         this.drafts
@@ -1329,7 +1329,7 @@ type ClientEvent =
     | TerminalFocusChanged of bool
     | Tick
     | ConfirmationExpired of int64
-    | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
+    | GroupSubscriptionFailed of groupId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
     | ReconnectFailed of string

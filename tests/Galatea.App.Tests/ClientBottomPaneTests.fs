@@ -502,7 +502,7 @@ let private todoTests =
                   if layout.todoRows > 0 then
                       Expect.isGreaterThanOrEqual layout.workRows 4 "four work rows"
 
-          testCase "todo hides under trays, docked gates, panels and Channel main views"
+          testCase "todo hides under trays, docked gates, panels and Group main views"
           <| fun () ->
               let state = stateWith [ item "Track progress" "pending" ]
               let active = ClientViewTestFixture.act
@@ -514,9 +514,9 @@ let private todoTests =
                     "docked gate", active (ClientAction.OpenPanel PanelKind.Rename) state
                     "bottom sheet", active (ClientAction.OpenPanel PanelKind.Status) state
                     "omni palette", active ClientAction.ToggleOmniPalette state
-                    "Channel",
+                    "Group",
                     { state with
-                        active = ActiveSurface.Channel "channel" }
+                        active = ActiveSurface.Group "group" }
                     "shell", active (ClientAction.SetShellMode true) state ] do
                   Expect.equal (Composer.layout 80 24 covered).todoRows 0 name
                   let _, tree = ClientViewTestFixture.render 80 24 false covered

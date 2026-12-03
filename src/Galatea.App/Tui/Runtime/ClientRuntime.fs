@@ -375,14 +375,14 @@ module internal ClientRuntime =
             if not (exiting ()) then
                 let stopHost = (state.host |> Option.map _.mode) = Some HostMode.Standalone
 
-                let pendingChannelPost =
+                let pendingGroupPost =
                     state.pending
                     |> Map.exists (fun _ pending ->
                         match pending.request with
                         | Request.Group(_, GroupRequest.Post _) -> true
                         | _ -> false)
 
-                if stopHost && not pendingChannelPost then
+                if stopHost && not pendingGroupPost then
                     requestQuitAgent true
                 elif not state.connected then
                     stopped <- true
@@ -500,7 +500,7 @@ module internal ClientRuntime =
             | ClientEffect.CopySelection(key, snapshot) ->
                 let target =
                     match key with
-                    | ReaderKey.Channel cid -> cid
+                    | ReaderKey.Group cid -> cid
                     | ReaderKey.Conversation target
                     | ReaderKey.Panel(_, target, _, _) -> target
 
@@ -594,10 +594,10 @@ module internal ClientRuntime =
             | ClientEffect.Quit -> requestExit ()
 
         let mutable lastSubscribedSession = None
-        let mutable lastSubscribedChannel = None
-        let mutable channelSubscriptionRequest = None
+        let mutable lastSubscribedGroup = None
+        let mutable groupSubscriptionRequest = None
 
-        let syncSubscription reconnected reopenedChannel =
+        let syncSubscription reconnected reopenedGroup =
             let sync (desired: string option) previous retry makeRequest onSent =
                 if desired <> previous || (retry && desired.IsSome) then
                     let id = Guid.NewGuid().ToString("N")
@@ -614,8 +614,8 @@ module internal ClientRuntime =
 
             if not state.connected then
                 lastSubscribedSession <- None
-                lastSubscribedChannel <- None
-                channelSubscriptionRequest <- None
+                lastSubscribedGroup <- None
+                groupSubscriptionRequest <- None
             else
                 lastSubscribedSession <-
                     sync
@@ -626,17 +626,15 @@ module internal ClientRuntime =
                         (fun _ _ -> ())
 
                 let retry =
-                    reopenedChannel
-                    && state.subscribedChannel.IsNone
-                    && channelSubscriptionRequest.IsNone
+                    reopenedGroup && state.subscribedGroup.IsNone && groupSubscriptionRequest.IsNone
 
-                lastSubscribedChannel <-
+                lastSubscribedGroup <-
                     sync
-                        (ClientState.desiredChannelSubscription state)
-                        lastSubscribedChannel
+                        (ClientState.desiredGroupSubscription state)
+                        lastSubscribedGroup
                         (reconnected || retry)
                         (fun id target -> Request.Group(id, GroupRequest.Subscribe target))
-                        (fun id target -> channelSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
+                        (fun id target -> groupSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
             for id, reply in Option.toList shutdownReply do
@@ -661,26 +659,26 @@ module internal ClientRuntime =
             | _ -> ()
 
             let event =
-                match event, channelSubscriptionRequest with
+                match event, groupSubscriptionRequest with
                 | ClientEvent.Received(Notification.Group(id, GroupReply.Subscribed _)), Some(request, _) when
                     id = request
                     ->
-                    channelSubscriptionRequest <- None
+                    groupSubscriptionRequest <- None
                     event
                 | ClientEvent.Received(Notification.Problem problem), Some(id, cid) when problem.id = Some id ->
-                    channelSubscriptionRequest <- None
-                    ClientEvent.ChannelSubscriptionFailed(cid, problem)
+                    groupSubscriptionRequest <- None
+                    ClientEvent.GroupSubscriptionFailed(cid, problem)
                 | _ -> event
 
             let connected = state.connected
-            let channelOpenVersion = state.channelOpenVersion
+            let groupOpenVersion = state.groupOpenVersion
             let effects = apply event
 
             match event with
             | ClientEvent.Act ClientAction.ReloadSettings -> stage.Reload()
             | _ -> ()
 
-            syncSubscription (not connected && state.connected) (channelOpenVersion <> state.channelOpenVersion)
+            syncSubscription (not connected && state.connected) (groupOpenVersion <> state.groupOpenVersion)
             List.iter execute effects
 
         let loadConfiguration () = post ClientEvent.LoadConfiguration

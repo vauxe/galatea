@@ -290,7 +290,7 @@ module BottomChrome =
         horizonSegments palette columns pulseFrame state |> List.collect fst
 
     let private permissionLabel (state: ClientSnapshot) =
-        if state.activeChannel.IsNone && not (ClientState.shellMode state) then
+        if state.activeGroup.IsNone && not (ClientState.shellMode state) then
             ClientChrome.permissionLabel state
         else
             match ClientState.permissionMode None state with
@@ -420,7 +420,7 @@ module BottomChrome =
                 [ "Esc Back" ]
             elif not (ClientState.composerFocused state) then
                 [ "Enter Activate"; "Esc Back" ]
-            elif state.activeChannel.IsNone && ClientState.hasPendingCancel state.selected state then
+            elif state.activeGroup.IsNone && ClientState.hasPendingCancel state.selected state then
                 [ "Stopping…" ]
             elif shell then
                 if ClientState.executionActive state then
@@ -429,9 +429,9 @@ module BottomChrome =
                     [ "Enter run"; "Esc exit" ]
                 else
                     [ "Esc exit" ]
-            elif state.activeChannel.IsSome && typing then
+            elif state.activeGroup.IsSome && typing then
                 [ "Enter send"; "Shift+Enter newline" ]
-            elif state.activeChannel.IsNone && ClientState.executionActive state then
+            elif state.activeGroup.IsNone && ClientState.executionActive state then
                 if columns < 35 then
                     [ "Esc interrupt"; "Enter queue" ]
                 else
@@ -456,7 +456,7 @@ module BottomChrome =
         let hints =
             if
                 ClientState.canNavigateHub state
-                && state.channelReturn.IsNone
+                && state.groupReturn.IsNone
                 && (ClientState.selectedSession state
                     |> Option.forall (fun session -> session.parent.IsNone))
             then
@@ -487,7 +487,7 @@ module BottomChrome =
         let footer = supporting columns snapshot
 
         let privateChat =
-            snapshot.activeChannel.IsNone && not (ClientState.shellMode snapshot)
+            snapshot.activeGroup.IsNone && not (ClientState.shellMode snapshot)
 
         let modeLabel, modeColor =
             ClientChrome.permissionStyle palette (ClientState.permissionMode None snapshot)
@@ -542,7 +542,7 @@ module BottomChrome =
                       let action =
                           if
                               ClientState.canChangeComposerSettings snapshot
-                              && snapshot.activeChannel.IsNone
+                              && snapshot.activeGroup.IsNone
                               && not (ClientState.shellMode snapshot)
                           then
                               Some("footer.permission", ClientAction.CyclePermissionMode)
@@ -748,16 +748,16 @@ module BottomChrome =
                     TextWidth.measure alert + 2
 
             let back =
-                snapshot.channelReturn
-                |> Option.bind (fun returning -> snapshot.channels.TryFind returning.channelId)
-                |> Option.map (fun channel ->
+                snapshot.groupReturn
+                |> Option.bind (fun returning -> snapshot.groups.TryFind returning.groupId)
+                |> Option.map (fun group ->
                     "Return to group #"
-                    + ClientChrome.abbreviate (max 1 (columns / 4)) (singleLine channel.snapshot.title))
+                    + ClientChrome.abbreviate (max 1 (columns / 4)) (singleLine group.snapshot.title))
 
                 |> Option.orElseWith (fun () ->
                     ClientState.selectedSession snapshot
                     |> Option.bind _.group_id
-                    |> Option.filter (fun _ -> snapshot.activeChannel.IsNone)
+                    |> Option.filter (fun _ -> snapshot.activeGroup.IsNone)
                     |> Option.map (fun _ -> "Post in Group"))
 
             let backWidth =
@@ -778,14 +778,14 @@ module BottomChrome =
             let copies = if layout.supportingRows = 0 then copyControls else []
 
             let continueGroup =
-                snapshot.activeChannel
-                |> Option.filter (ClientChannels.canContinue snapshot)
+                snapshot.activeGroup
+                |> Option.filter (ClientGroups.canContinue snapshot)
                 |> Option.map (fun _ ->
-                    button "group:continue" "Continue" (fun () -> dispatch ClientAction.ChannelContinue))
+                    button "group:continue" "Continue" (fun () -> dispatch ClientAction.GroupContinue))
                 |> Option.toList
 
             let groupControls =
-                match snapshot.activeChannel with
+                match snapshot.activeGroup with
                 | Some _ ->
                     [ button "group:order" "Order" (fun () -> dispatch ClientAction.ToggleGroupOrder)
                       button "group:note" "Note" (fun () -> dispatch ClientAction.ToggleGroupNote) ]
@@ -801,13 +801,13 @@ module BottomChrome =
                 - List.sumBy UiMeasure.width copies
 
             let segments =
-                match snapshot.activeChannel with
+                match snapshot.activeGroup with
                 | Some view ->
                     let hint =
                         if view.snapshot.archived then
                             "Archived"
                         else
-                            ClientChannels.targetLabel view (ClientState.composerEditor snapshot).Text
+                            ClientGroups.targetLabel view (ClientState.composerEditor snapshot).Text
 
                     let hint = ClientChrome.abbreviate (max 1 (ruleColumns - 2)) hint
                     let remaining = max 0 (ruleColumns - TextWidth.measure hint - 3)

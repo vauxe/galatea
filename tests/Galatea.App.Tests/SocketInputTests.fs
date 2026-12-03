@@ -113,19 +113,19 @@ let private subscriptionHandoff socket =
         task {
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-            let snapshot channel : GroupSnapshot =
-                { group_id = channel
+            let snapshot group : GroupSnapshot =
+                { group_id = group
 
-                  title = channel
+                  title = group
                   archived = false
                   created_at = 0L
                   updated_at = 0L
                   latest_seq = 0L
                   members = [] }
 
-            let posted channel =
+            let posted group =
                 let message: GroupMessage =
-                    { group_id = channel
+                    { group_id = group
                       seq = 1L
                       id = "post"
                       sender_kind = Galatea.Protocol.GroupActorKind.User
@@ -135,7 +135,7 @@ let private subscriptionHandoff socket =
                       content = "during handoff"
                       created_at = 0L }
 
-                Notification.GroupMessage(channel, None, "user", message)
+                Notification.GroupMessage(group, None, "user", message)
 
             let connection =
                 TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -154,13 +154,13 @@ let private subscriptionHandoff socket =
             let handle request cancellation =
                 task {
                     match request with
-                    | Request.Group(id, GroupRequest.Subscribe(Some channel)) when channel <> "missing" ->
-                        let captured = snapshot channel
+                    | Request.Group(id, GroupRequest.Subscribe(Some group)) when group <> "missing" ->
+                        let captured = snapshot group
 
                         do!
                             Task.Run(
                                 Action(fun () ->
-                                    transport.Publish(posted channel)
+                                    transport.Publish(posted group)
 
                                     transport.Publish(
                                         Notification.GroupUpdated
@@ -169,7 +169,7 @@ let private subscriptionHandoff socket =
                                                 latest_seq = 1L }
                                     )
 
-                                    transport.Publish(Notification.GroupDeleted channel)),
+                                    transport.Publish(Notification.GroupDeleted group)),
                                 cancellation
                             )
 
@@ -213,18 +213,18 @@ let private subscriptionHandoff socket =
                             found <- Response.requestId item = Some id
                     }
 
-                for channel in [ "first"; "second" ] do
-                    let! sent = client.Send(Request.Group("sub", GroupRequest.Subscribe(Some channel)), stop.Token)
+                for group in [ "first"; "second" ] do
+                    let! sent = client.Send(Request.Group("sub", GroupRequest.Subscribe(Some group)), stop.Token)
                     sent |> ok
 
                     for expected in
-                        [ Notification.Group("sub", GroupReply.Subscribed(Some(snapshot channel)))
-                          posted channel
+                        [ Notification.Group("sub", GroupReply.Subscribed(Some(snapshot group)))
+                          posted group
                           Notification.GroupUpdated
-                              { snapshot channel with
+                              { snapshot group with
                                   title = "updated"
                                   latest_seq = 1L }
-                          Notification.GroupDeleted channel ] do
+                          Notification.GroupDeleted group ] do
                         let mutable actual = None
 
                         while actual.IsNone do
@@ -244,8 +244,8 @@ let private subscriptionHandoff socket =
                     sent |> ok
                     do! reply "clear"
 
-                    for channel in [ "first"; "second"; "missing" ] do
-                        transport.Publish(posted channel)
+                    for group in [ "first"; "second"; "missing" ] do
+                        transport.Publish(posted group)
 
                     transport.Publish(Notification.GroupDeleted "cached-group")
                     let! deleted = read ()

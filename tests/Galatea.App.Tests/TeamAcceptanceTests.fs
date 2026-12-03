@@ -3,6 +3,7 @@ module Galatea.App.TeamAcceptanceTests
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -398,6 +399,93 @@ let private writers =
                 Expect.equal (store.Path alpha) history "history intact"
             })
 
+let private onlyGroupMember =
+    function
+    | Notification.Group(_, GroupReply.Saved group) -> group.group_id, List.exactlyOne group.members
+    | other -> failtestf "Expected a saved Group, got %A" other
+
+let private presetEffort =
+    testCaseTask "an omitted preset effort inherits the project default and a saved clear survives relaunch"
+    <| fun () ->
+        withTeam (fun _ _ -> []) (fun data repo _ store _ _ request ->
+            task {
+                let project = Directory.CreateDirectory(Path.Combine(repo, ".galatea"))
+                File.WriteAllText(Path.Combine(project.FullName, "config.json"), """{"reasoning_effort":"high"}""")
+                let profiles = Directory.CreateDirectory(Path.Combine(data, "profiles"))
+                File.WriteAllText(Path.Combine(profiles.FullName, "lead.md"), "---\nname: lead\n---\n")
+                let presets = Directory.CreateDirectory(Path.Combine(data, "groups"))
+
+                File.WriteAllText(
+                    Path.Combine(presets.FullName, "template.json"),
+                    """{"name":"template","title":"Team","members":[{"handle":"lead","workspace":"dir_rw","is_coordinator":true,"profile":"lead"}]}"""
+                )
+
+                let launch name =
+                    request (Request.Group(name, GroupRequest.CreateFromPreset(name, repo)))
+
+                let settings (member_: GroupMember) =
+                    (store.Session(SessionId member_.session_id)).Value.settings
+
+                let! opened = launch "template"
+                let group, lead = onlyGroupMember opened
+                Expect.equal (settings lead).effort (Some "high") "omitting the key inherits the project effort"
+                Expect.equal (settings lead).instructions (Some "") "the profile supplies an empty system prompt"
+
+                let clear =
+                    { BindingRequest.empty with
+                        reasoning_effort = Some None }
+
+                let! _ = request (Request.Control("clear", ControlRequest.Bind(lead.session_id, clear)))
+                Expect.isNone (settings lead).effort "the source member explicitly cleared its effort"
+                let! _ = request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("cleared", group)))
+
+                use saved =
+                    JsonDocument.Parse(File.ReadAllText(Path.Combine(presets.FullName, "cleared.json")))
+
+                let memberJson =
+                    saved.RootElement.GetProperty("members").EnumerateArray() |> Seq.exactlyOne
+
+                Expect.isFalse (fst (memberJson.TryGetProperty "role_prompt")) "empty prompt is omitted"
+
+                Expect.equal
+                    (memberJson.GetProperty("reasoning_effort").ValueKind)
+                    JsonValueKind.Null
+                    "saved JSON null"
+
+                let! reopened = launch "cleared"
+                let _, clone = onlyGroupMember reopened
+                Expect.equal (settings clone).profile (Some "lead") "the saved member retains its profile"
+                Expect.equal (settings clone).instructions (Some "") "relaunch uses the empty profile prompt"
+                Expect.isNone (settings clone).effort "the saved clear overrides the same project default"
+            })
+
+let private presetDefaultPrompt =
+    testCaseTask "an attached Root with default instructions keeps its prompt when launched from a saved Group"
+    <| fun () ->
+        withTeam (fun _ _ -> []) (fun _ repo root store service _ request ->
+            task {
+                let memberSpec =
+                    GroupMemberSpec.ExistingSession(BackendProjection.sessionText root.id, Some "lead", false)
+
+                let! opened = request (Request.Group("attach", GroupRequest.Create("Team", [ memberSpec ])))
+                let group, _ = onlyGroupMember opened
+
+                let instructions id =
+                    service.Host.PreviewRequest(id).Value.request.instructions
+
+                let original = instructions root.id
+                Expect.stringContains original "You are Galatea" "attached Root uses the default persona"
+                let! _ = request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("ordinary", group)))
+                let! reopened = request (Request.Group("launch", GroupRequest.CreateFromPreset("ordinary", repo)))
+                let _, member_ = onlyGroupMember reopened
+                let clone = (store.Session(SessionId member_.session_id)).Value
+                Expect.notEqual clone.id root.id "the preset created a fresh Session"
+                Expect.isNone clone.parent "cloned member is a Root"
+                Expect.isNone clone.settings.profile "no profile"
+                Expect.isNone clone.settings.instructions "no custom instructions"
+                Expect.equal (instructions clone.id) original "model receives the same default instructions"
+            })
+
 let private team =
     testCaseTask "preset members keep distinct workspaces and delegate to private helpers"
     <| fun () ->
@@ -430,7 +518,7 @@ let private team =
                       profile = None
                       provider = Some "fake"
                       model = Some(handle + "-model")
-                      reasoning_effort = None }
+                      reasoning_effort = Some(Some "none") }
 
                 let preset =
                     { name = "team"
@@ -1284,6 +1372,65 @@ let private pruneMatrix =
                 Expect.isEmpty (WorktreeHost.reconcileStartup data store) "reclaimed rows produce no startup notices"
             })
 
+let private childReasoningEffort =
+    testCaseTask "spawn can inherit or clear profile effort and bind_model can clear an idle child"
+    <| fun () ->
+        let mutable childId = ""
+        let clear = JsonSerializer.SerializeToElement(None: string option)
+
+        let respond _ req =
+            match prompt req with
+            | Some "spawn" ->
+                [ call
+                      "inherit"
+                      "agent_spawn"
+                      {| prompt = "work"
+                         profile = "reviewer"
+                         auto_close = false |}
+                  call
+                      "clear"
+                      "agent_spawn"
+                      {| prompt = "work"
+                         profile = "reviewer"
+                         reasoning_effort = clear |} ]
+            | Some "clear binding" ->
+                [ call
+                      "bind"
+                      "agent_manage"
+                      {| action = "bind_model"
+                         session = childId
+                         reasoning_effort = clear |} ]
+            | _ -> []
+
+        withTeam respond (fun data _ root store _ send _ ->
+            task {
+                let profiles = Directory.CreateDirectory(Path.Combine(data, "profiles"))
+
+                File.WriteAllText(
+                    Path.Combine(profiles.FullName, "reviewer.md"),
+                    "---\nname: reviewer\nreasoning_effort: high\n---\nReview."
+                )
+
+                do! send root.id "spawn"
+
+                let spawned callId =
+                    let spawn = receipt store root.id callId
+                    SessionId(nonNull (spawn.GetProperty("session_id").GetString()))
+
+                let child = spawned "inherit"
+                let before = (store.Session child).Value.settings
+                Expect.equal before.effort (Some "high") "omission inherits the profile tier"
+
+                Expect.isNone
+                    (store.Session(spawned "clear")).Value.settings.effort
+                    "explicit null overrides the profile"
+
+                childId <- BackendProjection.sessionText child
+                do! send root.id "clear binding"
+                receipt store root.id "bind" |> ignore
+                Expect.equal (store.Session child).Value.settings { before with effort = None } "only effort changes"
+            })
+
 let private unchangedChild =
     testCaseTask "closing a zero-change private child reclaims Git administration and preserves its history"
     <| fun () ->
@@ -1999,7 +2146,16 @@ let private oneShotApply =
 let tests =
     testList
         "managed teams"
-        [ testList "e2e" [ writers; team; peerRelay; unchangedChild; oneShotApply ]
+        [ testList
+              "e2e"
+              [ writers
+                team
+                presetEffort
+                presetDefaultPrompt
+                peerRelay
+                childReasoningEffort
+                unchangedChild
+                oneShotApply ]
           testList
               "integration"
               [ controlledApply

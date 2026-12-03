@@ -141,6 +141,10 @@ type internal AgentService
             let choose value field =
                 value |> Option.orElseWith (fun () -> profile |> Option.bind field)
 
+            let effort =
+                request.effort
+                |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
+
             let! fallback = Config.sessionModel parent
 
             let! selected =
@@ -149,7 +153,7 @@ type internal AgentService
                     fallback
                     (choose request.provider _.provider)
                     (choose request.model _.model)
-                    (choose request.effort _.reasoning_effort |> Option.map Some)
+                    effort
 
             return
                 { parent with
@@ -160,9 +164,9 @@ type internal AgentService
                         |> Option.orElse (choose request.model _.model)
                         |> Option.defaultValue parent.model
                     effort =
-                        selected
-                        |> Option.bind _.reasoningEffort
-                        |> Option.orElseWith (fun () -> if selected.IsNone then parent.effort else None)
+                        match selected with
+                        | Some binding -> binding.reasoningEffort
+                        | None -> effort |> Option.defaultValue parent.effort
                     profile = request.profile |> Option.orElse parent.profile
                     rawPrompt =
                         profile
@@ -218,7 +222,7 @@ type internal AgentService
                                 fallback
                                 request.provider
                                 request.model
-                                (Option.map Some request.effort)
+                                request.effort
 
                         let! selected = selected |> ofOption "A configured provider is required."
 

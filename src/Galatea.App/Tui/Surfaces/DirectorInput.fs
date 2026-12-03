@@ -28,11 +28,11 @@ type internal DirectorInput =
 
 module internal DirectorInput =
     let private activeSession (snapshot: ClientSnapshot) =
-        match snapshot.activeChannel with
-        | Some channel ->
-            channel.snapshot.members
+        match snapshot.activeGroup with
+        | Some group ->
+            group.snapshot.members
             |> List.sortBy (fun member_ ->
-                if channel.streams.ContainsKey member_.session_id then
+                if group.streams.ContainsKey member_.session_id then
                     0
                 elif member_.state = Some SessionRunState.Running then
                     1
@@ -42,7 +42,7 @@ module internal DirectorInput =
                     3)
             |> List.tryPick (fun member_ ->
                 if
-                    channel.streams.ContainsKey member_.session_id
+                    group.streams.ContainsKey member_.session_id
                     || member_.state = Some SessionRunState.Running
                     || member_.state = Some SessionRunState.Waiting
                     || member_.question.IsSome
@@ -55,7 +55,7 @@ module internal DirectorInput =
     let activeCharacterHint snapshot =
         let conversation = ClientState.conversation snapshot
 
-        match snapshot.activeChannel, activeSession snapshot with
+        match snapshot.activeGroup, activeSession snapshot with
         | Some _, Some session ->
             Some session.binding.model, session.binding.provider |> Option.orElse conversation.provider
         | _ -> conversation.model, conversation.provider
@@ -63,11 +63,11 @@ module internal DirectorInput =
     let private sessionFor (snapshot: ClientSnapshot) =
         activeSession snapshot
         |> Option.orElseWith (fun () ->
-            snapshot.activeChannel
-            |> Option.bind (fun channel ->
+            snapshot.activeGroup
+            |> Option.bind (fun group ->
                 snapshot.director.session
                 |> Option.filter (fun id ->
-                    channel.snapshot.members |> List.exists (fun member_ -> member_.session_id = id))
+                    group.snapshot.members |> List.exists (fun member_ -> member_.session_id = id))
                 |> Option.bind snapshot.sessions.TryFind))
 
     let private conversationFor session (snapshot: ClientSnapshot) =
@@ -75,7 +75,7 @@ module internal DirectorInput =
         |> Option.map (fun id -> ClientConversations.keyFor id snapshot)
         |> Option.bind snapshot.conversations.TryFind
         |> Option.defaultWith (fun () ->
-            if snapshot.activeChannel.IsSome then
+            if snapshot.activeGroup.IsSome then
                 ClientConversations.fresh snapshot.workdir
             else
                 ClientState.conversation snapshot)
@@ -92,8 +92,8 @@ module internal DirectorInput =
                         | MessageTarget.Session id -> id = current.session || pending.target = current.session
                         | MessageTarget.Selector(selector, _) -> current.parent.IsNone && selector = current.selector))
             | Request.Group(_, GroupRequest.Post(cid, _, _)) ->
-                snapshot.activeChannel
-                |> Option.exists (fun channel -> channel.snapshot.group_id = cid)
+                snapshot.activeGroup
+                |> Option.exists (fun group -> group.snapshot.group_id = cid)
             | _ -> false)
 
     let private compactRequest session (snapshot: ClientSnapshot) =
@@ -128,9 +128,9 @@ module internal DirectorInput =
             |> Option.defaultValue []
           items = ConversationItems.ordered conversation
           groupStreams =
-            snapshot.activeChannel
-            |> Option.map (fun channel ->
-                channel.streams
+            snapshot.activeGroup
+            |> Option.map (fun group ->
+                group.streams
                 |> Map.toSeq
                 |> Seq.map (fun (id, stream) -> "channel:" + id, ClientText.length stream.text)
                 |> Map.ofSeq)
@@ -149,14 +149,14 @@ module internal DirectorInput =
           hasDestructiveConfirm =
             panel.destructive
             || (session |> Option.bind _.question |> Option.exists QuestionSnapshot.isApproval)
-            || (ClientState.channelQuestions snapshot
+            || (ClientState.groupQuestions snapshot
                 |> List.exists (fun (_, _, question) -> QuestionSnapshot.isApproval question))
           hasSetupPrompt = snapshot.setup.IsSome || ClientState.modelUnconfigured snapshot
           setupReaction = snapshot.setup |> Option.map SetupWizard.reaction
           setupCompletedAt = snapshot.setupCompletedAt
           typingComposer =
             (ClientState.composerEditor snapshot).Length > 0
-            || (snapshot.activeChannel.IsNone && not conversation.attachments.IsEmpty)
+            || (snapshot.activeGroup.IsNone && not conversation.attachments.IsEmpty)
             || snapshot.interaction.reference.IsSome
           browsing =
             (snapshot.panel |> Option.exists (fun panel -> panel.state.meta.browsing))

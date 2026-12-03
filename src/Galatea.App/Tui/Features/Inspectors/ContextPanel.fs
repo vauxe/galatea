@@ -98,7 +98,7 @@ module internal ContextPanel =
               match breakdown with
               | None ->
                   let message =
-                      if state.activeChannel.IsSome then
+                      if state.activeGroup.IsSome then
                           "Open a private Session to inspect its context."
                       elif (ClientState.conversation state).session.IsNone then
                           "Send a message to inspect context usage."

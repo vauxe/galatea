@@ -51,13 +51,13 @@ type GroupEditorModel =
           pendingDirectory = None }
 
 [<RequireQualifiedAccess>]
-type ChannelDetail =
+type GroupDetail =
     | Edit of GroupEditorModel
     | Loading of groupId: string
     | ConfirmDelete of groupId: string * title: string
 
 [<RequireQualifiedAccess>]
-type ChannelAction =
+type GroupAction =
     | Open of string
     | Manage of string
     | CreateGroup
@@ -99,5 +99,5 @@ module GroupEditorModel =
 
     let supportsWorkdir index (model: GroupEditorModel) =
         List.contains index model.drafts
-        && (model.fields.TryFind(GroupField.Member(index, ChannelMemberField.Workspace))
+        && (model.fields.TryFind(GroupField.Member(index, GroupMemberField.Workspace))
             |> Option.forall (fun editor -> editor.Text <> "none"))

@@ -54,8 +54,8 @@ let private existingTests =
                                   state = Some SessionRunState.Running } ] }
 
                 let state =
-                    channelsWith [ visible ]
-                    |> apply (ClientAction.Channel(ChannelAction.Open "group"))
+                    groupsWith [ visible ]
+                    |> apply (ClientAction.Group(GroupAction.Open "group"))
                     |> ClientTransition.update
                         0L
                         (ClientEvent.Received(Notification.Group("runtime", GroupReply.Subscribed(Some visible))))
@@ -69,34 +69,34 @@ let private existingTests =
 
                 Expect.equal
                     (clickActions 140 ("group:member:" + worker.session_id) state)
-                    [ ClientAction.OpenChannelSession "worker" ]
+                    [ ClientAction.OpenGroupSession "worker" ]
                     "member opens the private Session"
 
                 for width in [ 40; 140 ] do
                     Expect.equal
                         (clickActions width "strip.manage" state)
-                        [ ClientAction.Channel(ChannelAction.Manage "group") ]
+                        [ ClientAction.Group(GroupAction.Manage "group") ]
                         "Members works at every usable width"
 
                 let detail =
                     state
-                    |> apply (ClientAction.Channel(ChannelAction.Manage "group"))
+                    |> apply (ClientAction.Group(GroupAction.Manage "group"))
                     |> ready
-                    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.session_id))
+                    |> apply (ClientAction.Group(GroupAction.SelectMember worker.session_id))
 
                 let actions =
                     clickActions 110 (inPanel PanelKind.GroupEditor (("detail:open-member-session:" + "worker"))) detail
 
                 Expect.equal
                     actions
-                    [ ClientAction.OpenChannelSession "worker" ]
+                    [ ClientAction.OpenGroupSession "worker" ]
                     "the editor opens the member in the same group"
 
                 let memberSession =
                     actions |> List.fold (fun snapshot action -> apply action snapshot) detail
 
                 Expect.equal
-                    (memberSession.channelReturn |> Option.map _.channelId)
+                    (memberSession.groupReturn |> Option.map _.groupId)
                     (Some "group")
                     "member keeps the Group bookmark"
             testCase "composer chrome scopes model, context, latest, directory, help, hide, send and stop clicks"
@@ -304,11 +304,11 @@ let private existingTests =
                 for kind, button, action, state in
                     [ PanelKind.GroupEditor,
                       "member-mute",
-                      ClientAction.Channel(ChannelAction.ToggleMuted memberTarget),
+                      ClientAction.Group(GroupAction.ToggleMuted memberTarget),
                       manage ()
                       PanelKind.GroupEditor,
                       "member-remove",
-                      ClientAction.Channel(ChannelAction.RemoveMember memberTarget),
+                      ClientAction.Group(GroupAction.RemoveMember memberTarget),
                       manage ()
                       PanelKind.PathPicker,
                       "path-back",

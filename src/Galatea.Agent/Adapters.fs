@@ -158,7 +158,7 @@ module ToolSnapshot =
 type ModelBindingRequest =
     { provider: string option
       model: string option
-      effort: string option }
+      effort: string option option }
 
 [<RequireQualifiedAccess>]
 type SpawnWorkspace =
@@ -181,7 +181,7 @@ type SpawnRequest =
     { parent: Settings
       prompt: string
       instructions: string option
-      effort: string option
+      effort: string option option
       context: SpawnContext
       wait: bool
       autoClose: bool
@@ -248,7 +248,7 @@ module HostConfig =
                 Ok
                     { request.parent with
                         instructions = Option.orElse request.parent.instructions request.instructions
-                        effort = Option.orElse request.parent.effort request.effort
+                        effort = request.effort |> Option.defaultValue request.parent.effort
                         providerProfile = Option.orElse request.parent.providerProfile request.provider
                         model = defaultArg request.model request.parent.model
                         profile = Option.orElse request.parent.profile request.profile }
@@ -261,7 +261,13 @@ module HostConfig =
           instructions = fun _ _ -> ""
           stop = fun _ _ _ -> Task.FromResult(Ok())
           permissionScope = fun _ -> Ok
-          resolveBindModel = fun s _ -> Ok s
+          resolveBindModel =
+            fun s request ->
+                Ok
+                    { s with
+                        providerProfile = Option.orElse s.providerProfile request.provider
+                        model = defaultArg request.model s.model
+                        effort = request.effort |> Option.defaultValue s.effort }
           allowUnsandboxed = fun () -> true
           rules = fun () -> Permissions.empty
           classifier = None

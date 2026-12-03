@@ -35,7 +35,7 @@ module internal ClientManagementReplies =
         finish id (fun pending state ->
             let apply (panel: ClientPanel) =
                 match panel.state with
-                | PanelPage.GroupEditor(ChannelDetail.Edit editor) ->
+                | PanelPage.GroupEditor(GroupDetail.Edit editor) ->
                     let changed, message =
                         match reply with
                         | GroupPresetReply.Listed names -> { editor with presets = Some names }, None
@@ -60,7 +60,7 @@ module internal ClientManagementReplies =
                         notice = Option.map PanelNotice.Info message
                         state =
                             PanelPage.GroupEditor(
-                                ChannelDetail.Edit
+                                GroupDetail.Edit
                                     { changed with
                                         confirmPresetDelete = false }
                             ) }
@@ -93,10 +93,9 @@ module internal ClientManagementReplies =
                 complete
                     (fun panel ->
                         match panel.state with
-                        | PanelPage.GroupEditor(ChannelDetail.Edit editor) ->
+                        | PanelPage.GroupEditor(GroupDetail.Edit editor) ->
                             { panel with
-                                state =
-                                    PanelPage.GroupEditor(ChannelDetail.Edit { editor with profiles = Some names }) }
+                                state = PanelPage.GroupEditor(GroupDetail.Edit { editor with profiles = Some names }) }
                         | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } ->
                             { panel with
                                 state =
@@ -116,13 +115,13 @@ module internal ClientManagementReplies =
                 ->
                 let update (panel: ClientPanel) =
                     match pending.context, panel.state with
-                    | RequestContext.GroupProfile index, PanelPage.GroupEditor(ChannelDetail.Edit editor) when
+                    | RequestContext.GroupProfile index, PanelPage.GroupEditor(GroupDetail.Edit editor) when
                         List.contains index editor.drafts
                         ->
                         { panel with
                             state =
                                 PanelPage.GroupEditor(
-                                    ChannelDetail.Edit(
+                                    GroupDetail.Edit(
                                         GroupEditorModel.seed
                                             (GroupForms.groupProfile index profile)
                                             { editor with profiles = None }
@@ -279,7 +278,7 @@ module internal ClientManagementReplies =
 
         let keepEditor key _ =
             match key with
-            | EditorKey.ChannelMessage _
+            | EditorKey.GroupMessage _
             | EditorKey.GroupAnswer _ -> true
             | EditorKey.Message target
             | EditorKey.Shell target
@@ -289,10 +288,10 @@ module internal ClientManagementReplies =
         let feedback = state.feedback
         let selectedDeleted = not (keep state.selected)
 
-        let channelFeedback =
+        let groupFeedback =
             function
             | FeedbackOwner.Local(_, operation)
-            | FeedbackOwner.Request(_, operation, _) -> operation.isChannel
+            | FeedbackOwner.Request(_, operation, _) -> operation.isGroup
             | _ -> false
 
         let next =
@@ -318,7 +317,7 @@ module internal ClientManagementReplies =
                             interaction.readers
                             |> Map.filter (fun key _ ->
                                 match key with
-                                | ReaderKey.Channel _ -> true
+                                | ReaderKey.Group _ -> true
                                 | ReaderKey.Conversation target
                                 | ReaderKey.Panel(_, target, _, _) -> keep target)
                         clipboardPending = interaction.clipboardPending |> Option.filter (fun data -> keep data.target)
@@ -328,10 +327,10 @@ module internal ClientManagementReplies =
                         conditions =
                             feedback.conditions
                             |> Map.filter (fun owner condition ->
-                                channelFeedback owner || Option.forall keep condition.target)
+                                groupFeedback owner || Option.forall keep condition.target)
                         actionOwner =
                             feedback.actionOwner
-                            |> Option.filter (fun owner -> not selectedDeleted || channelFeedback owner) } }
+                            |> Option.filter (fun owner -> not selectedDeleted || groupFeedback owner) } }
             |> PanelRouter.map panelUpdate
             |> PanelRouter.mapStatus (fun local ->
                 { local with
@@ -351,9 +350,9 @@ module internal ClientManagementReplies =
                     active =
                         match next.active with
                         | ActiveSurface.Session _ -> ActiveSurface.Session id
-                        | ActiveSurface.Channel _ -> next.active
+                        | ActiveSurface.Group _ -> next.active
                     lastSession = id
-                    channelReturn = None
+                    groupReturn = None
                     conversations = next.conversations.Add(id, draft next workdir)
                     interaction =
                         { next.interaction with

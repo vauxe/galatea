@@ -7,7 +7,7 @@ open PanelWidgets
 
 module internal GroupEditor =
     let private dispatch frame action =
-        renderDispatch frame (ClientAction.Channel action)
+        renderDispatch frame (ClientAction.Group action)
 
     let private command frame key label action =
         renderButton frame key label (fun () -> dispatch frame action)
@@ -17,10 +17,10 @@ module internal GroupEditor =
 
         let browse =
             function
-            | FormField.Group(GroupField.Group ChannelField.TargetDirectory) ->
-                dispatch frame ChannelAction.ChooseTargetDirectory
-            | FormField.Group(GroupField.Member(index, ChannelMemberField.Workdir)) ->
-                dispatch frame (ChannelAction.ChooseDirectory index)
+            | FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory) ->
+                dispatch frame GroupAction.ChooseTargetDirectory
+            | FormField.Group(GroupField.Member(index, GroupMemberField.Workdir)) ->
+                dispatch frame (GroupAction.ChooseDirectory index)
             | _ -> ()
 
         FormWidgets.fieldView
@@ -41,26 +41,26 @@ module internal GroupEditor =
         let field value = GroupField.Member(index, value)
 
         let chatOnly =
-            GroupForms.read frame.panel (field ChannelMemberField.Workspace) = "none"
+            GroupForms.read frame.panel (field GroupMemberField.Workspace) = "none"
 
-        [ yield fieldView (DetailForms.text (field ChannelMemberField.Handle) "Handle")
-          yield fieldView (DetailForms.multiline (field ChannelMemberField.RolePrompt) "Role / Persona prompt")
-          yield fieldView (DetailForms.toggle (field ChannelMemberField.Coordinator) "Coordinator")
+        [ yield fieldView (DetailForms.text (field GroupMemberField.Handle) "Handle")
+          yield fieldView (DetailForms.multiline (field GroupMemberField.RolePrompt) "Role / Persona prompt")
+          yield fieldView (DetailForms.toggle (field GroupMemberField.Coordinator) "Coordinator")
           yield
               fieldView (
                   DetailForms.choice
-                      (field ChannelMemberField.Workspace)
+                      (field GroupMemberField.Workspace)
                       "Workspace"
                       [ "none", "None"
                         "dir_ro", "Directory (read-only)"
                         "dir_rw", "Directory (read/write)"
                         "worktree", "Managed worktree" ]
               )
-          yield fieldView (DetailForms.text (field ChannelMemberField.Profile) "Profile")
-          yield fieldView (DetailForms.text (field ChannelMemberField.Provider) "Provider")
-          yield fieldView (DetailForms.text (field ChannelMemberField.Model) "Model")
-          yield fieldView (DetailForms.text (field ChannelMemberField.Effort) "Reasoning effort")
-          yield command "group-profiles" "Prefill from profile" (ChannelAction.LoadProfiles index)
+          yield fieldView (DetailForms.text (field GroupMemberField.Profile) "Profile")
+          yield fieldView (DetailForms.text (field GroupMemberField.Provider) "Provider")
+          yield fieldView (DetailForms.text (field GroupMemberField.Model) "Model")
+          yield fieldView (DetailForms.text (field GroupMemberField.Effort) "Reasoning effort")
+          yield command "group-profiles" "Prefill from profile" (GroupAction.LoadProfiles index)
 
           match editor.profiles with
           | Some [] -> yield mutedNote frame "No profiles saved."
@@ -68,17 +68,14 @@ module internal GroupEditor =
               yield
                   buttons
                       [ for name in names ->
-                            command (("group-profile:" + name)) name (ChannelAction.PrefillProfile(index, name)) ]
+                            command (("group-profile:" + name)) name (GroupAction.PrefillProfile(index, name)) ]
           | None -> ()
 
           if not chatOnly then
-              yield fieldView (DetailForms.path (field ChannelMemberField.Workdir) "Workdir")
+              yield fieldView (DetailForms.path (field GroupMemberField.Workdir) "Workdir")
 
           yield
-              command
-                  (("remove-group-draft:" + string<int> index))
-                  "Remove draft"
-                  (ChannelAction.RemoveDraftMember index) ]
+              command (("remove-group-draft:" + string<int> index)) "Remove draft" (GroupAction.RemoveDraftMember index) ]
 
 
     let private liveMembers frame (editor: GroupEditorModel) (group: GroupSnapshot) =
@@ -106,13 +103,13 @@ module internal GroupEditor =
                   + (if muted then " · muted" else "")
                   + (if removed then " · marked for removal" else "")
 
-              yield command (("group-member-actions:" + id)) label (ChannelAction.SelectMember id)
+              yield command (("group-member-actions:" + id)) label (GroupAction.SelectMember id)
 
               if editor.selection = Some(GroupEditorSelection.Member id) then
                   yield
                       buttons
                           [ button (("detail:open-member-session:" + member_.session_id)) "Inspect Session" (fun () ->
-                                renderDispatch frame (ClientAction.OpenChannelSession member_.session_id))
+                                renderDispatch frame (ClientAction.OpenGroupSession member_.session_id))
                             if not removed then
                                 command
                                     "member-coordinator"
@@ -120,16 +117,13 @@ module internal GroupEditor =
                                          "Clear coordinator"
                                      else
                                          "Make coordinator")
-                                    (ChannelAction.ToggleCoordinator id)
+                                    (GroupAction.ToggleCoordinator id)
 
-                                command
-                                    "member-mute"
-                                    (if muted then "Unmute" else "Mute")
-                                    (ChannelAction.ToggleMuted id)
+                                command "member-mute" (if muted then "Unmute" else "Mute") (GroupAction.ToggleMuted id)
                             command
                                 "member-remove"
                                 (if removed then "Undo removal" else "Remove")
-                                (ChannelAction.RemoveMember id) ] ]
+                                (GroupAction.RemoveMember id) ] ]
 
     let private sessionLabel (frame: PanelRenderFrame) (editor: GroupEditorModel) id =
         frame.state.sessions.TryFind id
@@ -147,7 +141,7 @@ module internal GroupEditor =
             | GroupEditorMode.Create -> None
 
         PanelContent.build {
-            yield! GroupForms.channelFields baseline.IsSome |> List.map (fieldView frame)
+            yield! GroupForms.groupFields baseline.IsSome |> List.map (fieldView frame)
             yield renderSectionHeader frame "Members"
 
             for group in Option.toList baseline do
@@ -157,7 +151,7 @@ module internal GroupEditor =
                 let value field =
                     GroupForms.read frame.panel (GroupField.Member(index, field))
 
-                let handle = value ChannelMemberField.Handle
+                let handle = value GroupMemberField.Handle
                 let memberSpec, _ = GroupForms.groupMember index frame.panel
 
                 let expanded = editor.selection = Some(GroupEditorSelection.Inline index)
@@ -167,8 +161,7 @@ module internal GroupEditor =
                     + (if handle = "" then "New agent/character" else "@" + handle)
                     + GroupForms.memberLabel memberSpec.is_coordinator memberSpec.workspace
 
-                yield
-                    command frame (("edit-group-member:" + string<int> index)) label (ChannelAction.SelectInline index)
+                yield command frame (("edit-group-member:" + string<int> index)) label (GroupAction.SelectInline index)
 
                 if expanded then
                     yield! inlineFields frame editor index
@@ -177,7 +170,7 @@ module internal GroupEditor =
             let command = command frame
 
             let session id label =
-                command (("group-session:" + id)) label (ChannelAction.ToggleExisting id)
+                command (("group-session:" + id)) label (GroupAction.ToggleExisting id)
 
             if not picking then
                 for id in editor.existing do
@@ -185,8 +178,8 @@ module internal GroupEditor =
 
             yield
                 buttons
-                    [ command "new-group-agent" "+ New agent/character" ChannelAction.Add
-                      command "detail:add-member" "+ Existing session" (ChannelAction.PickExisting None) ]
+                    [ command "new-group-agent" "+ New agent/character" GroupAction.Add
+                      command "detail:add-member" "+ Existing session" (GroupAction.PickExisting None) ]
 
             if picking then
                 if not frame.state.connected then
@@ -209,24 +202,23 @@ module internal GroupEditor =
                     yield session id (marker + SessionDisplay.listed entry)
 
                 for cursor in Option.toList editor.nextSession do
-                    yield command "group-session-more" "More sessions…" (ChannelAction.PickExisting(Some cursor))
+                    yield command "group-session-more" "More sessions…" (GroupAction.PickExisting(Some cursor))
 
             yield renderSectionHeader frame "Group presets"
-            yield fieldView frame (DetailForms.text (GroupField.Group ChannelField.PresetName) "Preset name")
+            yield fieldView frame (DetailForms.text (GroupField.Group GroupHeaderField.PresetName) "Preset name")
 
             if baseline.IsSome then
-                yield command "preset-save" "Save current Group as preset" ChannelAction.SavePreset
+                yield command "preset-save" "Save current Group as preset" GroupAction.SavePreset
             else
                 yield
                     buttons
-                        [ command "preset-save" "Save as preset" ChannelAction.SavePreset
-                          command "preset-list" "Load presets" ChannelAction.ListPresets ]
+                        [ command "preset-save" "Save as preset" GroupAction.SavePreset
+                          command "preset-list" "Load presets" GroupAction.ListPresets ]
 
                 match editor.presets with
                 | Some [] -> yield mutedNote frame "No saved presets."
                 | Some names ->
-                    yield
-                        buttons [ for name in names -> command ("preset:" + name) name (ChannelAction.GetPreset name) ]
+                    yield buttons [ for name in names -> command ("preset:" + name) name (GroupAction.GetPreset name) ]
                 | None -> ()
 
                 for preset in Option.toList editor.selectedPreset do
@@ -243,18 +235,18 @@ module internal GroupEditor =
                     yield
                         fieldView
                             frame
-                            (DetailForms.path (GroupField.Group ChannelField.TargetDirectory) "Target directory")
+                            (DetailForms.path (GroupField.Group GroupHeaderField.TargetDirectory) "Target directory")
 
                     yield
                         buttons
-                            [ command "preset-use" "Create from preset" ChannelAction.UsePreset
+                            [ command "preset-use" "Create from preset" GroupAction.UsePreset
                               command
                                   "preset-delete"
                                   (if editor.confirmPresetDelete then
                                        "Confirm deletion"
                                    else
                                        "Delete preset…")
-                                  ChannelAction.DeletePreset ]
+                                  GroupAction.DeletePreset ]
 
             if frame.panel.request.IsNone then
                 let save = if baseline.IsSome then "Save" else "Create group"
@@ -262,16 +254,16 @@ module internal GroupEditor =
                 yield
                     renderActions
                         frame
-                        [ command "detail:save" save ChannelAction.Save
+                        [ command "detail:save" save GroupAction.Save
                           if baseline.IsSome then
-                              command "detail:delete" "Delete group…" ChannelAction.ConfirmDelete ]
+                              command "detail:delete" "Delete group…" GroupAction.ConfirmDelete ]
 
                 yield renderMenuHint frame "Tab field · Ctrl+S save · Esc back"
         }
 
     let view frame =
         function
-        | ChannelDetail.Edit _ when
+        | GroupDetail.Edit _ when
             frame.panel.request
             |> Option.bind frame.state.pending.TryFind
             |> Option.exists (fun pending ->
@@ -281,17 +273,17 @@ module internal GroupEditor =
                 | _ -> false)
             ->
             PanelContent.build { yield mutedNote frame "Saving group…" }
-        | ChannelDetail.ConfirmDelete _ when frame.panel.request.IsSome ->
+        | GroupDetail.ConfirmDelete _ when frame.panel.request.IsSome ->
             PanelContent.build { yield mutedNote frame "Deleting group…" }
-        | ChannelDetail.Edit editor -> editorView frame editor
-        | ChannelDetail.Loading _ ->
+        | GroupDetail.Edit editor -> editorView frame editor
+        | GroupDetail.Loading _ ->
             PanelContent.build {
                 if frame.panel.notice.IsNone then
                     yield mutedNote frame "Loading group…"
             }
-        | ChannelDetail.ConfirmDelete(id, title) ->
+        | GroupDetail.ConfirmDelete(id, title) ->
             let active =
-                frame.state.channels.TryFind id
+                frame.state.groups.TryFind id
                 |> Option.map (fun group ->
                     group.snapshot.members
                     |> List.filter (fun m ->
@@ -332,20 +324,20 @@ module internal GroupEditor =
                 yield
                     buttons
                         [ renderButton frame "detail:cancel-delete" "Cancel" (renderClose frame)
-                          command frame "detail:confirm-delete" "Delete group" ChannelAction.Save ]
+                          command frame "detail:confirm-delete" "Delete group" GroupAction.Save ]
             }
 
     let presentation frame detail =
         let title =
             match detail with
-            | ChannelDetail.Edit { mode = GroupEditorMode.Create } -> "New group"
-            | ChannelDetail.Edit _ -> "Manage group"
-            | ChannelDetail.Loading _ -> "Open group"
-            | ChannelDetail.ConfirmDelete _ -> "Delete group"
+            | GroupDetail.Edit { mode = GroupEditorMode.Create } -> "New group"
+            | GroupDetail.Edit _ -> "Manage group"
+            | GroupDetail.Loading _ -> "Open group"
+            | GroupDetail.ConfirmDelete _ -> "Delete group"
 
         let shortcuts bindings =
             match detail with
-            | ChannelDetail.Edit _ -> TerminalKeys.bind bindings "Ctrl+S" (fun () -> dispatch frame ChannelAction.Save)
+            | GroupDetail.Edit _ -> TerminalKeys.bind bindings "Ctrl+S" (fun () -> dispatch frame GroupAction.Save)
             | _ -> ()
 
         view frame detail

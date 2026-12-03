@@ -137,7 +137,7 @@ module ClientChrome =
                 |> List.exists (fun call -> call.state = CallRunState.Blocked))
 
         ClientState.hasQuestions state
-        || (match state.activeChannel with
+        || (match state.activeGroup with
             | Some group ->
                 group.snapshot.members
                 |> List.exists (fun member_ ->
@@ -205,7 +205,7 @@ module ClientChrome =
         | WaitingForModel
         | Shell of stopping: bool
         | Tool of string
-        | Channel of int
+        | Group of int
 
     type Activity =
         { id: string
@@ -221,7 +221,7 @@ module ClientChrome =
                 | ActivityState.Shell true -> "Stopping shell"
                 | ActivityState.Shell false -> "Running local shell"
                 | ActivityState.Tool name -> "Running " + singleLine name
-                | ActivityState.Channel count -> sprintf "%d working" count
+                | ActivityState.Group count -> sprintf "%d working" count
 
             description
             + (if this.additional > 0 then
@@ -307,14 +307,14 @@ module ClientChrome =
                 marker + suffix (columns - TextWidth.measure marker) basename
 
     let activity (state: ClientSnapshot) =
-        match state.activeChannel with
+        match state.activeGroup with
         | Some view ->
-            match ClientState.runningChannelMembers view with
+            match ClientState.runningGroupMembers view with
             | 0 -> None
             | running ->
                 Some
                     { id = view.snapshot.group_id
-                      state = ActivityState.Channel running
+                      state = ActivityState.Group running
                       additional = 0 }
         | None -> sessionActivity state
 

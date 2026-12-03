@@ -495,13 +495,23 @@ module internal WireContract =
             writeFields writer options contract (box value |> nonNull) false
             writer.WriteEndObject()
 
-    type ConverterFactory(unionFormat: string * (string -> string)) =
+    type ConverterFactory(tag: string, caseName: string -> string) =
         inherit JsonConverterFactory()
 
         let decoders = ConditionalWeakTable<JsonSerializerOptions, StrictJson.Decoder>()
 
-        member _.Decoder options =
-            decoders.GetValue(options, fun options -> StrictJson.Decoder(options, unionFormat))
+        member this.Decoder options =
+            decoders.GetValue(
+                options,
+                fun options ->
+                    StrictJson.Decoder(
+                        options,
+                        { tag = tag
+                          caseName = caseName
+                          isContract = applies
+                          decodeContract = fun target root -> decode (this.Decoder options) target root }
+                    )
+            )
 
         override _.CanConvert target = applies target
 

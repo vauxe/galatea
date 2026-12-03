@@ -58,9 +58,9 @@ module Composer =
             && state.interaction.historySearch.IsNone
         then
             match state.active with
-            | ActiveSurface.Channel _ ->
+            | ActiveSurface.Group _ ->
                 { state with
-                    feedback = localFeedback ClientOperation.ChannelManagement "Available in a private session." state },
+                    feedback = localFeedback ClientOperation.GroupManagement "Available in a private session." state },
                 []
             | ActiveSurface.Session _ -> setShellMode true state
         else
@@ -168,13 +168,13 @@ module Composer =
 
     let submit (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel _ -> ClientChannels.post false (resolveLocal ClientOperation.ChannelPost state)
+        | ActiveSurface.Group _ -> ClientGroups.post false (resolveLocal ClientOperation.GroupPost state)
         | ActiveSurface.Session _ -> submitSessionComposer state
 
     let private attachmentColumns columns = max 1 (columns / 22)
 
     let attachments columns (state: ClientSnapshot) =
-        if state.activeChannel.IsSome || ClientState.shellMode state then
+        if state.activeGroup.IsSome || ClientState.shellMode state then
             []
         else
             (ClientState.conversation state).attachments
@@ -199,16 +199,16 @@ module Composer =
                       && view.shellRunning.IsNone
                       && (view.session.IsNone || (ClientState.selectedSession state).IsSome)
                   else
-                      (hasText || (state.activeChannel.IsNone && not view.attachments.IsEmpty))
+                      (hasText || (state.activeGroup.IsNone && not view.attachments.IsEmpty))
                       && (CommandRegistry.messageReason state).IsNone
 
               if sendable then
                   yield (if shell then "Run" else "Send"), ClientAction.ComposerEnter
 
-                  if state.activeChannel.IsSome && state.interaction.historySearch.IsNone then
+                  if state.activeGroup.IsSome && state.interaction.historySearch.IsNone then
                       yield "Send note", ClientAction.PostGroupNote
 
-              if state.activeChannel.IsNone && ClientState.executionActive state then
+              if state.activeGroup.IsNone && ClientState.executionActive state then
                   if shell && view.shellRunning.IsSome && not view.shellPending then
                       yield "Stop", ClientAction.HandleInterrupt
                   elif
@@ -224,7 +224,7 @@ module Composer =
             ClientState.selectedSession state
             |> Option.bind _.todos
             |> Option.defaultValue []
-        | ActiveSurface.Channel _ -> []
+        | ActiveSurface.Group _ -> []
 
     let todoVisible (state: ClientSnapshot) =
         ClientState.canSubmitInput state
@@ -289,7 +289,7 @@ module Composer =
         let conversation = ClientState.conversation state
 
         ClientState.modelUnconfigured state
-        && state.activeChannel.IsNone
+        && state.activeGroup.IsNone
         && conversation.session.IsNone
         && (ClientState.composerEditor state).Length = 0
         && conversation.attachments.IsEmpty
@@ -421,7 +421,7 @@ module Composer =
                     act (ClientAction.SetShellMode false) state
                 elif
                     editor.Length = 0
-                    && state.activeChannel.IsNone
+                    && state.activeGroup.IsNone
                     && state.interaction.historySearch.IsNone
                 then
                     match (conversation state).attachments |> List.tryLast with
@@ -438,7 +438,7 @@ module Composer =
                     editor.Length = 0
                     && state.interaction.historySearch.IsNone
                     && state.panel.IsNone
-                    && (state.activeChannel.IsSome
+                    && (state.activeGroup.IsSome
                         || shellMode state
                         || (conversation state).attachments.IsEmpty)
                 then
@@ -535,7 +535,7 @@ module Composer =
             if canOpenEditor snapshot then
                 bindAction bindings KeyActionId.OpenExternalEditor (fun () -> dispatch ClientAction.OpenExternalEditor)
 
-                if snapshot.activeChannel.IsNone && not shell then
+                if snapshot.activeGroup.IsNone && not shell then
                     bindAction bindings KeyActionId.PasteImage (fun () -> dispatch ClientAction.PasteImage)
 
             for key, delta in [ Key.Up, -1; Key.Down, 1 ] do
@@ -552,7 +552,7 @@ module Composer =
 
             if
                 ClientState.canChangeComposerSettings snapshot
-                && snapshot.activeChannel.IsNone
+                && snapshot.activeGroup.IsNone
                 && not shell
             then
                 bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
@@ -616,9 +616,9 @@ module Composer =
                 else if not snapshot.connected then
                     "Offline · reconnect to send"
                 else
-                    match snapshot.activeChannel with
+                    match snapshot.activeGroup with
                     | Some view ->
-                        ClientChannels.postReason snapshot view
+                        ClientGroups.postReason snapshot view
                         |> Option.defaultValue ("Message #" + OmniPalette.safe view.snapshot.title)
                     | None -> "Message Galatea"
               Wrap = true

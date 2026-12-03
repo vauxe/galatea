@@ -227,7 +227,20 @@ module StrictJson =
         | JsonValueKind.Array -> inspectArray element (fun index item -> noDuplicates $"%s{path}[%d{index}]" item)
         | _ -> None
 
-    let rec private buildShape unionFormat (visiting: Type list) (target: Type) : Shape =
+    /// Move an error from a nested decoder under the member that held its element.
+    let under (path: string) (message: string) =
+        if message.StartsWith("$", StringComparison.Ordinal) then
+            path + message.Substring 1
+        else
+            path + " " + message
+
+    type internal WireFormat =
+        { tag: string
+          caseName: string -> string
+          isContract: Type -> bool
+          decodeContract: Type -> JsonElement -> Result<obj | null, string> }
+
+    let rec private buildShape wireFormat (visiting: Type list) (target: Type) : Shape =
         if target = typeof<JsonElement> then
             RawElement
         elif target = typeof<string> then
@@ -241,31 +254,38 @@ module StrictJson =
         elif target = typeof<float> then
             Leaf floatLeaf
         elif isOption target then
-            Option(buildShape unionFormat visiting (target.GetGenericArguments()[0]))
+            Option(buildShape wireFormat visiting (target.GetGenericArguments()[0]))
+        elif wireFormat |> Option.exists (fun wire -> wire.isContract target) then
+            let decode = (Option.get wireFormat).decodeContract target
+
+            Leaf(fun path element ->
+                match decode element with
+                | Ok _ -> None
+                | Error reason -> Some(under path reason))
         elif target.GetCustomAttribute<JsonConverterAttribute>() <> null then
             Leaf noDuplicates
         elif List.contains target visiting then
             Deferred target
         elif FSharpType.IsRecord(target, true) then
-            Record(recordShape unionFormat (target :: visiting) (FSharpType.GetRecordFields(target, true)))
+            Record(recordShape wireFormat (target :: visiting) (FSharpType.GetRecordFields(target, true)))
         elif
-            unionFormat |> Option.isSome
+            wireFormat |> Option.isSome
             && FSharpType.IsUnion(target, true)
             && not (typeof<IEnumerable>.IsAssignableFrom target)
         then
-            let tag, caseName = Option.get unionFormat
+            let wire = Option.get wireFormat
 
             let unionCases = FSharpType.GetUnionCases(target, true)
             let cases = Dictionary<string, Shape>(unionCases.Length, StringComparer.Ordinal)
 
             for case in unionCases do
                 let fields = case.GetFields()
-                let required, byName = recordShape unionFormat (target :: visiting) fields
+                let required, byName = recordShape wireFormat (target :: visiting) fields
                 let index = byName.Count
-                byName.Add(tag, struct (index, Leaf stringLeaf))
-                cases.Add(caseName case.Name, Record(Array.append [| struct (tag, index) |] required, byName))
+                byName.Add(wire.tag, struct (index, Leaf stringLeaf))
+                cases.Add(wire.caseName case.Name, Record(Array.append [| struct (wire.tag, index) |] required, byName))
 
-            TaggedUnion(tag, cases)
+            TaggedUnion(wire.tag, cases)
         elif typeof<IEnumerable>.IsAssignableFrom target then
             let item = elementType target
 
@@ -273,13 +293,13 @@ module StrictJson =
                 genericIs item typedefof<KeyValuePair<_, _>>
                 && item.GetGenericArguments()[0] = typeof<string>
             then
-                StringMap(buildShape unionFormat visiting (item.GetGenericArguments()[1]))
+                StringMap(buildShape wireFormat visiting (item.GetGenericArguments()[1]))
             else
-                Sequence(buildShape unionFormat visiting item)
+                Sequence(buildShape wireFormat visiting item)
         else
             Leaf noDuplicates
 
-    and private recordShape unionFormat visiting (fields: PropertyInfo array) =
+    and private recordShape wireFormat visiting (fields: PropertyInfo array) =
         let byName =
             Dictionary<string, struct (int * Shape)>(fields.Length, StringComparer.Ordinal)
 
@@ -293,7 +313,7 @@ module StrictJson =
 
             let ft = prop.PropertyType
             let index = byName.Count
-            byName.Add(name, struct (index, buildShape unionFormat visiting ft))
+            byName.Add(name, struct (index, buildShape wireFormat visiting ft))
 
             if not (isOption ft) && ft <> typeof<JsonElement> then
                 required.Add(struct (name, index))
@@ -421,11 +441,11 @@ module StrictJson =
         failure.Data[wireReasonKey] <- reason
         failure
 
-    type internal Decoder(options: JsonSerializerOptions, ?unionFormat: string * (string -> string)) =
+    type internal Decoder(options: JsonSerializerOptions, ?wireFormat: WireFormat) =
         let shapes = ConcurrentDictionary<Type, Shape>()
 
         let shapeOf (target: Type) =
-            shapes.GetOrAdd(target, Func<Type, Shape>(buildShape unionFormat []))
+            shapes.GetOrAdd(target, Func<Type, Shape>(buildShape wireFormat []))
 
         member _.Decode(target: Type, element: JsonElement) : Result<obj | null, string> =
             match validate shapeOf "$" element (shapeOf target) with
@@ -440,7 +460,7 @@ module StrictJson =
                         tryWireReason failure
                         |> Option.orElseWith (fun () -> tryWireReason failure.InnerException)
                     with
-                    | Some reason -> Error(path + " " + reason)
+                    | Some reason -> Error(under path reason)
                     | None -> Error(path + " has the wrong value type")
 
         member this.Decode<'T>(element: JsonElement) : Result<'T, string> =
@@ -504,10 +524,3 @@ module StrictJson =
                 Ok(consume root)
             else
                 Error(kind + " must be a JSON object"))
-
-    /// Move an error from a nested decoder under the member that held its element.
-    let under (path: string) (message: string) =
-        if message.StartsWith("$", StringComparison.Ordinal) then
-            path + message.Substring 1
-        else
-            path + " " + message

@@ -83,5 +83,5 @@ type ReaderSlot =
 [<RequireQualifiedAccess>]
 type ReaderKey =
     | Conversation of conversation: string
-    | Channel of channelId: string
+    | Group of groupId: string
     | Panel of scope: PanelId * conversation: string * panel: PanelKind * slot: ReaderSlot option

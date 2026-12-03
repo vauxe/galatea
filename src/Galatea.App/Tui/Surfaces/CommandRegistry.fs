@@ -22,14 +22,14 @@ module CommandRegistry =
     let private available _ = None
 
     let private privateSession (state: ClientSnapshot) =
-        if state.activeChannel.IsSome then
+        if state.activeGroup.IsSome then
             Some "Available in a private session."
         else
             None
 
     let private openSession (state: ClientSnapshot) =
         match state.active with
-        | ActiveSurface.Channel _ -> Some "Open a member Session first."
+        | ActiveSurface.Group _ -> Some "Open a member Session first."
         | ActiveSurface.Session _ -> None
 
     let private connected (state: ClientSnapshot) =
@@ -68,15 +68,15 @@ module CommandRegistry =
             connected state
 
     let private stop (state: ClientSnapshot) =
-        if state.activeChannel.IsSome then
+        if state.activeGroup.IsSome then
             Some "Open a member’s private Session to stop it."
         else
             sessionControl state
 
     let private back (state: ClientSnapshot) =
         if
-            state.activeChannel.IsNone
-            && (state.channelReturn.IsSome
+            state.activeGroup.IsNone
+            && (state.groupReturn.IsSome
                 || (ClientState.selectedSession state
                     |> Option.exists (fun session -> session.parent.IsSome || session.group_id.IsSome)))
         then
@@ -92,7 +92,7 @@ module CommandRegistry =
 
     let private copyLatest (state: ClientSnapshot) =
         let complete =
-            match state.activeChannel with
+            match state.activeGroup with
             | Some _ ->
                 (state.interaction.reader state.readerKey).Entries
                 |> List.exists (fun entry -> entry.kind = TranscriptKind.AssistantMessage && entry.complete)
@@ -352,7 +352,7 @@ module CommandRegistry =
             | _ -> "Command"
 
     let private contextualSurfaceReason (state: ClientSnapshot) action =
-        if state.activeChannel.IsNone then
+        if state.activeGroup.IsNone then
             None
         else
             match action with
@@ -411,8 +411,8 @@ module CommandRegistry =
                 | _ -> connected state)
 
     let messageReason (state: ClientSnapshot) =
-        match state.activeChannel with
-        | Some view -> ClientChannels.postReason state view
+        match state.activeGroup with
+        | Some view -> ClientGroups.postReason state view
         | None -> ClientDrafts.messageReason state.selected state
 
     let choice target (completion: CommandCompletion<ClientAction>) =

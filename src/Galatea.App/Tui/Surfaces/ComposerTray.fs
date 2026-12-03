@@ -37,12 +37,9 @@ module ComposerTray =
                         editors = state.interaction.editors.Add(search.key, search.original) } }
 
     let referenceMembers (state: ClientSnapshot) =
-        match state.activeChannel, state.interaction.reference with
+        match state.activeGroup, state.interaction.reference with
         | Some view, Some search ->
-            [ yield!
-                  view.snapshot.members
-                  |> List.filter ClientChannels.eligible
-                  |> List.map _.handle
+            [ yield! view.snapshot.members |> List.filter ClientGroups.eligible |> List.map _.handle
               yield "all" ]
             |> List.distinct
             |> List.filter (fun handle -> handle.StartsWith(search.query, System.StringComparison.OrdinalIgnoreCase))
@@ -53,7 +50,7 @@ module ComposerTray =
         |> Option.bind _.paths
         |> Option.defaultValue []
         |> List.map (fun path ->
-            match state.activeChannel with
+            match state.activeGroup with
             | Some group when
                 path.Equals("all", System.StringComparison.OrdinalIgnoreCase)
                 || (group.snapshot.members
@@ -454,7 +451,7 @@ module ComposerTray =
             Some(
                 match state.interaction.historySearch with
                 | Some _ -> act (ClientAction.MovePromptSearch -1) state
-                | None when state.panel.IsNone && state.activeChannel.IsNone ->
+                | None when state.panel.IsNone && state.activeGroup.IsNone ->
                     finish (fun state ->
                         let key = composerKey state
                         let original = composerEditor state
@@ -677,10 +674,10 @@ module ComposerTray =
         let text = Ui.wrapped
         let candidates = referenceCandidates state
         let selected = referenceSelected state
-        let channel = state.activeChannel.IsSome
+        let group = state.activeGroup.IsSome
 
         let rows =
-            if channel then
+            if group then
                 let members = referenceMembers state
 
                 let paths =
@@ -710,7 +707,7 @@ module ComposerTray =
 
         [ yield
               (text (
-                  (if channel then "References · " else "Paths · ")
+                  (if group then "References · " else "Paths · ")
                   + keys KeyActionId.ComposerSend
                   + action
                   + " · "
@@ -751,7 +748,7 @@ module ComposerTray =
                               dispatch (ClientAction.CompleteReference(reference.queryId, path))) }
                |> Ui.pointerRows (List.map snd rows)
                |> Ui.key ("reference:completion")
-               |> Ui.fixedHeight (max 1 (min (if channel then 8 else 6) rows.Length)))
+               |> Ui.fixedHeight (max 1 (min (if group then 8 else 6) rows.Length)))
 
           ]
         |> Ui.vertical

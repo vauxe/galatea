@@ -132,7 +132,7 @@ module internal OmniPalette =
 
         let contextualActions =
             [ match reader.FocusedEntryId with
-              | Some id when snapshot.activeChannel.IsNone ->
+              | Some id when snapshot.activeGroup.IsNone ->
                   let label =
                       reader.Entries
                       |> List.tryFind (fun entry -> entry.id = id)
@@ -174,7 +174,7 @@ module internal OmniPalette =
 
         let sessionJumpActions () =
             let currentSessionId =
-                if snapshot.activeChannel.IsNone then
+                if snapshot.activeGroup.IsNone then
                     ClientState.selectedSession snapshot |> Option.map _.session
                 else
                     None

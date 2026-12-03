@@ -5,13 +5,13 @@ open Galatea.Protocol
 module internal QuestionActions =
     open ClientState
 
-    let questions = channelQuestions
+    let questions = groupQuestions
 
     let currentQuestion (state: ClientSnapshot) =
         let waiting = questions state
 
         waiting
-        |> List.tryFind (fun (sid, _, question) -> state.channelQuestion = Some(sid, question.id))
+        |> List.tryFind (fun (sid, _, question) -> state.groupQuestion = Some(sid, question.id))
         |> Option.orElseWith (fun () -> List.tryHead waiting)
 
     let private questionKey (sid, _, (question: QuestionSnapshot)) = sid, question.id
@@ -66,11 +66,11 @@ module internal QuestionActions =
             state, []
 
     let reconcileQuestion (state: ClientSnapshot) =
-        match state.activeChannel, state.panel, currentQuestion state with
+        match state.activeGroup, state.panel, currentQuestion state with
         | Some _, Some { state = PanelPage.Question _ }, Some target ->
             let key = questionKey target
 
-            if state.channelQuestion = Some key then
+            if state.groupQuestion = Some key then
                 state
             else
                 selectQuestion key state

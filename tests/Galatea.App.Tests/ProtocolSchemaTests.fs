@@ -104,12 +104,16 @@ let private generate () =
             schema["not"] <- reserved
             Some schema
         | "Profile", ("display_name" | "provider" | "model" | "reasoning_effort")
-        | "InlineAgentSpec", ("provider" | "model" | "reasoning_effort")
+        | "InlineAgentSpec", ("provider" | "model")
         | "GroupMemberSpec", "session_id"
         | "GroupWire.Create", "title"
         | "GroupEdit", "title"
         | "GroupMemberEdit", "session_id"
         | _, "group_id" -> Some(identity ())
+        | ("GroupPresetMember" | "InlineAgentSpec"), "reasoning_effort" ->
+            let schema = identity ()
+            schema["type"] <- strings [ "string"; "null" ]
+            Some schema
         | "WorktreeWire.Apply", "target_dir" ->
             let schema = valueSchema "string"
             schema["minLength"] <- JsonValue.Create 1
@@ -299,7 +303,6 @@ let private generate () =
             requirement
 
         if typeName = "InlineAgentSpec" then
-            schema["anyOf"] <- JsonArray(requires "profile", requires "role_prompt")
             let condition = JsonObject()
             let directoryWorkspace = JsonObject()
             directoryWorkspace["enum"] <- strings [ "dir_ro"; "dir_rw"; "worktree" ]

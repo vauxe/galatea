@@ -153,7 +153,7 @@
     <Compile Include="Tui/State/ClientReads.fs" />
     <Compile Include="Tui/State/ClientState.fs" />
     <Compile Include="Tui/State/ClientDrafts.fs" />
-    <Compile Include="Tui/State/ClientChannels.fs" />
+    <Compile Include="Tui/State/ClientGroups.fs" />
     <Compile Include="Tui/Features/QuestionActions.fs" />
     <Compile Include="Tui/Features/HubActions.fs" />
     <Compile Include="Tui/State/ClientManagementReplies.fs" />

@@ -1,7 +1,7 @@
 namespace Galatea.Tui
 
 [<RequireQualifiedAccess>]
-type ChannelField =
+type GroupHeaderField =
     | Title
     | Archived
     | PresetName
@@ -9,7 +9,7 @@ type ChannelField =
 
 
 [<RequireQualifiedAccess>]
-type ChannelMemberField =
+type GroupMemberField =
     | Handle
     | Workdir
     | Profile
@@ -23,26 +23,26 @@ type ChannelMemberField =
 
 [<RequireQualifiedAccess>]
 type GroupField =
-    | Group of ChannelField
-    | Member of draft: int * ChannelMemberField
+    | Group of GroupHeaderField
+    | Member of draft: int * GroupMemberField
 
     member this.key =
         match this with
-        | GroupField.Group ChannelField.PresetName -> "group:preset"
-        | GroupField.Group ChannelField.TargetDirectory -> "group:target"
-        | GroupField.Group ChannelField.Title -> "group:title"
-        | GroupField.Group ChannelField.Archived -> "group:archived"
+        | GroupField.Group GroupHeaderField.PresetName -> "group:preset"
+        | GroupField.Group GroupHeaderField.TargetDirectory -> "group:target"
+        | GroupField.Group GroupHeaderField.Title -> "group:title"
+        | GroupField.Group GroupHeaderField.Archived -> "group:archived"
         | GroupField.Member(index, field) ->
             let name =
                 match field with
-                | ChannelMemberField.Handle -> "handle"
-                | ChannelMemberField.Workdir -> "workdir"
-                | ChannelMemberField.Profile -> "profile"
-                | ChannelMemberField.Provider -> "provider"
-                | ChannelMemberField.Model -> "model"
-                | ChannelMemberField.Effort -> "effort"
-                | ChannelMemberField.RolePrompt -> "role-prompt"
-                | ChannelMemberField.Workspace -> "workspace"
-                | ChannelMemberField.Coordinator -> "coordinator"
+                | GroupMemberField.Handle -> "handle"
+                | GroupMemberField.Workdir -> "workdir"
+                | GroupMemberField.Profile -> "profile"
+                | GroupMemberField.Provider -> "provider"
+                | GroupMemberField.Model -> "model"
+                | GroupMemberField.Effort -> "effort"
+                | GroupMemberField.RolePrompt -> "role-prompt"
+                | GroupMemberField.Workspace -> "workspace"
+                | GroupMemberField.Coordinator -> "coordinator"
 
             "group-member:" + string<int> index + ":" + name

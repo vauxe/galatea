@@ -205,7 +205,7 @@ let private bridgeTests =
                         confirmation = Some(HubConfirmation.DeleteSession("main", false)) }
 
                 PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "p"))
-                PanelPage.GroupEditor(ChannelDetail.ConfirmDelete("c", "Channel")) ] do
+                PanelPage.GroupEditor(GroupDetail.ConfirmDelete("c", "Group")) ] do
               testCase (sprintf "destructive %A" panel.kind)
               <| fun () ->
                   let input, _ =
@@ -353,7 +353,7 @@ let private bridgeTests =
               let setup = state false |> act ClientAction.OpenSetup
               let input, _ = observe 0. setup AvatarDirectorFixture.initial
               Expect.isTrue input.HasSetupPrompt "explicit setup"
-          testCase "channel active member supplies the character hint"
+          testCase "group active member supplies the character hint"
           <| fun () ->
               let snapshot = state false
 
@@ -369,8 +369,8 @@ let private bridgeTests =
                     state = Some SessionRunState.Running
                     question = None }
 
-              let channel =
-                  { group_id = "channel"
+              let group =
+                  { group_id = "group"
 
                     title = "Team"
                     archived = false
@@ -382,7 +382,7 @@ let private bridgeTests =
               let view =
                   { order = GroupOrder.Parallel
                     note = false
-                    snapshot = channel
+                    snapshot = group
                     messages = Map.empty
                     streams = Map.empty
                     syncedThrough = 0L
@@ -398,8 +398,8 @@ let private bridgeTests =
 
               let snapshot =
                   { snapshot with
-                      active = ActiveSurface.Channel "channel"
-                      channels = Map.ofList [ "channel", view ]
+                      active = ActiveSurface.Group "group"
+                      groups = Map.ofList [ "group", view ]
                       sessions = snapshot.sessions.Add("claude", claude) }
 
               Expect.equal
@@ -417,14 +417,14 @@ let private bridgeTests =
               let idleView =
                   { view with
                       snapshot =
-                          { channel with
+                          { group with
                               members =
                                   [ { member_ with
                                         state = Some SessionRunState.Idle } ] } }
 
               let finished =
                   { snapshot with
-                      channels = Map.ofList [ "channel", idleView ]
+                      groups = Map.ofList [ "group", idleView ]
                       sessions =
                           snapshot.sessions.Add(
                               "claude",
@@ -441,7 +441,7 @@ let private bridgeTests =
                       finished
 
               let completion, _ = observe 4. finished tracker
-              Expect.equal completion.CompletedTurnRevision 1 "channel member completion" ]
+              Expect.equal completion.CompletedTurnRevision 1 "group member completion" ]
 
 let private ordered position (entry: ClientItem) =
     { entry with
@@ -585,7 +585,7 @@ let private outcomeTests =
 
               let admission, _ = observe 242. sending tracker
               Expect.isNone admission.CacheAgeSeconds "submission clears the age before model work"
-          testCase "posting to the active Channel clears the member's cache age"
+          testCase "posting to the active Group clears the member's cache age"
           <| fun () ->
               let member_ =
                   { session_id = "main"
@@ -603,7 +603,7 @@ let private outcomeTests =
                   { order = GroupOrder.Parallel
                     note = false
                     snapshot =
-                      { group_id = "channel"
+                      { group_id = "group"
 
                         title = "Team"
                         archived = false
@@ -618,8 +618,8 @@ let private outcomeTests =
 
               let running =
                   { state true with
-                      active = ActiveSurface.Channel "channel"
-                      channels = Map.ofList [ "channel", view ] }
+                      active = ActiveSurface.Group "group"
+                      groups = Map.ofList [ "group", view ] }
 
               let _, tracker = observe 0. running AvatarDirectorFixture.initial
 
@@ -633,7 +633,7 @@ let private outcomeTests =
 
               let idle =
                   { settle running with
-                      channels = Map.ofList [ "channel", idleView ] }
+                      groups = Map.ofList [ "group", idleView ] }
 
               let _, tracker = observe 1. idle tracker
               let cue, tracker = observe 242. idle tracker
@@ -646,8 +646,8 @@ let private outcomeTests =
 
               let id =
                   match sending.pending |> Map.toList |> List.map (snd >> _.request) with
-                  | [ Request.Group(id, GroupRequest.Post("channel", "hello", _)) ] -> id
-                  | requests -> failtestf "Expected one post to the active Channel, got %A" requests
+                  | [ Request.Group(id, GroupRequest.Post("group", "hello", _)) ] -> id
+                  | requests -> failtestf "Expected one post to the active Group, got %A" requests
 
               let admission, tracker = observe 242. sending tracker
               Expect.isNone admission.CacheAgeSeconds "the pending post clears the age immediately"
@@ -658,7 +658,7 @@ let private outcomeTests =
                       Notification.Group(
                           id,
                           GroupReply.Posted
-                              { group_id = "channel"
+                              { group_id = "group"
                                 seq = 1L
                                 id = "post"
                                 sender_kind = GroupActorKind.User

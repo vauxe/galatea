@@ -79,7 +79,7 @@ module internal HostTools =
             description =
               "Start a child Session. Choose fresh or forked history and a read-only directory, managed worktree, or no workspace. Returns session_id immediately, with worktree_id and base_commit for a worktree. Set wait to yield for the reply. Private children close after answering by default unless they own a writable worktree. Set auto_close to override."
             schema =
-              """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":"string"},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}""" }
+              """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":["string","null"]},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}""" }
           { name = BuiltInTool.AgentSend
             description = "Send a follow-up to an open private child. Set wait to yield for the reply."
             schema =
@@ -88,7 +88,7 @@ module internal HostTools =
             description =
               "Stop, rebind, or close a private child, or apply its sealed worktree into your writable directory. Set reclaim on apply to remove the worktree after success."
             schema =
-              """{"type":"object","additionalProperties":false,"properties":{"action":{"enum":["stop","bind_model","close","apply"]},"reclaim":{"type":"boolean"},"session":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"}},"required":["action","session"]}""" }
+              """{"type":"object","additionalProperties":false,"properties":{"action":{"enum":["stop","bind_model","close","apply"]},"reclaim":{"type":"boolean"},"session":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":["string","null"]}},"required":["action","session"]}""" }
           { name = BuiltInTool.TaskStop
             description = "Stop a background task."
             schema = """{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}""" }
@@ -151,6 +151,15 @@ module internal HostTools =
     let builtInNames = builtins |> List.map _.name |> Set.ofList
     let usesLeafSlot (name: string) = not (builtInNames.Contains name)
 
+    let reasoningEffort tool (root: JsonElement) =
+        match root.TryGetProperty "reasoning_effort" with
+        | false, _ -> Ok None
+        | true, value when value.ValueKind = JsonValueKind.Null -> Ok(Some None)
+        | true, value ->
+            match ToolArguments.tryText value with
+            | Some tier when not (String.IsNullOrWhiteSpace tier || tier.Contains '\000') -> Ok(Some(Some tier))
+            | _ -> Error $"%s{tool} invalid field 'reasoning_effort'."
+
     let private spawnArguments parent (root: JsonElement) =
         let field = ToolArguments.text root
 
@@ -163,8 +172,7 @@ module internal HostTools =
                   "provider"
                   "model"
                   "profile"
-                  "instructions"
-                  "reasoning_effort" ]
+                  "instructions" ]
 
         let properties = root.EnumerateObject() |> Seq.toList
 
@@ -174,6 +182,7 @@ module internal HostTools =
                 match p.Name with
                 | "wait"
                 | "auto_close"
+                | "reasoning_effort"
                 | "tools" -> false
                 | name ->
                     not (stringFields.Contains name)
@@ -209,12 +218,13 @@ module internal HostTools =
             let autoClose =
                 ToolArguments.optionalBool root "auto_close" (workspace <> SpawnWorkspace.Worktree)
 
-            match wait, autoClose with
-            | None, _ -> Error "agent_spawn wait must be a boolean."
-            | _, None -> Error "agent_spawn auto_close must be a boolean."
+            match wait, autoClose, reasoningEffort BuiltInTool.AgentSpawn root with
+            | None, _, _ -> Error "agent_spawn wait must be a boolean."
+            | _, None, _ -> Error "agent_spawn auto_close must be a boolean."
             | _ when properties.Length <> (properties |> List.distinctBy _.Name).Length ->
                 Error "agent_spawn contains duplicate fields."
-            | Some wait, Some autoClose ->
+            | _, _, Error reason -> Error reason
+            | Some wait, Some autoClose, Ok effort ->
                 Ok
                     { parent = parent
                       wait = wait
@@ -226,7 +236,7 @@ module internal HostTools =
                       model = field "model"
                       profile = field "profile"
                       instructions = field "instructions"
-                      effort = field "reasoning_effort"
+                      effort = effort
                       tools = tools }
 
     let agentArguments parent =

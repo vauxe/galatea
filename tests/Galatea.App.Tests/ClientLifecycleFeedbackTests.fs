@@ -416,10 +416,10 @@ let tests =
               let editor =
                   initial ()
                   |> apply ClientAction.OpenHubGroups
-                  |> apply (ClientAction.Channel ChannelAction.CreateGroup)
+                  |> apply (ClientAction.Group GroupAction.CreateGroup)
 
               let loading, effects =
-                  act (ClientAction.Channel(ChannelAction.PickExisting None)) editor
+                  act (ClientAction.Group(GroupAction.PickExisting None)) editor
 
               let entries =
                   [ root
@@ -438,13 +438,13 @@ let tests =
                   receive (Notification.Sessions(requestId effects, { entries = entries; cursor = None })) loading
 
               match loaded.panel.Value.state with
-              | PanelPage.GroupEditor(ChannelDetail.Edit local) ->
+              | PanelPage.GroupEditor(GroupDetail.Edit local) ->
                   Expect.equal (local.candidates |> List.map _.snapshot.session) [ root.session ] "eligible Sessions"
               | _ -> failtest "Expected group editor"
 
           testCase "successful Group preset list retry clears its feedback error"
           <| fun () ->
-              let listPresets = act (ClientAction.Channel ChannelAction.ListPresets)
+              let listPresets = act (ClientAction.Group GroupAction.ListPresets)
               let loading, effects = initial () |> apply ClientAction.OpenHubGroups |> listPresets
               let id = requestId effects
               let owner = ClientRequests.requestOwner loading.pending[id]
@@ -464,11 +464,11 @@ let tests =
 
               let offline =
                   initial ()
-                  |> PanelRouter.openPanel (PanelPage.GroupEditor(ChannelDetail.Edit editor))
+                  |> PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Edit editor))
                   |> event (ClientEvent.Disconnected "lost")
 
               let expanded, effects =
-                  act (ClientAction.Channel(ChannelAction.PickExisting None)) offline
+                  act (ClientAction.Group(GroupAction.PickExisting None)) offline
 
               Expect.isEmpty effects "offline expansion"
               shows "Reconnect to load sessions." expanded
@@ -487,7 +487,7 @@ let tests =
                   receive (Notification.Sessions(id, { entries = []; cursor = None })) online
 
               match loaded.panel.Value.state with
-              | PanelPage.GroupEditor(ChannelDetail.Edit local) ->
+              | PanelPage.GroupEditor(GroupDetail.Edit local) ->
                   Expect.isTrue local.candidatesLoaded "an empty page is loaded"
               | _ -> failtest "Expected group editor"
 

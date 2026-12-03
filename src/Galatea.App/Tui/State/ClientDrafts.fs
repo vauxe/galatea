@@ -13,7 +13,7 @@ module internal ClientDrafts =
     let private available surface (state: ClientSnapshot) =
         match surface with
         | ActiveSurface.Session key -> state.conversations.ContainsKey key
-        | ActiveSurface.Channel cid -> state.channels.ContainsKey cid
+        | ActiveSurface.Group cid -> state.groups.ContainsKey cid
 
     let visibleRecovery (draft: RecoveredDraft) (state: ClientSnapshot) =
         draft.surface = state.active || not (available draft.surface state)
@@ -29,7 +29,7 @@ module internal ClientDrafts =
                     else
                         { view with attachments = attachments })
                 state
-        | ActiveSurface.Channel _ -> state
+        | ActiveSurface.Group _ -> state
 
     let private vacant surface (state: ClientSnapshot) =
         (state.interaction.editor (EditorKey.prompt surface)).Length = 0
@@ -37,12 +37,12 @@ module internal ClientDrafts =
             | ActiveSurface.Session key ->
                 state.conversations.TryFind key
                 |> Option.forall (fun view -> view.attachments.IsEmpty)
-            | ActiveSurface.Channel _ -> true)
+            | ActiveSurface.Group _ -> true)
 
     let private attachmentLimit = 8
 
     let attachmentReason (state: ClientSnapshot) =
-        if state.activeChannel.IsSome || shellMode state then
+        if state.activeGroup.IsSome || shellMode state then
             Some "Images can be attached in private Session chat mode."
         elif state.interaction.exiting then
             Some "Exit is in progress."
@@ -120,7 +120,7 @@ module internal ClientDrafts =
              | _ -> [])
 
     let removeAttachments matches (state: ClientSnapshot) =
-        if state.activeChannel.IsSome || shellMode state then
+        if state.activeGroup.IsSome || shellMode state then
             state, []
         else
             let removed, kept = (conversation state).attachments |> List.partition matches
@@ -132,7 +132,7 @@ module internal ClientDrafts =
             |> Option.map (fun read ->
                 if
                     read.target = state.selected
-                    && state.activeChannel.IsNone
+                    && state.activeGroup.IsNone
                     && not (shellMode state)
                 then
                     { read with discard = true }
@@ -477,7 +477,7 @@ module internal ClientDrafts =
 
             let key = EditorKey.prompt surface
 
-            if not draft.attachments.IsEmpty && surface.IsChannel then
+            if not draft.attachments.IsEmpty && surface.IsGroup then
                 validationFailed ClientOperation.Recovery "Open a private Session to restore an image draft." state
             elif vacant surface state then
                 let next =

@@ -1429,10 +1429,8 @@ module private PanelInteraction =
                         updated_at = 0L }
 
                   for row, snapshot, expected in
-                      [ HubRowId.Group group.group_id,
-                        workspace [ group ],
-                        ClientAction.Channel(ChannelAction.CreateGroup)
-                        HubRowId.NewGroup, state, ClientAction.Channel(ChannelAction.CreateGroup)
+                      [ HubRowId.Group group.group_id, workspace [ group ], ClientAction.Group(GroupAction.CreateGroup)
+                        HubRowId.NewGroup, state, ClientAction.Group(GroupAction.CreateGroup)
                         HubRowId.Session "root", state, ClientAction.NewSession "" ] do
                       snapshot
                       |> PanelRouter.update (
@@ -1452,7 +1450,7 @@ module private PanelInteraction =
                   let screen, _ = frame 110 40 ignore loading
                   Expect.stringContains screen "Loading groups" "the Groups placeholder is visible"
 
-                  expectAction "n" (main PanelKind.Hub) (ClientAction.Channel(ChannelAction.CreateGroup)) loading
+                  expectAction "n" (main PanelKind.Hub) (ClientAction.Group(GroupAction.CreateGroup)) loading
               testCase "Hub focused pagination shows loading while another page is requested"
               <| fun () ->
                   let pending =

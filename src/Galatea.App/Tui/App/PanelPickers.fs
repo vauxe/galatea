@@ -13,8 +13,8 @@ module internal PathPickerLaunch =
 
         match field with
         | FormField.ProfileDirectory _ -> target "Session directory" folder false
-        | FormField.Group(GroupField.Group ChannelField.TargetDirectory) -> target "Target directory" folder false
-        | FormField.Group(GroupField.Member(_, ChannelMemberField.Workdir)) -> target "Working directory" folder false
+        | FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory) -> target "Target directory" folder false
+        | FormField.Group(GroupField.Member(_, GroupMemberField.Workdir)) -> target "Working directory" folder false
         | FormField.Detail(ConfigFieldId.Provider ProviderField.AuthFile) -> target "Auth file" (file [ ".json" ]) true
         | FormField.Detail(ConfigFieldId.Mount MountField.TokenFile) -> target "Token file" (file []) true
         | FormField.Session SettingField.Workdir -> target SettingField.Workdir.label folder false
@@ -42,7 +42,7 @@ module internal PanelPickers =
             | PanelPage.SettingsDetail local -> PanelPage.SettingsDetail { local with pendingPathField = detail }
             | PanelPage.Profiles local -> PanelPage.Profiles { local with pendingPick = profile }
             | PanelPage.ProfileDetail local -> PanelPage.ProfileDetail { local with pendingPick = profile }
-            | PanelPage.GroupEditor(ChannelDetail.Edit local) ->
+            | PanelPage.GroupEditor(GroupDetail.Edit local) ->
                 let pending =
                     field
                     |> Option.bind (function
@@ -50,7 +50,7 @@ module internal PanelPickers =
                         | _ -> None)
 
                 PanelPage.GroupEditor(
-                    ChannelDetail.Edit
+                    GroupDetail.Edit
                         { local with
                             pendingDirectory = pending }
                 )
@@ -68,13 +68,13 @@ module internal PanelPickers =
                     item.id = field
                     && ConfigForms.visible local.detail (DetailForms.read panel) item.id)
             | _ -> false
-        | FormField.Group(GroupField.Group ChannelField.TargetDirectory) when panel.request.IsNone ->
+        | FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory) when panel.request.IsNone ->
             match panel.state with
-            | PanelPage.GroupEditor(ChannelDetail.Edit local) -> local.selectedPreset.IsSome
+            | PanelPage.GroupEditor(GroupDetail.Edit local) -> local.selectedPreset.IsSome
             | _ -> false
-        | FormField.Group(GroupField.Member(index, ChannelMemberField.Workdir)) when panel.request.IsNone ->
+        | FormField.Group(GroupField.Member(index, GroupMemberField.Workdir)) when panel.request.IsNone ->
             match panel.state with
-            | PanelPage.GroupEditor(ChannelDetail.Edit local) -> GroupEditorModel.supportsWorkdir index local
+            | PanelPage.GroupEditor(GroupDetail.Edit local) -> GroupEditorModel.supportsWorkdir index local
             | _ -> false
         | _ -> false
 
@@ -111,7 +111,7 @@ module internal PanelPickers =
 
             let next =
                 match field, next.coveredPanels with
-                | FormField.Group _, ({ state = PanelPage.GroupEditor(ChannelDetail.Edit _) } as editor, _) :: rest ->
+                | FormField.Group _, ({ state = PanelPage.GroupEditor(GroupDetail.Edit _) } as editor, _) :: rest ->
                     let focus =
                         { key = Some(editor.keyScope.key (PanelKeys.entry PanelKind.GroupEditor field))
                           region = FocusRegion.Panel }
@@ -130,7 +130,7 @@ module internal PanelPickers =
             List.contains name names
             ->
             openPicker target workdir state
-        | Some({ state = PanelPage.SettingsDetail _ | PanelPage.GroupEditor(ChannelDetail.Edit _)
+        | Some({ state = PanelPage.SettingsDetail _ | PanelPage.GroupEditor(GroupDetail.Edit _)
                  request = None } as origin),
           Some target,
           (FormField.Detail _ | FormField.Group _) when supportsDetail origin field ->
@@ -236,7 +236,7 @@ module internal PanelPickers =
                     finish (ClientState.startProfile profile value)
                 | PanelPage.SettingsDetail { pendingPathField = Some(scope, field) } when scope = active.scope ->
                     setDetail (FormField.Detail field)
-                | PanelPage.GroupEditor(ChannelDetail.Edit { pendingDirectory = Some(scope, field) }) when
+                | PanelPage.GroupEditor(GroupDetail.Edit { pendingDirectory = Some(scope, field) }) when
                     scope = active.scope
                     ->
                     setDetail (FormField.Group field)

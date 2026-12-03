@@ -10,7 +10,7 @@ module internal Question =
     let isApproval question (state: ClientSnapshot) =
         let visible =
             match state.active with
-            | ActiveSurface.Channel _ -> QuestionActions.currentQuestion state |> Option.map (fun (_, _, q) -> q)
+            | ActiveSurface.Group _ -> QuestionActions.currentQuestion state |> Option.map (fun (_, _, q) -> q)
             | ActiveSurface.Session _ -> question
 
         visible |> Option.exists QuestionSnapshot.isApproval
@@ -34,7 +34,7 @@ module internal Question =
                 title
                 content
 
-        let group = state.activeChannel.IsSome
+        let group = state.activeGroup.IsSome
 
         let target =
             if group then
@@ -92,14 +92,14 @@ module internal Question =
                             [ if waiting.Length > 1 then
                                   yield
                                       button (("detail:previous-member:" + session)) "‹" (fun () ->
-                                          dispatch (ClientAction.ChannelQuestion -1))
+                                          dispatch (ClientAction.GroupQuestion -1))
 
                                   yield
                                       button (("detail:next-member:" + session)) "›" (fun () ->
-                                          dispatch (ClientAction.ChannelQuestion 1))
+                                          dispatch (ClientAction.GroupQuestion 1))
                               yield
                                   button (("detail:open-member-session:" + session)) "Inspect Session" (fun () ->
-                                      dispatch (ClientAction.OpenChannelSession session)) ]
+                                      dispatch (ClientAction.OpenGroupSession session)) ]
 
                 let choices =
                     question.options
@@ -179,12 +179,12 @@ module internal Question =
                                 if group && waiting.Length > 1 then
                                     bindings.Bind(
                                         KeyPress.Of Key.Left,
-                                        fun () -> dispatch (ClientAction.ChannelQuestion -1)
+                                        fun () -> dispatch (ClientAction.GroupQuestion -1)
                                     )
 
                                     bindings.Bind(
                                         KeyPress.Of Key.Right,
-                                        fun () -> dispatch (ClientAction.ChannelQuestion 1)
+                                        fun () -> dispatch (ClientAction.GroupQuestion 1)
                                     )
 
                                 question.options

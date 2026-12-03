@@ -514,7 +514,7 @@ module internal ClientNotifications =
         let next, returnEffects =
             match next.panel with
             | Some panel when
-                next.activeChannel.IsNone
+                next.activeGroup.IsNone
                 && panel.owner = pending.target
                 && (match panel.state with
                     | PanelPage.Question(QuestionModel.Private(Some value)) -> value.id = question
@@ -525,13 +525,13 @@ module internal ClientNotifications =
 
         let next =
             match pending.context with
-            | RequestContext.ChannelAnswer cid when desiredChannelSubscription next <> Some cid -> next
+            | RequestContext.GroupAnswer cid when desiredGroupSubscription next <> Some cid -> next
             | _ ->
                 { next with
                     feedback = ClientFeedback.confirm "Answer recorded." next.feedback }
 
         match pending.context with
-        | RequestContext.ChannelAnswer cid -> ClientChannels.settleAnswer cid session question next, returnEffects
+        | RequestContext.GroupAnswer cid -> ClientGroups.settleAnswer cid session question next, returnEffects
         | _ ->
             let next, metadataEffects = requestSessionMetadata false pending.target session next
             let next, historyEffects = history false pending.target None None next
@@ -680,7 +680,7 @@ module internal ClientNotifications =
                     next
 
             match request.request with
-            | Request.Group(_, operation) -> ClientChannels.fail problemId operation problem.text next, []
+            | Request.Group(_, operation) -> ClientGroups.fail problemId operation problem.text next, []
             | Request.Message message ->
                 let waiting =
                     if message.target.IsSelector then
@@ -1244,7 +1244,7 @@ module internal ClientNotifications =
                     ->
                     let apply (panel: ClientPanel) =
                         match pending.context, panel.state with
-                        | RequestContext.GroupCandidates append, PanelPage.GroupEditor(ChannelDetail.Edit editor) ->
+                        | RequestContext.GroupCandidates append, PanelPage.GroupEditor(GroupDetail.Edit editor) ->
                             let previous = if append then editor.candidates else []
 
                             let candidates =
@@ -1259,7 +1259,7 @@ module internal ClientNotifications =
                             { panel with
                                 state =
                                     PanelPage.GroupEditor(
-                                        ChannelDetail.Edit
+                                        GroupDetail.Edit
                                             { editor with
                                                 candidatesLoaded = true
                                                 candidates = candidates
@@ -1532,7 +1532,7 @@ module internal ClientNotifications =
         | Notification.GroupUpdated _
         | Notification.GroupDeleted _
         | Notification.GroupMessage _
-        | Notification.GroupDelta _ -> ClientChannels.receive notification state
+        | Notification.GroupDelta _ -> ClientGroups.receive notification state
         | Notification.Subscribed _ -> state, []
         | Notification.Quitting _ ->
             { state with

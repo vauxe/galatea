@@ -128,6 +128,7 @@ type GroupWorkspace =
         static member parse value =
             WireValues.tryParse<GroupWorkspace> value |> ofOption "Invalid GroupWorkspace."
 
+[<WireContract("")>]
 type GroupPresetMember =
     { handle: string
       role_prompt: string option
@@ -136,7 +137,7 @@ type GroupPresetMember =
       workspace: GroupWorkspace
       provider: string option
       model: string option
-      reasoning_effort: string option }
+      reasoning_effort: WirePatch<string> }
 
 type GroupPreset =
     { name: string
@@ -158,6 +159,7 @@ type GroupPresetReply =
     | Saved of preset: GroupPreset
     | Deleted of name: string
 
+[<WireContract("")>]
 type InlineAgentSpec =
     { handle: string
       role_prompt: string option
@@ -167,7 +169,7 @@ type InlineAgentSpec =
       workdir: string option
       provider: string option
       model: string option
-      reasoning_effort: string option }
+      reasoning_effort: WirePatch<string> }
 
 [<RequireQualifiedAccess>]
 type GroupMemberSpec =
@@ -307,11 +309,6 @@ module GroupRequest =
                 let! _ = handle spec.handle
                 let! _ = traverseOption (RequestChecks.profileName "$.profile") spec.profile
 
-                do!
-                    check
-                        (spec.profile.IsSome || spec.role_prompt.IsSome)
-                        "$.role_prompt is required without a profile."
-
                 let! _ = traverseOption (RequestChecks.nonBlank "$.workdir") spec.workdir
 
                 do!
@@ -325,7 +322,7 @@ module GroupRequest =
                         (RequestChecks.boundedText "$.role_prompt" ClientLimits.maxInstructionsUtf8Bytes)
                         spec.role_prompt
 
-                do! RequestChecks.modelOptions spec.provider spec.model spec.reasoning_effort
+                do! RequestChecks.modelOptions spec.provider spec.model (Option.flatten spec.reasoning_effort)
             }
 
     let private validateAdditions specs =

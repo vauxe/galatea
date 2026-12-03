@@ -10,7 +10,7 @@ module internal GroupEditorActions =
 
     let private edit editor (panel: ClientPanel) =
         { panel with
-            state = PanelPage.GroupEditor(ChannelDetail.Edit editor) }
+            state = PanelPage.GroupEditor(GroupDetail.Edit editor) }
 
     let private update editor = PanelRouter.update (edit editor)
 
@@ -18,9 +18,9 @@ module internal GroupEditorActions =
         let editor = GroupEditorModel.Empty GroupEditorMode.Create
 
         let fields =
-            [ GroupField.Group ChannelField.TargetDirectory, (ClientState.conversation state).workdir ]
+            [ GroupField.Group GroupHeaderField.TargetDirectory, (ClientState.conversation state).workdir ]
 
-        PanelRouter.openPanel (PanelPage.GroupEditor(ChannelDetail.Edit(GroupEditorModel.seed fields editor))) state, []
+        PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Edit(GroupEditorModel.seed fields editor))) state, []
 
     let private currentMembers (editor: GroupEditorModel) =
         match editor.mode with
@@ -34,7 +34,7 @@ module internal GroupEditorActions =
 
     let private submit operation state =
         match GroupRequest.validate operation with
-        | Ok request -> ClientChannels.manage request state
+        | Ok request -> ClientGroups.manage request state
         | Error reason -> notice reason state
 
     let private save (editor: GroupEditorModel) panel (state: ClientSnapshot) =
@@ -44,7 +44,7 @@ module internal GroupEditorActions =
             @ (editor.existing
                |> List.map (fun sid -> GroupMemberSpec.ExistingSession(sid, None, false)))
 
-        let title, archived = GroupForms.channelValues panel
+        let title, archived = GroupForms.groupValues panel
 
         match editor.mode with
         | GroupEditorMode.Create -> submit (GroupRequest.Create(title, additions)) state
@@ -83,7 +83,7 @@ module internal GroupEditorActions =
             ClientState.sendRequest RequestContext.Default (Request.GroupPreset(id, operation)) next
 
     let private savePreset (editor: GroupEditorModel) panel state =
-        let title, _ = GroupForms.channelValues panel
+        let title, _ = GroupForms.groupValues panel
 
         if not editor.existing.IsEmpty then
             notice "A preset requires inline member definitions. Remove existing Session references to save." state
@@ -94,32 +94,34 @@ module internal GroupEditorActions =
 
             presetRequest
                 (GroupPresetRequest.Save
-                    { name = (GroupForms.read panel (GroupField.Group ChannelField.PresetName)).Trim()
+                    { name = (GroupForms.read panel (GroupField.Group GroupHeaderField.PresetName)).Trim()
                       title = title
                       members = members })
                 state
 
     let private actEditor action (editor: GroupEditorModel) panel state =
         match action, editor.mode with
-        | ChannelAction.ListPresets, _ -> presetRequest GroupPresetRequest.List state
-        | ChannelAction.GetPreset name, _ -> presetRequest (GroupPresetRequest.Get name) state
-        | ChannelAction.SavePreset, GroupEditorMode.Manage group ->
-            let name = (GroupForms.read panel (GroupField.Group ChannelField.PresetName)).Trim()
+        | GroupAction.ListPresets, _ -> presetRequest GroupPresetRequest.List state
+        | GroupAction.GetPreset name, _ -> presetRequest (GroupPresetRequest.Get name) state
+        | GroupAction.SavePreset, GroupEditorMode.Manage group ->
+            let name =
+                (GroupForms.read panel (GroupField.Group GroupHeaderField.PresetName)).Trim()
+
             presetRequest (GroupPresetRequest.SaveGroup(name, group.group_id)) state
-        | ChannelAction.SavePreset, GroupEditorMode.Create -> savePreset editor panel state
-        | ChannelAction.ChooseTargetDirectory, _ when editor.selectedPreset.IsSome ->
-            PanelPickers.openSetting (FormField.Group(GroupField.Group ChannelField.TargetDirectory)) state
-        | ChannelAction.UsePreset, _ ->
+        | GroupAction.SavePreset, GroupEditorMode.Create -> savePreset editor panel state
+        | GroupAction.ChooseTargetDirectory, _ when editor.selectedPreset.IsSome ->
+            PanelPickers.openSetting (FormField.Group(GroupField.Group GroupHeaderField.TargetDirectory)) state
+        | GroupAction.UsePreset, _ ->
             match editor.selectedPreset with
             | Some preset ->
                 submit
                     (GroupRequest.CreateFromPreset(
                         preset.name,
-                        (GroupForms.read panel (GroupField.Group ChannelField.TargetDirectory)).Trim()
+                        (GroupForms.read panel (GroupField.Group GroupHeaderField.TargetDirectory)).Trim()
                     ))
                     state
             | None -> state, []
-        | ChannelAction.DeletePreset, _ ->
+        | GroupAction.DeletePreset, _ ->
             match editor.selectedPreset with
             | Some preset when editor.confirmPresetDelete -> presetRequest (GroupPresetRequest.Delete preset.name) state
             | Some _ ->
@@ -129,8 +131,8 @@ module internal GroupEditorActions =
                     state,
                 []
             | None -> state, []
-        | ChannelAction.Save, _ -> save editor panel state
-        | ChannelAction.Add, _ ->
+        | GroupAction.Save, _ -> save editor panel state
+        | GroupAction.Add, _ ->
 
             let index = editor.nextDraft
 
@@ -145,7 +147,7 @@ module internal GroupEditorActions =
                     profiles = None }
 
             update (GroupEditorModel.seed fields next) state, []
-        | ChannelAction.SelectInline index, _ when List.contains index editor.drafts ->
+        | GroupAction.SelectInline index, _ when List.contains index editor.drafts ->
             let selection =
                 if inlineSelected index editor then
                     None
@@ -158,13 +160,13 @@ module internal GroupEditorActions =
                     profiles = None }
                 state,
             []
-        | ChannelAction.ChooseDirectory index, _ when inlineSelected index editor ->
-            PanelPickers.openSetting (FormField.Group(GroupField.Member(index, ChannelMemberField.Workdir))) state
-        | ChannelAction.LoadProfiles index, _ when inlineSelected index editor ->
+        | GroupAction.ChooseDirectory index, _ when inlineSelected index editor ->
+            PanelPickers.openSetting (FormField.Group(GroupField.Member(index, GroupMemberField.Workdir))) state
+        | GroupAction.LoadProfiles index, _ when inlineSelected index editor ->
             match editor.profiles with
             | Some _ -> update { editor with profiles = None } state, []
             | None -> ClientState.listProfiles state
-        | ChannelAction.PrefillProfile(index, profile), _ when
+        | GroupAction.PrefillProfile(index, profile), _ when
             inlineSelected index editor
             && (editor.profiles |> Option.exists (List.contains profile))
             ->
@@ -174,7 +176,7 @@ module internal GroupEditorActions =
                 (RequestContext.GroupProfile index)
                 (Request.Profile(id, ProfileRequest.Get profile))
                 next
-        | ChannelAction.RemoveDraftMember index, _ when List.contains index editor.drafts ->
+        | GroupAction.RemoveDraftMember index, _ when List.contains index editor.drafts ->
             let next =
                 { editor with
                     drafts = List.filter ((<>) index) editor.drafts }
@@ -198,9 +200,9 @@ module internal GroupEditorActions =
                 edit { next with fields = editors } panel
 
             PanelRouter.update removeFields state, []
-        | ChannelAction.PickExisting None, _ when editor.selection = Some GroupEditorSelection.ExistingSessions ->
+        | GroupAction.PickExisting None, _ when editor.selection = Some GroupEditorSelection.ExistingSessions ->
             update { editor with selection = None } state, []
-        | ChannelAction.PickExisting cursor, _ when cursor.IsNone || editor.nextSession = cursor ->
+        | GroupAction.PickExisting cursor, _ when cursor.IsNone || editor.nextSession = cursor ->
             update
                 { editor with
                     selection = Some GroupEditorSelection.ExistingSessions }
@@ -210,7 +212,7 @@ module internal GroupEditorActions =
                     ClientState.requestGroupCandidates cursor next
                 else
                     next, []
-        | ChannelAction.ToggleExisting sid, _ ->
+        | GroupAction.ToggleExisting sid, _ ->
             let memberExists =
                 currentMembers editor |> List.exists (fun member_ -> member_.session_id = sid)
 
@@ -226,7 +228,7 @@ module internal GroupEditorActions =
                     editor.existing
 
             update { editor with existing = existing } state, []
-        | ChannelAction.SelectMember id, GroupEditorMode.Manage group when
+        | GroupAction.SelectMember id, GroupEditorMode.Manage group when
             group.members |> List.exists (fun m -> m.session_id = id)
             ->
             update
@@ -234,12 +236,10 @@ module internal GroupEditorActions =
                     selection = Some(GroupEditorSelection.Member id) }
                 state,
             []
-        | ChannelAction.ConfirmDelete, GroupEditorMode.Manage group ->
-            PanelRouter.openPanel
-                (PanelPage.GroupEditor(ChannelDetail.ConfirmDelete(group.group_id, group.title)))
-                state,
+        | GroupAction.ConfirmDelete, GroupEditorMode.Manage group ->
+            PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.ConfirmDelete(group.group_id, group.title))) state,
             []
-        | ChannelAction.ToggleCoordinator id, GroupEditorMode.Manage group ->
+        | GroupAction.ToggleCoordinator id, GroupEditorMode.Manage group ->
             let current =
                 defaultArg
                     editor.coordinatorChange
@@ -252,13 +252,13 @@ module internal GroupEditorActions =
                     coordinatorChange = Some selected }
                 state,
             []
-        | (ChannelAction.RemoveMember id | ChannelAction.ToggleMuted id), GroupEditorMode.Manage group ->
+        | (GroupAction.RemoveMember id | GroupAction.ToggleMuted id), GroupEditorMode.Manage group ->
             match group.members |> List.tryFind (fun member_ -> member_.session_id = id) with
             | Some member_ ->
                 let change staged =
                     match action, staged with
-                    | ChannelAction.RemoveMember _, Some(GroupMemberEdit.Remove _) -> None
-                    | ChannelAction.RemoveMember _, _ -> Some(GroupMemberEdit.Remove id)
+                    | GroupAction.RemoveMember _, Some(GroupMemberEdit.Remove _) -> None
+                    | GroupAction.RemoveMember _, _ -> Some(GroupMemberEdit.Remove id)
                     | _, None -> Some(GroupMemberEdit.SetMuted(id, not member_.muted))
                     | _ -> None
 
@@ -266,10 +266,7 @@ module internal GroupEditorActions =
                     { editor with
                         members = Map.change id change editor.members
                         coordinatorChange =
-                            if
-                                action = ChannelAction.RemoveMember id
-                                && editor.coordinatorChange = Some(Some id)
-                            then
+                            if action = GroupAction.RemoveMember id && editor.coordinatorChange = Some(Some id) then
                                 None
                             else
                                 editor.coordinatorChange }
@@ -280,22 +277,22 @@ module internal GroupEditorActions =
 
     let act action (state: ClientSnapshot) =
         match action, state.panel with
-        | ChannelAction.ListPresets, Some { state = PanelPage.Hub _ } ->
+        | GroupAction.ListPresets, Some { state = PanelPage.Hub _ } ->
             let next, _ = seed state
             presetRequest GroupPresetRequest.List next
-        | ChannelAction.CreateGroup, Some { state = PanelPage.Hub _ } -> seed state
-        | ChannelAction.Open cid, Some { state = PanelPage.Hub _ } when
+        | GroupAction.CreateGroup, Some { state = PanelPage.Hub _ } -> seed state
+        | GroupAction.Open cid, Some { state = PanelPage.Hub _ } when
             state.groupSummaries |> List.exists (fun group -> group.group_id = cid)
             ->
-            ClientChannels.openChannel cid state
+            ClientGroups.openGroup cid state
         | _,
-          Some({ state = PanelPage.GroupEditor(ChannelDetail.Edit editor)
+          Some({ state = PanelPage.GroupEditor(GroupDetail.Edit editor)
                  request = None } as panel) -> actEditor action editor panel state
-        | ChannelAction.Save,
-          Some { state = PanelPage.GroupEditor(ChannelDetail.ConfirmDelete(cid, _))
+        | GroupAction.Save,
+          Some { state = PanelPage.GroupEditor(GroupDetail.ConfirmDelete(cid, _))
                  request = None } -> submit (GroupRequest.Delete cid) state
-        | ChannelAction.Manage cid, None ->
-            match state.activeChannel with
-            | Some view when view.snapshot.group_id = cid -> ClientChannels.manageGroup view state
+        | GroupAction.Manage cid, None ->
+            match state.activeGroup with
+            | Some view when view.snapshot.group_id = cid -> ClientGroups.manageGroup view state
             | _ -> state, []
         | _ -> state, []

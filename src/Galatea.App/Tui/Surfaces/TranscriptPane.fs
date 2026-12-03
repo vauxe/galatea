@@ -23,11 +23,11 @@ module internal TranscriptPane =
         ClientState.selectedSession state |> Option.bind _.parent
 
     let back (state: ClientSnapshot) =
-        match state.active, state.channelReturn, parent state with
-        | ActiveSurface.Channel _, _, _ -> ClientActions.actOpenHub HubStart.Groups state
-        | _, Some _, _ -> ClientChannels.returnToChannel state
+        match state.active, state.groupReturn, parent state with
+        | ActiveSurface.Group _, _, _ -> ClientActions.actOpenHub HubStart.Groups state
+        | _, Some _, _ -> ClientGroups.returnToGroup state
         | _, None, _ when ClientState.selectedSession state |> Option.bind _.group_id |> Option.isSome ->
-            ClientChannels.openChannel (ClientState.selectedSession state |> Option.bind _.group_id |> Option.get) state
+            ClientGroups.openGroup (ClientState.selectedSession state |> Option.bind _.group_id |> Option.get) state
         | _, None, Some id -> ClientState.selectSession true id state
         | _ -> ClientActions.actOpenPanel PanelKind.Hub state
 
@@ -43,20 +43,20 @@ module internal TranscriptPane =
         |> Option.map (fun index -> values[(index + delta + values.Length) % values.Length])
 
     let private openSibling delta (state: ClientSnapshot) =
-        let members (view: ChannelView) =
+        let members (view: GroupView) =
             view.snapshot.members |> List.map _.session_id
 
-        match state.activeChannel with
+        match state.activeGroup with
         | Some view ->
             let endpoint = if delta < 0 then List.tryLast else List.tryHead
 
             match view |> members |> endpoint with
-            | Some id -> ClientChannels.openSession id state
+            | Some id -> ClientGroups.openSession id state
             | None -> state, []
         | None ->
             let peers =
-                match state.channelReturn with
-                | Some returning -> members state.channels[returning.channelId]
+                match state.groupReturn with
+                | Some returning -> members state.groups[returning.groupId]
                 | None ->
                     parent state
                     |> Option.map (fun id -> children id state |> List.map _.session)
@@ -66,10 +66,10 @@ module internal TranscriptPane =
 
             match current |> Option.bind (fun id -> adjacent delta id peers) with
             | Some id when Some id <> current ->
-                let next, effects = ClientState.selectSession state.channelReturn.IsNone id state
+                let next, effects = ClientState.selectSession state.groupReturn.IsNone id state
 
                 { next with
-                    channelReturn = state.channelReturn },
+                    groupReturn = state.groupReturn },
                 effects
             | _ -> state, []
 
@@ -81,12 +81,12 @@ module internal TranscriptPane =
         | SpatialNavigation.EmptyBack, None when not (canEmptyBack state) -> state, []
         | (SpatialNavigation.Back | SpatialNavigation.EmptyBack), None -> back state
         | SpatialNavigation.Forward, None ->
-            match state.activeChannel with
+            match state.activeGroup with
             | Some view ->
                 match List.tryHead view.snapshot.members with
-                | Some member_ -> ClientChannels.openSession member_.session_id state
+                | Some member_ -> ClientGroups.openSession member_.session_id state
                 | None -> state, []
-            | None when state.channelReturn.IsNone && (parent state).IsNone ->
+            | None when state.groupReturn.IsNone && (parent state).IsNone ->
                 match
                     (ClientState.conversation state).session
                     |> Option.bind (fun root ->
@@ -126,7 +126,7 @@ module internal TranscriptPane =
         |> Ui.horizontal
         |> Ui.key "subagents.strip"
 
-    let private memberStrip (palette: TerminalPalette) dispatch width (view: ChannelView) =
+    let private memberStrip (palette: TerminalPalette) dispatch width (view: GroupView) =
         let chip color key label action =
             ClientChrome.clickChip color key label (fun () -> dispatch action)
 
@@ -135,7 +135,7 @@ module internal TranscriptPane =
         let pending =
             members |> List.filter (fun member_ -> member_.question.IsSome) |> List.length
 
-        let manage = ClientAction.Channel(ChannelAction.Manage view.snapshot.group_id)
+        let manage = ClientAction.Group(GroupAction.Manage view.snapshot.group_id)
         let approvals = ClientAction.OpenPanel PanelKind.Question
 
         let fixedControls =
@@ -168,7 +168,7 @@ module internal TranscriptPane =
                           (if member_.question.IsSome then
                                ClientAction.OpenGroupQuestion member_.session_id
                            else
-                               ClientAction.OpenChannelSession member_.session_id)
+                               ClientAction.OpenGroupSession member_.session_id)
 
                   yield badge, member_.question.IsSome ]
 
@@ -213,9 +213,9 @@ module internal TranscriptPane =
     let internal transcriptTip (reader: TranscriptState) (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
-        match state.activeChannel with
+        match state.activeGroup with
         | _ when not state.connected || not reader.Follow -> None
-        | Some group when ClientState.runningChannelMembers group > 0 && group.streams.IsEmpty -> Some "Working…"
+        | Some group when ClientState.runningGroupMembers group > 0 && group.streams.IsEmpty -> Some "Working…"
         | Some _ -> None
         | None when ClientState.hasPendingCancel state.selected state -> Some "Stopping…"
         | None when view.shellMode -> None
@@ -259,7 +259,7 @@ module internal TranscriptPane =
             | _ -> None
 
     let internal conversationLayout (state: ClientSnapshot) width height reader =
-        ConversationView.layout state.activeChannel.IsNone (transcriptTip reader state).IsSome width height reader
+        ConversationView.layout state.activeGroup.IsNone (transcriptTip reader state).IsSome width height reader
 
     let private conversationWidget (palette: TerminalPalette) dispatch framePulse (snapshot: ClientSnapshot) =
         let readerKey = snapshot.readerKey
@@ -300,7 +300,7 @@ module internal TranscriptPane =
 
                 if
                     ClientState.canChangeComposerSettings snapshot
-                    && snapshot.activeChannel.IsNone
+                    && snapshot.activeGroup.IsNone
                     && not (ClientState.shellMode snapshot)
                 then
                     bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
@@ -319,7 +319,7 @@ module internal TranscriptPane =
             spineTip
             pulse
             rewindScrub
-            snapshot.activeChannel.IsNone
+            snapshot.activeGroup.IsNone
         |> Ui.inRegion FocusRegion.Conversation
         |> Ui.fill
 
@@ -422,7 +422,7 @@ module internal TranscriptPane =
         |> Ui.fill
 
     let showsLanding (state: ClientSnapshot) =
-        state.activeChannel.IsNone
+        state.activeGroup.IsNone
         && (state.interaction.reader state.readerKey).Entries.IsEmpty
         && (ClientState.conversation state).session.IsNone
         && state.panel.IsNone
@@ -433,7 +433,7 @@ module internal TranscriptPane =
         let reader = snapshot.interaction.reader snapshot.readerKey
 
         let conversation =
-            match snapshot.activeChannel with
+            match snapshot.activeGroup with
             | Some view when view.snapshot.latest_seq = 0L && reader.Entries.IsEmpty ->
                 Ui.vertical
                     [ Ui.wrapped (
@@ -478,7 +478,7 @@ module internal TranscriptPane =
         let strip =
             let width = max 0 (columns - 2)
 
-            match snapshot.activeChannel with
+            match snapshot.activeGroup with
             | Some view -> Some(memberStrip palette dispatch width view)
             | None ->
                 let parent = ClientState.selectedSession snapshot |> Option.bind _.parent
@@ -495,14 +495,14 @@ module internal TranscriptPane =
             [ for strip in Option.toList strip do
                   let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
                   yield row
-              match snapshot.activeChannel with
+              match snapshot.activeGroup with
               | Some group ->
                   let cid = group.snapshot.group_id
 
                   if group.historyRequest.IsSome then
                       yield Ui.text "Loading group messages…"
                   else
-                      match ClientChannels.historyFailure cid snapshot with
+                      match ClientGroups.historyFailure cid snapshot with
                       | Some condition ->
                           yield
                               Ui.horizontal
@@ -516,7 +516,7 @@ module internal TranscriptPane =
                                             (fun () -> dispatch (ClientAction.RetryGroupHistory cid)) ]
                       | None -> ()
 
-                  if ClientChannels.sendingPost cid snapshot then
+                  if ClientGroups.sendingPost cid snapshot then
                       yield Ui.text "Sending…"
               | None -> ()
               yield padded ]

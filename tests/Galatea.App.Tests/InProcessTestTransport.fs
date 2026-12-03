@@ -63,7 +63,7 @@ module internal InProcessTransport =
                         queued <- queued + 1
                         notifications.Writer.TryWrite notification |> ignore)
 
-        let channelSubscription =
+        let groupSubscription =
             ChannelSubscription(
                 publish,
                 fun () ->
@@ -75,14 +75,14 @@ module internal InProcessTransport =
             task {
                 match request with
                 | Request.Group(_, GroupRequest.Subscribe target) ->
-                    lock gate (fun () -> channelSubscription.Start target)
+                    lock gate (fun () -> groupSubscription.Start target)
                 | _ -> ()
 
                 let! result = current.request request cancellation
 
                 lock gate (fun () ->
                     match request, result with
-                    | Request.Group(_, GroupRequest.Subscribe _), _ -> channelSubscription.Complete result
+                    | Request.Group(_, GroupRequest.Subscribe _), _ -> groupSubscription.Complete result
                     | _, Notification.Accepted(_, session, _, _) ->
                         admitted.Add session |> ignore
                         publish result
@@ -186,13 +186,13 @@ module internal InProcessTransport =
 
             member _.Publish notification =
                 let session = NotificationRouting.detailSession notification
-                let channel = NotificationRouting.detailChannel notification
+                let group = NotificationRouting.detailChannel notification
 
                 lock gate (fun () ->
                     if session.IsNone || subscribed = session then
-                        if channel.IsSome && channelSubscription.Target = channel then
-                            channelSubscription.Publish notification
-                        elif channel.IsNone || NotificationRouting.isGroupDeletion notification then
+                        if group.IsSome && groupSubscription.Target = group then
+                            groupSubscription.Publish notification
+                        elif group.IsNone || NotificationRouting.isGroupDeletion notification then
                             publish notification)
 
             member _.Run(current, cancellation) =

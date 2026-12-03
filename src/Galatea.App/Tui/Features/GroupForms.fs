@@ -8,27 +8,27 @@ module internal GroupForms =
     let private cf = GroupField.Group
     let private mf = GroupField.Member
 
-    let channelFields managing =
-        [ text (cf ChannelField.Title) "Title"
+    let groupFields managing =
+        [ text (cf GroupHeaderField.Title) "Title"
           if managing then
-              toggle (cf ChannelField.Archived) "Archived" ]
+              toggle (cf GroupHeaderField.Archived) "Archived" ]
 
-    let channelSeed (snapshot: GroupSnapshot) =
-        [ cf ChannelField.Title, snapshot.title
-          cf ChannelField.Archived, boolText snapshot.archived ]
+    let groupSeed (snapshot: GroupSnapshot) =
+        [ cf GroupHeaderField.Title, snapshot.title
+          cf GroupHeaderField.Archived, boolText snapshot.archived ]
 
     let read panel id =
         ClientEditors.pageText panel (FormField.Group id) ""
 
-    let channelValues panel =
-        (read panel (cf ChannelField.Title)).Trim(), read panel (cf ChannelField.Archived) = "true"
+    let groupValues panel =
+        (read panel (cf GroupHeaderField.Title)).Trim(), read panel (cf GroupHeaderField.Archived) = "true"
 
     let groupMemberSeed index handle role workdir =
-        [ mf (index, ChannelMemberField.Handle), handle
-          mf (index, ChannelMemberField.RolePrompt), role
-          mf (index, ChannelMemberField.Workspace), "dir_rw"
-          mf (index, ChannelMemberField.Coordinator), "false"
-          mf (index, ChannelMemberField.Workdir), workdir ]
+        [ mf (index, GroupMemberField.Handle), handle
+          mf (index, GroupMemberField.RolePrompt), role
+          mf (index, GroupMemberField.Workspace), "dir_rw"
+          mf (index, GroupMemberField.Coordinator), "false"
+          mf (index, GroupMemberField.Workdir), workdir ]
 
     let memberLabel role (workspace: GroupWorkspace) =
         (if role then " · Coordinator" else "")
@@ -36,27 +36,27 @@ module internal GroupForms =
         + workspace.key.Replace('_', ' ')
 
     let groupProfile index (profile: Profile) =
-        [ mf (index, ChannelMemberField.RolePrompt), profile.system_prompt ]
+        [ mf (index, GroupMemberField.RolePrompt), profile.system_prompt ]
 
     let groupMember index panel : GroupPresetMember * string option =
         let value key = read panel (mf (index, key))
 
         let workspace =
-            match value ChannelMemberField.Workspace with
+            match value GroupMemberField.Workspace with
             | "none" -> GroupWorkspace.None
             | "dir_ro" -> GroupWorkspace.DirRo
             | "worktree" -> GroupWorkspace.Worktree
             | _ -> GroupWorkspace.DirRw
 
-        { handle = (value ChannelMemberField.Handle).Trim()
-          role_prompt = value ChannelMemberField.RolePrompt |> optional
-          profile = value ChannelMemberField.Profile |> optional
-          is_coordinator = value ChannelMemberField.Coordinator = "true"
+        { handle = (value GroupMemberField.Handle).Trim()
+          role_prompt = value GroupMemberField.RolePrompt |> optional
+          profile = value GroupMemberField.Profile |> optional
+          is_coordinator = value GroupMemberField.Coordinator = "true"
           workspace = workspace
-          provider = value ChannelMemberField.Provider |> optional
-          model = value ChannelMemberField.Model |> optional
-          reasoning_effort = value ChannelMemberField.Effort |> optional },
+          provider = value GroupMemberField.Provider |> optional
+          model = value GroupMemberField.Model |> optional
+          reasoning_effort = value GroupMemberField.Effort |> optional |> Option.map Some },
         (if workspace = GroupWorkspace.None then
              None
          else
-             (value ChannelMemberField.Workdir).Trim() |> optional)
+             (value GroupMemberField.Workdir).Trim() |> optional)

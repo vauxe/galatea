@@ -872,6 +872,18 @@ let private wireTests =
               Expect.isFalse (fields.Contains "last_seen_seq") "delivery watermark stays internal"
               Expect.isFalse (fields.Contains "joined_at") "join timestamp stays internal"
 
+          testCase "a nested contract error identifies the field on the second group member"
+          <| fun () ->
+              let raw =
+                  """{"kind":"group","id":"x","operation":"create","title":"A","members":[
+                      {"kind":"existing_session","session_id":"first","is_coordinator":false},
+                      {"kind":"inline_agent","spec":{"handle":"second","is_coordinator":false,"workspace":"none","model":null}}]}"""
+
+              Expect.equal
+                  (Protocol.decode ClientLimits.maxObjectUtf8Bytes raw |> Result.mapError _.text)
+                  (Error "$.members[1].spec.model cannot be null")
+                  "the protocol preserves the index and union field"
+
           testCase "strict decoding rejects obsolete operations, fields and invalid inline specs"
           <| fun () ->
               let decode = Protocol.decode ClientLimits.maxObjectUtf8Bytes
@@ -886,10 +898,6 @@ let private wireTests =
                     """{"kind":"group","id":"x","operation":"post","group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":["same","same"]}}"""
                     """{"kind":"group","id":"x","operation":"post","group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":[]}}"""
                     """{"kind":"group","id":"x","operation":"trigger","group_id":"r","handle":"writer"}"""
-                    """{"kind":"group","id":"x","operation":"create","title":"A","mode":"turn","members":[{"kind":"inline_agent","spec":{"handle":"all","role":"member","workspace":"none","role_prompt":"hey"}}]}"""
-                    """{"kind":"group","id":"x","operation":"create","title":"A","mode":"turn","members":[{"kind":"inline_agent","spec":{"handle":"a","role":"member","workspace":"none"}}]}"""
-                    """{"kind":"group","id":"x","operation":"create","title":"A","mode":"turn","members":[{"kind":"inline_agent","spec":{"handle":"a","role":"member","workspace":"dir_rw","role_prompt":"hey"}}]}"""
-                    """{"kind":"group","id":"x","operation":"create","title":"A","mode":"turn","members":[{"kind":"inline_agent","spec":{"handle":"a","role":"member","workspace":"dir_rw","workdir":"workspace","role_prompt":"hey"}}]}"""
                     """{"kind":"group","id":"x","operation":"update","group_id":"r","expected_revision":0}"""
                     """{"kind":"group","id":"x","operation":"update","group_id":"r","expected_revision":0,"title":null,"mode":null,"archived":null}"""
                     """{"kind":"group","id":"x","operation":"delete","group_id":"r","expected_revision":-1}"""
@@ -900,6 +908,21 @@ let private wireTests =
                     """{"kind":"group","id":"x","operation":"history","group_id":"r","after":9223372036854775808}""" ] do
                   Expect.isError (decode raw) raw
 
+              let inlineMember spec =
+                  """{"kind":"group","id":"x","operation":"create","title":"A","members":[{"kind":"inline_agent","spec":"""
+                  + spec
+                  + """}]}"""
+
+              for spec in
+                  [ """{"handle":"all","is_coordinator":false,"workspace":"none"}"""
+                    """{"handle":"a","is_coordinator":false,"workspace":"dir_rw"}"""
+                    """{"handle":"a","is_coordinator":false,"workspace":"dir_rw","workdir":"relative"}"""
+                    """{"handle":"a","is_coordinator":false,"workspace":"none","model":null}"""
+                    """{"handle":"a","is_coordinator":false,"workspace":"none","reasoning_effort":" "}"""
+                    """{"handle":"a","is_coordinator":false,"workspace":"none","reasoning_effort":false}"""
+                    """{"handle":"a","is_coordinator":false,"workspace":"none","unexpected":true}""" ] do
+                  Expect.isError (decode (inlineMember spec)) spec
+
               let create =
                   Request.Group(
                       "x",
@@ -909,6 +932,8 @@ let private wireTests =
                           [ GroupMemberSpec.InlineAgent
                                 { inlineSpec "writer" with
                                     workspace = GroupWorkspace.DirRw
+                                    role_prompt = None
+                                    reasoning_effort = Some None
                                     is_coordinator = false
                                     workdir = Some(Path.Combine(Path.GetTempPath(), requestId ())) } ]
                       )

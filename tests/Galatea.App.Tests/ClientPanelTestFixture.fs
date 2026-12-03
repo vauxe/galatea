@@ -364,7 +364,7 @@ let group: GroupSnapshot =
       latest_seq = 0L
       members = [ worker ] }
 
-let channelsWith snapshots =
+let groupsWith snapshots =
     let state, effects = initial () |> act (ClientAction.OpenHubGroups)
 
     let id =
@@ -381,18 +381,18 @@ let channelsWith snapshots =
         state
     |> fst
 
-let channels () = channelsWith [ group ]
+let groups () = groupsWith [ group ]
 
 let manage () =
-    channels ()
-    |> apply (ClientAction.Channel(ChannelAction.Open "group"))
+    groups ()
+    |> apply (ClientAction.Group(GroupAction.Open "group"))
     |> ClientTransition.update
         0L
         (ClientEvent.Received(Notification.Group("runtime", GroupReply.Subscribed(Some group))))
     |> fst
     |> ready
-    |> apply (ClientAction.Channel(ChannelAction.Manage "group"))
-    |> apply (ClientAction.Channel(ChannelAction.SelectMember worker.session_id))
+    |> apply (ClientAction.Group(GroupAction.Manage "group"))
+    |> apply (ClientAction.Group(GroupAction.SelectMember worker.session_id))
 
 let picker () =
     let state, effects =

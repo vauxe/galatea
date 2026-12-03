@@ -316,7 +316,6 @@ module internal HostBuiltIns =
         let parse (root: JsonElement) =
             let fields = root.EnumerateObject() |> Seq.map _.Name |> List.ofSeq
             let field = ToolArguments.text root
-            let allowed = [ "provider"; "model"; "reasoning_effort" ]
             let bindingFields = fields |> List.filter (fun f -> f <> "action" && f <> "session")
 
             let action =
@@ -328,15 +327,19 @@ module internal HostBuiltIns =
                 | Some "bind_model", _ :: _ when
                     bindingFields
                     |> List.forall (fun f ->
-                        List.contains f allowed
-                        && field f |> Option.exists (String.IsNullOrWhiteSpace >> not))
+                        match f with
+                        | "reasoning_effort" -> true
+                        | "provider"
+                        | "model" -> field f |> Option.exists (String.IsNullOrWhiteSpace >> not)
+                        | _ -> false)
                     ->
-                    Some(
+                    HostTools.reasoningEffort BuiltInTool.AgentManage root
+                    |> Result.toOption
+                    |> Option.map (fun effort ->
                         Bind
                             { provider = field "provider"
                               model = field "model"
-                              effort = field "reasoning_effort" }
-                    )
+                              effort = effort })
                 | _ -> None
 
             match field "session", action with

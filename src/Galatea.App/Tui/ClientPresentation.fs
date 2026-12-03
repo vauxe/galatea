@@ -490,15 +490,15 @@ module ClientPresentation =
 
         readers
 
-    let private projectChannelReader prior view (reader: TranscriptState) =
-        let lookup = ClientChannels.tryEntry view true
-        let summaryLookup = ClientChannels.tryEntry view false
+    let private projectGroupReader prior view (reader: TranscriptState) =
+        let lookup = ClientGroups.tryEntry view true
+        let summaryLookup = ClientGroups.tryEntry view false
 
         let validCursor (position: TranscriptPosition) =
             match position with
             | TranscriptPosition.Text source ->
                 let length =
-                    match ClientChannels.tryStream view source.entryId with
+                    match ClientGroups.tryStream view source.entryId with
                     | Some stream -> Some(ClientText.length stream.text)
                     | None -> lookup source.entryId |> Option.map (fun entry -> entry.text.Length)
 
@@ -511,16 +511,14 @@ module ClientPresentation =
                     summary <> "" && source.offset >= 0 && source.offset <= summary.Length)
 
         let tryAppend id source =
-            match
-                prior |> Option.bind (fun old -> ClientChannels.tryStream old id), ClientChannels.tryStream view id
-            with
+            match prior |> Option.bind (fun old -> ClientGroups.tryStream old id), ClientGroups.tryStream view id with
             | Some old, Some next when ClientText.sameSource source old.text ->
                 ClientText.tryAppended old.text next.text
                 |> Option.map (fun suffix -> next.text, suffix)
             | _ -> None
 
         reader.SetEntriesDeferred(
-            lazy (ClientChannels.entries view),
+            lazy (ClientGroups.entries view),
             lookup = lookup,
             summaryLookup = summaryLookup,
             validCursor = validCursor,
@@ -557,13 +555,13 @@ module ClientPresentation =
                     readers, conversations)
 
         let readers =
-            match state.activeChannel with
+            match state.activeGroup with
             | Some view ->
-                let key = ReaderKey.Channel view.snapshot.group_id
+                let key = ReaderKey.Group view.snapshot.group_id
 
                 let old =
                     previous
-                    |> Option.bind (fun earlier -> earlier.channels.TryFind view.snapshot.group_id)
+                    |> Option.bind (fun earlier -> earlier.groups.TryFind view.snapshot.group_id)
 
                 let changed =
                     (previous |> Option.forall (fun earlier -> earlier.active <> state.active))
@@ -574,7 +572,7 @@ module ClientPresentation =
                             || not (obj.ReferenceEquals(prior.streams, view.streams))))
 
                 if changed then
-                    readers.Add(key, projectChannelReader old view (state.interaction.reader key))
+                    readers.Add(key, projectGroupReader old view (state.interaction.reader key))
                 else
                     readers
             | None -> readers
