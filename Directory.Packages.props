@@ -7,19 +7,19 @@
   <ItemGroup>
     <!-- Static analysis: run out-of-band by the fsharp-analyzers CLI (pinned in .config/dotnet-tools.json),
          not the F# compiler. Referenced as analyzers-only assets so it is not a runtime/compile dependency. -->
-    <PackageVersion Include="G-Research.FSharp.Analyzers" Version="0.26.0" />
+    <PackageVersion Include="G-Research.FSharp.Analyzers" Version="0.28.0" />
     <PackageVersion Include="Expecto" Version="11.1.1" />
     <PackageVersion Include="FsCheck" Version="3.6.0" />
     <PackageVersion Include="FSharp.Core" Version="10.1.302" />
     <PackageVersion Include="FSharp.SystemTextJson" Version="1.4.36" />
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.14" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
     <PackageVersion Include="YamlDotNet" Version="18.1.0" />
     <PackageVersion Include="Wcwidth" Version="4.0.1" />
     <PackageVersion Include="SkiaSharp" Version="3.119.4" />
     <PackageVersion Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="3.119.4" />
     <PackageVersion Include="StbImageSharp" Version="2.30.16" />
-    <PackageVersion Include="Markdig" Version="1.5.0" />
+    <PackageVersion Include="Markdig" Version="1.6.0" />
     <PackageVersion Include="AngleSharp" Version="1.11.0" />
     <PackageVersion Include="ModelContextProtocol.Core" Version="2.4.0" />
     <PackageVersion Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.23.0" />
